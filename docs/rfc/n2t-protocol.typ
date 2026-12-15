@@ -231,7 +231,13 @@ send FRAME_ACK to the server. An ACK is not sent to the owner.
 Viewer input targets a surface attachment. The server routes
 eligible input to the surface owner and reports effective
 focus and viewport changes with FOCUS_EVENT and RESIZE_EVENT.
-KEY_EVENT.hid_usage carries a keyboard usage. The server
+KEY_EVENT.hid_usage is a u32 forwarded unchanged. The SDL
+viewer sends a bare usage. The reference terminal accepts both
+a bare usage and a usage with keyboard page 7 in the upper
+16 bits (Enter is 0x28 or 0x00070028). It does not strip
+other pages. TEXT_INPUT carries committed text separately.
+
+The server
 handles CLIPBOARD_SET and CLIPBOARD_GET locally and returns
 CLIPBOARD_DATA for an authorized read matching the stored MIME.
 
@@ -441,19 +447,25 @@ The server also defers new replays when queued output reaches a
 As @coalescing shows, deferred revisions coalesce immediately.
 On available credit and output space, a dirty attachment resumes
 with geometry, title and the latest committed layers. A replay
-already started keeps a stable revision. The server caps each
+already started keeps a stable revision. If the surface changes
+size and returns to the replay dimensions during raster delivery,
+the server can send an intermediate SURFACE_CONFIGURE after the
+commit before restoring the final geometry. Apply both in order
+so the intermediate size change clears stale pixels. The server caps each
 output buffer at 128 MiB and closes the connection if it cannot
 queue more data.
 
 == Delivery of Committed Layers
 
-On attachment or deferred delivery the server sends a snapshot
-with every retained layer, including the entire raster if present.
+On attachment the server sends every retained layer, including the
+entire raster if present. Deferred delivery resends geometry, title
+and the retained draw list. It sends a full raster unless the viewer
+has acknowledged the exact base described below.
 For immediate delivery it sends only layers written in that
 commit, in draw then raster order, followed by FRAME_COMMIT
 even if neither layer changed.
 
-For an immediate raster update the server can send just the
+For a raster update the server can send just the
 regions covering tile and shared-memory writes if the previous
 surface commit had a raster still valid at this size, the
 attachment has acknowledged exactly that commit, and no sent
@@ -462,12 +474,18 @@ and sequence numbers can have gaps. Otherwise the server sends
 the entire raster, including on the first raster update after
 a size change.
 
-The reference server tracks up to eight damage rectangles and
-their overall bounds. For each eligible viewer it merges regions
+For eligible deferred delivery the server uses the overall bounds
+of the latest commit's writes. Skipping a commit breaks the base
+match and requires a full raster. The reference server tracks up
+to eight rectangles. For eligible immediate delivery it compares regions of
+1024 through 65536 pixels with the base image, dropping identical
+regions and trimming unchanged edges. It shares the comparison
+across viewers. For each viewer it then merges regions
 when doing so does not increase estimated raw stream bytes,
 including headers after tile splitting. It uses the resulting
 cover only if cheaper than the overall bounds. Rectangles can
-include unchanged pixels.
+include unchanged pixels. An empty cover sends no raster tiles.
+FRAME_COMMIT still consumes one credit even if no layers arrive.
 
 Both cases use ordinary RASTER_TILE messages at absolute
 surface coordinates. There is no delta flag or base field.
@@ -482,10 +500,16 @@ command group, it sends ERROR and closes that viewer connection.
 
 == Viewer Tile Encoding
 
-For snapshots and damage alike, the reference server tries
-Zstd level 1 when the viewer negotiated ZSTD and the packed
-pixels span at least 4096 octets, subject to the following
-transport rules. On a server transport without the LOCAL flag,
+For snapshots and damage alike, the reference server requires
+negotiated ZSTD to try level 1 compression. The usual minimum
+is 4096 packed pixel octets per tile. One exception applies
+when a raw tile can hold at least 1024 pixels and comparison
+shrinks a region from at least 1024 pixels to fewer than 1024.
+For tiles of the selected cover group containing that crop, the
+minimum falls to 64 pixel octets. This does not lower the minimum
+for snapshots or the overall bounds fallback.
+
+On a server transport without the LOCAL flag,
 including plain TCP, encrypted TCP and WebSocket over TCP, no
 hint is needed. On a Unix socket the server also requires
 negotiated REMOTE_REPLAY. Without it, replay stays raw even
@@ -504,6 +528,9 @@ credit, ACKs or commit ordering. Between tiles the reference
 server adds the pixel bytes saved during this replay call to
 queued output when testing the 1 MiB high-water mark. This
 limits work per call even for highly compressible rasters.
+If a paused replay saved at least 512 KiB in that call, it waits
+until the transport accepts output through the end of that batch
+before resuming. This requires no additional viewer ACK.
 
 == Field Values
 
@@ -739,8 +766,9 @@ only after successful authentication or encryption. The
 largest u64 counter value is reserved and never used.
 
 Concatenate authenticated plaintext as an ordered byte
-stream. Record boundaries have no significance to n2t frame
-parsing. A bad handshake, invalid record length or failed
+stream. A length of 16 authenticates empty plaintext and does
+not signal end of stream. Record boundaries have no significance
+to n2t frame parsing. A bad handshake, invalid record length or failed
 authentication closes the TCP connection.
 
 == WebSocket

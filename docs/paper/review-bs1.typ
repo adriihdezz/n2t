@@ -2,6 +2,8 @@
 #set text(size: 11pt)
 = Keyboard input and redundant mux frames
 
+This historical review records the commands used at the time. For the current terminal checks, run `make smoke-terminal smoke-terminal-wayland`.
+
 The mux formerly marked the surface dirty on every decoded input event.
 Each repaint rebuilds the status bar and all visible terminal grids. An
 ordinary key press, its layout text and its release could therefore send

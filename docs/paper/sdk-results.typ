@@ -22,7 +22,7 @@
   }).flatten()
 }).flatten()
 
-The #link("../../tools/bench/sdkbench.py")[Linux benchmark] used SDK stdio over a fresh Unix stream socket pair, or two one-way pipes in the last case. Input was ready before timing. Monotonic times include linker wrappers counting `poll`, `recv`, `readv` and `writev` attempts, including failures. Each write was capped at #sdk.write_cap_bytes bytes. Each run alternated build order across ten blocks of five warm-ups and 50 recorded trials per case and build. All #sdk.attempts_per_case recorded trials per cell succeeded. The #link("bench-results/sdkbench.json")[report] identifies both binaries and each run’s samples by SHA-256.
+The #link("../../tools/bench/native/sdkbench.cpp")[Linux benchmark] used SDK stdio over a fresh Unix stream socket pair, or two one-way pipes in the last case. Input was ready before timing. Monotonic times include linker wrappers counting `poll`, `recv`, `readv` and `writev` attempts, including failures. Each write was capped at #sdk.write_cap_bytes bytes. Each run alternated build order across ten blocks of five warm-ups and 50 recorded trials per case and build. All #sdk.attempts_per_case recorded trials per cell succeeded. The #link("bench-results/sdkbench.json")[report] identifies both binaries and each run’s samples by SHA-256.
 
 #figure(
   table(

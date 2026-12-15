@@ -6,7 +6,7 @@ A lightweight C server (`n2t-server`) manages persistent plugin sessions, surfac
 
 ## Architectural Decisions
 
-These are design goals and historical milestones. See the [v0.2 checklist](RELEASE.md) for current integration work and [v0.1.0 stabilization](#v010-stabilization) for the earlier Linux release scope.
+These are design goals and historical milestones. See the [v0.2 checklist](#v02-release-checklist) for archive verification and [v0.1.0 stabilization](#v010-stabilization) for the earlier Linux release scope.
 
 - **Core implementation language:** C99/C11 for `n2t-server`, `libn2t`, and `n2t-gui`.
 - **Reused personal libraries (vendored into `thirdparty/`):**
@@ -20,7 +20,7 @@ These are design goals and historical milestones. See the [v0.2 checklist](RELEA
 - **Hybrid rendering model:**
   - **Vector / text / cell-grid draw commands** for terminals, editors, and UI widgets — tiny bandwidth, crisp client-side GPU HiDPI rendering.
   - **Dirty-rect tiled raster surfaces** for pixel content (images, PDF, CEF web viewer). Producers can pass local shared-memory descriptors or send raw, LZ4 or Zstd tiles. The server copies damaged pixels and delivers raw RGBA8 tiles to viewers.
-- **Wire protocol:** Wayland-inspired 12-byte aligned little-endian binary framing, a declarative schema (`protocol/n2t.json`), a code generator (`tools/n2t-gen`), a C SDK (`libn2t`), and generated C, Python and Zig bindings.
+- **Wire protocol:** Wayland-inspired 12-byte aligned little-endian binary framing, a declarative schema (`protocol/n2t.json`), a code generator (`tools/n2t-gen`), a C SDK (`libn2t`), and generated C, Lua and Zig bindings.
 - **Multiplatform & multiprotocol GUI client (`n2t-gui`):** C + **SDL3** (`SDL_MAIN_USE_CALLBACKS` for Wayland, X11, macOS, Windows, and Emscripten/WASM compatibility) + GPU rendering + glyph atlas (FreeType/HarfBuzz/`SDL3_ttf`).
 - **Transports:**
   - Local Unix domain sockets (+ `memfd`/shm fast-path).
@@ -95,11 +95,11 @@ n2t/
 
 ## Phase 4 — Plugin SDK, `libghostty-vt` Terminal & Picker
 
-- [x] **P4.1 Plugin SDK (`libn2t` C API + multi-language codegen)**: Expose a minimal ergonomic plugin API in `libn2t`, extend `tools/n2t-gen` to emit zero-dependency Python & Zig plugin bindings, and build two tiny demo plugins (C + Python) proving remote/multi-language operation.
+- [x] **P4.1 Plugin SDK (`libn2t` C API + multi-language codegen)**: Expose a minimal ergonomic plugin API in `libn2t`, extend `tools/n2t-gen` to emit Lua and Zig wire codecs, and build two tiny demo plugins (C + Lua) proving remote/multi-language operation.
 - [x] **P4.2 Vendor `libghostty-vt` & VT backend interface**: Add `ghostty-org/ghostty` (MIT) as a pinned git submodule in `thirdparty/ghostty`, wire `zig build -Demit-lib-vt` into the build system, and wrap it behind a clean `plugins/term/vt_backend.h` interface with unit tests.
 - [x] **P4.3 `n2t-term` terminal plugin**: Build the networked terminal plugin (PTY spawning, `libghostty-vt` emulation, incremental cell-grid delta emission, cursor/selection/scrollback, mouse/keyboard/focus/OSC52 clipboard, truecolor + Gogh theme, full persistence across GUI detach/reattach).
 - [x] **P4.4 `n2t-picker` generic fuzzy picker plugin**: Build a reusable, fast fuzzy-picker plugin backed by Hugo's `fstr.h` (keyboard navigation, live fuzzy scoring, customizable preview pane, returns selected item + modifier action over events).
-- [x] **P4.5 Terminal workspace (v0.1 milestone).** The v0.2 workflow moves tabs, the session tree and detach into the shared CLI and SDL viewer. See the [v0.2 checklist](RELEASE.md).
+- [x] **P4.5 Terminal workspace (v0.1 milestone).** The v0.2 workflow moves tabs, the session tree and detach into the shared CLI and SDL viewer. See the [v0.2 checklist](#v02-release-checklist).
 
 ## Phase 5 — Core Utility & Composition Plugins
 
@@ -113,7 +113,7 @@ n2t/
 - [x] **P6.1 `n2t-nvim` Neovim client**: Embed Neovim via MsgPack-RPC and render with `n2t` cell-grid and text commands. The plugin can subscribe to cwd events.
 - [x] **P6.2 `n2t-pdf` PDF & live Typst viewer**: Render PDF pages as tiled raster surfaces with smooth zoom/scroll and file-watch live reload (usable to preview `docs/paper/n2t-paper.pdf`).
 - [x] **P6.3 `n2t-files` remote file manager**: Fast remote-capable file explorer with keyboard nav, fuzzy filter (`fstr.h`), and raster file previews.
-- [x] **P6.4 `n2t-monitor` remote system/cluster monitor**: Lightweight remote telemetry plugin streaming vector sparklines and CPU/RAM/network graphs over minimal bandwidth.
+- [x] **P6.4 System monitor.** Retired in B13.
 - [x] **P6.5 `n2t-board` multiplayer whiteboard**: Collaborative vector/freehand canvas showcasing default multi-client screen sharing with live concurrent cursors.
 - [x] **P6.6 `n2t-web` CEF web viewer**: Off-screen Chromium Embedded Framework plugin streaming dirty-rect raster tiles / local shm frames with input forwarding.
 
@@ -125,77 +125,216 @@ n2t/
 
 ### Phase 6 and 7 verification
 
-- `make test smoke` covers the C suites and live PDF reload, file previews, host telemetry, independent whiteboard strokes and Neovim redraws. The monitor reports one Linux host per plugin.
+- `make test smoke` covers the C suites and live PDF reload, file previews, independent whiteboard strokes and Neovim redraws.
 - `make smoke-web` checks sandboxed CEF painting and clicks over tiles and shared memory.
 - `make tsnet test-tsnet` builds the optional sidecar and tests local relaying. Live tailnet access remains unverified.
 - [Benchmark instructions](tools/bench/README.md) cover Unix, emulated WAN and OpenSSH. The [results](docs/paper/bench-results/) include 54 runs of 30 measured actions. `make docs` builds the [paper](docs/paper/n2t-paper.pdf) and [protocol draft](docs/rfc/n2t-protocol.pdf) under `build/docs`.
 
 ## v0.2 handoff — 15 December 2026
 
-Start with the open verification items below. See the [release checklist](RELEASE.md) for individual checks. The v0.1 results farther down are historical.
+The [release checklist](#v02-release-checklist) records the frozen Tk build and outstanding publication checks. The current checkout uses the native picker.
 
-### Implemented and tested
+### App sessions
 
-- [x] **Unified CLI and lifetimes.** Server autostart, launch, list, attach, pin, unpin, stop and shutdown. A named terminal persists by default. Normal last-viewer close, explicit detach, crash grace, expiry and reattachment passed isolated lifecycle tests.
-- [x] **Universal tabs.** Replaced the standalone mux with independent app sessions in one SDL window. X11 tests covered same-window switching, detach and restore, and mixed terminal and Files tabs. Per-launch identities prevent a replacement session from inheriting a stale tab.
-- [x] **Picker and continue.** Compact fuzzy search modeled on zrun, Running list and Tree previews. Both `-c` and `--continue` restore a live group or relaunch a closed temporary app with its arguments and working directory. Explicitly stopped apps stay stopped. History is host-specific and lasts for the runtime directory’s lifetime.
-- [x] **Terminal input.** Reproduced `:q!` becoming `:qq1!` in terminal Neovim. Fixed duplicate physical-key and committed-text delivery. Verified with real Neovim under Xvfb.
-- [x] **Network path.** Sparse damage, negotiated adaptive Zstd and remote replay through Unix bridges. All three bridge replay modes reconstructed identical pixels. Real OpenSSH with isolated local endpoints passed headless launch, list, preview, attach, detach, path and persistence checks.
-- [x] **Integration checkpoint.** 24 native suites, 5 CLI smoke cases, 7 picker cases and 3 tab cases passed. The local v0.2 candidate passed checksum verification and isolated build and plugin smoke checks. All 15 native executables and CLI support files were staged.
-
-### Verify before publishing v0.2
-
-- [ ] **Final artifact.** Freeze source edits, run `make dist`, verify the SHA-256 file in `build/dist/`, extract into a fresh directory, and run `make -j4 programs test smoke` there. Retest the exact artifact if any sources or tests change during packaging. Record its checksum and results in RELEASE.md.
-- [ ] **Desktop and tabs.** Nested Qt Wayland passed two-terminal creation, next/previous and numbered switching in one window. Mixed apps and detach/restore still need Wayland coverage. Rerun `make smoke-tabs smoke-tabs-wayland` after changes. Confirm B1 on the original Hyprland desktop. Check prefix feedback, numbered and next/previous tabs, duplicate selection, Shift+C for a separate window, app exit, confirmed stop and restoring surviving tabs after detach.
-- [ ] **Read-only GUI.** Verify that a real SDL viewer cannot inject keyboard, paste, pointer or scroll events. Confirm the controlling viewer still works. Protocol-level read-only attachment already passed.
-- [ ] **Remote GUI.** Test Leader+D through SSH, reconnect, and confirm that another host or a read-only attachment opens a separate window. Exercise the optional tsnet bridge on a live tailnet when available.
-- [ ] **Recent worker changes.** Review terminal HID handling, SDK address fallback and queued-input fairness, server cropping and slow-viewer behavior. Rerun focused sanitizer checks and verify frame hashes, ACKs and latency under congestion against a fixed baseline.
-
-### After the open checks
-
-- [ ] **Research-led improvements.** Search primary papers on remote display scheduling, damage coalescing and interactive latency. For each proposal, identify a measured n2t problem first. Compare both network legs, connection readiness, p50/p95 input latency, CPU, memory and frame correctness. Record rejected approaches as well as improvements.
-- [ ] **Thesis and RFC.** Review the four `docs/paper/review-bs*.typ` supplements, integrate verified decisions and citations into the thesis, reconcile protocol claims with the code and rebuild both PDFs with `make docs`. Keep historical measurements separate from new results.
-
-## v0.2 app sessions
-
-The [quick start](README.md#v02-quick-start) covers the picker, keyboard shortcuts, persistence and SSH. The [release checklist](RELEASE.md#v02-release-checklist) tracks CLI, picker and viewer integration. The supervisor owns each managed app process. The CLI holds a viewer lease for every tab and explicitly detaching a window pins its sessions. Reattaching restores surviving tabs in their saved order. A new session that reuses a stopped app’s name and ID stays out of the group.
+The [quick start](docs/guide.md#quick-start) covers the picker, keyboard shortcuts, persistence and SSH. A managed SDL window groups independent app sessions as tabs. Each tab has its own persistence setting. Only the active app renders and receives input while the others keep running. The supervisor owns each managed app process. The CLI holds a viewer lease for every tab and explicitly detaching a window pins its sessions. Reattaching restores surviving tabs in their saved order. Per-launch identities prevent stale tabs. A new session that reuses a stopped app’s name and ID stays out of the group.
 
 The optional CEF browser joins the same workflow through `n2t web URL` or the picker. See [web setup](plugins/web/README.md) for sandbox requirements.
 
 Run `make smoke-cli smoke-picker smoke-tabs smoke-terminal` to check the session lifecycle, picker previews, tab shortcuts and terminal input. The GUI checks use Xvfb.
 
+### After the frozen v0.2 archive
+
+- [x] **Managed SSH recovery.** [`make smoke-ssh-cli`](tests/native/ssh_cli.cpp) interrupted a read-only viewer's bridge and blocked its release RPC. The remote supervisor still counted two viewers. The CLI now saves the lost token in private runtime storage and retries it on the next non-release request to the same SSH host. The count returned to one, and the writer updated the terminal. Cutting its bridge left zero viewers. Explicit reattach restored the same launch and updated frame, then closing returned the count to zero. This requires the original client runtime and a surviving supervisor.
+- [x] **Local tsnet reconnect.** The [loopback-only test](contrib/n2t-tsnet/README.md#local-integration-test) passed three consecutive runs with two temporary nodes and local control and DERP servers. Both connections negotiated capabilities and exchanged ping/pong. Client IDs 1 and 2 shared a single server slot in succession after half-close and EOF. Production authentication, access rules and replay payloads remain untested.
+- [x] **Native tools and Lua bindings.** The CLI, local manager, tab coordinator and benchmark drivers build as native programs. The Lua schema generator also produces a Lua codec for the second demo and headless tests. See [verification](docs/guide.md#development-and-verification).
+
+- [x] **Shared native text grid.** [Immediate-mode controls](plugins/imgui/n2t_ui.h) and [grid helpers](plugins/imgui/n2t_grid.h) use the terminal profile. Neovim, picker lists, Tree, app labels and the tab strip previously mixed independent cell defaults, row-based font estimates and per-app font selection. The active tab now changes background without adding brackets. See the [architecture thesis](docs/paper/n2t-paper.pdf) for layout and reattachment limits.
+  - [x] Under Xvfb with software rendering, compared terminal, Neovim, tabs, All, Running and both Tree views at the defaults (16 px, 10 × 20) and with the local Iosevka NFM profile (29 px, 15 × 37). Switching from terminal to Neovim and back reused the tab glyph texture. Selection moved without shifting the labels.
+- [x] **Tree previews and cursor contrast.** Both Tree views scale a cached native rendering. The terminal draws an opaque block cursor with contrasting text and restores the previous cell on movement. See the [preview](tests/native/picker.cpp) and [VT](tests/test_vt_backend.c) checks.
+- [x] **Native picker.** C handles the SDL3 window, n2t rendering and fuzzy search with `picker_core.c` and `fstr.h`. The native CLI supplies a grouped session snapshot and dispatches actions. F5 refreshes the list. Only Tree streams live read-only previews through the n2t renderer.
+- [x] **[Native picker verification](tests/native/picker.cpp).** Under Xvfb, all eight `smoke-picker` cases passed with Tkinter and Pycairo imports blocked, covering navigation, launch, attach and local Tree previews. A separate F5 check showed a terminal created after the picker opened. `smoke-ssh-cli` verified live Tree previews over SSH using local pipes.
+- [x] **Thesis and RFC audit.** Reviewed all four supplements, reconciled implementation claims and citations, and rebuilt both PDFs. They matched the installed copies. All 49 wire layouts and 77 local links checked out. Historical measurements remain separate from synthetic results.
+- [x] **Research-led improvements.** With a delayed ACK for the exact prior frame, replay only the changed region. Skipping a frame still requires a full snapshot. In the [shaped TCP experiment](docs/paper/bench-results/deferred-ack.json), viewer traffic fell from 196,706 to 3,170 bytes per update and median latency from 195 to 40 ms. See [reproduction steps](tools/bench/PATHBENCH.md).
+
+## v0.2 (frozen archive)
+
+### v0.2 release checklist
+
+The archive shipped the Python CLI and Tk picker. The picker results here apply only to that version. See the [native picker checks](#after-the-frozen-v02-archive) for current behavior.
+
+- [x] **Integration checkpoint.** 24 native suites, 5 CLI smoke cases, 7 picker cases and 3 tab cases passed. Verified the SHA-256 checksum and extracted the local `n2t-0.2.0.tar.gz` candidate under `/tmp`. With isolated `BUILD_DIR` and `TEST_DIR` and the existing pinned Ghostty VT build, `make -sj4 programs test smoke` passed. Checked the staged CLI, Python and Lua files and 15 native executables.
+- [x] Server autostart and launch passed. A named terminal persists by default. Verified bare `n2t`, [app argument mapping](tools/cli/native/test_cli.cpp), terminal working directory, text and JSON lists, attach by name and read-only by ID, pin/unpin/toggle, stop, server start/status/stop and shutdown. [CLI smoke tests](tests/native/cli.cpp) covered normal close, viewer loss and crash grace, reattach during grace, expiry, detach and persistence defaults.
+- [x] **Continue.** Both `-c` and `--continue` restore a live group or relaunch a closed temporary app with its arguments and working directory. Explicitly stopped apps stay stopped. History is host-specific and lasts for the runtime directory’s lifetime.
+- [x] **Terminal input.** Reproduced `:q!` becoming `:qq1!` in terminal Neovim. Fixed duplicate physical-key and committed-text delivery. Verified with real Neovim under Xvfb.
+- [x] **Network path.** Sparse damage, negotiated adaptive Zstd and remote replay through Unix bridges. All three bridge replay modes reconstructed identical pixels.
+- [x] The [SDL read-only test](tests/native/readonly.cpp) passed under Xvfb. The spectator acknowledged frames without sending keyboard, clipboard, pointer or scroll events. The controller delivered keys, clicks, drags and scrolling in both directions.
+- [x] Fixed Ctrl+Shift+V forwarding the shortcut without the clipboard text. Three isolated reruns verified exact bracketed paste bytes at the writable PTY and zero spectator input or clipboard requests. GUI and terminal unit tests passed.
+- [x] Verified the Tk picker under Xvfb. The compact zrun-style All and Running lists have no preview. All ranks fuzzy matches across apps and sessions. Running lists sessions only. Enter launches or attaches. Tree groups sessions and shows live previews without adding a viewer. Also checked title search, saved groups and Ctrl+P.
+  - [x] Additional isolated checks covered ↑/↓ and Ctrl+J/K, required argument prompts, Ctrl+N named terminal launch, local Terminal and Files folder choosers, Esc to return and both Ctrl+Delete confirmation choices.
+- [x] The standalone mux gave way to universal tabs. [Tab tests](tests/native/tabs.cpp) via `make smoke-tabs smoke-tabs-wayland` passed six cases on X11 and five on nested Qt Wayland, with one X11-only named-close skip. Verified Terminal and Files in one window, active titles and highlights, prefix feedback, numbered and next/previous switching, input routing, duplicate selection, Shift+C for a separate window, app exit, confirmed stop and restoring surviving tabs after detach.
+- [x] [Local OpenSSH tests](tests/native/ssh_cli.cpp) passed headless launch, list, picker preview, attach, detach, remote paths and persistence. Two SDL runs verified Leader+D, framebuffer restore on reconnect, a separate read-only window despite an inherited tab socket and persistence after both windows closed.
+- [x] Two SSH aliases with session ID 1 opened separate SDL windows. Closing one preserved the other viewer. Tested only with a local SSH fixture under Xvfb.
+- [x] Both `make smoke-readonly` and `make smoke-ssh-cli` passed independently with three tests and no skips. To rerun the viewer checks under private Xvfb from the repository root, use
+
+  ```sh
+  d=$(mktemp -d /tmp/n2t-check.XXXXXXXX) || exit 1
+  XDG_RUNTIME_DIR="$d" make BUILD_DIR="$d/build" TEST_DIR="$d/tests" GHOSTTY="$PWD/build/ghostty-vt" \
+    smoke-tabs smoke-tabs-wayland smoke-readonly smoke-ssh-cli
+  ```
+
+- [x] Reviewed terminal HID, SDK address fallback and input fairness, server cropping and slow viewers. Seven ASan/UBSan suites, both wrapped SDK checks and 5,000 fairness trials passed after correcting benchmark drain timing.
+- [x] Regenerated `tools/bench/baseline.patch` against the unchanged SHA-256 pin. Two isolated runs of `xvfb-run -a bash tools/bench/build-pair.sh` produced byte-identical server, pipe-server and library builds for each role.
+- [x] Frame hashes and ACK traffic matched across 33 blocked-viewer frames. Shaped raster median fell from 184.4 to 28.5 ms. Congested burst-echo p95 was essentially unchanged at 1,614 vs 1,615 ms.
+- [x] **Final artifact.** Verified `build/dist/n2t-0.2.0.tar.gz` with `sha256sum -c`. SHA-256 was `24f84e8fc59de108a1e4ac0e480ce361ea69e317e9249ca9f2c14dd717eddecb`.
+  - A fresh extraction passed `make -sj4 programs test smoke` under Xvfb with private runtime, build and test directories and the existing pinned Ghostty VT library. All 24 test executables and six plugin smoke cases passed. Checked 16 staged executables, five support files and both generated PDFs.
+  - `bash tools/bench/build-pair.sh` matched the pinned baseline manifest and built both versions of the server, pipe-server and library.
+  - This workspace entry is the external verification record. The archive retains the pending checklist because embedding its own digest would change the archive.
+
+#### Verify before publishing v0.2
+
+- [ ] Recheck the [B1 shortcut](#errorsbugsissues) on the original Hyprland desktop.
+- [x] Verify file and folder dialogs on nested Qt Wayland under Xvfb. The [picker](plugins/picker/window.c) now initializes the path pointer on cancellation. The GTK portal and Zenity returned exact paths on selection and left the form editable after Escape. [`make smoke-picker`](tests/native/picker.cpp) exercises cancellation with a Zenity stand-in on X11.
+- [ ] Exercise the tsnet bridge on a live tailnet.
+- [x] Verify TCP replay under packet loss. [`make smoke-network-loss`](tests/native/network_loss.sh) uses Linux network namespaces and netem on private loopback. Three runs at 1% loss recorded 493, 483 and 552 drops, with zero in each control. Raw and Zstd replay passed pixel and wire checks throughout. WAN responsiveness and recovery from WAN outages remain untested.
+
+### v0.2 limits
+
+- Managed tabs target the native SDL viewer on Linux. Each window uses one host and one visible app at a time, with no pane splits. The separate layout app can compose surfaces.
+- Persistence is in memory. Detach preserves live apps, and a saved tab group can only refer to sessions that still exist. Server shutdown clears managed sessions and their surfaces.
+- The optional CEF web app requires a matching CEF runtime and a working Chromium sandbox. The Go sidecar has separate dependencies. Live tailnet access remains pending. [CEF viewer](plugins/web/README.md) · [Go sidecar](contrib/n2t-tsnet/README.md)
+
 ## v0.1.0 stabilization
 
-The [local Linux source release](RELEASE.md#n2t-v010-release-candidate) targets protocol 1.0 and the C, Python and Zig bindings. Sessions live in server memory. Viewer detach preserves a running producer's surfaces. Producer disconnect destroys them.
+This local Linux v0.1.0 source release candidate includes the session server, SDL viewer,
+terminal and multiplexer, application plugins, C SDK, and protocol 1.0 bindings
+for C, Python and Zig.
 
-- [x] **Native SDK and transport.** Check the exact HELLO_ACK role, capability limits and commit flags. Enforce one n2t frame per WebSocket binary message and bound fragments during reassembly. Peek at the HTTP upgrade response in chunks with socket `MSG_PEEK` and consume through the header terminator so trailing frames stay visible to `poll()`. Check input between queued writes. Linux SSH cleanup can wake on child exit via pidfd.
-- [x] **Retained rendering.** Stage split draw lists and raster writes together until commit. Clear stale pixels on resize. Read contiguous shared-memory damage as one range and preserve staging on read failure. Send bounded raster damage to caught-up viewers with a valid acknowledged base. Keep full snapshots for attachment and catch-up.
+### Build from source
+
+Use GNU Make, a C compiler, pkg-config, Zig (tested with 0.17.1), and development
+packages for Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and
+Cairo. The archive includes [Ghostty](https://github.com/ghostty-org/ghostty/tree/ebb232093749521599599e4f9455b6cad84d7ac8)
+at revision `ebb2320` with its license. Zig may download build dependencies on
+first use. Keep the build directory in place because the terminal locates its
+shared library there.
+
+```sh
+sha256sum -c n2t-0.1.0.tar.gz.sha256
+tar -xzf n2t-0.1.0.tar.gz
+cd n2t-0.1.0
+make -j4 programs
+make test
+```
+
+For the archived v0.1.0 integration suite, install Neovim, Python 3 and Typst. For the current tree, use the [native verification instructions](docs/guide.md#development-and-verification). See
+[verification](#phase-6-and-7-verification) for optional checks.
+The [CEF viewer](plugins/web/README.md) and [Go sidecar](contrib/n2t-tsnet/README.md)
+have separate dependencies.
+
+Packaging requires a clean Ghostty checkout at the pinned revision in
+`thirdparty/ghostty`. Run `make dist` to create the source archive and checksum
+in `build/dist/`, or set `DIST_DIR` to choose another output directory. You
+can build directly from the unpacked source archive using the commands above.
+
+### Release candidate checks
+
+- [x] **Native SDK and transport.** Check the exact HELLO_ACK role, capability limits and commit flags. Enforce one n2t frame per WebSocket binary message and bound fragments during reassembly. Peek at the HTTP upgrade response in chunks with socket `MSG_PEEK` and consume through the header terminator so trailing frames stay visible to `poll()`. Check input between queued writes. Linux SSH cleanup can wake on child exit via pidfd. The handshake order and SSH authentication are unchanged.
+- [x] **Retained rendering.** Stage split draw lists and raster writes together until commit. Clear stale pixels on resize. Read contiguous shared-memory damage as one range and preserve staging on read failure. Send bounded raster damage to caught-up viewers with a valid acknowledged base and no outstanding commits. Keep full snapshots for attachment, deferred delivery and missing bases. The wire format remains 1.0.
 - [x] **Terminal and mux.** Use Ghostty's focus and bracketed paste modes. Suppress text paired with consumed prefix commands, including unbound keys and HID usage zero. B1 remains open on the affected desktop.
-- [x] **Pre-release verification.** The extracted preview passed the local C and GUI checks, and the sidecar retry was confirmed by `/tmp/n2t-ts-release-ok`. The final archive rerun is pending. Live tailnet access and the original B1 desktop still need verification.
+- [x] **Pre-release verification.** The extracted preview passed the local C, GUI, plugin smoke, CEF and Zig protocol checks, and the sidecar retry was confirmed by `/tmp/n2t-ts-release-ok`.
 
 ### Evidence and measurements
 
 - `/tmp/n2t-dist-pre.log` records 24 passing C suites, CEF painting and clicks over tiles and shared memory, and five passing terminal smoke cases each on X11 and nested Wayland. The initial sidecar build failed during Go VCS stamping. The sidecar build and local tests passed in an isolated `/tmp` copy with `-buildvcs=false`.
-- `/tmp/n2t-san-4.log` records nine passing ASan/UBSan suites, including SDK, WebSocket, transport, scene and server checks. The focused reviews had sandbox restrictions and ran with leak detection disabled where reported.
+- `/tmp/n2t-san-4.log` records nine passing ASan/UBSan suites, including SDK, WebSocket, transport, scene and server checks. Focused sanitizer runs skipped some socket cases. The focused reviews had sandbox restrictions and ran with leak detection disabled where reported.
 - `/tmp/n2t-legacy2.log` and `/tmp/n2t-ssh2.log` record 12 local and emulated WAN cases and six OpenSSH WAN cases, respectively. Each case measured three actions in one trial. Both runs wrote JSON, Typst and PDF results under `/tmp`.
 - Focused reviews reported no regressions. Raster replay covered ACKs, skipped updates, stale dimensions, concurrent viewers and reconnects (`/tmp/n2t-perf1damage.result`). The SDK review verified `poll()` readiness for a coalesced first WebSocket message, split headers, pipes, timeouts and write backpressure, with TCP loopback and descriptor passing blocked by the sandbox (`/tmp/n2t-perf2latency.result`). The UI review covered mixed raster and draw commits, Ghostty focus and paste, and HID-zero prefix handling (`/tmp/n2t-st4-ui.result`).
 
 The [architecture thesis](docs/paper/n2t-paper.typ) records design decisions and tradeoffs separately from the [wire specification](docs/rfc/n2t-protocol.typ). P7.2 remains historical evidence from before stabilization. The newer comparisons use a saved local source baseline that already includes earlier fixes.
 
-- [Two-leg benchmark](tools/bench/PATHBENCH.md) — `pathbench.py` compares two C servers with headless peers, checks reconstructed pixels and text, and records readiness, directional stream bytes and input-to-commit latency. See the [release measurements](RELEASE.md#local-measurements).
-- [SDK microbenchmark](tools/bench/sdkbench.c) — isolates a preloaded WebSocket upgrade and delivery of a ready key event with and without queued output. These local operations exclude DNS, network setup and display latency.
+### Local measurements
+
+The [two-leg benchmark](tools/bench/PATHBENCH.md) (`build/bench/pathbench`) records readiness, directional stream bytes and input-to-commit latency across two C servers with headless peers. It compared a saved
+stabilization baseline with the damage-aware server. The
+[baseline instructions](tools/bench/baseline.md) reproduce both builds from
+the unpacked source archive. A headless viewer acknowledged each 32 × 24
+update on a 256 × 192 raster before the next input. Each case measured 30
+interactions after three warm-ups.
+
+| Input to decoded commit, median / p95 | Baseline | Damage replay |
+| --- | ---: | ---: |
+| Local TCP proxies | 5.25 / 8.41 ms | 2.55 / 4.73 ms |
+| Shaped TCP proxies | 187.83 / 189.42 ms | 31.88 / 33.38 ms |
+
+Each shaped leg had 10 ms simulated RTT and 10 Mbit/s per direction.
+Server-to-viewer bytes per raster response fell from 196,666 to 3,130.
+Plugin-to-server traffic stayed at 3,130 bytes. Reconstructed frames
+and the separate UTF-8 text response matched across cases.
+[Raw samples](docs/paper/bench-results/pathbench.json) cover one host
+and exclude display presentation.
+
+The [SDK microbenchmark](tools/bench/native/sdkbench.cpp) uses [sdkbench.c](tools/bench/sdkbench.c) and excludes display latency. It used preloaded Unix
+stream socket pairs for the first three cases and two pipes for the fourth.
+Both [recorded runs](docs/paper/bench-results/sdkbench.json) had 500
+successful trials per case per build, with `writev` capped at 1,024 bytes.
+
+| Median time (µs) | Run 1 before → after | Run 2 before → after |
+| --- | ---: | ---: |
+| WebSocket upgrade exchange | 285.717 → 10.191 | 249.8835 → 12.4465 |
+| Key delivery, 65,535 text bytes queued | 237.5525 → 6.9415 | 212.736 → 8.322 |
+| Key delivery, empty queue | 2.308 → 1.55 | 1.976 → 1.8835 |
+| Key delivery over pipes, 65,535 text bytes queued | 178.2505 → 5.9485 | 156.7175 → 7.2415 |
+
+Upgrade timing covered sending the request through verifying the accept
+value, excluding DNS, TCP setup, HTTP request generation and network delay.
+Key timing covered one SDK step with a 10 ms timeout through `poll_frame`.
+With text queued, the updated SDK delivered the key while output remained
+pending on both transports. The peer never drained output, and the benchmark
+discarded pending data after timing.
+
+### Known limitations
+
+- Sessions are in memory. Detaching a viewer keeps the producer running,
+  but disconnecting the producer destroys its surfaces.
+- The browser receive adapter does not enforce one n2t frame per WebSocket
+  message. The built-in WebSocket listener is plaintext and unauthenticated.
+- The sidecar was tested with local connections. A live tailnet remains untested.
+- The earlier [P7.2 measurements](tools/bench/README.md) predate stabilization.
+  Their emulated WAN results describe those builds and workloads.
 
 ## Errors/Bugs/Issues
 
 Run `make smoke-terminal` for the X11 GUI regressions. Run `make smoke-terminal-wayland` for the same checks through SDL's Wayland backend. Both use a private Xvfb display, xauth, libXtst, ImageMagick, the SDL software renderer, a local server, and a scripted PTY shell. The Wayland target also needs Qt 6's `qml6` and Qt Wayland Compositor.
 
-- [ ] **B1 — New-tab shortcut on the affected desktop.** Confirm `Ctrl+Space`, then `c` on the original Hyprland desktop. The v0.1 mux shortcut passed X11 and nested Wayland checks with both Ctrl keys. For v0.2, new terminal tabs passed on X11 and nested Qt Wayland under Xvfb. Separate windows (`Shift+c`) have X11 coverage only.
-- [x] **B2 — Mux tree picker (v0.1).** Covered by the historical mux unit and GUI tests. The v0.2 session tree and preview are tracked in the release checklist.
+- **B1 — New-tab shortcut on the affected desktop.** Confirm `Ctrl+Space`, then `c` on the original Hyprland desktop. Try `--prefix C-b` if needed. The v0.1 mux shortcut passed X11 and nested Wayland checks with both Ctrl keys. For v0.2, new terminal tabs passed on X11 and nested Qt Wayland under Xvfb. Separate windows (`Shift+c`) also passed on both backends. On Hyprland 0.57.2 at scale 1, targeted shortcuts to an inactive workspace produced a Wayland keyboard leave between the prefix and `c`. This resets the prefix, so the focused desktop check remains open.
+- [x] **B2 — Mux tree picker (v0.1).** Covered by the historical mux unit and GUI tests. The v0.2 session tree and preview are tracked in the [release checklist](#v02-release-checklist).
 - [x] **B3 — Terminal output disappears.** Reproduced with `ls` followed by Enter. The GUI and server retain the latest draw list, so sending only changed rows lost earlier output. The standalone terminal now sends a complete visible grid when the view changes. Regression tests verify retained rows, idle frames, and GUI reattachment.
 - [x] **B4 — Neovim loses unchanged cells.** Each redraw now includes the full grid. The live editor test checks all 480 cells after typing.
 - [x] **B5 — Raster updates race viewport shrink.** Scene tests cover stale tiles and shared-memory damage through the next commit.
 - [x] **B6 — Whiteboard strokes interfere.** Separate pens track each viewer. Tests cover interleaved drags, disconnects and focus loss in composed surfaces.
 
+- [x] **B7 — Web browser scroll lag.** The [web plugin](plugins/web/README.md#scroll-updates) skips unchanged tiles, merges adjacent damage and services CEF more frequently during wheel input. [Live CEF checks](tests/smoke_web.lua) cover scrolling both ways with shared memory and tile uploads.
+  - A local Xvfb run used a 960 × 640 viewport, a 384 px scrolling gradient with fixed margins and a Unix socket viewer. Across 16 bursts per build and mode (12 ticks per burst, 16 ms apart), median time to the first viewer commit fell from 66.5 to 29.9 ms with shared memory. Tile results varied more between runs (pooled medians 33.7 and 31.2 ms). Frame intervals stayed near 32–33 ms. These measurements exclude SDL presentation and SSH.
+  - [ ] Investigate `stack smashing detected` on stderr in longer CEF runs. Reproduced even on an idle loopback page on both builds. Plugin and server parents exited normally. A 65-second idle hold after the loopback click and scroll checks produced two warnings in each of the tile and shared-memory runs. Both modes displayed the expected colors. Identify the emitting process and recheck scrolling on the affected desktop.
+- [x] **B8 — Web addresses without a scheme.** The web plugin opens `example.com` as `https://example.com` and preserves explicit HTTP and HTTPS URLs. A managed launch against a loopback listener confirmed a TLS ClientHello for a bare host and port.
+- [x] **B9 — Session tree in a tab.** Leader+S opens Tree as a temporary last tab in the current viewer. Esc restores the previous app. The coordinator keeps app leases and checks launch identity before acting on a selection. The standalone `n2t picker --tree` still opens its own window.
+  - [x] List only existing sessions and tabs. Enter switches to the selected session. Tree omits app launch entries and disables Ctrl+N.
+  - [x] Move up and down with ↑/↓ or `k`/`j`. Collapse and expand groups with ←/→ or `h`/`l`.
+  - [x] [Tab tests](tests/native/tabs.cpp) verified one top-level window on X11 and nested Qt Wayland. A separate X11 check using the [local OpenSSH fixture](tests/native/ssh_cli.cpp) opened Tree in the attached window, verified the preview and unchanged viewer count, then returned to the session with Enter.
+- [x] **B10 — Stop confirmation.** Leader+X draws a confirmation in the viewer while SDL keeps processing events. Cancel is the default. [Tab checks](tests/native/tabs.cpp) exercise cancellation, repaint and confirmed stop, including an X11 window-manager ping while the prompt is open. The original desktop warning still needs a direct recheck.
+
+- [x] **B11 — Launch every app without arguments.** Verified all ten managed apps start without content arguments. Image, PDF, Web and Layout prompt in the app tab. Supplied arguments open directly. [Plugin smoke tests](tests/smoke_plugins.lua) cover bad inputs, retries and direct launches. [Browser checks](tests/smoke_web.lua) exercise both URL entry and direct startup.
+
+- [x] **B12 — Folder-to-terminal shortcut.** [Leader+F](docs/guide.md#folder-terminals) opens a native fuzzy picker on the active host. The default roots match the tmux script. The manager reuses terminals by canonical launch directory and disambiguates aliases. [CLI tests](tools/cli/native/test_cli.cpp) cover configured roots and collisions. Xvfb checks cover cancellation, tab reuse and [remote working directories](tests/native/ssh_cli.cpp).
+
+- [x] **B13 — Retire the system monitor.** Removed the plugin, CLI command, picker and launcher entries, and build targets. The native CLI tests now exercise remote sessions with Whiteboard. See [configuration migration](docs/guide.md#persistence-and-ssh).
+- [x] **B14 — Redesign Files using `../eyff` as a reference.** [Files](docs/guide.md#files) searches basenames in expanded branches and previews directories, text and images beside the tree. [Unit tests](tests/test_files.c) cover Unicode matching, navigation, preview changes and tile limits. The OpenSSH fixture checks remote filtering and the displayed image.
+
 ## Configuration migration
 
-- [ ] Import my tmux and foot settings into n2t. Review my dotfiles for other relevant configurations to import, map compatible settings to n2t, and document unsupported options.
+- [x] **Bold terminal text.** The renderer looks for a matching bold face alongside a configured `-Regular.ttf` or `-Regular.otf` file. [GUI tests](tests/test_gui.c) compare styled cells with the bold face and verify neighboring regular cells. Synthetic bold remains the fallback.
+- [x] Verify managed [Foot profile](contrib/foot.lua) settings. At 29 px, Iosevka NFM measures 15 × 37 px per cell. The managed terminal receives the grid, zero scrollback and selection colors. The viewer receives the font and pointer settings. New windows clear inherited settings omitted from the current profile.
+- [x] [`make smoke-tabs-wayland`](tests/native/tabs.cpp) checked white text on a green selection in the Foot profile’s 15 × 37 cells, then opened a tab with right Ctrl+Space followed by `c` on nested Qt Wayland. Separate checks covered the Gogh palette, block cursor and pointer hiding and restoration.
+- [x] [`make smoke-hyprland`](tests/test_hyprland_headless.sh) verified 15 × 37 red and green cells and focused Ctrl+Space then `c` without keyboard leave on Hyprland 0.57.2 under headless labwc at scale 1. Separate checks at 1280 × 720 covered both Ctrl keys, all 16 Gogh swatches, white text on green selection, the block cursor and pointer hiding and restoration.
+- [ ] Confirm the Foot profile and physical keyboard on the original Hyprland desktop. OSC 52 writes follow the existing clipboard policy. URL highlighting and OSC 52 reads remain unmatched.
+- [x] Import compatible tmux settings. The [sample](contrib/tmux.lua) maps the prefix and folder roots. The [guide](docs/guide.md#tmux-settings) covers the Foot profile, desktop and editor settings, and unsupported options.

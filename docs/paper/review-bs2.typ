@@ -2,6 +2,8 @@
 #set text(size: 10.5pt)
 = Reproducing the two-leg comparison
 
+This historical review preserves the original measurements and commands. The #link("../../tools/bench/README.md")[current drivers] build with `make benchmarks`. Run `make test-bench-native` for the archive checks.
+
 An input crosses the viewer and plugin legs in both directions. The archived
 `docs/paper/bench-results/pathbench.json` contains 30 measured raster inputs
 per build and profile. Checking each of the 120 rows gave the following
