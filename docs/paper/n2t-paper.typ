@@ -153,7 +153,13 @@ The #repo("tools/cli/native/command.cpp", [native CLI]) starts or contacts a #re
 
 An explicit name pins a session by default. With the shipped defaults, unnamed local sessions are temporary except for Neovim and the whiteboard, and remote sessions are persistent. Launch flags override these defaults. Closing the last managed viewer ends a temporary app immediately. When the CLI observes a lost viewer, the last lease release starts a configurable grace period of 30 seconds by default. Reattachment cancels that deadline. Deliberate detach pins the affected sessions as their leases are released. A pinned app can survive all viewer exits while its supervisor, server, and producer continue to run. Persistence preserves a live process, so recovering its application state across host or server restarts would require an application-specific checkpoint.
 
-With `--host`, the CLI sends management requests as JSON over SSH to the remote CLI, which uses its local supervisor and launches the plugin on that host. The local SDL viewer uses its own SSH display connection through `n2t-bridge`, as described above. This keeps viewing and process management independent and reuses SSH login policy for both. It requires the remote CLI, app binaries, and bridge. Starting a display connection and replaying its state add work when opening or switching a remote tab.
+With `--host`, the CLI sends management requests as JSON over SSH to the remote CLI, which uses its local supervisor and launches the plugin on that host. The viewer opens a separate channel through `n2t-bridge`. Both commands use `BatchMode=yes`. OpenSSH can multiplex them over one authenticated connection. If the master exits, automatic sharing can fall back to fresh noninteractive authentication.
+
+In the #repo("tests/native/ssh_cli.cpp", [local OpenSSH test]), an initial list established a persistent master. After removal of the fixture's only private client key, management operations succeeded and both writer and spectator received frames. Closing the master then caused authentication to fail independently for listing and viewing. This checks reuse with a pipe-connected daemon and a headless viewer. Password entry and idle expiry were outside the test.
+
+For interactive login, the #repo("tools/cli/native/connect.cpp", [`n2t connect` command]) reads only a validated `user@host` line from a #repo("plugins/connect/main.c", [local SDL dialog]). OpenSSH invokes the same executable through `SSH_ASKPASS`. The user can inspect a host fingerprint before explicitly confirming it. Passwords and passphrases travel directly to OpenSSH through its pipe. Neither the supervisor nor the display protocol handles those answers.
+
+The command opens a private OpenSSH control socket and starts the remote picker. Management and display subprocesses use the socket only for an exact destination match and retain batch mode. This allows separate SSH channels to share authentication and the underlying transport. Loss of that transport affects both channels. A fresh batch connection requires noninteractive credentials. The command closes the master and removes its temporary directory on exit.
 
 == Universal tabs and picker
 
@@ -225,8 +231,6 @@ The roadmap records the following regressions and coverage.
 *Nested Wayland.* The #repo("plugins/picker/window.c", [picker]) passes dialog results to the SDL event loop. Initializing the full user event gives cancellation a null path and prevents an invalid free. On Qt Wayland under Xvfb, the GTK portal and Zenity returned the selected file and folder paths and left the form editable on cancellation. The #repo("tests/native/tabs.cpp", [tab suite]) also checked Foot selection colors and opening a tab with right Ctrl+Space followed by `c`. On Hyprland 0.57.2 under headless labwc at scale 1, the #repo("tests/test_hyprland_headless.sh", [focused window test]) measured 15 × 37 pixel cells and opened a tab without a keyboard leave event. Separate checks covered both Ctrl keys, all 16 palette entries, selection, the block cursor and pointer visibility. Physical input on the original desktop remains unverified.
 
 *Packet loss.* A separate #repo("tests/native/network_loss.sh", [Linux loopback test]) ran TCP raster replay in fresh network namespaces. With netem configured for 1% loss, three runs recorded 493, 483 and 552 packet drops. Controls recorded zero drops. TCP retransmissions occurred in both conditions. In each run, both raw and Zstd viewers completed three rounds of tiny, noisy and full-frame updates. Reconstructed pixels, application byte counts and tile counts matched the reference throughout. This checks replay integrity while TCP remains connected. WAN latency and recovery from WAN outages remain unmeasured.
-
-*Managed SSH recovery.* The display bridge and the lease release use separate SSH commands. In the #repo("tests/native/ssh_cli.cpp", [local OpenSSH fixture]), interrupting the spectator bridge while blocking the release left two leases for one visible window. The CLI now keeps the lost token in private runtime storage. On the next non-release request to the same host it retries the release. The supervisor ignores tokens it has already removed. The count fell to one and the writer updated the terminal. Interrupting the writer bridge reduced the count to zero. Explicit reattachment restored the updated frame with the same launch identity. Cleanup depends on the client retaining the token and reaching the supervisor again.
 
 *Sidecar reconnect.* In a loopback-only namespace the #repo("contrib/n2t-tsnet/tailnet_test.go", [two-node test]) used temporary tsnet identities and local control and DERP servers. The native server allowed one client. After a half-close and EOF, a second connection received a new client ID. Both connections negotiated capabilities and exchanged ping and pong. This verifies slot reuse. Production login, access rules and raster replay over tsnet remain untested.
 
@@ -473,6 +477,92 @@ The following experiments and 4 KiB policy describe the archived comparison. The
 If a viewer tile can hold 1,024 pixels and comparison shrinks a region from at least that size to fewer pixels, the selected group containing that crop qualifies for level-1 Zstd from 64 bytes. This keeps small solid patches compressible without trying every tiny write. Negotiation and the one-eighth saving requirement still apply @zstd. #repo("tests/replay_zstd.c", [Replay tests]) check flags, sizes and decoded pixels. Server tests cover a compressed 16 × 16 crop.
 
 The #link("review-bs2.typ")[two-leg review] separates pixel equality from per-commit byte checks. In a fault injection test, duplicating a one-pixel tile preserved the image but raised traffic from 62 to 104 bytes. In two synthetic 100 Mbit/s viewer trials (30 rounds each, unpaced producer), compression shortened median frame delivery from about 268 ms to 19–30 ms while median viewer-to-plugin key time rose from about 2.9 ms to 9.8–14 ms. Raw ran first and viewer decoding shared the relay event loop. These observations cannot isolate codec cost or predict current interactive latency. The #repo("tools/bench/native/replay.cpp", [offline checks]) validate archived counts and timing controls without repeating those trials.
+
+= Reliability and Performance in the v0.3 Working Tree
+
+== Reattaching a managed SSH viewer
+
+A display bridge can fail while the application and its supervisor remain healthy. Replaying a keystroke risks repeating a command whose effect the viewer never saw. On reported transport loss the #repo("gui/main.c", [viewer]) discards the old client, scene and queued input, keeps the window and starts a fresh handshake on a cancellable worker. The #repo("tools/cli/native/tabs.cpp", [coordinator]) keeps the lease and checks session ID, wire name, program and launch ID against a fresh listing before reattachment. A name and numeric ID alone can identify a replacement. Recovery preserves spectator mode and never starts a new application.
+
+Delays of 250, 500, 1,000 and 2,000 ms bound repeated attempts. Each has five seconds through the first surface configuration. Two stable seconds restore the retry budget. Close and detach cancel recovery. If a separate release RPC fails, the #repo("tools/cli/native/manager.cpp", [CLI]) stores the token and release reason privately for a later command to that host. Cleanup requires the client runtime and supervisor to survive.
+
+The #repo("tests/native/ssh_cli.cpp", [pipe-connected OpenSSH fixture]) cut the bridge under Xvfb. The writer recovered in the same window with one lease. Only the line entered after recovery reached the PTY. A spectator recovered without write access. Other cases rejected a replacement with the same name and ID, detached during a stalled handshake and restored a surviving session manually after retry exhaustion. The timeout bounds begin after failure detection. A silent network stall can last longer.
+
+An additional two-tab test replaced the inactive session, interrupted the active bridge and blocked manager requests while allowing a new bridge. A shortcut selected the replacement by cached name during recovery. The coordinator now ignores the switch if it cannot refresh the session list. The replacement's green pixel count fell from 675 to zero. Remote tab refresh and opening Tree use a two-second lookup timeout even on a connected host. In one stalled Tree trial, detach took 15.15 s before the change and 2.11 s after it, with no remaining leases. Releases can still take two seconds per tab in sequence. The manager check and bridge attachment remain separate operations.
+
+== Dense terminal grids
+
+The draw builder and iterator validate each cell even when the caller only needs to forward the command. The first 14 bytes contain unrestricted coordinates, colors and style. The #repo("libn2t/n2t_draw.c", [validator]) now skips those fields, checks the four-byte little-endian length against the payload limit and remaining buffer, then checks UTF-8. This saves decoding work while preserving complete snapshots for late viewers. The 18-byte prefix must track the #repo("protocol/n2t_proto.c", [generated decoder]). #repo("tests/test_framing.c", [Framing tests]) cover malformed cells. A separate sanitizer run compared 100,000 mutated inputs with decoding followed by text validation.
+
+A temporary C++ harness encoded one row-major 120 × 40 `CELL_GRID_DELTA` with 8 × 16 pixel cells. Each iterator trial initialized and read that command 5,000 times. The server trials instead sent 91,200 bytes of ASCII cell data per commit through unshaped pipes using the #repo("tools/bench/native/wire.hpp", [native fixture]). After 20 warmups, each viewer checked sequence and command bytes, acknowledged with one credit and synchronized by ping on each of 500 commits.
+
+#figure(
+  table(
+    columns: (1fr, auto, auto), align: (left, right, right),
+    table.header([Work per grid], [Before (µs)], [After (µs)]),
+    [Iterator, all A], [34.17], [28.30],
+    [Iterator, all é], [42.70], [31.33],
+    [Iterator, every tenth cell CJK], [58.29], [28.66],
+    [Server, one viewer], [118.80], [108.90],
+    [Server, three viewers], [222.30], [218.65],
+  ),
+  caption: [Median process CPU time per grid across nine paired runs per case on one pinned Linux x86-64 CPU (GCC 16.2, `-O2 -g`). Run order alternated. Only the draw object differed.],
+)
+
+The mixed grid used U+754C among ASCII A cells. Server CPU fell in eight of nine pairs with one viewer (8.3% lower median). With three viewers only six pairs improved and the 1.6% difference is inconclusive. These dense grids say little about sparse updates. The wire bytes are unchanged.
+
+An independent rebuild repeated the #repo("tools/bench/native/README.md", [paired workload]) nine times. Median iterator CPU fell from 37.53 to 30.22 µs for ASCII, 42.88 to 33.20 µs for é and 53.67 to 30.42 µs for mixed cells. Server medians fell from 123.55 to 112.49 µs with one viewer and 232.19 to 222.71 µs with three. All nine three-viewer pairs improved in the repeat, though the first series leaves the effect size uncertain. A new framing check compares the length offset and decoded slice with the generated codec and exercises unrestricted fixed fields.
+
+== From an injected key to a visible pixel
+
+Commit receipt excludes viewer rendering. The #repo("tools/bench/native/visible.cpp", [native probe]) times XTEST press and release through the first correct center pixel read by `XGetImage` on a private 1024 × 768 Xvfb display. It checks the prior color before injection and sleeps 100 µs after missed reads. The direct Xlib control paints a 4 × 4 square. In the 800 × 480 SDL software viewer, a server-side raw PTY responder checks alternating `r` and `g` bytes and erases the entire terminal to red or green. Only the viewer connection changes between Unix and pipe-connected local OpenSSH with the bridge.
+
+#figure(
+  table(
+    columns: (1fr, auto, auto), align: (left, right, right),
+    table.header([Path], [Median (ms)], [p95 (ms)]),
+    [Direct Xlib], [0.30–0.76], [0.34–0.97],
+    [Unix socket], [11.81–28.11], [16.27–31.65],
+    [Local SSH], [15.23–30.13], [20.44–32.85],
+  ),
+  caption: [Ranges of per-run statistics for three runs per path on a fixed development build (Linux x86-64, SDL 3.4.22). Each retained 100 keys after six warmups with 10–30 ms pauses. The 95th percentile uses nearest rank.],
+)
+
+Path order varied. Even the direct control shifted substantially, and Unix and SSH exchanged rank. Subtracting these measurements would give an unreliable estimate of transport overhead. The #repo("tools/bench/native/README.md", [experiment]) includes scheduling and polling. It excludes startup, WAN delay, physical input and scanout. A full-screen erase also differs from typing one glyph. These runs cannot attribute a latency change to grid validation.
+
+In two traced Unix runs, median terminal processing from first input read to frame send took 0.45 and 1.31 ms. Median time in `SDL_RenderPresent` took 10.66 and 23.34 ms. The pixel can become readable before that call returns. These intervals include scheduling delays and their percentiles do not add. Disabling SDL framebuffer acceleration in the X11 software fixture lowered p95 in four of four pairs but lowered the median in only two. Pooled over 400 keys per setting, median and p95 were 14.50 and 33.36 ms by default and 8.68 and 20.25 ms with acceleration disabled. This driver-specific result leaves the production setting unchanged.
+
+Another experiment replaced the active viewer's one-millisecond sleep with a socket poll of the same duration. Eight runs crossed Unix and local SSH with 16 and 29 pixel fonts and reversed the starting order. Within each run the viewer alternated two keys per mode. Across 1,600 same-color pairs, polling shortened the median paired interval from key callback to first draw list by 0.434 ms and the corresponding time from injection to visible pixel by 0.311 ms. Visible p95 increased in six runs, including all four SSH runs. With the default font over SSH, pooled p95 rose from 33.88 to 35.52 ms. Idle CPU moved in opposite directions across fonts. The viewer retains the sleep.
+
+== Idle terminal cost
+
+On a private software-rendered Xvfb display, a managed shell sat idle with one viewer, then with an additional read-only viewer. Each measurement lasted ten seconds after three seconds of settling. Two runs per server used current, pinned, pinned, current order with the same clients and supervisor. This comparison used a saved copy of the earlier draw validator to match the pinned server and SDK sources. The revised #repo("tools/bench/baseline.patch", [patch]) now restores that validator from the current tree. Two fresh builds matched the original 35-file manifest digest. For each role, the server, pipe server and SDK archive were byte-identical across builds on the same toolchain.
+
+Summing Linux thread scheduler time, the current viewer used 3.35–4.31% of one core alone and both viewers together used 6.72–7.03%. Voluntary context switches rose from 885–895 to 1,790–1,808 per second. These approximate wakeups. A separate six-second check counted 5,412 one-millisecond SDL delays and 5,411 voluntary switches for one viewer. Across all eight windows the supervisor used 2.92–5.06 ms per window. The terminal and server recorded no CPU time or switches, and counters for successful `sendmsg`, `readv` and `recvmsg` bytes stayed flat. These short intervals exclude X server cost and cannot establish a power saving or a difference between server versions.
+
+The #repo("tools/bench/native/visible.cpp", [native probe]) now offers `visible idle`. It samples one local viewer's threads before and after ten quiet seconds, then measures key-to-pixel time after 300–330 ms pauses. It omits the supervisor and can miss threads that start and finish between samples.
+
+Separate trials tested longer waits after 250 ms of inactivity. Across two four-second intervals per setting, the managed viewer used 4.40% of one core with the original sleep, 1.46% with a 4 ms socket poll and 3.75% with a 2 ms SDL event wait. The poll cannot wake on SDL input. Local first-key dispatch p95 rose from 1.30 to 4.20 ms. The SDL wait cannot wake on socket activity. Median time from unsolicited terminal output over local SSH to draw-list dispatch rose from 1.94 to 2.36 ms and from 1.86 to 2.35 ms in a reverse-order repeat. Each setting had 100 samples per case after warmup. Pixel timings varied under shared load. Neither alternative consistently preserved responsiveness.
+
+== Native startup
+
+A local probe timed fresh CLI processes from before fork. In the initial default series (12 observations each), median time to exit was 4.74 ms for help and 4.85 ms for an empty list. Median time to visible content under Xvfb was 98.36 ms for the empty picker and 370.67 ms to attach to a running terminal. Two launches with a fresh manager and empty viewer caches took 746 and 910 ms. The probe did not flush host caches.
+
+In a separate six-session comparison, each terminal received two attachments in alternating order. Median time to a green marker fell from 284.89 ms at SDL defaults to 90.12 ms with both `SDL_RENDER_DRIVER=software` and `SDL_FRAMEBUFFER_ACCELERATION=0`. All six pairs favored software, including the first default run at 689 ms with a fresh shader cache. X11 readback includes polling and scheduling delays. These observations establish neither input readiness nor performance on a physical GPU.
+
+To separate the two settings, a follow-up measured six warm-cache attachments per configuration. On Xvfb, median time to the marker was 466 ms at defaults, 487 ms with software rendering alone and 172 ms with both settings. On nested Wayland the first two medians were 892 and 926 ms. Disabling framebuffer acceleration there prevented startup. Both displays used Mesa llvmpipe. Software rendering alone still used OpenGL for presentation. All 30 timed attachments repainted after input and detached by shortcut. The viewer retains SDL defaults.
+
+== Detecting early exits
+
+The server can send `SURFACE_CONFIGURE` before the terminal starts its shell. Even a first frame can precede shell exit. A prototype that accepted the first commit reported success for all 36 short-lived launches across three fixtures. The #repo("tools/cli/native/manager.cpp", [supervisor]) therefore retains the 80 ms observation period after configuration. Where available, a Linux process file descriptor lets it wake early on plugin exit. Otherwise it waits out the interval before checking the child. Later failures can still follow a successful launch.
+
+In 12 alternating pairs per case, median CLI time for a fresh detached terminal was 139.82 ms before and 140.06 ms after the change. With the manager running, median time to report failure fell from 91.06 to 13.74 ms for `/bin/false` and from 90.94 to 40.15 ms for a fixture that printed the same marker as the live program and exited after 25 ms. Both builds rejected all 48 failures, including a missing executable and `/bin/true`.
+
+== Capturing the sources
+
+At review time Git tracked only 28 project files. A Git-only export would omit the build and application. The #repo("tools/dist.sh", [packager]) selects working files including generated bindings, native tests and benchmark sources. The full snapshot adds a clean pinned Ghostty archive and the paper with its datasets. By default, `make dist` writes `n2t-snapshot.tar.gz` and its `.sha256` sidecar in `build/dist`. The archive expands under `n2t-snapshot/`. The smaller `make package` output, `build/n2t-source.zip`, omits Ghostty, the paper and the archived measurements. Normalizing ordering, timestamps and ownership permits byte comparisons across full captures of unchanged inputs. The #repo("docs/packaging.md", [manifest check]) detects files missed by the selection patterns. Binary reproduction still depends on external toolchains and libraries.
+
+Both frozen source archives passed checksum checks before the local `build/dist` directory disappeared. Only the v0.2.0 digest survives in the #repo("ROADMAP.md", [release record]). None of eight later test archives matched it. Repeating a capture of today's sources cannot recover the earlier release. The old cleanup recipe could remove the entire build tree even with private overrides. The cause of the loss is unknown. Simulated removal with the revised #repo("Makefile", [recipe]) selected generated outputs under the configured directories and excluded the distribution directory.
 
 = Conclusion
 

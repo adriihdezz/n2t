@@ -1,0 +1,68 @@
+# Contributing to n2t by email
+
+Hugo maintains n2t locally. There is no hosted n2t repository. We exchange source snapshots and patches by email. This workflow leaves the [GPLv3 license](LICENSE) unchanged.
+
+## Record the snapshot
+
+The maintainer runs `make package` and sends `build/n2t-source.zip` with its SHA-256. Keep the ZIP. In a fresh directory, compare the following digest with the one in the email. Stop if they differ.
+
+```sh
+sha256sum n2t-source.zip
+```
+
+With your Git author name and email configured, record every file in the pristine extraction **before** fetching dependencies, editing or building. Use this isolated local repository only for this snapshot.
+
+```sh
+unzip n2t-source.zip
+cd n2t-source
+git init
+printf '%s\n' /thirdparty/ghostty/ /build/ /tests/bin/ >> .git/info/exclude
+git add -f .
+git commit -m "Import n2t beta snapshot"
+git tag beta-base
+```
+
+Use the ZIP digest to identify the base in email. Independent imports can have different commit IDs.
+
+## Build and test
+
+Install the [Linux prerequisites](docs/guide.md#quick-start). The ZIP includes the vendored C headers and notices. Fetch the separate Ghostty checkout at the pinned revision for the terminal build.
+
+```sh
+rev=ebb232093749521599599e4f9455b6cad84d7ac8
+git init thirdparty/ghostty
+git -C thirdparty/ghostty fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$rev"
+git -C thirdparty/ghostty checkout --detach "$rev"
+make -j4 programs
+make -j4 test
+```
+
+Run the tests on the baseline and again after your change. Add a focused regression test. Keep new code and benchmarks native C or C++, with no Rust or Python.
+
+The guide also covers the full tree. Its roadmap, packaging notes, PDFs and archived results are absent from the ZIP. Use the full tree for `make docs`, `make smoke`, `make test-bench-native`, the archived codec comparison and `make dist`.
+
+For performance-sensitive work, run `make -j4 benchmarks` and compare the affected native workload on both versions with identical hardware, build flags and inputs. Report the command, environment, sample count and before/after numbers with units, such as median latency and peak memory. Investigate noise and fix regressions before submission.
+
+## Send a patch
+
+Stage only intended files by name. Never force-add Ghostty, build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately. Then check the complete series.
+
+```sh
+git diff --stat beta-base..HEAD
+git diff --check beta-base..HEAD
+git format-patch --stdout beta-base..HEAD > ../n2t.patch
+```
+
+Review the patch for private data. Attach `n2t.patch` unchanged to an email to <hugo.coto@outlook.com> with a short `[PATCH] subject`. Include the ZIP SHA-256, problem, approach, test commands and results, any skipped checks and performance evidence. Reply in the same thread with a complete replacement series for revisions.
+
+## Review and apply locally
+
+The maintainer reviews the attachment before applying it. In a separate fresh directory, repeat the snapshot and build steps with the exact same ZIP. Save the attachment next to the ZIP. From `n2t-source/`, confirm that status is empty and HEAD is the tracked baseline.
+
+```sh
+git status --short
+test "$(git rev-parse HEAD)" = "$(git rev-parse beta-base)" &&
+    git am ../n2t.patch
+```
+
+If application fails, run `git am --abort` while the series is in progress and request a revised patch. After success, run `git diff --check beta-base..HEAD`, `make -j4 test` and the reported workload. Integrate only after confirming there are no functional or performance regressions.

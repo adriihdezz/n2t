@@ -39,7 +39,7 @@ Press and release **Ctrl+Space**, then press a command key within three seconds.
 | x | Ask to stop the active app in the current window |
 | d | Detach the window and pin all its apps |
 
-When you press the prefix followed by **x**, the viewer asks before stopping the active app. **Cancel** is selected by default. Press Esc to cancel, or press → then Enter to stop. You can also click either button.
+When you press the prefix followed by **x**, the viewer asks before stopping the active app for all viewers. **Cancel** is selected by default. Press **y** or **Y** to stop, or **n**, **N** or Esc to cancel. You can also select a button with ← or → and press Enter, or click either button.
 
 In **All**, type to fuzzy-search apps and sessions. Enter attaches to a session or launches an app. **Running** (`n2t picker --running`) lists sessions only. In both lists, move with ↑/↓ or Ctrl+K/J. Ctrl+N opens a new session form for the selected program, where you can browse local paths or type remote paths.
 
@@ -59,7 +59,34 @@ Named sessions, local Neovim and whiteboard sessions, and remote sessions are pe
 
 All-digit names are reserved for session IDs. Use `list --json`, `attach ID_OR_NAME [--read-only]`, `pin ID_OR_NAME [--name NAME]`, `unpin ID_OR_NAME`, `toggle ID_OR_NAME` or `stop ID_OR_NAME` to manage sessions. Use `server start|status|stop` to manage the server. `shutdown` is an alias for `server stop`.
 
-Use `build/n2t --host dev list` or `build/n2t --host dev nvim README.md` over SSH. The remote host needs the matching build, with `n2t` and `n2t-bridge` on the remote noninteractive PATH, and SSH must work without prompting. Remote app paths refer to the SSH host. Tabs share one host per window and read-only attaches open separately.
+Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` and `n2t-bridge` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
+
+1. Enter your SSH username, press Tab, enter the hostname or SSH alias and press Enter.
+2. If OpenSSH asks about a new host, compare the fingerprint with one obtained independently from the host administrator. Use Page Down to read a long prompt. Cancel is selected by default. Only after a match, press Tab then Enter to approve. Press Esc to cancel.
+3. If prompted, enter your password or key passphrase in the masked window. The local helper sends the answer directly to OpenSSH. A key or agent may sign you in without a prompt.
+
+The picker and its viewers reuse a private SSH connection for that exact `user@host`. OpenSSH checks your configured host keys. New approvals last only for this run, even if OpenSSH reports that it permanently added a key. On exit, the command closes the connection and removes its temporary files. If the connection drops and batch authentication fails, run `n2t connect` again.
+
+If you customize `UserKnownHostsFile`, use paths without spaces. For multiple files, use absolute paths. OpenSSH's `ssh -G` output drops quotes, so `connect` rejects ambiguous paths that could cause it to read a different trust file.
+
+For direct access, try `build/n2t --host user@hostname list` or `build/n2t --host user@192.0.2.10 nvim README.md`. An SSH alias is optional. `attach ID --read-only` opens a separate viewer and limits input there. It leaves the SSH account’s permissions unchanged.
+
+Direct `--host` commands, management requests and the GUI bridge use `ssh -T -o BatchMode=yes`. They require noninteractive authentication or an existing connection. To share a connection across separate commands on a trusted computer, optionally add this block to your local `~/.ssh/config`. Replace `host` with the same hostname or IP throughout and keep `~/.ssh` private.
+
+```sshconfig
+Host host
+    ControlMaster auto
+    ControlPath ~/.ssh/n2t-%C
+    ControlPersist 10m
+```
+
+Run `ssh user@host true` interactively, verify any new host key and sign in. Then `build/n2t --host user@host list` reuses that connection. It expires after 10 minutes with no clients. Repeat the interactive login after expiry, or run `ssh -O exit user@host` to close it early once all viewers are done.
+
+If an active managed SSH tab loses its connection, the window shows **Reconnecting...** and retries after 250 ms, 500 ms, 1 second and 2 seconds. Each attempt has up to 5 seconds to restore the same running session. Read-only viewers stay read-only. Input during the outage is discarded. Check the restored screen before repeating a command.
+
+Switching remote tabs and opening Tree require a fresh session list. If the manager cannot answer within two seconds, the viewer stays on the current tab. This can happen even when the display connection works. Retry the shortcut when the host responds.
+
+Closing the window or detaching cancels retries. Releasing remote tabs can take up to two seconds per tab. If SSH is still down, the CLI saves failed releases. Run `n2t --host dev list` once connectivity returns to retry cleanup and check which sessions survived. Use `n2t --host dev attach ID` to rejoin one. Automatic recovery never relaunches an app.
 
 ### Folder terminals
 
@@ -104,6 +131,7 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | Command | Coverage |
 | --- | --- |
 | `make test` | Native unit suites and CLI policy tests |
+| `make test-clean` | Simulate cleanup and check that the build root and `dist` are excluded |
 | `make test-gen` | Generated files, invalid schemas, Lua framing and Zig round trips |
 | `make smoke` | Live plugins and terminal recovery with LuaSocket, Typst and optional Neovim |
 | `make smoke-cli smoke-continue` | Process lifetime, persistence, reconnect and history |
@@ -113,6 +141,8 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make smoke-ssh-cli smoke-bridge` | Local OpenSSH over pipes and bridge replay |
 | `make smoke-web` | Sandboxed CEF with a loopback page |
 | `make benchmarks test-bench-native` | [Native workloads](../tools/bench/native/README.md) and archived results |
+
+Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The original release files are currently missing. See [packaging](packaging.md) before creating a new archive.
 
 The desktop smoke runner needs X11 and Xtst development files and Xvfb. Wayland checks use Qt 6 QML and Qt Wayland Compositor. The SSH fixture uses local OpenSSH client and server binaries with temporary keys. The benchmark build also needs OpenSSL libcrypto and zlib development files. The codec comparison uses pdftoppm and ImageMagick.
 

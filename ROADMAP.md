@@ -6,7 +6,9 @@ A lightweight C server (`n2t-server`) manages persistent plugin sessions, surfac
 
 ## Architectural Decisions
 
-These are design goals and historical milestones. See the [v0.2 checklist](#v02-release-checklist) for archive verification and [v0.1.0 stabilization](#v010-stabilization) for the earlier Linux release scope.
+These are design goals and historical milestones. See the [v0.2 checklist](#v02-release-checklist) for past archive verification and [v0.1.0 stabilization](#v010-stabilization) for the earlier Linux release scope.
+
+**Missing release files, 16 December 2026.** Both tarballs passed checksum checks before `build/dist` disappeared. Neither archive nor its checksum file is currently available here. The v0.2.0 digest below survives in this record. No v0.1.0 digest was recovered. All eight local v0.2.0 test captures differed from the recorded hash. Seek independent backups of both pairs before publication. See [recovery and cleanup](docs/packaging.md#release-recovery-and-cleanup).
 
 - **Core implementation language:** C99/C11 for `n2t-server`, `libn2t`, and `n2t-gui`.
 - **Reused personal libraries (vendored into `thirdparty/`):**
@@ -130,6 +132,25 @@ n2t/
 - `make tsnet test-tsnet` builds the optional sidecar and tests local relaying. Live tailnet access remains unverified.
 - [Benchmark instructions](tools/bench/README.md) cover Unix, emulated WAN and OpenSSH. The [results](docs/paper/bench-results/) include 54 runs of 30 measured actions. `make docs` builds the [paper](docs/paper/n2t-paper.pdf) and [protocol draft](docs/rfc/n2t-protocol.pdf) under `build/docs`.
 
+## v0.3 working tree — 16 December 2026
+
+The [thesis](docs/paper/n2t-paper.pdf) records the workloads and limits. These changes are unreleased.
+
+- [x] **Interactive SSH login.** [`n2t connect`](docs/guide.md#persistence-and-ssh) opens a local SDL login window and lets OpenSSH request confirmation or a masked answer before opening the remote picker. Management and display channels reuse a private socket for the exact destination. Run [`make smoke-connect`](tests/native/connect.cpp) with Xvfb and a local OpenSSH server executable.
+- [x] **Managed SSH reconnect.** An active tab keeps its lease and window, drops queued input and checks the original launch before reattaching. Up to four retries follow reported transport loss. [Local OpenSSH tests](tests/native/ssh_cli.cpp) cover writer and spectator recovery, replacement rejection, cancellation, deferred release and manual reattachment after exhaustion. [Tab navigation](tools/cli/native/test_cli.cpp) now ignores failed remote lookups during recovery. In a stalled Tree trial, detach dropped from 15.15 to 2.11 seconds. The [two-second lookup timeout](docs/guide.md#persistence-and-ssh) can affect slow hosts. Silent outages still depend on SSH detecting failure.
+- [x] **Terminal grid validation.** Skip unused fields while retaining length and UTF-8 checks in the [draw validator](libn2t/n2t_draw.c). In two series of nine paired trials with dense 120 × 40 ASCII grids on pipes, median server CPU per commit fell from 118.80 to 108.90 µs and from 123.55 to 112.49 µs with one viewer. Three-viewer results varied more (222.30 to 218.65 µs and 232.19 to 222.71 µs). [Framing tests](tests/test_framing.c) now check the cell layout against the generated decoder.
+- [x] **Key to visible pixel.** [`make bench-visible`](tools/bench/native/README.md#terminal-key-to-visible-pixel) measures XTEST to Xvfb readback. For full-terminal color changes, three runs of 100 keys each gave per-run medians of 11.81–28.11 ms over Unix and 15.23–30.13 ms over local SSH. The direct Xlib control varied from 0.30 to 0.76 ms. Run order and host variation preclude a stable SSH cost estimate.
+- [x] **Viewer experiments.** Kept the one-millisecond sleep. Socket polling saved a median 0.311 ms across 1,600 matched key pairs but raised visible p95 in six of eight runs, including every local SSH run. In a separate X11 software test, disabling SDL framebuffer acceleration improved p95 in four pairs and the median in only two.
+- [x] **Idle terminal.** On software Xvfb, one managed viewer used 3.35–4.31% of one core and two together used 6.72–7.03%. The [native probe](tools/bench/native/README.md#terminal-key-to-visible-pixel) now measures one local viewer with `build/bench/visible idle`. Separate trials rejected both longer waits after quiet periods. A 4 ms socket poll delayed first-key dispatch and a 2 ms SDL wait delayed unsolicited SSH output.
+- [x] **Viewer startup.** In six warm-cache attaches per setting on Xvfb, median time to visible content was 466 ms at defaults and 487 ms with `SDL_RENDER_DRIVER=software`. Also setting `SDL_FRAMEBUFFER_ACCELERATION=0` reduced it to 172 ms but prevented startup on nested Wayland. Both displays used llvmpipe. Keep the viewer defaults.
+- [x] **Launch failures.** The [supervisor](tools/cli/native/manager.cpp) can wake on plugin exit while preserving the 80 ms startup check. Across 12 pairs, median failure time for `/bin/false` fell from 91.06 to 13.74 ms. Successful detached launches stayed near 140 ms. Accepting the first frame incorrectly admitted 36 of 36 short-lived launches.
+- [x] **SSH sharing.** The [OpenSSH regression](tests/native/ssh_cli.cpp) verifies management and viewer channels over one persistent master. Both attach roles received frames after removal of the fixture key. After master shutdown both paths failed authentication without that key. The [guide](docs/guide.md#persistence-and-ssh) describes optional sharing. Interactive passwords and idle expiry remain untested here.
+- [x] **Benchmark baseline.** The [reconstruction patch](tools/bench/baseline.patch) now reverses both grid validation and SSH transport changes. Run `bash tools/bench/build-pair.sh` from the current tree. Any alternate input must match this patch, including the optimized validator and SSH control path support. Two builds matched the original 35-file pin and produced byte-identical manifests, servers, pipe servers and SDK archives for each role.
+- [x] **Source capture.** [Packaging checks](docs/packaging.md) cover untracked sources, generated bindings, native benchmarks and pinned Ghostty. `make dist` writes `n2t-snapshot.tar.gz` and `n2t-snapshot.tar.gz.sha256` under `DIST_DIR` (default `build/dist`) and refuses to replace either. The archive extracts into `n2t-snapshot/`.
+- [x] **Private beta.** [`make package`](docs/packaging.md#private-beta-zip) creates `build/n2t-source.zip`. [Collaborators](COLLABORATORS.md) fetch pinned Ghostty separately and send patches by email against the identified ZIP.
+- [x] **Cleanup scope.** The old recipe selected all of `build` and `tests/bin` even with overrides. Simulated removal now selects listed outputs in the configured directories and excludes `dist`. The cause of the missing archives remains unknown.
+- [ ] Before publication, review source tracking and the Ghostty pin, assign a fresh release version and repeat the manifest and checksum checks. Measure recovery and key latency on a real network and physical display.
+
 ## v0.2 handoff — 15 December 2026
 
 The [release checklist](#v02-release-checklist) records the frozen Tk build and outstanding publication checks. The current checkout uses the native picker.
@@ -144,7 +165,6 @@ Run `make smoke-cli smoke-picker smoke-tabs smoke-terminal` to check the session
 
 ### After the frozen v0.2 archive
 
-- [x] **Managed SSH recovery.** [`make smoke-ssh-cli`](tests/native/ssh_cli.cpp) interrupted a read-only viewer's bridge and blocked its release RPC. The remote supervisor still counted two viewers. The CLI now saves the lost token in private runtime storage and retries it on the next non-release request to the same SSH host. The count returned to one, and the writer updated the terminal. Cutting its bridge left zero viewers. Explicit reattach restored the same launch and updated frame, then closing returned the count to zero. This requires the original client runtime and a surviving supervisor.
 - [x] **Local tsnet reconnect.** The [loopback-only test](contrib/n2t-tsnet/README.md#local-integration-test) passed three consecutive runs with two temporary nodes and local control and DERP servers. Both connections negotiated capabilities and exchanged ping/pong. Client IDs 1 and 2 shared a single server slot in succession after half-close and EOF. Production authentication, access rules and replay payloads remain untested.
 - [x] **Native tools and Lua bindings.** The CLI, local manager, tab coordinator and benchmark drivers build as native programs. The Lua schema generator also produces a Lua codec for the second demo and headless tests. See [verification](docs/guide.md#development-and-verification).
 
@@ -185,7 +205,7 @@ The archive shipped the Python CLI and Tk picker. The picker results here apply 
 - [x] Reviewed terminal HID, SDK address fallback and input fairness, server cropping and slow viewers. Seven ASan/UBSan suites, both wrapped SDK checks and 5,000 fairness trials passed after correcting benchmark drain timing.
 - [x] Regenerated `tools/bench/baseline.patch` against the unchanged SHA-256 pin. Two isolated runs of `xvfb-run -a bash tools/bench/build-pair.sh` produced byte-identical server, pipe-server and library builds for each role.
 - [x] Frame hashes and ACK traffic matched across 33 blocked-viewer frames. Shaped raster median fell from 184.4 to 28.5 ms. Congested burst-echo p95 was essentially unchanged at 1,614 vs 1,615 ms.
-- [x] **Final artifact.** Verified `build/dist/n2t-0.2.0.tar.gz` with `sha256sum -c`. SHA-256 was `24f84e8fc59de108a1e4ac0e480ce361ea69e317e9249ca9f2c14dd717eddecb`.
+- [x] **Historical verification.** At freeze time `build/dist/n2t-0.2.0.tar.gz` passed `sha256sum -c`. SHA-256 was `24f84e8fc59de108a1e4ac0e480ce361ea69e317e9249ca9f2c14dd717eddecb`.
   - A fresh extraction passed `make -sj4 programs test smoke` under Xvfb with private runtime, build and test directories and the existing pinned Ghostty VT library. All 24 test executables and six plugin smoke cases passed. Checked 16 staged executables, five support files and both generated PDFs.
   - `bash tools/bench/build-pair.sh` matched the pinned baseline manifest and built both versions of the server, pipe-server and library.
   - This workspace entry is the external verification record. The archive retains the pending checklist because embedding its own digest would change the archive.
@@ -231,10 +251,9 @@ For the archived v0.1.0 integration suite, install Neovim, Python 3 and Typst. F
 The [CEF viewer](plugins/web/README.md) and [Go sidecar](contrib/n2t-tsnet/README.md)
 have separate dependencies.
 
-Packaging requires a clean Ghostty checkout at the pinned revision in
-`thirdparty/ghostty`. Run `make dist` to create the source archive and checksum
-in `build/dist/`, or set `DIST_DIR` to choose another output directory. You
-can build directly from the unpacked source archive using the commands above.
+The commands above require a trusted copy of the original release and checksum.
+For a new source capture, use the [packaging instructions](docs/packaging.md)
+with a fresh output directory. The working tree has changed since v0.1.0.
 
 ### Release candidate checks
 
