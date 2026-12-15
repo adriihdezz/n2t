@@ -1,0 +1,3932 @@
+{
+  "schema": 1,
+  "settings": {
+    "actions": 30,
+    "warmup": 6,
+    "repeats": 3,
+    "rtt_ms": 40,
+    "mbps": 20,
+    "ssh": true
+  },
+  "environment": {
+    "platform": "Linux-7.3.7-arch1-1-x86_64-with-glibc2.44",
+    "cpu_affinity": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "cpu_model": "12th Gen Intel(R) Core(TM) i5-12450H",
+    "clock_ticks_per_second": 100,
+    "font": "/usr/share/fonts/gsfonts/NimbusMonoPS-Regular.otf",
+    "font_sha256": "4f225ca8e13acb16f733ce741693105e527d5f7a5443901b9ecc190fca4e149b",
+    "ghostty_vt_sha256": "cd96d21ae7b6f98eaa0b79b7ae2c2c9e260fb832730278503c26ddef7f6c2c66",
+    "nvim": "NVIM v0.14.0-dev-19+gadd9e7ef4c",
+    "cc": "cc (GCC) 16.2.1 20260810",
+    "typst": "typst 0.15.1 (9dfd3a08)",
+    "python": "3.14.10",
+    "packages": {
+      "sdl3": "3.4.22",
+      "sdl3-ttf": "3.2.2",
+      "liblz4": "1.11.1",
+      "libzstd": "1.6.0",
+      "libsodium": "1.0.22"
+    },
+    "executable_sha256": {
+      "peer": "922320595d30f2dd6d3d239365963401c9f1006730db7ddcb451911b4f8181b8",
+      "n2t-bridge": "d264fb1bb7ac96a8f3222e49b784c56bc209d614ecfaec1c5779e55aa45c9d66",
+      "n2t-nvim": "4b424feda7f69b629f60b6c3d98bd0135e1d8d119816a60e9d70f101791a5f4a",
+      "n2t-server": "3c71ca54a99b07e7d55157e3b62920985f6ec7c5383129c84c61cb4f11df8c02",
+      "n2t-term": "71d9ccf70155ee2db6cc30b938f767c4c6731c326772045b7d9ca0cb44617594"
+    },
+    "ssh": "OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026",
+    "sshd_sha256": "67c2dd55b95ebce53af3e46ed15fb60426cb35d49d6bb5ff00e33fb90179fd00",
+    "ssh_cipher": "chacha20-poly1305@openssh.com"
+  },
+  "runs": [
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 9,
+          "latency_ns": 66200989,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 10,
+          "latency_ns": 66304771,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 11,
+          "latency_ns": 67681013,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 12,
+          "latency_ns": 65754201,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 13,
+          "latency_ns": 67446013,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 14,
+          "latency_ns": 65854362,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 15,
+          "latency_ns": 70133716,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 16,
+          "latency_ns": 68354890,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 17,
+          "latency_ns": 66589770,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 18,
+          "latency_ns": 71798720,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 19,
+          "latency_ns": 70989173,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 20,
+          "latency_ns": 69753833,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 21,
+          "latency_ns": 66584827,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 22,
+          "latency_ns": 71001976,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 23,
+          "latency_ns": 71074630,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 24,
+          "latency_ns": 67268091,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 25,
+          "latency_ns": 66250732,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 26,
+          "latency_ns": 70808842,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 27,
+          "latency_ns": 69998886,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 28,
+          "latency_ns": 65739252,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 29,
+          "latency_ns": 64849082,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 30,
+          "latency_ns": 86658489,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 31,
+          "latency_ns": 92445303,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 32,
+          "latency_ns": 74746604,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 33,
+          "latency_ns": 86542264,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 34,
+          "latency_ns": 77806652,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 35,
+          "latency_ns": 72965610,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 36,
+          "latency_ns": 71519810,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 37,
+          "latency_ns": 67583912,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 38,
+          "latency_ns": 88164490,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 660.0,
+        "peak_rss_bytes": 57561088,
+        "roles": {
+          "server": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 3129344
+          },
+          "sshd": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 18079744
+          },
+          "viewer": {
+            "cpu_ms": 620.0,
+            "peak_rss_bytes": 21983232
+          },
+          "producer": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 14368768
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3852,
+        "from_server": 859848
+      }
+    },
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 528351513,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 536656500,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 531134033,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 529118424,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 526264698,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 524669812,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 525516050,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 532238059,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 535788087,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 529464185,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 523506125,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 529815962,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 525286911,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 527282644,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 532033319,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 535178505,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 556821555,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 524269775,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 528260701,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 540957262,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 547425841,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 531536571,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 527932822,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 528901771,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 528934814,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 524903193,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 526273031,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 532786849,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 528569329,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 525980981,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 4060.0,
+        "peak_rss_bytes": 73068544,
+        "roles": {
+          "server": {
+            "cpu_ms": 160.0,
+            "peak_rss_bytes": 7716864
+          },
+          "sshd": {
+            "cpu_ms": 640.0,
+            "peak_rss_bytes": 19582976
+          },
+          "viewer": {
+            "cpu_ms": 2300.0,
+            "peak_rss_bytes": 18710528
+          },
+          "framebuffer": {
+            "cpu_ms": 920.0,
+            "peak_rss_bytes": 12414976
+          },
+          "producer": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 14643200
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12852,
+        "from_server": 33217848
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 83724350,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 75947401,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 79164427,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 75608232,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 75786708,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 76407548,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 83831540,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 77051281,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 76195424,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 77227000,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 80966319,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 86288083,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 79094352,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 80238980,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 76899150,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 78719538,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 71659030,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 62007971,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 76413890,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 76813001,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 78125612,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 84811534,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 81918463,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 83403427,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 76404694,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 83419623,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 80863559,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 80969534,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 78738702,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 81585681,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 940.0,
+        "peak_rss_bytes": 56119296,
+        "roles": {
+          "server": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 3137536
+          },
+          "sshd": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 17641472
+          },
+          "viewer": {
+            "cpu_ms": 850.0,
+            "peak_rss_bytes": 21581824
+          },
+          "producer": {
+            "cpu_ms": 30.0,
+            "peak_rss_bytes": 13758464
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3888,
+        "from_server": 879780
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 528488959,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 516396836,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 516183469,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 516091402,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 522397017,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 515467469,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 513222444,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 517743565,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 514637999,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 515524078,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 520434594,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 516170114,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 526568306,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 496181008,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 520304255,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 501022253,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 505490289,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 528611655,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 521314435,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 513996047,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 529060222,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 520136060,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 517573340,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 519326479,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 517648676,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 499773821,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 502129767,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 502845021,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 501399947,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 501516059,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 3300.0,
+        "peak_rss_bytes": 71299072,
+        "roles": {
+          "server": {
+            "cpu_ms": 140.0,
+            "peak_rss_bytes": 7327744
+          },
+          "sshd": {
+            "cpu_ms": 570.0,
+            "peak_rss_bytes": 20189184
+          },
+          "viewer": {
+            "cpu_ms": 2010.0,
+            "peak_rss_bytes": 18329600
+          },
+          "framebuffer": {
+            "cpu_ms": 540.0,
+            "peak_rss_bytes": 12234752
+          },
+          "producer": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 13217792
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12888,
+        "from_server": 33217848
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "dirty-zstd",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 53277677,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 47763282,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 45403721,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 47671914,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 46056313,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 48918001,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 48760937,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 45881869,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 47948050,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 45805254,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 47163796,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 45306457,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 47488365,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 45835835,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 45561152,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 45812682,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 44991278,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 49015196,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 46339138,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 45652642,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 47460611,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 45801892,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 47255309,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 45428163,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 47557431,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 47929243,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 45710061,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 48039339,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 49083574,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 45960618,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 220.0,
+        "peak_rss_bytes": 50536448,
+        "roles": {
+          "server": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 6959104
+          },
+          "sshd": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 17952768
+          },
+          "viewer": {
+            "cpu_ms": 170.0,
+            "peak_rss_bytes": 6934528
+          },
+          "producer": {
+            "cpu_ms": 10.0,
+            "peak_rss_bytes": 18690048
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 31216,
+        "from_server": 1836
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "full-zstd",
+      "repeat": 1,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 84581194,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 84236591,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 87481524,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 85297087,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 83514290,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 83723554,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 84676344,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 82653673,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 80961076,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 82757085,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 82221164,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 81091233,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 81962082,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 81494338,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 80651112,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 81134293,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 80707749,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 82249325,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 81302189,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 83437659,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 82491767,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 80897841,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 81765146,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 87010902,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 103709295,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 90628582,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 80261829,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 101574369,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 88032671,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 89926038,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 610.0,
+        "peak_rss_bytes": 51191808,
+        "roles": {
+          "server": {
+            "cpu_ms": 180.0,
+            "peak_rss_bytes": 7626752
+          },
+          "sshd": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 18022400
+          },
+          "viewer": {
+            "cpu_ms": 170.0,
+            "peak_rss_bytes": 6926336
+          },
+          "producer": {
+            "cpu_ms": 220.0,
+            "peak_rss_bytes": 18616320
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 2027416,
+        "from_server": 2520
+      }
+    },
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 534821460,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 532083976,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 534484102,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 529758853,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 527588043,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 528455463,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 533526161,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 532438015,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 531641415,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 530326793,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 534822788,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 525066609,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 504270947,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 542643912,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 529826359,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 528063373,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 528953951,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 525336270,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 531551369,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 510980753,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 517277071,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 524486485,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 541316828,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 531042530,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 541330449,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 522334284,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 501102142,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 503662349,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 505330865,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 530230084,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 3690.0,
+        "peak_rss_bytes": 71462912,
+        "roles": {
+          "server": {
+            "cpu_ms": 150.0,
+            "peak_rss_bytes": 7491584
+          },
+          "sshd": {
+            "cpu_ms": 560.0,
+            "peak_rss_bytes": 18927616
+          },
+          "viewer": {
+            "cpu_ms": 2110.0,
+            "peak_rss_bytes": 18149376
+          },
+          "framebuffer": {
+            "cpu_ms": 840.0,
+            "peak_rss_bytes": 12091392
+          },
+          "producer": {
+            "cpu_ms": 30.0,
+            "peak_rss_bytes": 14802944
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12888,
+        "from_server": 33217920
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 88365463,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 87138724,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 85855662,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 78207794,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 78982424,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 78431105,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 83692686,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 82179557,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 79797752,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 78552580,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 80107474,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 78272394,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 82477743,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 78715343,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 79848484,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 78418608,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 81927916,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 79222159,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 77478556,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 63190530,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 88114448,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 87931734,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 81420219,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 90659051,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 84615255,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 77707624,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 80744233,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 78398924,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 78845008,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 76234243,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 1030.0,
+        "peak_rss_bytes": 56586240,
+        "roles": {
+          "server": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 3227648
+          },
+          "sshd": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 17657856
+          },
+          "viewer": {
+            "cpu_ms": 930.0,
+            "peak_rss_bytes": 22265856
+          },
+          "producer": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 13434880
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3888,
+        "from_server": 879924
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 500045395,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 500537261,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 501146382,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 515784427,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 515092501,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 518656417,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 522222199,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 518127819,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 518580777,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 524822219,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 516107361,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 529231715,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 524092537,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 525960878,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 520876814,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 516603891,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 523703015,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 521632709,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 520440814,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 514484088,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 515692076,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 518805773,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 518712123,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 517233482,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 502506214,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 525269568,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 502876949,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 503076851,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 501121490,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 501089229,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 3320.0,
+        "peak_rss_bytes": 70832128,
+        "roles": {
+          "server": {
+            "cpu_ms": 150.0,
+            "peak_rss_bytes": 7622656
+          },
+          "sshd": {
+            "cpu_ms": 530.0,
+            "peak_rss_bytes": 18866176
+          },
+          "viewer": {
+            "cpu_ms": 2060.0,
+            "peak_rss_bytes": 18817024
+          },
+          "framebuffer": {
+            "cpu_ms": 550.0,
+            "peak_rss_bytes": 12173312
+          },
+          "producer": {
+            "cpu_ms": 30.0,
+            "peak_rss_bytes": 13352960
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12924,
+        "from_server": 33218100
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "dirty-zstd",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 46983650,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 44908304,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 45623978,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 44751846,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 47456703,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 45736531,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 46233123,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 49018345,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 44961060,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 44766647,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 45408072,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 47712844,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 45644050,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 46441379,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 45285587,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 48788625,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 45456085,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 47976001,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 54482089,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 49650893,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 49904961,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 50383588,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 52651033,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 51186812,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 47238685,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 49755883,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 61150318,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 52905457,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 53155252,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 58218011,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 330.0,
+        "peak_rss_bytes": 50241536,
+        "roles": {
+          "server": {
+            "cpu_ms": 70.0,
+            "peak_rss_bytes": 6631424
+          },
+          "sshd": {
+            "cpu_ms": 10.0,
+            "peak_rss_bytes": 18046976
+          },
+          "viewer": {
+            "cpu_ms": 240.0,
+            "peak_rss_bytes": 6975488
+          },
+          "producer": {
+            "cpu_ms": 10.0,
+            "peak_rss_bytes": 18587648
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 31216,
+        "from_server": 1836
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "full-zstd",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 104026058,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 98290344,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 101118884,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 100651432,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 102252217,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 102282828,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 105601605,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 104757432,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 105392705,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 101197879,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 108524649,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 100619544,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 99812191,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 116032725,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 102635381,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 106015835,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 86447881,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 85016648,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 85087069,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 82677922,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 86180389,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 82590438,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 82776884,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 83176513,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 81929439,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 83192975,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 82840855,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 84302765,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 84403925,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 83673065,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 970.0,
+        "peak_rss_bytes": 50548736,
+        "roles": {
+          "server": {
+            "cpu_ms": 280.0,
+            "peak_rss_bytes": 7806976
+          },
+          "sshd": {
+            "cpu_ms": 60.0,
+            "peak_rss_bytes": 17715200
+          },
+          "viewer": {
+            "cpu_ms": 280.0,
+            "peak_rss_bytes": 6963200
+          },
+          "producer": {
+            "cpu_ms": 350.0,
+            "peak_rss_bytes": 18063360
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 2027416,
+        "from_server": 2520
+      }
+    },
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 2,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 9,
+          "latency_ns": 69060973,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 10,
+          "latency_ns": 71299920,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 11,
+          "latency_ns": 70590694,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 12,
+          "latency_ns": 72183200,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 13,
+          "latency_ns": 70209321,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 14,
+          "latency_ns": 70168362,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 15,
+          "latency_ns": 71608562,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 16,
+          "latency_ns": 69937913,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 17,
+          "latency_ns": 69907146,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 18,
+          "latency_ns": 72422423,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 19,
+          "latency_ns": 68151103,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 20,
+          "latency_ns": 69556641,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 21,
+          "latency_ns": 68331245,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 22,
+          "latency_ns": 71501537,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 23,
+          "latency_ns": 67773493,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 24,
+          "latency_ns": 69755583,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 25,
+          "latency_ns": 70284820,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 26,
+          "latency_ns": 66198624,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 27,
+          "latency_ns": 68518495,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 28,
+          "latency_ns": 70930595,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 29,
+          "latency_ns": 69774065,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 30,
+          "latency_ns": 69935563,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 31,
+          "latency_ns": 69491526,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 32,
+          "latency_ns": 69133253,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 33,
+          "latency_ns": 67747495,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 34,
+          "latency_ns": 72393729,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 35,
+          "latency_ns": 69987331,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 36,
+          "latency_ns": 69032740,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 37,
+          "latency_ns": 70583956,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 38,
+          "latency_ns": 69370161,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 610.0,
+        "peak_rss_bytes": 57245696,
+        "roles": {
+          "server": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 3153920
+          },
+          "sshd": {
+            "cpu_ms": 10.0,
+            "peak_rss_bytes": 17461248
+          },
+          "viewer": {
+            "cpu_ms": 600.0,
+            "peak_rss_bytes": 22007808
+          },
+          "producer": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 14622720
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3852,
+        "from_server": 860028
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 67165231,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 64987610,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 63678559,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 66304381,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 64139658,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 64275679,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 63835807,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 66693284,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 63867697,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 63755924,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 62936611,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 63691069,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 65097074,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 62476789,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 65485658,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 65395228,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 64179432,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 67166268,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 64770566,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 65796826,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 65643650,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 65194459,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 65913401,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 66486815,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 62740327,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 65335408,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 63435019,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 64034498,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 64264130,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 65035466,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 450.0,
+        "peak_rss_bytes": 55844864,
+        "roles": {
+          "server": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 3133440
+          },
+          "sshd": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 17813504
+          },
+          "viewer": {
+            "cpu_ms": 450.0,
+            "peak_rss_bytes": 21966848
+          },
+          "producer": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 12931072
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3888,
+        "from_server": 879780
+      }
+    },
+    {
+      "workload": "nvim",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 503532222,
+          "rgba_fnv1a64": "18bd26ee5498d6dc"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 501986998,
+          "rgba_fnv1a64": "72ab9e25a6b712d0"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 501898286,
+          "rgba_fnv1a64": "b40dbc6a13f81768"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 503768016,
+          "rgba_fnv1a64": "d8fa1c4ed9aeb99e"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 500167285,
+          "rgba_fnv1a64": "c7041bb75e6e9032"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 498448707,
+          "rgba_fnv1a64": "881b0aa41e960d1e"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 499966934,
+          "rgba_fnv1a64": "e8e533be912845da"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 499841123,
+          "rgba_fnv1a64": "1fc25b6bdbdb4eee"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 505439053,
+          "rgba_fnv1a64": "53a2cdaa5e530cca"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 502781374,
+          "rgba_fnv1a64": "24ffaf2918bd969a"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 497047041,
+          "rgba_fnv1a64": "e970af358920d24e"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 513842751,
+          "rgba_fnv1a64": "4f1da83401e9f102"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 515984531,
+          "rgba_fnv1a64": "4229d3c439bceb4e"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 521366762,
+          "rgba_fnv1a64": "b7378784666ed9c2"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 516200265,
+          "rgba_fnv1a64": "0506b580ef978b76"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 519859096,
+          "rgba_fnv1a64": "e60b15aab54983c2"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 517433841,
+          "rgba_fnv1a64": "c03a37dbbc75f48a"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 516521464,
+          "rgba_fnv1a64": "70f92299130ed0fa"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 516373186,
+          "rgba_fnv1a64": "f99df5d2b663bd7e"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 529465432,
+          "rgba_fnv1a64": "76e54ba0516e4a82"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 521260625,
+          "rgba_fnv1a64": "17cf2e46c7da30c6"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 522307662,
+          "rgba_fnv1a64": "8bb2ff1d0f64559a"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 524839966,
+          "rgba_fnv1a64": "e04051a8434e54a2"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 520764221,
+          "rgba_fnv1a64": "5c374b2cf68e5a9a"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 519551610,
+          "rgba_fnv1a64": "66d4d4b416f34b6a"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 514978407,
+          "rgba_fnv1a64": "505d973f3a58136a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 514748437,
+          "rgba_fnv1a64": "99362cf2e1aa12f2"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 516608946,
+          "rgba_fnv1a64": "6ac5ecb6ec85521a"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 520800608,
+          "rgba_fnv1a64": "e8b8c224cb4896f2"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 519023040,
+          "rgba_fnv1a64": "4e68dc0f8f148f0e"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 3000.0,
+        "peak_rss_bytes": 70934528,
+        "roles": {
+          "server": {
+            "cpu_ms": 130.0,
+            "peak_rss_bytes": 7639040
+          },
+          "sshd": {
+            "cpu_ms": 460.0,
+            "peak_rss_bytes": 19767296
+          },
+          "viewer": {
+            "cpu_ms": 1880.0,
+            "peak_rss_bytes": 18583552
+          },
+          "framebuffer": {
+            "cpu_ms": 500.0,
+            "peak_rss_bytes": 12316672
+          },
+          "producer": {
+            "cpu_ms": 30.0,
+            "peak_rss_bytes": 12759040
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12924,
+        "from_server": 33218424
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "dirty-zstd",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 54957274,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 50333801,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 54184343,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 59465938,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 51545614,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 50251057,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 55309128,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 50955710,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 51783637,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 50884045,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 51252052,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 54451591,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 49896094,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 51863259,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 52986336,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 55344675,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 51131520,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 59999137,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 51808356,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 49795966,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 51147145,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 50667309,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 52666623,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 51406509,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 50999230,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 50053721,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 50374109,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 50336941,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 51632125,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 62588173,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 490.0,
+        "peak_rss_bytes": 49442816,
+        "roles": {
+          "server": {
+            "cpu_ms": 100.0,
+            "peak_rss_bytes": 6488064
+          },
+          "sshd": {
+            "cpu_ms": 0.0,
+            "peak_rss_bytes": 17567744
+          },
+          "viewer": {
+            "cpu_ms": 360.0,
+            "peak_rss_bytes": 6729728
+          },
+          "producer": {
+            "cpu_ms": 30.0,
+            "peak_rss_bytes": 18657280
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 31216,
+        "from_server": 1836
+      }
+    },
+    {
+      "workload": "raster",
+      "link": "ssh-wan",
+      "mode": "full-zstd",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 79499274,
+          "rgba_fnv1a64": "23b6abb0b0b33da5"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 83299985,
+          "rgba_fnv1a64": "a3897f74e03af1a5"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 105561748,
+          "rgba_fnv1a64": "e33368001588bfa5"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 105815522,
+          "rgba_fnv1a64": "c7d19772bd9253a5"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 92426708,
+          "rgba_fnv1a64": "28bd04f752c64d25"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 105592330,
+          "rgba_fnv1a64": "de81461b4a10d4a5"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 101404636,
+          "rgba_fnv1a64": "33c47507165076a5"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 99203866,
+          "rgba_fnv1a64": "82266d4e76ec7925"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 105083624,
+          "rgba_fnv1a64": "89b7bc129165e0a5"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 105973531,
+          "rgba_fnv1a64": "67d2c82596135aa5"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 106301818,
+          "rgba_fnv1a64": "63047b65da013ca5"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 102225749,
+          "rgba_fnv1a64": "4cd85cf9b48ddea5"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 102368584,
+          "rgba_fnv1a64": "6ffb14562f997325"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 100945144,
+          "rgba_fnv1a64": "c055b6d142a6f4a5"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 103506853,
+          "rgba_fnv1a64": "be6377f3f7e183a5"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 101796605,
+          "rgba_fnv1a64": "f3be1ed2d504e125"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 102567804,
+          "rgba_fnv1a64": "0965af336a626ba5"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 104054634,
+          "rgba_fnv1a64": "c7a6e83922bc96a5"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 105077284,
+          "rgba_fnv1a64": "5517b1453dd9e1a5"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 104666297,
+          "rgba_fnv1a64": "fb1da0914b68c6a5"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 113540424,
+          "rgba_fnv1a64": "98cd828d93e23e25"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 103212813,
+          "rgba_fnv1a64": "8d7a88296f88f8a5"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 101603982,
+          "rgba_fnv1a64": "b6b0af1b3112b0a5"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 80372109,
+          "rgba_fnv1a64": "e05ec7c834151b25"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 104885725,
+          "rgba_fnv1a64": "be0fb7607c9feda5"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 101198458,
+          "rgba_fnv1a64": "dc2439efd2fc18a5"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 102152618,
+          "rgba_fnv1a64": "3b4260060057c725"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 104123113,
+          "rgba_fnv1a64": "227b0748c2ef84a5"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 98527567,
+          "rgba_fnv1a64": "ecc47663ee713225"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 101570588,
+          "rgba_fnv1a64": "678164f64cda3125"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 1190.0,
+        "peak_rss_bytes": 51286016,
+        "roles": {
+          "server": {
+            "cpu_ms": 360.0,
+            "peak_rss_bytes": 7700480
+          },
+          "sshd": {
+            "cpu_ms": 90.0,
+            "peak_rss_bytes": 18087936
+          },
+          "viewer": {
+            "cpu_ms": 310.0,
+            "peak_rss_bytes": 6942720
+          },
+          "producer": {
+            "cpu_ms": 430.0,
+            "peak_rss_bytes": 18554880
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 2027416,
+        "from_server": 2520
+      }
+    },
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "draw",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 9,
+          "latency_ns": 91526136,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 10,
+          "latency_ns": 92208797,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 11,
+          "latency_ns": 89905289,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 12,
+          "latency_ns": 88677551,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 13,
+          "latency_ns": 85521773,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 14,
+          "latency_ns": 85097803,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 15,
+          "latency_ns": 87881803,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 16,
+          "latency_ns": 91453601,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 17,
+          "latency_ns": 89163811,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 18,
+          "latency_ns": 88395350,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 19,
+          "latency_ns": 88052096,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 20,
+          "latency_ns": 89535389,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 21,
+          "latency_ns": 87656441,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 22,
+          "latency_ns": 84924309,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 23,
+          "latency_ns": 90963406,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 24,
+          "latency_ns": 85845740,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 25,
+          "latency_ns": 88000608,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 26,
+          "latency_ns": 88090089,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 27,
+          "latency_ns": 96341571,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 28,
+          "latency_ns": 88272286,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 29,
+          "latency_ns": 85660540,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 30,
+          "latency_ns": 85968613,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 31,
+          "latency_ns": 88148885,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 32,
+          "latency_ns": 88639658,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 33,
+          "latency_ns": 86388008,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 34,
+          "latency_ns": 88201300,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 35,
+          "latency_ns": 87584697,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 36,
+          "latency_ns": 93515538,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 37,
+          "latency_ns": 87120428,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 38,
+          "latency_ns": 90650887,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 1270.0,
+        "peak_rss_bytes": 57565184,
+        "roles": {
+          "server": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 3043328
+          },
+          "sshd": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 17702912
+          },
+          "viewer": {
+            "cpu_ms": 1190.0,
+            "peak_rss_bytes": 21893120
+          },
+          "producer": {
+            "cpu_ms": 20.0,
+            "peak_rss_bytes": 14925824
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 3852,
+        "from_server": 859884
+      }
+    },
+    {
+      "workload": "terminal",
+      "link": "ssh-wan",
+      "mode": "framebuffer",
+      "repeat": 3,
+      "samples": [
+        {
+          "sequence": 7,
+          "commit_sequence": 8,
+          "latency_ns": 532017265,
+          "rgba_fnv1a64": "f95cd995da292385"
+        },
+        {
+          "sequence": 8,
+          "commit_sequence": 9,
+          "latency_ns": 505276155,
+          "rgba_fnv1a64": "3700d94f4c91a705"
+        },
+        {
+          "sequence": 9,
+          "commit_sequence": 10,
+          "latency_ns": 526284266,
+          "rgba_fnv1a64": "9ea20ad8a21d8efd"
+        },
+        {
+          "sequence": 10,
+          "commit_sequence": 11,
+          "latency_ns": 508521580,
+          "rgba_fnv1a64": "36e627802ceefa74"
+        },
+        {
+          "sequence": 11,
+          "commit_sequence": 12,
+          "latency_ns": 529076226,
+          "rgba_fnv1a64": "2b3e17e4effedfaf"
+        },
+        {
+          "sequence": 12,
+          "commit_sequence": 13,
+          "latency_ns": 533444256,
+          "rgba_fnv1a64": "6ec64d6985a6cc03"
+        },
+        {
+          "sequence": 13,
+          "commit_sequence": 14,
+          "latency_ns": 507597789,
+          "rgba_fnv1a64": "bd0649fbff1cc217"
+        },
+        {
+          "sequence": 14,
+          "commit_sequence": 15,
+          "latency_ns": 505233355,
+          "rgba_fnv1a64": "d9025efebe05053b"
+        },
+        {
+          "sequence": 15,
+          "commit_sequence": 16,
+          "latency_ns": 528796755,
+          "rgba_fnv1a64": "1a0f4c9454c3ebce"
+        },
+        {
+          "sequence": 16,
+          "commit_sequence": 17,
+          "latency_ns": 556167308,
+          "rgba_fnv1a64": "f3392f6509af73d9"
+        },
+        {
+          "sequence": 17,
+          "commit_sequence": 18,
+          "latency_ns": 529376405,
+          "rgba_fnv1a64": "0d6eb0c642af680d"
+        },
+        {
+          "sequence": 18,
+          "commit_sequence": 19,
+          "latency_ns": 529244355,
+          "rgba_fnv1a64": "bc0745510ce2d1c9"
+        },
+        {
+          "sequence": 19,
+          "commit_sequence": 20,
+          "latency_ns": 526332914,
+          "rgba_fnv1a64": "a9837f4682b4417f"
+        },
+        {
+          "sequence": 20,
+          "commit_sequence": 21,
+          "latency_ns": 541570130,
+          "rgba_fnv1a64": "30bf5b45d7b9c341"
+        },
+        {
+          "sequence": 21,
+          "commit_sequence": 22,
+          "latency_ns": 530545877,
+          "rgba_fnv1a64": "c4dda5af2b670e03"
+        },
+        {
+          "sequence": 22,
+          "commit_sequence": 23,
+          "latency_ns": 528499947,
+          "rgba_fnv1a64": "3c430cd27536e888"
+        },
+        {
+          "sequence": 23,
+          "commit_sequence": 24,
+          "latency_ns": 530972128,
+          "rgba_fnv1a64": "a0e400c6ed6609d0"
+        },
+        {
+          "sequence": 24,
+          "commit_sequence": 25,
+          "latency_ns": 533153753,
+          "rgba_fnv1a64": "48825efcaae7a42b"
+        },
+        {
+          "sequence": 25,
+          "commit_sequence": 26,
+          "latency_ns": 525337963,
+          "rgba_fnv1a64": "c693bd9f1a707230"
+        },
+        {
+          "sequence": 26,
+          "commit_sequence": 27,
+          "latency_ns": 535023216,
+          "rgba_fnv1a64": "6e50f9e6d731e884"
+        },
+        {
+          "sequence": 27,
+          "commit_sequence": 28,
+          "latency_ns": 531912644,
+          "rgba_fnv1a64": "e2774578400dc5b8"
+        },
+        {
+          "sequence": 28,
+          "commit_sequence": 29,
+          "latency_ns": 524387688,
+          "rgba_fnv1a64": "45e72905288199ae"
+        },
+        {
+          "sequence": 29,
+          "commit_sequence": 30,
+          "latency_ns": 525047500,
+          "rgba_fnv1a64": "b91cf901bbdf0210"
+        },
+        {
+          "sequence": 30,
+          "commit_sequence": 31,
+          "latency_ns": 530759156,
+          "rgba_fnv1a64": "8928baf5f60b26b3"
+        },
+        {
+          "sequence": 31,
+          "commit_sequence": 32,
+          "latency_ns": 532332448,
+          "rgba_fnv1a64": "2ebfb46d2676ef07"
+        },
+        {
+          "sequence": 32,
+          "commit_sequence": 33,
+          "latency_ns": 527577296,
+          "rgba_fnv1a64": "4504f9db66b3e34a"
+        },
+        {
+          "sequence": 33,
+          "commit_sequence": 34,
+          "latency_ns": 533637906,
+          "rgba_fnv1a64": "6553faf9a714870f"
+        },
+        {
+          "sequence": 34,
+          "commit_sequence": 35,
+          "latency_ns": 528622922,
+          "rgba_fnv1a64": "7f93dcb9f1b3757d"
+        },
+        {
+          "sequence": 35,
+          "commit_sequence": 36,
+          "latency_ns": 532692152,
+          "rgba_fnv1a64": "0e9febfc88dc7236"
+        },
+        {
+          "sequence": 36,
+          "commit_sequence": 37,
+          "latency_ns": 528169324,
+          "rgba_fnv1a64": "974fea12957d1e9b"
+        }
+      ],
+      "usage": {
+        "cpu_ms": 3720.0,
+        "peak_rss_bytes": 72224768,
+        "roles": {
+          "server": {
+            "cpu_ms": 170.0,
+            "peak_rss_bytes": 7446528
+          },
+          "sshd": {
+            "cpu_ms": 590.0,
+            "peak_rss_bytes": 19136512
+          },
+          "viewer": {
+            "cpu_ms": 2050.0,
+            "peak_rss_bytes": 18542592
+          },
+          "framebuffer": {
+            "cpu_ms": 870.0,
+            "peak_rss_bytes": 12451840
+          },
+          "producer": {
+            "cpu_ms": 40.0,
+            "peak_rss_bytes": 14647296
+          }
+        }
+      },
+      "ssh_stream_bytes": {
+        "toward_server": 12924,
+        "from_server": 33218028
+      }
+    }
+  ]
+}

@@ -1,0 +1,150 @@
+{
+  "Text": {
+    "sha256": "fdebfa09d8cac6859b0dfc2f55e126ea74257ce2555d34a16a1c768f13a39da6",
+    "rows": [
+      {
+        "codec": "raw",
+        "bytes": 44672,
+        "encode_us": 0,
+        "decode_us": 0,
+        "ms_10": 35.7376,
+        "ms_100": 3.57376
+      },
+      {
+        "codec": "gzip-1",
+        "bytes": 19014,
+        "encode_us": 1183.93,
+        "decode_us": 447.941,
+        "ms_10": 16.843071,
+        "ms_100": 3.152991
+      },
+      {
+        "codec": "Zstd-1",
+        "bytes": 18223,
+        "encode_us": 341.572,
+        "decode_us": 96.641,
+        "ms_10": 15.016612,
+        "ms_100": 1.896052
+      },
+      {
+        "codec": "LZ4",
+        "bytes": 25141,
+        "encode_us": 181.217,
+        "decode_us": 47.246,
+        "ms_10": 20.341263,
+        "ms_100": 2.239743
+      }
+    ]
+  },
+  "PDF": {
+    "sha256": "8c82645a6e4a598857d77f8b07587f1279c3de1165117d29fb2256b200b358ad",
+    "rows": [
+      {
+        "codec": "raw",
+        "bytes": 316518,
+        "encode_us": 0,
+        "decode_us": 0,
+        "ms_10": 253.2144,
+        "ms_100": 25.32144
+      },
+      {
+        "codec": "gzip-1",
+        "bytes": 154303,
+        "encode_us": 8785.28,
+        "decode_us": 2490.124,
+        "ms_10": 134.717804,
+        "ms_100": 23.619644
+      },
+      {
+        "codec": "Zstd-1",
+        "bytes": 147630,
+        "encode_us": 1312.12,
+        "decode_us": 394.803,
+        "ms_10": 119.810923,
+        "ms_100": 13.517323
+      },
+      {
+        "codec": "LZ4",
+        "bytes": 168409,
+        "encode_us": 734.676,
+        "decode_us": 150.797,
+        "ms_10": 135.612673,
+        "ms_100": 14.358193
+      }
+    ]
+  },
+  "RGBA": {
+    "sha256": "e115dda3bb8b152d43e739e97dd903996b910b219093ee5b55d61f56cfa7f7b4",
+    "rows": [
+      {
+        "codec": "raw",
+        "bytes": 3244032,
+        "encode_us": 0,
+        "decode_us": 0,
+        "ms_10": 2595.2256,
+        "ms_100": 259.52256
+      },
+      {
+        "codec": "gzip-1",
+        "bytes": 246355,
+        "encode_us": 24618.526,
+        "decode_us": 15717.041,
+        "ms_10": 237.419567,
+        "ms_100": 60.043967
+      },
+      {
+        "codec": "Zstd-1",
+        "bytes": 166405,
+        "encode_us": 9104.82,
+        "decode_us": 5373.844,
+        "ms_10": 147.602664,
+        "ms_100": 27.791064
+      },
+      {
+        "codec": "LZ4",
+        "bytes": 301675,
+        "encode_us": 7066.777,
+        "decode_us": 3617.488,
+        "ms_10": 252.024265,
+        "ms_100": 34.818265
+      }
+    ]
+  },
+  "Tiny": {
+    "sha256": "3b9fadc62dfbd4097ca977ba136fff5ea11786d6856974c1db45846d61e73f05",
+    "rows": [
+      {
+        "codec": "raw",
+        "bytes": 10,
+        "encode_us": 0,
+        "decode_us": 0,
+        "ms_10": 0.008,
+        "ms_100": 0.0008
+      },
+      {
+        "codec": "gzip-1",
+        "bytes": 30,
+        "encode_us": 12.738,
+        "decode_us": 1.567,
+        "ms_10": 0.038305,
+        "ms_100": 0.016705
+      },
+      {
+        "codec": "Zstd-1",
+        "bytes": 19,
+        "encode_us": 15.585,
+        "decode_us": 11.596,
+        "ms_10": 0.042381,
+        "ms_100": 0.028701
+      },
+      {
+        "codec": "LZ4",
+        "bytes": 11,
+        "encode_us": 11.225,
+        "decode_us": 9.364,
+        "ms_10": 0.029389,
+        "ms_100": 0.021469
+      }
+    ]
+  }
+}

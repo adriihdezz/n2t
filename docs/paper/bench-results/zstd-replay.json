@@ -1,0 +1,87 @@
+{
+  "method": {
+    "cwd": ".",
+    "build": "TMPDIR=$BUILD_DIR cc -O2 -g -Iserver -Iprotocol -Ilibn2t -isystem thirdparty server/*.c protocol/n2t_proto.c libn2t/*.c -llz4 -lzstd -lsodium -pthread -llua -lm -o $BUILD_DIR/n2t-server",
+    "run": "python3 -B tools/bench/zstd_replay.py $BUILD_DIR/n2t-server --rounds 5 --rtt-ms 0 --mbps 0 --timeout 120",
+    "transport": "TCP 127.0.0.1, ephemeral ports, empty Lua config. Direct plugin, viewer through counting TCP proxy. Separate server launches for RASTER_TILE then RASTER_TILE + ZSTD. No added latency or bandwidth limit.",
+    "rounds_per_viewer": 5,
+    "warmup_frames_excluded_per_viewer": 1,
+    "workload": "Each round updates a 1x1 pixel, a 128x128 SHAKE256 noise patch and a full 1024x768 striped RGBA8 raster with changing highlight. Compare reconstructed RGBA at every commit, then ACK and Ping/Pong barrier.",
+    "bytes": "Server-to-viewer application bytes from before plugin write through FrameCommit, summed per case. Includes 12-byte headers, 26 bytes tile metadata per tile and 20 bytes per commit including header. Excludes setup, warmup, ACK/barrier and network headers. Raw totals checked against pixel sizes plus framing."
+  },
+  "cases": {
+    "tiny": {
+      "raw_bytes": 310,
+      "zstd_viewer_bytes": 310,
+      "saved_bytes": 0,
+      "saved_percent": 0.0,
+      "compressed_tiles": 0,
+      "total_tiles": 5
+    },
+    "noise": {
+      "raw_bytes": 327970,
+      "zstd_viewer_bytes": 327970,
+      "saved_bytes": 0,
+      "saved_percent": 0.0,
+      "compressed_tiles": 0,
+      "total_tiles": 5
+    },
+    "large": {
+      "raw_bytes": 15729500,
+      "zstd_viewer_bytes": 123535,
+      "saved_bytes": 15605965,
+      "saved_percent": 99.21462856416288,
+      "compressed_tiles": 20,
+      "total_tiles": 20
+    }
+  },
+  "rgba_verified": true,
+  "stdout": "case     raw_bytes  zstd_bytes   saved  zstd/tiles\ntiny           310         310    0.0%         0/5\nnoise       327970      327970    0.0%         0/5\nlarge     15729500      123535   99.2%       20/20\nRGBA verified for both viewers, 5 rounds each\n",
+  "python": "3.14.10 (main, Nov  4 2026, 18:21:50) [GCC 16.2.1 20260810]",
+  "compiler": "cc (GCC) 16.2.1 20260810",
+  "libzstd": "1.6.0",
+  "server_sha256": "07e76f4eb29b38d9a6c53929f75b8ac9ee007adbb112db44f3cf533db5bc5b70",
+  "input_sha256": {
+    "server/main.c": "6ccfd0867d1a503a87565b7b951a4694d6ffd64fee4206f8e9cf33451f157fed",
+    "server/n2t_config.c": "53031d788f37fa5cac52d0d4b2a9f8cf405cebe18bbc4bf580e8d3525bbaef62",
+    "server/n2t_config.h": "18497fe0792e87f826f5e31e01179502daa990660960f7636617648e8d0fd706",
+    "server/n2t_pixels.h": "72fdc93a8c7833bd222de13f59782647cbd0dcef3a43bdd3a8498fc2c5fc7508",
+    "server/n2t_pubsub.c": "e01fdbd3fe07d3134b8a2ed1ef1a2630ef3e728a6f033c4147e7dcfe8a34b28b",
+    "server/n2t_pubsub.h": "6a94e04c4751d23784f5c7a4889aa34269ad45b62525b3db04d860ae784c0091",
+    "server/n2t_scene.c": "48c43582019a6149a273d297edede1ab4c68e57106f40ad5d2d0547d386507ea",
+    "server/n2t_scene.h": "fd08ed8861011590e2791882304734dbe51696576d27679435fcb577d2e8e9da",
+    "server/n2t_server.c": "338230c7a89ecab6258598543ba14139fdda9b7a5b993d89a4cf79422e66b8e6",
+    "server/n2t_server.h": "53813751ee35c51972b8f253ae310f76c3cc811fcd3a31686917ea3bad1ab377",
+    "server/n2t_session.c": "b91edf238eb527e67838f7d0f56ac9cc63219c2e11cb2f5215b7a7bcd2561107",
+    "server/n2t_session.h": "71641dfa564c16fca302f667a796b200f0c8b418c1341fe8d54d5e2d212d5aba",
+    "server/n2t_sharing.c": "72f27cded8b50c7c352ec2b53bb8af33624b56902e5f83f615965c78d704477a",
+    "server/n2t_sharing.h": "720b6b562f022c2cd3d9bd7ef612280de9c6101faafb569492134bfeab8d706d",
+    "protocol/n2t_proto.c": "171f2b3ba21ec98a5e032b862bf483d5520d2a592d4a9fcc5cb8cc38121c0fd6",
+    "protocol/n2t_proto.h": "68822451b3a645b24bc7ebf44e40d81ceb5d2967452508666a7824438447526c",
+    "libn2t/n2t_client.c": "b673fa9692a39eec9673af419f5b9357b7decd734e176f34736961b708cc6dec",
+    "libn2t/n2t_client.h": "888c6d577cba8fb07abd19453e8d735ceb9abb844a526b5bc3453e89fd90496e",
+    "libn2t/n2t_compress.c": "e5b260e42859bfc53779479c30835d995efca1c3061748ca2824ccf718b5be7c",
+    "libn2t/n2t_compress.h": "e31b55b156722592a8db762b1fbdbd3efc333d6fe08a09c7e454e3656c29b68b",
+    "libn2t/n2t_crypto.c": "7594eea9813e7a9a6a496fd19d64401248c1cdc2f3135fc8215ae729657537f5",
+    "libn2t/n2t_crypto.h": "d5e12c1018aef5cf7e599e3ac86152d1a1c24301c8deec5b904b524587712434",
+    "libn2t/n2t_draw.c": "5c56aba6021dc1e039836b06b5ef87288141b949f561ff66f423287c32e2f5eb",
+    "libn2t/n2t_draw.h": "30095945f2326ac11379448d32400f6987110096e105eac387100ed2e32f88e3",
+    "libn2t/n2t_frame.c": "5a8d1841b1463f0d46ad280df60b25cd2c6dc7071d08c9d18421f3651523fde5",
+    "libn2t/n2t_frame.h": "c9bd65ebf98136eb3107d69a1af297d474d75dd281b75e084df21f63f50eb90d",
+    "libn2t/n2t_io_internal.h": "2615b99093c63dae690ac4aaa8b38f1ebaa4600184b951f961056b4313bbf01c",
+    "libn2t/n2t_ring.c": "f5385710f6cbac30ed94f119e57a7a97bd574ea433424d52719a0e0803b06e6e",
+    "libn2t/n2t_ring.h": "bbf4d05c698a9205dc7007b416b99435434097d34f63d03d3bb1d3033449d8a9",
+    "libn2t/n2t_shm.c": "5e5a8b268aea8b8f2b9ce9a01f003d305c4a82fbbf51559640565d612974f7cc",
+    "libn2t/n2t_shm.h": "4bd28348fc55dea30f78c93642046b58ac9f21b6cfb0c60a52bbde806527f8a4",
+    "libn2t/n2t_transport.c": "ee200525eba9b19652480b3717e28c629bba0529a35aa5e1f554854921fa5cd6",
+    "libn2t/n2t_transport.h": "19cc7c782cfe1b99427802863a409539a804f02cdd60146cd27ab3c9a431069a",
+    "libn2t/n2t_ws.c": "184bf0387afd1dc82263e9b8b86d43d59e2679d0a2aa864a8ead36898cda71a6",
+    "libn2t/n2t_ws.h": "bab1f6ce685d5d4201d3259ca73fad82c2dc1cb0d311cd7e9dbdfb31c0038ed1",
+    "tools/bench/zstd_replay.py": "7095eec7292901fab663fd9f85ca93a270e30f8e4f0597afb5a5d14d6b1e4552",
+    "tools/bench/pathbench.py": "a83ee3536cae7ec9807ebc5776f91cc0abf1ebfef0e609536e6684d1c1f84930",
+    "protocol/n2t_proto.py": "00a9d2cd03feeee36bd362f22ebea37dacf0c2fc3c607483acdb69df918d2724"
+  },
+  "retries": [
+    "Initial link omitted -llua. One launch preceded build completion. Rebuilt and repeated after concurrent source edits."
+  ]
+}

@@ -1,0 +1,1564 @@
+{
+  "platform": "Linux-7.3.7-arch1-1-x86_64-with-glibc2.44",
+  "python": "3.14.10",
+  "width": 256,
+  "height": 192,
+  "patch_xywh": [
+    91,
+    63,
+    32,
+    24
+  ],
+  "warmup": 3,
+  "profiles": {
+    "local": {
+      "per_leg_rtt_ms": 0,
+      "per_direction_mbps": null
+    },
+    "shaped": {
+      "per_leg_rtt_ms": 10.0,
+      "per_direction_mbps": 10.0
+    }
+  },
+  "correctness": "all raster frames and text response matched",
+  "results": {
+    "baseline": {
+      "binary_sha256": "e55e271e29644d9ad63b0e3ae64cf7c2f620d65aace08c76619845f8ac86777d",
+      "profiles": {
+        "local": {
+          "initial_sha256": "8d44448e4daafd9905f1067863d37ddc8ae7093477047b2614157345058fb655",
+          "readiness": {
+            "viewer": {
+              "connect_ms": 0.9706979999464238,
+              "connected_to_confirmed_ready_ms": 1.5519420003329287,
+              "connect_to_confirmed_ready_ms": 2.5226400002793525,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            },
+            "plugin": {
+              "connect_ms": 0.5928109999331355,
+              "connected_to_confirmed_ready_ms": 1.0618749997775012,
+              "connect_to_confirmed_ready_ms": 1.6546859997106367,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            }
+          },
+          "raster": {
+            "samples": 30,
+            "p50_ms": 5.248248000043532,
+            "p95_ms": 8.412301000134903,
+            "total_bytes": {
+              "viewer_to_server": 1290,
+              "server_to_viewer": 5899980,
+              "plugin_to_server": 93900,
+              "server_to_plugin": 570
+            },
+            "per_interaction": [
+              {
+                "ms": 3.65463100024499,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "232b80bb8532fdf7db7bdc6afed95ab7aa441c2ef7c7b9ddc3deb60fe940cb36"
+              },
+              {
+                "ms": 3.855391999877611,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c1f697163ba111c2550530f9c98c3405fb25288fe1ee45a31fad6f8a0b4f30f5"
+              },
+              {
+                "ms": 3.815502000179549,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "82be307099e545e71ee6a8753305b51322dc2ab1066b1486295239ed93982c40"
+              },
+              {
+                "ms": 3.5293209998599195,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "75a37a6f1da19f751aa17b27f80c959c1f1e1855728eaa745f9d015f738820ab"
+              },
+              {
+                "ms": 3.856639999867184,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de3e1fe2ab12426ec82a4b1eccaa94313ab6cbec9c656dff0692f6491f5b2566"
+              },
+              {
+                "ms": 5.167298999822378,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de810891a820bef95a11bc56d6620ab850b01b4cdf706383e2864c3000cb4701"
+              },
+              {
+                "ms": 5.287441999826115,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "cca1f534f646617cb3523143aa0dbcab114aa22827db9da6cdffb51e35f971da"
+              },
+              {
+                "ms": 4.521285999999236,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "348e7d1f84075136fa5f60368a3092e8e8935ab717a898ee5135e9326eeb8884"
+              },
+              {
+                "ms": 5.384690000028058,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4098d2276541fb4c6591ec85c731098320bc8ad92ea6cffdbd30c2ba7a3850ca"
+              },
+              {
+                "ms": 5.7492480000291835,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "56467f240a21469252817cd08e374249924df56ac68c50461ef974720c4d2e96"
+              },
+              {
+                "ms": 5.789388999801304,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "029effcc5c67d23745ad8451a243fd27f26b8d4bc5b4ab2a0cdc24848eaf25d0"
+              },
+              {
+                "ms": 5.448329000046215,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7767a1342ca7dcae10eeaf600a25280676a1c7ba29d9b63918f40f7abe6f1a67"
+              },
+              {
+                "ms": 5.770856999788521,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c585a8ca10c8ef7394c807715c24bcf0d8caa0585e080acdf0b90b8f8cf22c77"
+              },
+              {
+                "ms": 5.420852999577619,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "22a24f70aba8d548ac4b84fcdba4a0548c3c06a48dbe76b1d6faa2ebe3443b4c"
+              },
+              {
+                "ms": 5.633434999708697,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "9eb7847b07b04f40ec843b577988613b83b8f6f360bae24a4f5d70fe6aaa46a0"
+              },
+              {
+                "ms": 4.531155999757175,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "0b2ef6c4292870b60b354935d94e9f0e21b8c4474d161d659bd7ef3ca7a9c63c"
+              },
+              {
+                "ms": 8.412301000134903,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "892f7144ef84b6b95f44be5d5718dd98516d685bb4498e1f6cbf5c09da72c23d"
+              },
+              {
+                "ms": 4.738968999845383,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4ef0fb3fe17bf859da77f22f123dd48e70f2f1bc34d8f5143cd322a7acae2536"
+              },
+              {
+                "ms": 5.231546000231901,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "bb883eee709a930e0b357df86b3383c4c19227383db7d1f9522ad8e1eb911940"
+              },
+              {
+                "ms": 7.343228000081581,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "334ebabe242af2ade72d49bf928b50e2c16dd18d0ad3bca61b0fa7ef4583306b"
+              },
+              {
+                "ms": 5.741361000218603,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "452965c3b6934b63b12239508bb9fdc8f5517368cf685f7c9189e7f60e97b9fb"
+              },
+              {
+                "ms": 9.05149700020047,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "5bd3245b0ecef24a3d87654cb851d68948c455301fd618649dd02d7c77890479"
+              },
+              {
+                "ms": 6.0089149997111235,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "afba535aa444c5afb2d9067e515b8df87d06d037a322b78c50b200c471eefbfe"
+              },
+              {
+                "ms": 5.261520000203745,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "d1d7d21a63226d67fb318effbb732d0659764e8c7e1a1cb3befb4c31cc315a47"
+              },
+              {
+                "ms": 4.7818749999350985,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "739885acdcc2acf61ed064e6e1311fa91f03bb64a5b5a1ebaa92d3b3112b7dac"
+              },
+              {
+                "ms": 5.159789000117598,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "77b594dc5e0fd519a54df38cd6a22ea4328c3040a1f750721910b0d8697d86d1"
+              },
+              {
+                "ms": 5.234975999883318,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "94b5c99e15510dd586324710efc7327ddb8b76cb8349794723d6f9727bb37365"
+              },
+              {
+                "ms": 4.597743999966042,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "13575bc4ed27a7df39776261208a51a16adae359eda11d46693de29430ecb100"
+              },
+              {
+                "ms": 5.352387999664643,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "da3c84491ce40ef26ed4d664fab1ae08fa09f1eefc9d310d360b8854843c8ef5"
+              },
+              {
+                "ms": 4.49234500001694,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7c10b4594585a608957e1bb369f9b790941a716299074bd91c3f4f371694bee9"
+              }
+            ]
+          },
+          "text": {
+            "ms": 3.0671819999952277,
+            "bytes": {
+              "viewer_to_server": 49,
+              "server_to_viewer": 75,
+              "plugin_to_server": 75,
+              "server_to_plugin": 25
+            },
+            "draw_command_sha256": "efeaed854942320d4c8cf1204bb6dbb4d6451b2d68d490938ccbb4c86ba50258"
+          },
+          "total_stream_bytes": {
+            "viewer_to_server": 1627,
+            "server_to_viewer": 6686885,
+            "plugin_to_server": 300158,
+            "server_to_plugin": 757
+          }
+        },
+        "shaped": {
+          "initial_sha256": "8d44448e4daafd9905f1067863d37ddc8ae7093477047b2614157345058fb655",
+          "readiness": {
+            "viewer": {
+              "connect_ms": 1.2128379999012395,
+              "connected_to_confirmed_ready_ms": 24.950496000201383,
+              "connect_to_confirmed_ready_ms": 26.163334000102623,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            },
+            "plugin": {
+              "connect_ms": 1.5140760001486342,
+              "connected_to_confirmed_ready_ms": 25.210491999587248,
+              "connect_to_confirmed_ready_ms": 26.724567999735882,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            }
+          },
+          "raster": {
+            "samples": 30,
+            "p50_ms": 187.82790899990687,
+            "p95_ms": 189.41525900027045,
+            "total_bytes": {
+              "viewer_to_server": 1290,
+              "server_to_viewer": 5899980,
+              "plugin_to_server": 93900,
+              "server_to_plugin": 570
+            },
+            "per_interaction": [
+              {
+                "ms": 187.4806119999448,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "232b80bb8532fdf7db7bdc6afed95ab7aa441c2ef7c7b9ddc3deb60fe940cb36"
+              },
+              {
+                "ms": 189.46826799992778,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c1f697163ba111c2550530f9c98c3405fb25288fe1ee45a31fad6f8a0b4f30f5"
+              },
+              {
+                "ms": 188.0771950000053,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "82be307099e545e71ee6a8753305b51322dc2ab1066b1486295239ed93982c40"
+              },
+              {
+                "ms": 188.7183809999442,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "75a37a6f1da19f751aa17b27f80c959c1f1e1855728eaa745f9d015f738820ab"
+              },
+              {
+                "ms": 187.71117599999343,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de3e1fe2ab12426ec82a4b1eccaa94313ab6cbec9c656dff0692f6491f5b2566"
+              },
+              {
+                "ms": 187.33606499972666,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de810891a820bef95a11bc56d6620ab850b01b4cdf706383e2864c3000cb4701"
+              },
+              {
+                "ms": 186.97859100029746,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "cca1f534f646617cb3523143aa0dbcab114aa22827db9da6cdffb51e35f971da"
+              },
+              {
+                "ms": 187.59912199993778,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "348e7d1f84075136fa5f60368a3092e8e8935ab717a898ee5135e9326eeb8884"
+              },
+              {
+                "ms": 186.9373659997109,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4098d2276541fb4c6591ec85c731098320bc8ad92ea6cffdbd30c2ba7a3850ca"
+              },
+              {
+                "ms": 186.9465729996591,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "56467f240a21469252817cd08e374249924df56ac68c50461ef974720c4d2e96"
+              },
+              {
+                "ms": 187.62405100005708,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "029effcc5c67d23745ad8451a243fd27f26b8d4bc5b4ab2a0cdc24848eaf25d0"
+              },
+              {
+                "ms": 188.23375100009798,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7767a1342ca7dcae10eeaf600a25280676a1c7ba29d9b63918f40f7abe6f1a67"
+              },
+              {
+                "ms": 188.47342299977754,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c585a8ca10c8ef7394c807715c24bcf0d8caa0585e080acdf0b90b8f8cf22c77"
+              },
+              {
+                "ms": 187.9964029999428,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "22a24f70aba8d548ac4b84fcdba4a0548c3c06a48dbe76b1d6faa2ebe3443b4c"
+              },
+              {
+                "ms": 188.49634400021387,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "9eb7847b07b04f40ec843b577988613b83b8f6f360bae24a4f5d70fe6aaa46a0"
+              },
+              {
+                "ms": 186.56179599975076,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "0b2ef6c4292870b60b354935d94e9f0e21b8c4474d161d659bd7ef3ca7a9c63c"
+              },
+              {
+                "ms": 187.51897999982248,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "892f7144ef84b6b95f44be5d5718dd98516d685bb4498e1f6cbf5c09da72c23d"
+              },
+              {
+                "ms": 187.84732599988274,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4ef0fb3fe17bf859da77f22f123dd48e70f2f1bc34d8f5143cd322a7acae2536"
+              },
+              {
+                "ms": 187.94337300005282,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "bb883eee709a930e0b357df86b3383c4c19227383db7d1f9522ad8e1eb911940"
+              },
+              {
+                "ms": 187.3053899998922,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "334ebabe242af2ade72d49bf928b50e2c16dd18d0ad3bca61b0fa7ef4583306b"
+              },
+              {
+                "ms": 187.808491999931,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "452965c3b6934b63b12239508bb9fdc8f5517368cf685f7c9189e7f60e97b9fb"
+              },
+              {
+                "ms": 189.16056799980652,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "5bd3245b0ecef24a3d87654cb851d68948c455301fd618649dd02d7c77890479"
+              },
+              {
+                "ms": 187.27706299978308,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "afba535aa444c5afb2d9067e515b8df87d06d037a322b78c50b200c471eefbfe"
+              },
+              {
+                "ms": 188.23024400035138,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "d1d7d21a63226d67fb318effbb732d0659764e8c7e1a1cb3befb4c31cc315a47"
+              },
+              {
+                "ms": 186.88819699991654,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "739885acdcc2acf61ed064e6e1311fa91f03bb64a5b5a1ebaa92d3b3112b7dac"
+              },
+              {
+                "ms": 189.41525900027045,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "77b594dc5e0fd519a54df38cd6a22ea4328c3040a1f750721910b0d8697d86d1"
+              },
+              {
+                "ms": 188.86450899981355,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "94b5c99e15510dd586324710efc7327ddb8b76cb8349794723d6f9727bb37365"
+              },
+              {
+                "ms": 187.85731600019062,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "13575bc4ed27a7df39776261208a51a16adae359eda11d46693de29430ecb100"
+              },
+              {
+                "ms": 187.35320399991906,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "da3c84491ce40ef26ed4d664fab1ae08fa09f1eefc9d310d360b8854843c8ef5"
+              },
+              {
+                "ms": 189.10564099996918,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 196666,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7c10b4594585a608957e1bb369f9b790941a716299074bd91c3f4f371694bee9"
+              }
+            ]
+          },
+          "text": {
+            "ms": 25.066691999654722,
+            "bytes": {
+              "viewer_to_server": 49,
+              "server_to_viewer": 75,
+              "plugin_to_server": 75,
+              "server_to_plugin": 25
+            },
+            "draw_command_sha256": "efeaed854942320d4c8cf1204bb6dbb4d6451b2d68d490938ccbb4c86ba50258"
+          },
+          "total_stream_bytes": {
+            "viewer_to_server": 1627,
+            "server_to_viewer": 6686885,
+            "plugin_to_server": 300158,
+            "server_to_plugin": 757
+          }
+        }
+      }
+    },
+    "new": {
+      "binary_sha256": "e737a621d30283460df1390c1fc4c97b3896b7bd5b8e16748785bef97ef88909",
+      "profiles": {
+        "local": {
+          "initial_sha256": "8d44448e4daafd9905f1067863d37ddc8ae7093477047b2614157345058fb655",
+          "readiness": {
+            "viewer": {
+              "connect_ms": 1.2953079999533657,
+              "connected_to_confirmed_ready_ms": 2.3946930000420252,
+              "connect_to_confirmed_ready_ms": 3.690000999995391,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            },
+            "plugin": {
+              "connect_ms": 1.172479999695497,
+              "connected_to_confirmed_ready_ms": 3.3587180000722583,
+              "connect_to_confirmed_ready_ms": 4.531197999767755,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            }
+          },
+          "raster": {
+            "samples": 30,
+            "p50_ms": 2.5453415003084956,
+            "p95_ms": 4.7309609999501845,
+            "total_bytes": {
+              "viewer_to_server": 1290,
+              "server_to_viewer": 93900,
+              "plugin_to_server": 93900,
+              "server_to_plugin": 570
+            },
+            "per_interaction": [
+              {
+                "ms": 2.566618000400922,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "232b80bb8532fdf7db7bdc6afed95ab7aa441c2ef7c7b9ddc3deb60fe940cb36"
+              },
+              {
+                "ms": 3.203557999768236,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c1f697163ba111c2550530f9c98c3405fb25288fe1ee45a31fad6f8a0b4f30f5"
+              },
+              {
+                "ms": 3.2455129999107157,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "82be307099e545e71ee6a8753305b51322dc2ab1066b1486295239ed93982c40"
+              },
+              {
+                "ms": 3.1743780000397237,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "75a37a6f1da19f751aa17b27f80c959c1f1e1855728eaa745f9d015f738820ab"
+              },
+              {
+                "ms": 2.524065000216069,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de3e1fe2ab12426ec82a4b1eccaa94313ab6cbec9c656dff0692f6491f5b2566"
+              },
+              {
+                "ms": 2.4686699998710537,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de810891a820bef95a11bc56d6620ab850b01b4cdf706383e2864c3000cb4701"
+              },
+              {
+                "ms": 3.042585000002873,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "cca1f534f646617cb3523143aa0dbcab114aa22827db9da6cdffb51e35f971da"
+              },
+              {
+                "ms": 4.473368000162736,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "348e7d1f84075136fa5f60368a3092e8e8935ab717a898ee5135e9326eeb8884"
+              },
+              {
+                "ms": 4.7309609999501845,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4098d2276541fb4c6591ec85c731098320bc8ad92ea6cffdbd30c2ba7a3850ca"
+              },
+              {
+                "ms": 2.7851509998981783,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "56467f240a21469252817cd08e374249924df56ac68c50461ef974720c4d2e96"
+              },
+              {
+                "ms": 2.52321599964489,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "029effcc5c67d23745ad8451a243fd27f26b8d4bc5b4ab2a0cdc24848eaf25d0"
+              },
+              {
+                "ms": 2.3977340001692937,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7767a1342ca7dcae10eeaf600a25280676a1c7ba29d9b63918f40f7abe6f1a67"
+              },
+              {
+                "ms": 2.414269999917451,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c585a8ca10c8ef7394c807715c24bcf0d8caa0585e080acdf0b90b8f8cf22c77"
+              },
+              {
+                "ms": 2.068595999844547,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "22a24f70aba8d548ac4b84fcdba4a0548c3c06a48dbe76b1d6faa2ebe3443b4c"
+              },
+              {
+                "ms": 1.8538260001150775,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "9eb7847b07b04f40ec843b577988613b83b8f6f360bae24a4f5d70fe6aaa46a0"
+              },
+              {
+                "ms": 1.901177000036114,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "0b2ef6c4292870b60b354935d94e9f0e21b8c4474d161d659bd7ef3ca7a9c63c"
+              },
+              {
+                "ms": 2.500092999980552,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "892f7144ef84b6b95f44be5d5718dd98516d685bb4498e1f6cbf5c09da72c23d"
+              },
+              {
+                "ms": 1.809283999591571,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4ef0fb3fe17bf859da77f22f123dd48e70f2f1bc34d8f5143cd322a7acae2536"
+              },
+              {
+                "ms": 2.910139999585226,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "bb883eee709a930e0b357df86b3383c4c19227383db7d1f9522ad8e1eb911940"
+              },
+              {
+                "ms": 2.247366000119655,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "334ebabe242af2ade72d49bf928b50e2c16dd18d0ad3bca61b0fa7ef4583306b"
+              },
+              {
+                "ms": 1.8742940001175157,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "452965c3b6934b63b12239508bb9fdc8f5517368cf685f7c9189e7f60e97b9fb"
+              },
+              {
+                "ms": 4.197415999897203,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "5bd3245b0ecef24a3d87654cb851d68948c455301fd618649dd02d7c77890479"
+              },
+              {
+                "ms": 4.830119999951421,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "afba535aa444c5afb2d9067e515b8df87d06d037a322b78c50b200c471eefbfe"
+              },
+              {
+                "ms": 3.566239000065252,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "d1d7d21a63226d67fb318effbb732d0659764e8c7e1a1cb3befb4c31cc315a47"
+              },
+              {
+                "ms": 4.183667999768659,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "739885acdcc2acf61ed064e6e1311fa91f03bb64a5b5a1ebaa92d3b3112b7dac"
+              },
+              {
+                "ms": 2.204197999617463,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "77b594dc5e0fd519a54df38cd6a22ea4328c3040a1f750721910b0d8697d86d1"
+              },
+              {
+                "ms": 4.35438200020144,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "94b5c99e15510dd586324710efc7327ddb8b76cb8349794723d6f9727bb37365"
+              },
+              {
+                "ms": 3.320292999887897,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "13575bc4ed27a7df39776261208a51a16adae359eda11d46693de29430ecb100"
+              },
+              {
+                "ms": 2.5100540001403715,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "da3c84491ce40ef26ed4d664fab1ae08fa09f1eefc9d310d360b8854843c8ef5"
+              },
+              {
+                "ms": 2.495393000117474,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7c10b4594585a608957e1bb369f9b790941a716299074bd91c3f4f371694bee9"
+              }
+            ]
+          },
+          "text": {
+            "ms": 1.755790000061097,
+            "bytes": {
+              "viewer_to_server": 49,
+              "server_to_viewer": 75,
+              "plugin_to_server": 75,
+              "server_to_plugin": 25
+            },
+            "draw_command_sha256": "efeaed854942320d4c8cf1204bb6dbb4d6451b2d68d490938ccbb4c86ba50258"
+          },
+          "total_stream_bytes": {
+            "viewer_to_server": 1627,
+            "server_to_viewer": 300197,
+            "plugin_to_server": 300158,
+            "server_to_plugin": 757
+          }
+        },
+        "shaped": {
+          "initial_sha256": "8d44448e4daafd9905f1067863d37ddc8ae7093477047b2614157345058fb655",
+          "readiness": {
+            "viewer": {
+              "connect_ms": 1.5979079998942325,
+              "connected_to_confirmed_ready_ms": 25.40654100039319,
+              "connect_to_confirmed_ready_ms": 27.004449000287423,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            },
+            "plugin": {
+              "connect_ms": 2.1146479998606083,
+              "connected_to_confirmed_ready_ms": 26.683094999953028,
+              "connect_to_confirmed_ready_ms": 28.797742999813636,
+              "bytes": {
+                "client_to_server": 86,
+                "server_to_client": 77
+              }
+            }
+          },
+          "raster": {
+            "samples": 30,
+            "p50_ms": 31.87757099999544,
+            "p95_ms": 33.376396000221575,
+            "total_bytes": {
+              "viewer_to_server": 1290,
+              "server_to_viewer": 93900,
+              "plugin_to_server": 93900,
+              "server_to_plugin": 570
+            },
+            "per_interaction": [
+              {
+                "ms": 31.90689699977156,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "232b80bb8532fdf7db7bdc6afed95ab7aa441c2ef7c7b9ddc3deb60fe940cb36"
+              },
+              {
+                "ms": 33.376396000221575,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c1f697163ba111c2550530f9c98c3405fb25288fe1ee45a31fad6f8a0b4f30f5"
+              },
+              {
+                "ms": 32.239611000022705,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "82be307099e545e71ee6a8753305b51322dc2ab1066b1486295239ed93982c40"
+              },
+              {
+                "ms": 31.54014499978075,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "75a37a6f1da19f751aa17b27f80c959c1f1e1855728eaa745f9d015f738820ab"
+              },
+              {
+                "ms": 32.25290099999256,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de3e1fe2ab12426ec82a4b1eccaa94313ab6cbec9c656dff0692f6491f5b2566"
+              },
+              {
+                "ms": 31.226333000176965,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "de810891a820bef95a11bc56d6620ab850b01b4cdf706383e2864c3000cb4701"
+              },
+              {
+                "ms": 31.71903200018278,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "cca1f534f646617cb3523143aa0dbcab114aa22827db9da6cdffb51e35f971da"
+              },
+              {
+                "ms": 32.304117000421684,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "348e7d1f84075136fa5f60368a3092e8e8935ab717a898ee5135e9326eeb8884"
+              },
+              {
+                "ms": 31.17429500025537,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4098d2276541fb4c6591ec85c731098320bc8ad92ea6cffdbd30c2ba7a3850ca"
+              },
+              {
+                "ms": 31.286568000268744,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "56467f240a21469252817cd08e374249924df56ac68c50461ef974720c4d2e96"
+              },
+              {
+                "ms": 31.568906000302377,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "029effcc5c67d23745ad8451a243fd27f26b8d4bc5b4ab2a0cdc24848eaf25d0"
+              },
+              {
+                "ms": 31.35401500003354,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7767a1342ca7dcae10eeaf600a25280676a1c7ba29d9b63918f40f7abe6f1a67"
+              },
+              {
+                "ms": 31.068296000285045,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "c585a8ca10c8ef7394c807715c24bcf0d8caa0585e080acdf0b90b8f8cf22c77"
+              },
+              {
+                "ms": 31.042117000197322,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "22a24f70aba8d548ac4b84fcdba4a0548c3c06a48dbe76b1d6faa2ebe3443b4c"
+              },
+              {
+                "ms": 31.884998999885283,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "9eb7847b07b04f40ec843b577988613b83b8f6f360bae24a4f5d70fe6aaa46a0"
+              },
+              {
+                "ms": 32.101749000048585,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "0b2ef6c4292870b60b354935d94e9f0e21b8c4474d161d659bd7ef3ca7a9c63c"
+              },
+              {
+                "ms": 32.12185499978659,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "892f7144ef84b6b95f44be5d5718dd98516d685bb4498e1f6cbf5c09da72c23d"
+              },
+              {
+                "ms": 33.92566899992744,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "4ef0fb3fe17bf859da77f22f123dd48e70f2f1bc34d8f5143cd322a7acae2536"
+              },
+              {
+                "ms": 32.47533400008251,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "bb883eee709a930e0b357df86b3383c4c19227383db7d1f9522ad8e1eb911940"
+              },
+              {
+                "ms": 32.09964999996373,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "334ebabe242af2ade72d49bf928b50e2c16dd18d0ad3bca61b0fa7ef4583306b"
+              },
+              {
+                "ms": 32.96725600011996,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "452965c3b6934b63b12239508bb9fdc8f5517368cf685f7c9189e7f60e97b9fb"
+              },
+              {
+                "ms": 31.081926000297244,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "5bd3245b0ecef24a3d87654cb851d68948c455301fd618649dd02d7c77890479"
+              },
+              {
+                "ms": 30.639216000054148,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "afba535aa444c5afb2d9067e515b8df87d06d037a322b78c50b200c471eefbfe"
+              },
+              {
+                "ms": 31.350987999758217,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "d1d7d21a63226d67fb318effbb732d0659764e8c7e1a1cb3befb4c31cc315a47"
+              },
+              {
+                "ms": 31.650880000142934,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "739885acdcc2acf61ed064e6e1311fa91f03bb64a5b5a1ebaa92d3b3112b7dac"
+              },
+              {
+                "ms": 32.18604499988942,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "77b594dc5e0fd519a54df38cd6a22ea4328c3040a1f750721910b0d8697d86d1"
+              },
+              {
+                "ms": 32.082747999993444,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "94b5c99e15510dd586324710efc7327ddb8b76cb8349794723d6f9727bb37365"
+              },
+              {
+                "ms": 31.6985479998948,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "13575bc4ed27a7df39776261208a51a16adae359eda11d46693de29430ecb100"
+              },
+              {
+                "ms": 31.9494760001362,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "da3c84491ce40ef26ed4d664fab1ae08fa09f1eefc9d310d360b8854843c8ef5"
+              },
+              {
+                "ms": 31.8701430001056,
+                "bytes": {
+                  "viewer_to_server": 43,
+                  "server_to_viewer": 3130,
+                  "plugin_to_server": 3130,
+                  "server_to_plugin": 19
+                },
+                "tiles": 1,
+                "sha256": "7c10b4594585a608957e1bb369f9b790941a716299074bd91c3f4f371694bee9"
+              }
+            ]
+          },
+          "text": {
+            "ms": 25.821168000220496,
+            "bytes": {
+              "viewer_to_server": 49,
+              "server_to_viewer": 75,
+              "plugin_to_server": 75,
+              "server_to_plugin": 25
+            },
+            "draw_command_sha256": "efeaed854942320d4c8cf1204bb6dbb4d6451b2d68d490938ccbb4c86ba50258"
+          },
+          "total_stream_bytes": {
+            "viewer_to_server": 1627,
+            "server_to_viewer": 300197,
+            "plugin_to_server": 300158,
+            "server_to_plugin": 757
+          }
+        }
+      }
+    }
+  }
+}

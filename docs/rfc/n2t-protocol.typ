@@ -1,0 +1,851 @@
+#import "rfc.typ": *
+
+#show: rfc.with(
+  draft: "draft-n2t-protocol-00",
+  workgroup: "n2t project",
+  front-left: ("n2t project", "Project Draft 00"),
+  header-left: "Draft 00",
+  footer-center: "Work in progress",
+  authors-front: (("n2t contributors",),),
+  authors: "n2t contributors",
+  date: datetime(year: 2026, month: 12, day: 15),
+  title: [The n2t Binary Wire Protocol],
+  short-title: [n2t Binary Wire Protocol],
+)
+
+#unnumbered(outlined: false)[Abstract]
+
+This draft defines an ordered exchange between a session server,
+plugins that produce surfaces, and viewers that display them.
+Commands, cell updates, and raster tiles share a frame format.
+Multiple viewers may attach to one retained scene.
+
+#unnumbered(outlined: false)[Status of This Memo]
+
+Draft 00 documents the version 1.0 wire format and the reference
+implementation's transport bindings. The direct TCP encryption
+mode is project-specific. This document has no IETF standing.
+See @Schema and @Server for the field layouts and server behavior.
+
+#toc()
+
+= Terminology
+
+A peer is a client connecting to the server. A surface is an
+addressable canvas. A session can contain several surfaces. A viewer
+attachment selects a surface for display and tracks its delivery
+window. A snapshot replays the retained state of a surface. A commit
+publishes staged drawing and raster updates to one surface.
+
+MUST and MUST NOT express requirements. SHOULD expresses a
+recommendation and MAY permits an option. On a fatal error, close
+the connection and release its resources. The server drops a
+disconnected viewer's attachments. It destroys a disconnected
+producer's surfaces, including their pending and committed data.
+Sessions and the other peers' surfaces can outlive a disconnect.
+The server keeps session state in memory.
+
+= Frame Format
+
+An n2t frame carries one message. All multibyte fields use
+little-endian order and all fields are packed. The offsets in
+@frame-layout count octets from the start of the frame.
+
+#artwork(caption: [Frame header and payload])[```
+ Offset    0               4        6        8          12
+           +---------------+--------+--------+----------+---------
+           | payload_len   | opcode | flags  | target_id| payload
+           | u32           | u16    | u16    | u32      | ...
+           +---------------+--------+--------+----------+---------
+```] <frame-layout>
+
+The payload length excludes the 12-octet header and ranges from
+0 through 16,777,216 inclusive. Check the header and applicable
+limit before accepting the body. Byte-stream reads can return
+partial frames. Global targets use zero. Session and surface
+targets use nonzero IDs in the indicated namespace.
+
+Unsigned types u8, u16, u32 and u64 specify widths in bits.
+Signed i16 and i32 use two's complement. The f32 type uses IEEE
+754 binary32. A bytes field consists of a u32 count followed by
+that many octets. A string is a counted UTF-8 byte sequence
+without a terminator. Server text validation also rejects
+embedded NUL in fields such as names, topics and text input.
+Boolean fields use 0 or 1. A fixed message payload ends after
+its last field.
+
+== Flags
+
+```
+ Mask     Name               Use
+ 0x0001   COMPRESSED_LZ4     One LZ4 block in RASTER_TILE.pixels
+ 0x0002   COMPRESSED_ZSTD    One Zstd frame in RASTER_TILE.pixels
+ 0x0004   HAS_FD             Unix descriptor after SHM_ATTACH
+ 0x0008   END_OF_FRAME       Marks FRAME_COMMIT
+```
+
+Set only flags applicable to the opcode. Set HAS_FD on SHM_ATTACH
+and END_OF_FRAME on FRAME_COMMIT. The server and native SDK
+reject a missing END_OF_FRAME on a commit or its presence
+on any other opcode. The compression flags are
+mutually exclusive and each requires its matching capability.
+With neither set, pixels are raw. LZ4 uses a raw block @LZ4
+and Zstd uses a single ordinary frame @RFC8878.
+
+== Errors
+
+The server treats unknown opcodes, invalid flags or wire fields,
+handshake violations and payload-limit violations as fatal.
+It normally sends an ERROR before closing when n2t framing is
+available. An ERROR has a signed, negative errno-style code, the
+failed opcode when known (zero when unavailable), and an empty
+message in the current server. Numeric errno values are platform
+dependent. Errors such as denied access, missing objects, conflicts
+and exhausted object quotas can leave a connection open. Failure
+handling for SHM_ATTACH is fatal. ERROR has no fatality field.
+Transport failures can close the connection without an n2t ERROR.
+
+= Message Opcodes
+
+Each entry gives the opcode, message name and target, followed
+by fields in wire order. A dash denotes an empty payload.
+Unlisted opcodes are reserved.
+
+== Control
+
+```
+ 0x0001  HELLO  global
+    magic:u32 major:u16 minor:u16 caps:u64 role:u8 name:string
+ 0x0002  HELLO_ACK  global
+    magic:u32 major:u16 minor:u16 caps:u64 role:u8 client_id:u32
+ 0x0003  PING  global
+    nonce:u64
+ 0x0004  PONG  global
+    nonce:u64
+ 0x0005  ERROR  global
+    code:i32 failed_opcode:u16 message:string
+ 0x0006  CAPABILITIES  global
+    caps:u64 max_payload_len:u32
+```
+
+The server replies to PING with PONG containing the same nonce.
+It accepts PONG without a reply and closes on incoming ERROR.
+
+== Lifecycle
+
+```
+ 0x0101  SESSION_CREATE  global
+    session_id:u32 name:string
+ 0x0102  SESSION_LIST  global
+    -
+ 0x0103  SESSION_LIST_REPLY  global
+    sessions:bytes
+ 0x0104  SESSION_ATTACH  session
+    read_only:u8
+ 0x0105  SESSION_DETACH  session
+    -
+ 0x0110  SURFACE_CREATE  session
+    surface_id:u32 width:u32 height:u32 scale:f32
+ 0x0111  SURFACE_DESTROY  surface
+    -
+ 0x0112  SURFACE_CONFIGURE  surface
+    width:u32 height:u32 scale:f32
+ 0x0113  SURFACE_TITLE  surface
+    title:string
+ 0x0114  SURFACE_ATTACH  surface
+    -
+ 0x0115  SURFACE_DETACH  surface
+    -
+```
+
+The server assigns nonzero client, session and surface IDs unique
+among live objects in each namespace. Use zero for the new ID in
+SESSION_CREATE and SURFACE_CREATE requests. The server replies in
+request order with the same opcode and the assigned ID. A session
+creator joins implicitly. PLUGIN members create surfaces, and
+the connection that creates a surface owns its producer operations.
+
+SESSION_ATTACH joins a session. For VIEWER and SPECTATOR, it
+also attaches the existing surface trees, and new surfaces
+are attached as they appear. SURFACE_ATTACH selects a surface
+and its embedded descendants. SURFACE_DETACH deselects one
+surface. SESSION_DETACH drops that session's surface attachments.
+The server sends SURFACE_DESTROY to attached viewers when a
+surface is destroyed. There is no separate reply for a successful
+attach or detach.
+
+SESSION_LIST_REPLY.sessions concatenates session_info records
+until the bytes field ends. Each record contains session_id (u32),
+name (string) and clients (u32), in that order. The server lists
+sessions globally and sends the list in one reply. SESSION_ATTACH
+uses a Boolean read_only field.
+
+== Rendering
+
+```
+ 0x0201  DRAW_LIST  surface
+    commands:bytes
+ 0x0202  RASTER_TILE  surface
+    x:i32 y:i32 w:u32 h:u32 format:u16 stride:u32 pixels:bytes
+ 0x0203  SHM_ATTACH  surface
+    buffer_id:u32 offset:u64 size:u64 width:u32 height:u32
+    stride:u32 format:u16
+ 0x0204  FRAME_COMMIT  surface
+    sequence:u64
+ 0x0205  FRAME_ACK  surface
+    sequence:u64 max_in_flight:u32
+ 0x0206  SHM_DAMAGE  surface
+    buffer_id:u32 x:i32 y:i32 w:u32 h:u32 sequence:u64
+ 0x0207  SHM_RELEASE  surface
+    buffer_id:u32
+```
+
+Owners send drawing, raster, shared-memory submissions and
+commits. The server sends raster, drawing and commits to
+viewers, and SHM_RELEASE to the submitting owner. Viewers
+send FRAME_ACK to the server. An ACK is not sent to the owner.
+
+== Events
+
+```
+ 0x0301  KEY_EVENT  surface
+    hid_usage:u32 modifiers:u16 action:u8
+ 0x0302  TEXT_INPUT  surface
+    text:string
+ 0x0303  POINTER_EVENT  surface
+    x:f32 y:f32 button:u16 action:u8 modifiers:u16
+ 0x0304  SCROLL_EVENT  surface
+    dx:f32 dy:f32 modifiers:u16
+ 0x0305  RESIZE_EVENT  surface
+    width:u32 height:u32 scale:f32
+ 0x0306  FOCUS_EVENT  surface
+    focused:u8
+ 0x0307  CLIPBOARD_SET  surface
+    mime:string data:bytes
+ 0x0308  CLIPBOARD_GET  surface
+    mime:string
+ 0x0309  CLIPBOARD_DATA  surface
+    mime:string data:bytes
+```
+
+Viewer input targets a surface attachment. The server routes
+eligible input to the surface owner and reports effective
+focus and viewport changes with FOCUS_EVENT and RESIZE_EVENT.
+KEY_EVENT.hid_usage carries a keyboard usage. The server
+handles CLIPBOARD_SET and CLIPBOARD_GET locally and returns
+CLIPBOARD_DATA for an authorized read matching the stored MIME.
+
+== Composition
+
+```
+ 0x0401  COMPOSE_EMBED  surface
+    child_id:u32 x:i32 y:i32 w:u32 h:u32 z:i16
+ 0x0402  COMPOSE_REMOVE  surface
+    child_id:u32
+ 0x0403  SHARE_POLICY  session
+    read_only:u8 resize_policy:u8
+ 0x0404  CURSOR_PRESENCE  surface
+    client_id:u32 x:f32 y:f32 color:u32 visible:u8 name:string
+```
+
+== Publish and Subscribe
+
+```
+ 0x0501  EVENT_SUBSCRIBE  session
+    topic:string
+ 0x0502  EVENT_UNSUBSCRIBE  session
+    topic:string
+ 0x0503  EVENT_PUBLISH  session
+    topic:string payload:bytes
+```
+
+Pub/sub is session-scoped and available to members. Topics are
+case-sensitive UTF-8 names of 1 through 256 octets. A subscription
+such as `cwd.*` matches one nonempty component after the prefix,
+for example `cwd.changed`. The server allows 128 subscriptions
+per client per session. A publication is forwarded once to each
+matching subscriber, excluding the publisher. There is no retained
+publication history or delivery acknowledgment.
+
+= Handshake State Machine
+
+Complete transport setup before HELLO. Both HELLO and HELLO_ACK
+start with the ASCII octets N2T0 (4e 32 54 30), interpreted as
+a little-endian u32.
+
+#artwork(caption: [Application handshake])[```
+ Client                              Server
+    |----------- HELLO ------------->|  Validate and assign ID
+    |<---------- HELLO_ACK -----------|
+    |<---------- CAPABILITIES -------|  Sent after HELLO_ACK
+    |----------- CAPABILITIES ------>|  Sent after HELLO_ACK
+    |                                |
+    |<========= Ready traffic ======>|
+```] <handshake>
+
+The client roles are PLUGIN=1, VIEWER=2, SPECTATOR=3 and ADMIN=4.
+The server echoes the requested valid role, rejects bad magic or
+an incompatible major version, and returns the lower minor
+version and the intersection of offered and supported
+capabilities. A client MUST validate the HELLO_ACK magic,
+version, role, assigned ID and negotiated mask before proceeding.
+The generated C decoder checks the magic. Both the native SDK
+and browser viewer require the requested role, the same major,
+a minor no higher than offered, a nonzero client ID and no
+capability bits outside the offer.
+
+The following masks apply to caps in HELLO, HELLO_ACK and
+CAPABILITIES.
+
+```
+ 0x0001  LZ4
+ 0x0002  ZSTD
+ 0x0004  SHM
+ 0x0008  DRAW_LIST
+ 0x0010  RASTER_TILE
+ 0x0020  COMPOSE
+ 0x0040  SHARING
+ 0x0080  PUBSUB
+ 0x0100  POINTER_SOURCE
+ 0x0200  REMOTE_REPLAY
+```
+
+The server negotiates REMOTE_REPLAY only for VIEWER and
+SPECTATOR roles. This optional hint indicates that the path
+may extend beyond the server's local connection. It has no
+effect without negotiated ZSTD, conveys no peer identity and
+does not change SHM eligibility.
+
+Each endpoint sends one CAPABILITIES after HELLO_ACK with the
+same negotiated mask and its receive limit. The arrows in
+@handshake show the server's send order. The server queues both
+replies on HELLO. The two advertisements can cross. The native
+SDK flushes its advertisement after validating HELLO_ACK and
+before waiting for the server's advertisement. Start normal
+traffic after sending and receiving the advertisements. The
+server also accepts ERROR while waiting for the client's limit.
+
+During setup the framing ceiling is 16,777,216 octets. After
+setup the effective limit in both directions is the smaller of
+the two advertised limits and the framing ceiling. Advertised
+limits MUST be at least 10 octets, the size of an empty ERROR
+payload. With POINTER_SOURCE the minimum is 21 octets for an
+empty-name CURSOR_PRESENCE. The server omits this bit if its
+configured limit is smaller. Both server and native SDK reject
+a mismatched mask or a limit below the applicable minimum.
+The native and browser SDKs advertise the framing
+ceiling. A small limit can complete the handshake and still be
+insufficient for later messages. The server reports and closes
+on an invalid advertisement, oversized frame or excessive
+decoded tile size. The SDK can reject invalid input locally.
+
+The server enforces capability negotiation for incoming
+compressed tiles and SHM. DRAW_LIST, RASTER_TILE, COMPOSE,
+SHARING and PUBSUB describe support. The server can process
+and send messages from these groups without the corresponding
+feature bit. See @SDK for the client and framing code.
+
+When a surface owner negotiates POINTER_SOURCE, the server
+MUST send CURSOR_PRESENCE immediately before each forwarded
+POINTER_EVENT on the same destination surface. The marker
+carries the originating client ID and color, an empty name,
+and the pointer coordinates after hit testing and translation.
+Visibility is zero for LEAVE and one otherwise. The source
+applies only to the next event. A standalone invisible marker
+cancels the indicated client's interaction on that surface,
+for example on disconnect, detach, focus loss or a change of
+target. Viewers need no additional capability. Owners without
+this extension receive the original pointer stream.
+
+Example HELLO for version 1.0 with no capabilities and the
+VIEWER role, named "A" (22 payload octets, 34 total, in hex).
+
+```
+ 16 00 00 00  01 00 00 00  00 00 00 00
+ 4e 32 54 30  01 00 00 00
+ 00 00 00 00  00 00 00 00
+ 02  01 00 00 00  41
+```
+
+= Surface Updates and Composition
+
+Rectangles use surface pixels measured from the top left. Scale
+is device pixels per logical pixel. Colors use 0xRRGGBBAA.
+Pixel formats specify byte order in memory.
+
+An incoming RASTER_TILE must fit inside the surface. Its stride
+must cover a row of pixels. The server checks that stride times h
+is positive and within the effective limit, and that decoding
+produces exactly that many octets. Row padding counts toward the
+limit. The server retains RGBA8, with alpha 255 for RGB8 input,
+and sends RGBA8 tiles to viewers. The viewer connection
+negotiates compression independently of the owner connection.
+
+The owner stages DRAW_LIST, RASTER_TILE and SHM_DAMAGE and
+publishes them with FRAME_COMMIT. Sequences start above zero
+and increase strictly per surface. All staged shared-memory
+damage must name the sequence being committed.
+
+Concatenate the command bytes of all DRAW_LIST messages for
+the surface in arrival order. At commit the result replaces
+the previous list. A single empty list clears it. With no
+DRAW_LIST the previous list survives. Raster writes overwrite
+their rectangles in order, starting from the previous raster
+or transparent black if none exists. A width or height change
+discards pending updates and clears the retained raster,
+preserving the committed draw list.
+
+The GUI stages both layers per surface. Redraws before
+FRAME_COMMIT use the previously published layers. The GUI
+applies both together and queues FRAME_ACK with a window of
+two before presentation. An ACK does not certify display.
+Titles, configuration and composition can be sent outside the
+commit stream. There is no atomic commit across surfaces.
+
+COMPOSE_EMBED places a child of the same session on its parent.
+The sender must own the parent. The server rejects cycles and
+requires removal from the current parent before reparenting.
+Siblings are ordered by increasing z, then by increasing surface
+ID. COMPOSE_REMOVE removes the placement. BLIT_SURFACE also
+requires a source ID in the same session. The renderer applies
+its own bounds to draw execution and recursive rendering.
+
+== Viewer Flow Control
+
+Credit is per viewer and surface attachment. The initial window
+is one. A frame consumes one slot across its render messages and
+commit, including a raster replay still being written. Geometry
+and title can precede the first commit. A surface with no commit
+can be attached without consuming credit.
+
+FRAME_ACK.sequence cumulatively acknowledges the outstanding
+commits through that sent sequence. To change only the window,
+repeat the last acknowledged sequence. Each ACK replaces the
+absolute window with max_in_flight. The server tracks at most
+64 outstanding commits per attachment. A zero window pauses
+new frames while a started replay can finish and control
+traffic can continue. A replay becomes ACKable when its commit
+is queued.
+
+#artwork(caption: [Coalescing when a viewer has no credit])[ ```
+ Owner              Server                         Viewer
+   |-- commit 10 ---->|-- snapshot + commit 10 ----->|
+   |-- commit 11 ---->|   mark attachment dirty     |
+   |-- commit 12 ---->|   retain latest state       |
+   |                  |<--------- ACK 10 -----------|
+   |                  |-- snapshot + commit 12 ----->|
+``` ] <coalescing>
+
+The server also defers new replays when queued output reaches a
+1 MiB high-water mark or when a raster replay is in progress.
+As @coalescing shows, deferred revisions coalesce immediately.
+On available credit and output space, a dirty attachment resumes
+with geometry, title and the latest committed layers. A replay
+already started keeps a stable revision. The server caps each
+output buffer at 128 MiB and closes the connection if it cannot
+queue more data.
+
+== Delivery of Committed Layers
+
+On attachment or deferred delivery the server sends a snapshot
+with every retained layer, including the entire raster if present.
+For immediate delivery it sends only layers written in that
+commit, in draw then raster order, followed by FRAME_COMMIT
+even if neither layer changed.
+
+For an immediate raster update the server can send just the
+regions covering tile and shared-memory writes if the previous
+surface commit had a raster still valid at this size, the
+attachment has acknowledged exactly that commit, and no sent
+commits remain outstanding. The preceding commit can be draw-only
+and sequence numbers can have gaps. Otherwise the server sends
+the entire raster, including on the first raster update after
+a size change.
+
+The reference server tracks up to eight damage rectangles and
+their overall bounds. For each eligible viewer it merges regions
+when doing so does not increase estimated raw stream bytes,
+including headers after tile splitting. It uses the resulting
+cover only if cheaper than the overall bounds. Rectangles can
+include unchanged pixels.
+
+Both cases use ordinary RASTER_TILE messages at absolute
+surface coordinates. There is no delta flag or base field.
+Viewers MUST retain pixels outside the delivered rectangles.
+The server splits each region into tightly packed RGBA8 tiles
+with stride four times tile width. The raw payload, including
+26 octets of tile metadata, fits the smaller of the peer limit
+and 1 MiB. One pixel requires at least 30 octets. The server
+can split a retained draw list only at command boundaries where
+the clip stack is empty. If it cannot fit a tile or a balanced
+command group, it sends ERROR and closes that viewer connection.
+
+== Viewer Tile Encoding
+
+For snapshots and damage alike, the reference server tries
+Zstd level 1 when the viewer negotiated ZSTD and the packed
+pixels span at least 4096 octets, subject to the following
+transport rules. On a server transport without the LOCAL flag,
+including plain TCP, encrypted TCP and WebSocket over TCP, no
+hint is needed. On a Unix socket the server also requires
+negotiated REMOTE_REPLAY. Without it, replay stays raw even
+when an SSH bridge or tailnet relay forwards the stream.
+
+Only the pixels field changes encoding. The server sets
+COMPRESSED_ZSTD only for a single frame no larger than seven
+eighths of the raw pixel length. Otherwise it sends raw pixels
+with both compression flags clear, including on scratch allocation
+or compression failure. LZ4 alone does not enable compressed
+replay. Viewers MUST accept raw tiles even when ZSTD was negotiated
+and MUST decode flagged pixels to exactly stride times h octets.
+
+These thresholds are sender policy. They do not change frame
+credit, ACKs or commit ordering. Between tiles the reference
+server adds the pixel bytes saved during this replay call to
+queued output when testing the 1 MiB high-water mark. This
+limits work per call even for highly compressible rasters.
+
+== Field Values
+
+The format field uses pixel_format. The action field uses
+key_action for KEY_EVENT and pointer_action for POINTER_EVENT.
+The modifiers and style fields are bitmasks.
+
+```
+ pixel_format   RGBA8=1  BGRA8=2  RGB8=3
+ resize_policy  ACTIVE_CLIENT=0  MIN=1  FIXED_SCALED=2
+ key_action     RELEASE=0  PRESS=1  REPEAT=2
+ pointer_action MOVE=0  PRESS=1  RELEASE=2  ENTER=3  LEAVE=4
+ modifier       SHIFT=1  CTRL=2  ALT=4  SUPER=8
+ cell_style     BOLD=1  ITALIC=2  UNDERLINE=4  STRIKETHROUGH=8
+```
+
+SHARE_POLICY.read_only, CURSOR_PRESENCE.visible and
+FOCUS_EVENT.focused use Boolean values. ACTIVE_CLIENT prefers
+an eligible active viewer's reported viewport. MIN uses the
+componentwise minimum of eligible viewports. FIXED_SCALED
+keeps the fixed session dimensions for viewer-side scaling.
+
+== Draw Commands
+
+DRAW_LIST.commands concatenates commands. Each draw_header
+contains opcode (u16) followed by body_len (u32). The latter
+counts only the following body, excluding the six header octets.
+Balance CLIP_PUSH and CLIP_POP within each list.
+
+```
+ 0x01  FILL_RECT
+    x:i32 y:i32 w:u32 h:u32 color:u32
+ 0x02  ROUNDED_RECT
+    x:i32 y:i32 w:u32 h:u32 radius:f32 color:u32
+ 0x03  LINE
+    x1:f32 y1:f32 x2:f32 y2:f32 width:f32 color:u32
+ 0x04  CELL_GRID_DELTA
+    x:i32 y:i32 cell_w:u16 cell_h:u16 cells:bytes
+ 0x05  TEXT_RUN
+    x:f32 y:f32 font_id:u32 size:f32 color:u32 text:string
+ 0x06  BLIT_SURFACE
+    source_id:u32 src_x:i32 src_y:i32 x:i32 y:i32 w:u32 h:u32
+ 0x07  CLIP_PUSH
+    x:i32 y:i32 w:u32 h:u32
+ 0x08  CLIP_POP
+    -
+ 0x09  CLEAR
+    color:u32
+```
+
+CELL_GRID_DELTA.cells concatenates cell records until the bytes
+field ends. Coordinates are zero-based. Each cell has these
+fields in order.
+
+```
+    col:u16 row:u16 fg:u32 bg:u32 style:u16 grapheme:string
+```
+
+= Transport Bindings
+
+The n2t header and payload have the same encoding on all
+bindings. Each binding supplies its own framing or setup as
+shown in @bindings.
+
+#artwork(caption: [Transport setup and framing])[ ```
+ Binding       Setup               What follows
+ Unix stream   Local connect       Frames, optional FD marker
+ SSH exec      SSH, remote bridge  Frames on stdin/stdout
+ Plain TCP     TCP connect         Frames on the byte stream
+ Encrypted TCP TCP, crypto hello   AEAD records carrying bytes
+ WebSocket     HTTP Upgrade        One frame per binary message
+ Tailnet relay Tailnet TCP         Frames relayed to Unix
+``` ] <bindings>
+
+== Unix Socket and Shared Memory
+
+The server binds the filesystem socket with a restrictive
+umask. On Linux it accepts a Unix peer only when SO_PEERCRED
+reports the server's own effective UID. See @Unix.
+
+SHM requires the SHM capability and an FD-capable Unix stream.
+The producer sends the full SHM_ATTACH frame, then one zero
+octet carrying exactly one SCM_RIGHTS descriptor in a separate
+sendmsg call. The marker shown in @shm-marker is outside payload_len.
+Resume normal framing immediately after the marker. The server confines
+stream reads to frame boundaries and receives the marker with
+recvmsg. Missing, extra or truncated rights, a nonzero marker
+and unsolicited rights on regular frame bytes are fatal. The
+server times out a pending descriptor after 30 seconds.
+
+#artwork(caption: [Unix stream with a shared-memory attachment])[ ```
+     n2t frame                 extra octet     next n2t frame
+ +--------------------------+ +-------------+ +------------
+ | SHM_ATTACH header + body | | 00          | | SHM_DAMAGE ...
+ +--------------------------+ +-------------+ +------------
+                                SCM_RIGHTS
+                                exactly one FD
+``` ] <shm-marker>
+
+The producer assigns a nonzero buffer ID unique among live
+buffers on the surface. The server accepts up to 64 per
+surface. It requires a regular backing file, validates the
+offset and size against the file, and checks that the image
+fits the specified span. SHM_DAMAGE names a rectangle fitting
+both the buffer and the surface. The server copies that
+rectangle from the producer file with pread, as one contiguous
+range when the damaged row length equals the buffer stride
+and row by row otherwise. It retries short positive reads.
+Premature EOF or an unrecoverable I/O failure leaves staging
+unchanged for that rectangle. This path does not require
+file seals and cannot enforce a stable producer image.
+
+Keep the submitted storage unchanged until SHM_RELEASE. The
+server closes and retires each used buffer at commit and sends
+SHM_RELEASE to the producer, independently of viewer ACKs. A
+geometry change that discards pending damage also releases
+the affected buffers. Destruction or disconnect closes any
+remaining descriptors. The server never forwards descriptors
+to viewers. It delivers retained raster data as RASTER_TILE.
+
+A resize can cross a producer frame already in transit. Until
+the next successful commit the server remembers up to 64 prior
+surface extents. It discards an otherwise valid tile or damage
+rectangle outside the new bounds if it fits a remembered
+extent. Damage still requires valid buffer bounds and sequence.
+The server retains only metadata for recently retired buffers.
+Producers SHOULD repaint at the new size on RESIZE_EVENT.
+
+== SSH and Tailnet Forwarding
+
+The native SDK runs OpenSSH with `-T` and `BatchMode=yes`,
+using the remote command `n2t-bridge` by default. Frames
+travel on stdin and stdout of the exec channel. Diagnostics
+use stderr. Host key verification and login policy follow the
+SSH installation and its configuration. The bridge opens a
+Unix connection to the server and forwards bytes in both
+directions. See @RFC4254 and @Relays.
+
+The optional `n2t-tsnet` process accepts tailnet TCP and opens
+one local Unix connection per client. Tailnet admission is
+external to n2t. Across either relay the server sees the
+relay's Unix peer credentials. The relays carry no remote
+identity metadata or file descriptors. Peers on these
+bindings MUST omit SHM even though the server-facing socket
+can pass descriptors.
+
+The reference GUI offers REMOTE_REPLAY with ZSTD for SSH, TCP,
+WS and WSS connections. It omits the hint on direct Unix
+connections. Neither relay modifies the capability exchange.
+
+== Direct TCP
+
+A configured TCP listener speaks either plain n2t framing or
+the project's encrypted TCP mode. Mode selection is fixed
+by server configuration and the client API. Neither endpoint
+detects or falls back to the other mode. The server uses plain
+TCP when encryption is unconfigured. Plain TCP supplies no
+transport authentication, confidentiality or integrity. Both
+modes omit SHM.
+
+The encrypted listener requires both a static key file and a
+32-octet pre-shared key (PSK), configured with `--crypto-key`
+and `--psk-hex`. The file contains either the 32-octet secret
+alone or the 32-octet public key followed by the secret. The
+server derives and checks the public key. The server listener
+uses the shared PSK without a client key allowlist. The native
+SDK's encrypted TCP API requires a client static keypair, a
+pinned server public key and, for this listener, the same
+PSK. Provision these out of band. The desktop GUI's ordinary
+TCP URI path does not supply these keys.
+
+=== Encrypted TCP Handshake
+
+The custom handshake uses X25519, keyed BLAKE2b with 32-octet
+keys and outputs, and the IETF ChaCha20-Poly1305 AEAD. See
+@RFC7748, @RFC7693, @RFC8439 and @TCPCode.
+
+#artwork(caption: [Encrypted TCP handshake and first record])[ ```
+ Client                                    Server
+    |----- C_static || C_eph || tag_C ------->| 96 octets
+    |<---- S_static || S_eph || tag_S --------| 96 octets
+    |----- authenticated record(s) --------->|
+    |           carrying n2t HELLO           |
+    |<---- authenticated record(s) ----------|
+    |           carrying n2t HELLO_ACK       |
+``` ] <crypto-handshake>
+
+Each public key and tag is 32 octets. Ephemeral keys are
+fresh per connection. In @crypto-handshake, C and S are the
+client and server. H(K, label, data) is keyed BLAKE2b of the
+ASCII domain `n2t-X25519-BLAKE2b-ChaChaPoly-v1` (without a
+terminator), then the one-octet label, then data. The symbol
+`||` means concatenation. X denotes X25519, computed using
+one side's secret and the other side's public key.
+
+#artwork(caption: [Handshake transcript and traffic keys])[ ```
+ C_keys = C_static || C_eph
+ S_keys = S_static || S_eph
+ ss = X(C_static, S_static)   es = X(C_eph, S_static)
+ ee = X(C_eph, S_eph)         se = X(C_static, S_eph)
+
+ chain1 = H(PSK, 2, S_static || ss || es)
+ C_hello = C_keys || H(chain1, 4, S_static || C_keys)
+ chain2 = H(chain1, 3, S_static || ee || se)
+ S_hello = S_keys || H(chain2, 5, C_hello || S_keys)
+ C_to_S = H(chain2, 6, C_hello || S_hello)
+ S_to_C = H(chain2, 7, C_hello || S_hello)
+``` ] <crypto-keys>
+
+In @crypto-keys, the client uses its server pin as S_static
+until it receives and verifies the reply. Each endpoint verifies the incoming
+tag before using traffic keys. The underlying crypto API also
+supports a pinned client and an absent PSK. In the absent-PSK
+variant, chain1 uses 32 zero key octets and label 1. This
+variant is unavailable through the standard server listener.
+
+Static public keys are visible. A replayed client hello can
+elicit a server reply. The server accepts n2t requests only
+after authenticating records under the new traffic keys.
+The handshake has no wire negotiation or rekey mechanism
+and provides no Noise interoperability.
+
+=== Encrypted TCP Records
+
+A record contains a little-endian u32 length followed by
+ciphertext and a 16-octet authentication tag. The length
+includes the tag and excludes the length field. It ranges
+from 16 through 65,552 inclusive. Use the four transmitted
+length octets as AEAD associated data. The implicit 12-octet
+nonce is four zero octets followed by the little-endian u64
+record counter. Each direction starts at zero and advances
+only after successful authentication or encryption. The
+largest u64 counter value is reserved and never used.
+
+Concatenate authenticated plaintext as an ordered byte
+stream. Record boundaries have no significance to n2t frame
+parsing. A bad handshake, invalid record length or failed
+authentication closes the TCP connection.
+
+== WebSocket
+
+After the HTTP/1.1 upgrade, a binary WebSocket message MUST
+carry exactly one complete n2t frame. Client frames are
+masked and server frames are unmasked. The server and native
+SDK accept binary fragmentation and process interleaved control
+frames separately @RFC6455. They reject text, a short message
+or extra n2t data within a message. During reassembly each
+data fragment's declared length must fit the remaining budget
+of 12 octets plus the applicable payload limit, less data
+already accumulated. WebSocket endpoints omit SHM
+and HAS_FD. The upgrade has an 8 KiB HTTP header limit
+and selects no extension or subprotocol.
+
+The native SDK supports `ws://` and preserves bytes read
+past the HTTP response for WebSocket decoding. The browser
+viewer can use `wss://` through an external TLS terminator.
+Its receive adapter rejects text but feeds binary messages
+to a stream reader without checking the one-frame boundary.
+
+The built-in listener provides plaintext WebSocket and
+does not authenticate users or enforce an Origin allowlist.
+Deployments relying on browser access controls must enforce
+TLS, Origin policy and authentication at the gateway.
+Origin alone is insufficient to identify a user.
+
+= Security Considerations
+
+Treat admission to the n2t server as admission to a shared
+trust domain. The HELLO name is supplied by the caller and
+the role is self-selected, including ADMIN. The server
+checks membership, attachment and ownership for operations.
+It permits global session discovery and joining by session
+ID. SHARE_POLICY requires membership and either the creator
+connection or the ADMIN role. There is no per-session identity
+ACL, and the TCP handshake, SSH account and tailnet identity
+do not establish distinct n2t authorization profiles.
+
+Spectators and read-only viewer attachments cannot inject
+owner input, focus or resize, or access the session clipboard.
+The server stores one MIME-tagged clipboard value per session
+and grants clipboard read to writable viewers. Read-only
+members can still use session pub/sub. Connection and surface
+IDs identify live objects only. Reconnects allocate new IDs
+and require reattachment.
+
+The server bounds connections, sessions, surfaces, payloads,
+viewer output and pending handshakes. Defaults are 256
+connections, 256 sessions and 1,024 surfaces. A single
+surface is limited to 16,777,216 pixels. Handshake timeout is
+30 seconds. Limits are server-wide or per object and do
+not impose per-principal resource budgets. A 16 MiB wire
+payload ceiling does not bound total retained scene memory
+or the time spent processing valid inputs.
+
+= References
+
+== Wire and Transport Specifications
+
+#reference("LZ4")[LZ4 Block Format Description.
+  #link("https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md")[LZ4 project].]
+
+#reference("RFC8878")[Collet and Kucherawy. Zstandard Compression
+  and the 'application/zstd' Media Type. February 2021.
+  #link("https://www.rfc-editor.org/rfc/rfc8878")[RFC Editor].]
+
+#reference("Unix")[Linux man-pages. unix(7), Unix domain sockets.
+  #link("https://man7.org/linux/man-pages/man7/unix.7.html")[Linux manual pages].]
+
+#reference("RFC4254")[Ylonen and Lonvick. The Secure Shell (SSH)
+  Connection Protocol. January 2006.
+  #link("https://www.rfc-editor.org/rfc/rfc4254")[RFC Editor].]
+
+#reference("RFC6455")[Fette and Melnikov. The WebSocket Protocol.
+  December 2011. #link("https://www.rfc-editor.org/rfc/rfc6455")[RFC Editor].]
+
+#reference("RFC7748")[Langley, Hamburg and Turner. Elliptic Curves
+  for Security. January 2016.
+  #link("https://www.rfc-editor.org/rfc/rfc7748")[RFC Editor].]
+
+#reference("RFC7693")[Saarinen and Aumasson. The BLAKE2
+  Cryptographic Hash and Message Authentication Code (MAC).
+  November 2015. #link("https://www.rfc-editor.org/rfc/rfc7693")[RFC Editor].]
+
+#reference("RFC8439")[Nir and Langley. ChaCha20 and Poly1305 for
+  IETF Protocols. June 2018.
+  #link("https://www.rfc-editor.org/rfc/rfc8439")[RFC Editor].]
+
+== Project Sources
+
+#reference("Schema")[Version 1.0 wire schema, `protocol/n2t.json`,
+  and generated codecs in `protocol/`.]
+
+#reference("Server")[Reference server in `server/n2t_server.c`,
+  `server/n2t_scene.c`, `server/n2t_session.c`,
+  `server/n2t_sharing.c` and `server/n2t_pubsub.c`.]
+
+#reference("SDK")[Native framing, transport, WebSocket and
+  client code in `libn2t/`. Browser transport adapter in
+  `gui/wasm/n2t_wasm_ws.c`.]
+
+#reference("TCPCode")[Encrypted TCP handshake and record code,
+  `libn2t/n2t_crypto.c` and `libn2t/n2t_crypto.h`.]
+
+#reference("Relays")[SSH stdio bridge, `tools/n2t_bridge.c`,
+  and tailnet adapter, `contrib/n2t-tsnet/`.]
