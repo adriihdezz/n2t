@@ -8,7 +8,7 @@
   footer-center: "Work in progress",
   authors-front: (("n2t contributors",),),
   authors: "n2t contributors",
-  date: datetime(year: 2026, month: 12, day: 15),
+  date: datetime(year: 2026, month: 12, day: 16),
   title: [The n2t Binary Wire Protocol],
   short-title: [n2t Binary Wire Protocol],
 )
@@ -26,6 +26,16 @@ Draft 00 documents the version 1.0 wire format and the reference
 implementation's transport bindings. The direct TCP encryption
 mode is project-specific. This document has no IETF standing.
 See @Schema and @Server for the field layouts and server behavior.
+
+The #link("../../docs/product.md")[product vision] describes a planned
+desktop service. Version 1.0 provides application surfaces, input,
+composition within a session and retained delivery. It does not define
+plugin installation, an application catalog, desktop management across
+sessions or a shortcut registry. The native CLI and viewer currently
+coordinate those workflows outside this wire specification. Independent
+implementations should use only documented operations supported by
+their peers. Future extensions require separate specification and
+interoperability tests.
 
 #toc()
 
@@ -79,7 +89,7 @@ its last field.
 ```
  Mask     Name               Use
  0x0001   COMPRESSED_LZ4     One LZ4 block in RASTER_TILE.pixels
- 0x0002   COMPRESSED_ZSTD    One Zstd frame in RASTER_TILE.pixels
+ 0x0002   COMPRESSED_ZSTD    RASTER_TILE pixels or DRAW_LIST replay
  0x0004   HAS_FD             Unix descriptor after SHM_ATTACH
  0x0008   END_OF_FRAME       Marks FRAME_COMMIT
 ```
@@ -314,6 +324,7 @@ CAPABILITIES.
  0x0080  PUBSUB
  0x0100  POINTER_SOURCE
  0x0200  REMOTE_REPLAY
+ 0x0400  DRAW_ZSTD
 ```
 
 The server negotiates REMOTE_REPLAY only for VIEWER and
@@ -346,7 +357,8 @@ on an invalid advertisement, oversized frame or excessive
 decoded tile size. The SDK can reject invalid input locally.
 
 The server enforces capability negotiation for incoming
-compressed tiles and SHM. DRAW_LIST, RASTER_TILE, COMPOSE,
+compressed tiles and SHM and for compressed draw replay.
+For uncompressed messages, DRAW_LIST, RASTER_TILE, COMPOSE,
 SHARING and PUBSUB describe support. The server can process
 and send messages from these groups without the corresponding
 feature bit. See @SDK for the client and framing code.
@@ -555,6 +567,36 @@ keeps the fixed session dimensions for viewer-side scaling.
 
 == Draw Commands
 
+Only the server MAY set COMPRESSED_ZSTD on DRAW_LIST, and
+only toward a VIEWER or SPECTATOR that negotiated DRAW_LIST,
+ZSTD and DRAW_ZSTD. The path MUST be nonlocal or have negotiated
+REMOTE_REPLAY. Neither ZSTD alone nor a relay hint authorizes
+this encoding. Producers MUST always send raw lists.
+
+The flagged payload starts with a little-endian u32 giving
+the entire original payload size, followed by exactly one
+ordinary Zstd level 1 frame. Compress the original four-octet
+commands length together with the command bytes. Exclude the
+n2t header. Both the original and the transmitted payload
+(including the size prefix) MUST fit the negotiated limit.
+Reject an unauthorized encoding, a malformed or trailing frame,
+a decoded size mismatch or an inconsistent commands length.
+
+The server tries compression from 4,096 original octets and
+sends it only if the transmitted payload is at most seven
+eighths of the original. It falls back to raw on failure or
+insufficient savings and may leave split lists raw. Receivers
+MUST still accept raw lists. The native SDK restores the
+original payload and header length and clears COMPRESSED_ZSTD
+before delivery.
+
+The reference server tries once per immediate broadcast of
+an eligible list. It can reuse the result across receivers
+after checking each connection's capabilities, path, credit
+and original payload limit. A failed attempt leaves the list
+raw for that broadcast. Deferred delivery and later attachments
+make independent decisions from the retained raw list.
+
 DRAW_LIST.commands concatenates commands. Each draw_header
 contains opcode (u16) followed by body_len (u32). The latter
 counts only the following body, excluding the six header octets.
@@ -677,9 +719,10 @@ identity metadata or file descriptors. Peers on these
 bindings MUST omit SHM even though the server-facing socket
 can pass descriptors.
 
-The reference GUI offers REMOTE_REPLAY with ZSTD for SSH, TCP,
-WS and WSS connections. It omits the hint on direct Unix
-connections. Neither relay modifies the capability exchange.
+The native GUI offers REMOTE_REPLAY and DRAW_ZSTD with ZSTD
+and DRAW_LIST for SSH, TCP, WS and WSS connections. The picker
+does the same for SSH previews. Both omit the two optional bits
+on direct Unix connections. Neither relay modifies negotiation.
 
 == Direct TCP
 
@@ -788,8 +831,8 @@ and selects no extension or subprotocol.
 The native SDK supports `ws://` and preserves bytes read
 past the HTTP response for WebSocket decoding. The browser
 viewer can use `wss://` through an external TLS terminator.
-Its receive adapter rejects text but feeds binary messages
-to a stream reader without checking the one-frame boundary.
+Its receive adapter rejects text and verifies that each binary
+message contains exactly one complete frame before queuing it.
 
 The built-in listener provides plaintext WebSocket and
 does not authenticate users or enforce an Origin allowlist.
@@ -798,6 +841,11 @@ TLS, Origin policy and authentication at the gateway.
 Origin alone is insufficient to identify a user.
 
 = Security Considerations
+
+Compressed lengths can reveal patterns when attacker-controlled
+and sensitive content share a draw list. Each list uses a fresh
+frame. Encryption can still expose variation in traffic sizes.
+Viewers can omit DRAW_ZSTD to avoid this compression channel.
 
 Treat admission to the n2t server as admission to a shared
 trust domain. The HELLO name is supplied by the caller and

@@ -2,9 +2,15 @@
 
 Hugo maintains n2t locally. There is no hosted n2t repository. We exchange source snapshots and patches by email. This workflow leaves the [GPLv3 license](LICENSE) unchanged.
 
+## Designing a change
+
+Read the [product vision](docs/product.md) before adding a feature that crosses process boundaries. In the full tree, identify the relevant [migration milestone](ROADMAP.md#product-migration). Record what runs on the destination host, what input and drawing cross the connection, and what happens to other viewers sharing the app.
+
+For new integration points, demonstrate how a separately distributed component could use the interface. Include a local example, an SSH example and a failure case. Keep existing clients usable during migration and label proposed protocol changes separately from implemented messages. An older snapshot may predate these documents.
+
 ## Record the snapshot
 
-The maintainer runs `make package` and sends `build/n2t-source.zip` with its SHA-256. Keep the ZIP. In a fresh directory, compare the following digest with the one in the email. Stop if they differ.
+The maintainer keeps the verified beta in `build/n2t-source.zip` and runs `make package BUILD_DIR=build/candidate` for current sources. Both ZIPs have the same filename. Keep the supplied ZIP with its SHA-256. Choose a fresh directory whose full path contains no spaces. Compare the following digest with the one in the email. Stop if they differ.
 
 ```sh
 sha256sum n2t-source.zip
@@ -26,7 +32,7 @@ Use the ZIP digest to identify the base in email. Independent imports can have d
 
 ## Build and test
 
-Install the [Linux prerequisites](docs/guide.md#quick-start). The ZIP includes the vendored C headers and notices. Fetch the separate Ghostty checkout at the pinned revision for the terminal build.
+Install the [Linux prerequisites](docs/guide.md#quick-start). The ZIP includes the vendored C headers, utf8proc source, Unicode tables and notices. Fetch the separate Ghostty checkout at the pinned revision for the terminal build.
 
 ```sh
 rev=ebb232093749521599599e4f9455b6cad84d7ac8
@@ -45,12 +51,13 @@ For performance-sensitive work, run `make -j4 benchmarks` and compare the affect
 
 ## Send a patch
 
-Stage only intended files by name. Never force-add Ghostty, build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately. Then check the complete series.
+Stage only intended files by name. Never force-add Ghostty, build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately. Keep the series linear from `beta-base`. `git format-patch` skips merge commits and their conflict resolutions. Export only from a clean working tree.
 
 ```sh
-git diff --stat beta-base..HEAD
-git diff --check beta-base..HEAD
-git format-patch --stdout beta-base..HEAD > ../n2t.patch
+changes=$(git status --porcelain) && test -z "$changes" &&
+    git diff --stat beta-base..HEAD &&
+    git diff --check beta-base..HEAD &&
+    git format-patch --stdout beta-base..HEAD > ../n2t.patch
 ```
 
 Review the patch for private data. Attach `n2t.patch` unchanged to an email to <hugo.coto@outlook.com> with a short `[PATCH] subject`. Include the ZIP SHA-256, problem, approach, test commands and results, any skipped checks and performance evidence. Reply in the same thread with a complete replacement series for revisions.
@@ -60,8 +67,9 @@ Review the patch for private data. Attach `n2t.patch` unchanged to an email to <
 The maintainer reviews the attachment before applying it. In a separate fresh directory, repeat the snapshot and build steps with the exact same ZIP. Save the attachment next to the ZIP. From `n2t-source/`, confirm that status is empty and HEAD is the tracked baseline.
 
 ```sh
-git status --short
-test "$(git rev-parse HEAD)" = "$(git rev-parse beta-base)" &&
+changes=$(git status --porcelain) && test -z "$changes" &&
+    base=$(git rev-parse beta-base) && head=$(git rev-parse HEAD) &&
+    test "$head" = "$base" &&
     git am ../n2t.patch
 ```
 
