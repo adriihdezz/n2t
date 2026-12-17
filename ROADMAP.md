@@ -17,11 +17,22 @@
 
 - [ ] On the intended live Tailscale tailnet and a real WAN SSH host, open a terminal, add a second viewer, interrupt and restore connectivity, then check session identity, tab state, read-only behavior and continued input. Record path, RTT, recovery time and each viewer's traffic. Repeat with a slow peer. Local namespaces do not establish production reachability or recovery.
 
+### Known issues
+
+- [ ] **Multi-viewer shared tab resizing.** Fixed the fallback for `fixed`. The active viewer still controls sizing by default. To change the policy from `active`, set `Config.server.default_resize_policy` to `"min"` or `"fixed"` in `config.lua`.
+- [ ] **Multi-viewer mismatched font sizes.** Startup now preserves the grid measured from the font. Shared surfaces still need per-viewer scaling for different font sizes.
+- [ ] **Local web scrolling and hover latency.** Raised CEF to 60 fps, fixed the event pump stall on hover and key input, and coalesced GUI pointer moves. Shared memory between the server and local viewer remains open.
+- [x] **Firefox inside and outside n2t.** Both bridges disable Firefox D-Bus remote control by default. The [Firefox examples](docs/guide.md#wayland-apps-and-favorites) use a dedicated profile to avoid lock conflicts.
+
 ### Desktop features
 
 - [x] **Wayland app bridge (`n2t-wl`).** Run `wl_shm` apps in persistent tabs with exact damage forwarding to `RASTER_TILE`.
 - [x] **Wayland GPU / DMA-BUF support (`n2t-wl`).** `zwp_linux_dmabuf_v1` v4 + headless GBM/EGL/GLESv2 readback with automatic `wl_shm` / `--software` fallback (verified with real GBM buffers and Alacritty on Mesa Intel OpenGL 4.6).
 - [x] **Legacy X11-only app bridge (`n2t-x11`).** Standalone `Xvfb` (`:100+`) + `XDamage` + `XShm` + `XTest` bridge (`449` LOC C11), selectable per-favorite via `backend = "x11"` in `cli.lua`.
+- [x] **Background app throttling / pausing.** Unfocused Wayland and X11 apps default to 2 fps. Set `background_fps` per app to `0` to pause frames or `false` to opt out.
+- [x] **Default config generation.** Use `n2t config path` to locate `cli.lua`, `n2t config default` to preview defaults and `n2t config init` to write them.
+- [x] **Mouse tab switching and reordering.** Click tabs to switch or drag and drop them to reorder.
+- [x] **Pinch-to-zoom gestures.** With SDL 3.4+, the viewer forwards touchpad pinches as Ctrl+scroll for apps that support zooming.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional

@@ -8,7 +8,15 @@ This guide covers the current build. See the [product vision](product.md) for de
 
 Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
-The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, or for a ZIP, follow the [pinned Ghostty setup](../CONTRIBUTING.md#build-and-test). ZIP users should [record the snapshot](../CONTRIBUTING.md#record-the-snapshot) first.
+The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, follow the [standalone libghostty-vt setup](../CONTRIBUTING.md#build-and-test).
+
+For `n2t-source.zip`, [record the snapshot](../CONTRIBUTING.md#record-the-snapshot) first. From the extracted source directory, download and extract libghostty-vt 1.1.0.
+
+```sh
+mkdir -p thirdparty/ghostty
+curl -fL https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz \
+  | tar -xz --strip-components=1 -C thirdparty/ghostty
+```
 
 The CLI uses the `lua` executable for optional configuration. The native picker reuses the SDL3 viewer libraries. Install Neovim to use the `nvim` app. Keep the programs, `n2t_config.lua` and Ghostty shared library in place after building.
 
@@ -30,16 +38,27 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
 
+### Configuration
+
+Run these commands on the host whose CLI settings you want to configure.
+
+- `n2t config path` prints the path to `cli.lua`, normally `~/.config/n2t/cli.lua`.
+- `n2t config default` prints the default Lua configuration without writing a file.
+- `n2t config init [--force]` creates the directory and writes the defaults to that path. Use `--force` only to replace an existing file. It overwrites all custom settings.
+
 ### Wayland apps and favorites
 
 Run `n2t wl <cmd...>` on the app host to open a persistent tab. Put tab options before the command. Use `--` to separate the app and its arguments from bridge options.
 
+To run Firefox inside and outside n2t at the same time, create a dedicated profile once on the app host. Use it only inside n2t so the two instances never compete for the same profile lock.
+
 ```sh
-build/n2t wl firefox
+firefox -CreateProfile n2t  # Run once
+build/n2t wl -- firefox --no-remote -P n2t
 build/n2t wl --width 1280 --height 720 -- chromium --ozone-platform=wayland
 ```
 
-The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1`. **Apps must support software rendering through `wl_shm`.** X11-only and GPU-only DMA-BUF clients are unsupported.
+The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1` in software mode. For X11-only apps, use `n2t x11` or set `backend = "x11"` in a favorite.
 
 The bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. A focused writable viewer can exchange UTF-8 text with the session clipboard. Stopping the session terminates the child process group.
 
@@ -50,10 +69,11 @@ return {
   apps = {
     helium = { "helium" },
     zathura = { "zathura" },
-    vlc = { "vlc" },
+    vlc = { cmd = { "vlc" }, background_fps = false },
+    xeyes = { backend = "x11", cmd = { "xeyes" }, background_fps = 0 },
     browser = {
       name = "Firefox",
-      cmd = { "firefox", "--private-window" },
+      cmd = { "firefox", "--no-remote", "-P", "n2t" },
       env = { MOZ_ENABLE_WAYLAND = "1" },
       persistent = true,
       width = 1280,
@@ -64,7 +84,14 @@ return {
 }
 ```
 
-Save to reload the launcher live. Press `<leader>Space` to find favorites in **All**, or run `n2t <app-id>` (for example, `n2t helium` or `n2t browser`). To run the executable directly, use `n2t wl helium`. A local favorite is temporary by default. Set `persistent = true` as in the `browser` example to keep it running after the last viewer closes.
+Wayland and X11 apps default to `background_fps = 2` when unfocused. Set a favorite’s limit to an integer from 1 to 60 fps, use `0` to pause frames while the app keeps running, or use `false` to disable throttling for music or streaming apps. For a single launch, pass `--background-fps N` or `--no-throttle` before the command.
+
+```sh
+build/n2t x11 --background-fps 0 -- xeyes
+build/n2t wl --no-throttle -- vlc
+```
+
+Save to reload the launcher live. Press `<leader>Space` to find favorites in **All**, or run `n2t <app-id>` (for example, `n2t helium` or `n2t browser`). To bypass the matching favorite and run the executable directly, use `n2t wl -- helium`. A local favorite is temporary by default. Set `persistent = true` as in the `browser` example to keep it running after the last viewer closes.
 
 Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default.
 
@@ -80,7 +107,9 @@ The external examples require Python 3. To try the [counter](../examples/externa
 
 ### Tabs and picker
 
-The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
+The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Click a tab to switch to it, or drag and drop it along the bar to reorder tabs. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
+
+With SDL 3.4+, pinch on the touchpad to zoom in apps that support Ctrl+scroll.
 
 By default, **Leader** means **Ctrl+Space**. Press and release it, then press a command key within three seconds. Use `--prefix C-b` to change the prefix.
 
@@ -164,7 +193,7 @@ Viewers attached to the same app share its content. Each viewer controls its own
 
 If you used the retired system monitor, remove its `monitor` entry from the `persistent` table in `cli.lua`. Lua checks ID syntax. The catalog reports stale settings for unavailable apps.
 
-Sessions launched with an explicit name, local Neovim, whiteboard and direct `n2t wl` sessions, and remote sessions are persistent by default. Other local bundled apps default to temporary. Independent apps can request persistence with `default_persistent: true`. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
+Remote sessions and sessions launched with an explicit name are persistent by default. Locally, the same default applies to Neovim, whiteboard and direct launches with `n2t wl` or `n2t x11`. Other local bundled apps default to temporary. Independent apps can request persistence with `default_persistent: true`. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
 
 **Normal close.** Closing a window releases every tab, including hidden tabs. Each app keeps running while another viewer remains. Read-only viewers count. Overview previews do not. On the last normal close a temporary app stops immediately, regardless of `--timeout`. A pinned app (◆) stays running without a countdown while the server and supervisor run.
 
@@ -247,7 +276,7 @@ Use h/j/k/l like ←/↓/↑/→. Press / to fuzzy-search filenames in the expan
 
 The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. Both already match n2t defaults. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
 
-Tabs are numbered from one, renumber on close and appear at the top. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
+The managed tab strip appears at the bottom of the window. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
 
 The profile does not import pane splitting, pane navigation, status formatting, vi copy mode, shell clipboard commands, fzf options or the script’s Neovim directory sync. If you run tmux inside n2t, use a different outer prefix such as `n2t --prefix C-b term` so Ctrl+Space reaches tmux.
 
@@ -259,7 +288,7 @@ Change `base00` through `base0f` to update related colors together, including th
 
 ### Terminal settings
 
-The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The defaults are a 16 px monospace font and 10 × 20 px cells. Set `font_path` and `font_size` for the local viewer and `cell_w` and `cell_h` for layout. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
+The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The local viewer defaults to a 16 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
 
 [This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for the same family’s `-Bold` file alongside it and otherwise uses synthetic bold. The sample rounds 22 pt at 96 DPI to 29 pixels. If you change the font or size, adjust `cell_w` and `cell_h` to match its pixel dimensions.
 
@@ -277,10 +306,12 @@ and [installation check](../tests/test_m7_3_install.sh) before packaging.
 Pause edits and generators, then inspect all selected paths for omissions and
 private files. Globs can include ignored and untracked files.
 
-- **Source ZIP.** Run `make package BUILD_DIR=build/candidate` with Info-ZIP.
-  It replaces `build/candidate/n2t-source.zip` and leaves the frozen beta in
-  `build/` alone. Check with `unzip -tq` and `unzip -Z1`. The ZIP omits
-  Ghostty and the paper. Follow the [pinned setup](../CONTRIBUTING.md#build-and-test).
+- **Source ZIP.** With Info-ZIP installed, `make package` creates or replaces
+  `n2t-source.zip` in Make's working directory (after any `-C` option).
+  Use `make package BUILD_DIR=build/candidate` to write the ZIP under
+  `build/candidate/`. Both commands preserve the frozen beta in `build/`.
+  Check with `unzip -tq` and `unzip -Z1`. The ZIP omits
+  Ghostty and the paper. Follow the [standalone libghostty-vt setup](../CONTRIBUTING.md#build-and-test).
 - **Full tarball.** Use the clean pinned Ghostty checkout. Run `make docs`
   and copy the verified `build/docs/n2t-paper.pdf` to `docs/paper/` and
   `build/docs/n2t-protocol.pdf` to `docs/rfc/`. Run `make dist` with GNU tar and gzip. It writes

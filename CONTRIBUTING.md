@@ -10,7 +10,7 @@ For new integration points, demonstrate how a separately distributed component c
 
 ## Record the snapshot
 
-The maintainer keeps the verified beta in `build/n2t-source.zip` and runs `make package BUILD_DIR=build/candidate` for current sources. Both ZIPs have the same filename. Keep the supplied ZIP with its SHA-256. Choose a fresh directory whose full path contains no spaces. Compare the following digest with the one in the email. Stop if they differ.
+The maintainer keeps the verified beta in `build/n2t-source.zip`. For current sources, `make package` creates or replaces `./n2t-source.zip`. Use `make package BUILD_DIR=build/candidate` to write `build/candidate/n2t-source.zip`. Keep the supplied ZIP with its SHA-256. Choose a fresh directory whose full path contains no spaces. Compare the following digest with the one in the email. Stop if they differ.
 
 ```sh
 sha256sum n2t-source.zip
@@ -32,13 +32,12 @@ Use the ZIP digest to identify the base in email. Independent imports can have d
 
 ## Build and test
 
-Install the [Linux prerequisites](docs/guide.md#quick-start). The ZIP includes the vendored C headers, utf8proc source, Unicode tables and notices. Fetch the separate Ghostty checkout at the pinned revision for the terminal build.
+Install the [Linux prerequisites](docs/guide.md#quick-start). The ZIP includes the vendored C headers, utf8proc source, Unicode tables and notices. Download and extract the standalone libghostty-vt 1.1.0 release for the terminal build.
 
 ```sh
-rev=ebb232093749521599599e4f9455b6cad84d7ac8
-git init thirdparty/ghostty
-git -C thirdparty/ghostty fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$rev"
-git -C thirdparty/ghostty checkout --detach "$rev"
+mkdir -p thirdparty/ghostty
+curl -fL https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz \
+  | tar -xz --strip-components=1 -C thirdparty/ghostty
 make -j4 programs
 make -j4 test
 ```
