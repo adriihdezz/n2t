@@ -1,6 +1,6 @@
 # n2t-web
 
-The browser is an application that produces a surface. It is separate from the [WASM viewer](../../gui/wasm/README.md), which displays surfaces. Today the CLI lists Web even if CEF is unavailable. Under [planned discovery](../../docs/product.md#discovery), the host running Web will advertise its availability. A viewer connecting to that host should need no local CEF installation.
+The browser is an application that produces a surface. It is separate from the [WASM viewer](../../gui/wasm/README.md), which displays surfaces. The CLI lists Web when [discovery on the destination](../../docs/migration/discovery.md) finds the installed plugin. The Makefile skips staging Web when CEF is absent. Remote viewers need no local CEF installation.
 
 A Linux CEF 158 off-screen browser surface. It sends dirty BGRA tiles using
 negotiated LZ4 with raw fallback. With local shared memory, it submits dirty
@@ -15,12 +15,7 @@ matching runtime in `/usr/lib/cef`:
 
 ```sh
 web_build=$(mktemp -d)
-cc -std=gnu11 -Wall -Wextra -Wpedantic -Werror -DCEF_API_VERSION=15800 \
-  -isystem /usr/include/cef -Ilibn2t -Iprotocol \
-  plugins/web/main.c plugins/web/web_core.c libn2t/*.c protocol/n2t_proto.c \
-  -L/usr/lib/cef -Wl,-rpath,/usr/lib/cef -lcef \
-  $(pkg-config --cflags --libs liblz4 libzstd libsodium) -pthread -lm \
-  -o "$web_build/n2t-web"
+make BUILD_DIR="$web_build" "$web_build/n2t-web"
 "$web_build/n2t-web" --help
 ```
 

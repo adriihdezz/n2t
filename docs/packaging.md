@@ -12,23 +12,24 @@ On the Linux verification host, all 14 standard entries were selected, including
 
 PDF requires Poppler GLib and Cairo to build with `programs`. Web builds only when CEF is detected and needs [separate runtime assets](../plugins/web/README.md). Neither source archive is a self-contained binary release. Preserve `LICENSE`, the [vendored notices](../thirdparty/README.md), `thirdparty/fstr.LICENSE`, the utf8proc license and the Ghostty license when distributing the corresponding components. Review additional runtime dependencies separately.
 
-Both archives carry the migration notes and baseline JSON, public headers, schema, generated bindings, protocol tests, draft sources and license, plugin manifests and external examples with their READMEs. The full snapshot adds the roadmap, paper, PDFs and pinned Ghostty source. Links to the roadmap and paper require the full tree. Both input lists include `docs/migration/m7-results/` and its repeat samples. Historical hashes below belong to their original inputs.
+The 17 December 2026 working tree selects migration reports, baseline and M7 JSON (including repeat samples), public headers, schema, bindings, protocol tests, RFC sources and license, plugin manifests and external examples for both archives. The full snapshot adds the roadmap, paper, PDFs and pinned Ghostty source.
 
-**Before publishing a full snapshot**, rebuild both documents with `make docs` (which writes to `build/docs`) or `typst compile --root .` into `docs/paper/` and `docs/rfc/`, where the packager reads them. The current copies in `docs/paper/n2t-paper.pdf` (18 pages, includes M7) and `docs/rfc/n2t-protocol.pdf` (29 pages, Draft 01, protocol 1.2) match the Typst sources.
+**Before `make dist`**, run `make docs`, verify the PDFs in `build/docs/`, then copy `n2t-paper.pdf` to `docs/paper/` and `n2t-protocol.pdf` to `docs/rfc/`. Alternatively, compile directly into those directories with `typst compile --root .` and verify both files there. `tools/dist.sh` reads only those copies.
 
 ## Planned release
 
-**v0.3.0** is the planned version for the unreleased working tree. The frozen
-private beta and the historical v0.1.0 and v0.2.0 archives are separate.
-The local candidate in `build/dist/v0.3.0-rc3/` was captured on 16 December
-2026. Two independent captures produced identical bytes for both files.
+The unreleased working tree targets **v0.3.0**. The frozen beta and earlier releases are separate.
+
+### v0.3.0-rc3 snapshot
+
+Two captures on 16 December 2026 produced identical files in `build/dist/v0.3.0-rc3/`. RC3 predates the 17 December fixes and [M7.1 post-review retest](migration/m7-validation.md#post-review-retest-2026-12-17). These hashes apply only to RC3.
 
 | File | SHA-256 |
 | --- | --- |
 | `n2t-snapshot.tar.gz` | `11df599c5ff84687bfc67c06cbc9c2f6314756373be78dfbb692de716e833114` |
 | `n2t-source.zip` | `9f347b358793cd6d2f9173eb6cc29e0b9e55853544d7f5db38cd2e7b9a0d235b` |
 
-A fresh snapshot extraction passed `make test smoke test-gen smoke-cli` using
+A fresh RC3 snapshot extraction passed `make test smoke test-gen smoke-cli` using
 the existing pinned Ghostty VT library. Two isolated tsnet runs verified
 compressed and raw replay against the extracted server. This verification
 record was added after capture so it does not change the archived bytes.
@@ -67,7 +68,9 @@ The old `make clean` removed the entire default build and test directories even 
 
 `make dist` writes `n2t-snapshot.tar.gz` and `n2t-snapshot.tar.gz.sha256` under `DIST_DIR` (default `build/dist`). The archive extracts into `n2t-snapshot/`. The packager refuses to replace either file. Today's native CLI and picker differ from the frozen Python and Tk sources. Never publish a snapshot as a recovered release.
 
-Freeze edits and review `git status --short -uall` and `git ls-files -oi --exclude-standard --directory`. Review the working files selected by `inputs` in `tools/dist.sh`, including untracked matches. Update that list for new directories or file types. Keep generated protocol bindings, vendored notices, Go module files and the tracked documentation PDFs. Run `git submodule update --init thirdparty/ghostty` in a fresh checkout. The full snapshot includes the clean submodule's Git archive at the pinned revision.
+Freeze edits and review `git status --short -uall` and `git ls-files -oi --exclude-standard --directory`. Review the working files selected by `inputs` in `tools/dist.sh`, including untracked matches. Update that list for new directories or file types. Keep generated protocol bindings, vendored notices, Go module files and the tracked documentation PDFs.
+
+If Git tracks `.gitmodules` and the Ghostty gitlink, run `git submodule update --init thirdparty/ghostty`. Otherwise use the [pinned standalone checkout](../COLLABORATORS.md#build-and-test). The packager requires a clean checkout at the pinned revision and includes `.gitmodules` from the working tree.
 
 From the project root, use Bash, GNU Make, Git, GNU tar, coreutils and gzip. Compare two captures in fresh directories.
 

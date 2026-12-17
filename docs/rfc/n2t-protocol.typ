@@ -25,7 +25,12 @@ Multiple viewers may attach to one retained scene.
 Draft 01 documents the version 1.2 wire format and the reference
 implementation's transport bindings. The direct TCP encryption
 mode is project-specific. This document has no IETF standing.
-See @Schema and @Server for the field layouts and server behavior.
+
+The schema in `protocol/n2t.json` defines wire layouts, opcodes and
+capability values @Schema. This RFC specifies the behavior and
+interoperability requirements implemented by `server/n2t_server.c`
+@Server. For wire changes, update the schema, regenerate bindings,
+revise this RFC and update the checks in `protocol/tests/check.sh`.
 
 The #link("../../docs/product.md")[desktop service] builds on the
 version 1.0 surface, input, in-session composition and retained delivery
@@ -190,7 +195,7 @@ name (string) and clients (u32), in that order. The server lists
 sessions globally and sends the list in one reply. SESSION_ATTACH
 uses a Boolean read_only field.
 
-== Rendering
+== Rendering <rendering>
 
 ```
  0x0201  DRAW_LIST  surface
@@ -213,7 +218,12 @@ uses a Boolean read_only field.
 Owners send drawing, raster, shared-memory submissions and
 commits. The server sends raster, drawing and commits to
 viewers, and SHM_RELEASE to the submitting owner. Viewers
-send FRAME_ACK to the server. An ACK is not sent to the owner.
+send FRAME_ACK to the server. Ordinary surface owners do not
+receive FRAME_ACK. For an authorized private desktop UI stream,
+the server forwards a validated viewer FRAME_ACK to the owning
+producer, replacing the output-local stream ID with the producer’s
+surface ID. The producer may use the acknowledged sequence to gate
+stop confirmation. An ACK does not certify physical display.
 
 == Events
 
@@ -604,6 +614,7 @@ output in parent-first paint order. Root rectangles use native bounds
 and parent zero. Child rectangles retain the parent-relative embed
 geometry. Subscriptions use fresh, nonzero output-local stream IDs
 for nodes, frame targets, BLIT_SURFACE references and FRAME_ACK.
+See @rendering for private UI ACK forwarding.
 Discard retired stream data and ignore late ACKs. BLIT_SURFACE
 may resolve only within the same authorized source tree. No cross-room
 embed is implied.
@@ -851,6 +862,7 @@ absolute window with max_in_flight. The server tracks at most
 new frames while a started replay can finish and control
 traffic can continue. A replay becomes ACKable when its commit
 is queued.
+See @rendering for private UI ACK forwarding.
 
 #artwork(caption: [Coalescing when a viewer has no credit])[ ```
  Owner              Server                         Viewer
@@ -1057,8 +1069,11 @@ shown in @bindings.
 == Unix Socket and Shared Memory
 
 The server binds the filesystem socket with a restrictive
-umask. On Linux it accepts a Unix peer only when SO_PEERCRED
-reports the server's own effective UID. See @Unix.
+umask. Under S1, the server admits a Unix peer only if its UID
+matches the server’s effective UID. Linux and OpenBSD use SO_PEERCRED.
+macOS, FreeBSD, NetBSD and DragonFly use getpeereid(). Credential
+lookup failure rejects admission. Unsupported platforms fail at
+compile time. See @Unix and @Server.
 
 SHM requires the SHM capability and an FD-capable Unix stream.
 The producer sends the full SHM_ATTACH frame, then one zero
@@ -1248,6 +1263,11 @@ TLS, Origin policy and authentication at the gateway.
 Origin alone is insufficient to identify a user.
 
 = Implementation Evidence (Informative)
+
+The #link("../../ROADMAP.md")[roadmap] records S1, M0–M6, M7.2 and M7.3 as complete.
+#link("../../docs/migration/m7-validation.md")[M7.1] remains open for physical desktop, hardware latency and live
+tailnet/WAN validation. Private SDL coordination remains outside
+the normative protocol.
 
 The #link("../../tests/test_m7_3_install.sh")[Linux installation test]
 repeated the external examples from a relocated source build. A Python

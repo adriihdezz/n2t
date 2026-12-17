@@ -85,7 +85,7 @@ Apps can advertise commands that only exist in a particular mode. For example, a
 
 A standard plugin directory and a user plugin directory are the two starting points. The host that runs a component discovers it. The server host advertises apps and desktop components. The local machine discovers its viewers. A remote app never needs a local copy for its name, help, launch form or preview to appear.
 
-Prefer a single executable that can describe itself through a documented, versioned interface. A separate manifest is an option if a platform, runtime cost or trust decision makes executable discovery unsuitable. Exact directory paths, file naming and metadata encoding are implementation decisions. Users should be able to inspect which component was selected and where it came from.
+The CLI implements the [discovery contract](migration/discovery.md). A plugin can describe itself or supply a manifest. Run `n2t plugins` to see which component was selected and where it came from.
 
 Discovery must have predictable behavior.
 
@@ -117,7 +117,7 @@ A new app should need only the parts of the protocol relevant to it. A simple co
 
 Keep the [schema](../protocol/n2t.json), [generator](../tools/n2t-gen), bindings and [wire specification](rfc/n2t-protocol.typ) aligned. Identify which features are required, which are optional and what to do when a peer lacks one. An older drawing client should still be able to present a surface when it does not advertise application metadata. An unsupported desktop operation should fail explicitly without disrupting an existing session.
 
-Publish runnable examples for an app, a desktop component and a viewer. At least one example should be built outside the source tree in another language using only the public materials. Test it against an installed release. This is how we find undocumented requirements that an in-tree example can accidentally satisfy.
+M6.2 verified discovery and interoperability with three standalone Python examples using only public interfaces. The [app](../examples/external-app/), [picker](../examples/external-picker/) and [viewer](../examples/external-viewer/) passed again in the [M7.3 installation checks](packaging.md#clean-linux-installations).
 
 ## The desktop people use every day
 
@@ -133,13 +133,13 @@ A session name is a label people can change. A launch identity distinguishes a r
 
 ### The standard experience
 
-M5 implemented replaceable commands, picker and tab plugins. The standard [tabs and picker](guide.md#tabs-and-picker) still use private CLI coordination and SDL controls. See the [compatibility inventory](migration/compatibility.md).
+M5 provides replaceable commands, picker and tab plugins. Until the [cutover](migration/compatibility.md#retirement-decision), standard SDL uses an embedded picker, local shortcuts and the CLI [tab coordinator](guide.md#tabs-and-picker).
 
 - Start with a searchable list of installed apps and accessible sessions. Open a choice in the same window. A failed launch leaves the user able to correct it or choose something else.
 - Open All, Running, Folders or Overview without destroying the active session. Esc restores the previous context. Search, text fields and prompts support Unicode editing and paste.
 - Show a tab strip and a visible persistence marker. Use a shape as well as color. Preserve tab order, session identity and the selected app while editing another tab.
 - Show live previews in grouped rows. Keep the selected card centered, show neighbors where available and update only the visible previews. A missing preview must still leave a selectable entry.
-- Let users move tabs between groups, rename, pin, detach or request a stop. A single-tab detach keeps the app running. Stopping a session affects everyone using it, so show the target and default to cancellation.
+- Let users move tabs between groups, rename, pin, detach or request a stop. A single-tab detach keeps the app running. Stopping a session affects everyone using it, so show the target and default to cancellation. Standard SDL uses a local dialog.
 - Provide the current keyboard workflow as defaults. In Overview, hjkl moves focus, Shift+hjkl moves the selected tab, g/G jumps within a row, r renames, p toggles persistence, d detaches and x asks to stop. Leader+Shift+d detaches the active tab and Leader+d detaches the window. A replacement component may choose other interactions.
 
 The user should be able to install a different Overview that presents exactly the same permitted sessions as a list. A person using that desktop from a different viewer should immediately see the chosen Overview. A person using a separate desktop should retain their own selection and search state.
@@ -153,23 +153,23 @@ Keep four operations distinct throughout the migration.
 | Close one view | Release that view. Preserve other viewers and pinned apps. Today a temporary app stops on its last normal close. |
 | Detach | Keep the intended app or group running. Confirm persistence before releasing the affected views. Leave other tabs alone on single-tab detach. |
 | Lose a connection | Treat the loss separately from a requested close. Preserve the opportunity to reconnect under the applicable lease and timeout rules. Discard stale input and verify the original launch and access mode. |
-| Stop a session | End that specific running instance after confirmation. Remove stale references and inform affected desktops. Do not silently relaunch it through continuation history. |
+| Stop a session | Server-hosted `n2t-commands` and `n2t-picker` accept a stop confirmation only after the viewer sends `FRAME_ACK` for the prompt on its private desktop UI. Stop only the confirmed instance, clear stale references and notify affected desktops. Never relaunch it through continuation history. |
 
 M7.2 adopted the [current policy](guide.md#persistence-and-ssh). Normal last close stops temporary apps immediately and preserves pinned apps. Only writers can record continuation recipes. Reattaching to a live process, relaunching a command and restoring state after a reboot are different promises.
 
 ## Remote use and collaboration
 
-The destination host provides the desktop, plugins, applications, mappings, user configuration and session state. The local computer supplies the viewer, physical input and output, and the connection to the destination. Establishing an SSH connection can require local interaction before a remote desktop exists. Once connected, desktop interactions follow the same path as a local connection.
+After the M5 cutover, the destination will control shortcuts and desktop configuration for standard SDL. The local machine will still handle the connection, physical input and display.
 
-For example, a laptop has a terminal and a viewer. The studio machine has a graphics app, a custom picker and a different leader. Connecting to studio shows its picker, its shortcuts and its available apps. Selecting a file uses studio's filesystem. The laptop does not need the graphics app, the picker implementation or a matching Lua profile. Mounting a local folder or transferring a local file would require a distinct, explicit feature.
+For example, connecting a laptop to a studio machine will use the studio’s picker, leader key, apps and filesystem. The laptop will need only a viewer and a connection. Local file access would require explicit sharing.
 
 Multiple viewers can connect to the same host. Each gets an independent desktop by default. Sharing an app grants access to that app according to the sharing policy. It must not reveal another viewer's private Overview, other sessions, help popup, pending confirmation or typed search.
 
-**Follow mode is a possible future feature.** A demo attendee might choose to follow a presenter's tab switches. Before implementing it, decide what becomes visible, whether input is allowed, how the presenter consents, and how the attendee returns to their own desktop. Ordinary attachment must remain independent.
+**Follow mode is undecided.** An attendee might follow a presenter’s tab switches. Ordinary attachment must remain independent.
 
 ### Responsiveness and failures
 
-[M7.1](migration/m7-validation.md#managed-desktop) compared local and delayed picker startup, search, preview and tab switching. Under delayed SSH, time to select in Running rose from 726 to 2,874 ms. Trace management and rendering separately, then repeat on a physical display and a real WAN.
+In the [M7.1 post-review retest](migration/m7-validation.md#post-review-retest-2026-12-17), the Running picker reached selection over delayed SSH in **794.58 ms** (one sample, **3.62×** faster than initial M7). Local echo p50 was **0.472 ms** with Zstd off. Physical display and live WAN checks remain open.
 
 A disconnected viewer can show a generic connection status. It must not invent a successful tab switch, replay old keystrokes or apply an action to a replacement process. A failed picker should be restartable without killing the user's shell. Failure of an optional app must leave other sessions and desktop controls usable. Diagnostics should identify the failing component, host and operation.
 
@@ -178,7 +178,7 @@ A disconnected viewer can show a generic connection status. It must not invent a
 | Question | How to decide |
 | --- | --- |
 | How should users grant and revoke desktop access? | Test the [managed grants](migration/session-ops.md#admission-and-authority) with queued previews, replacement launches and reconnects. |
-| Should there be a follow mode? | Try presenting an independent shared app first. Define consent and privacy boundaries if sharing the whole desktop would add value. |
+| Should there be a follow mode? | Try sharing one app first. Before implementation, define consent, privacy, input authority and how to exit. |
 
 ## How to review a proposed feature
 

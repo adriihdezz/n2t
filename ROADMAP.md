@@ -10,7 +10,7 @@ Read the **[product vision](docs/product.md)** for the intended experience, comp
 
 This is the forward plan. The v0.3 working tree and earlier phases below record implementation history. The steps here are open until their completion checks pass. They do not change the contents or release claims of any existing archive.
 
-**Start here.** Continue M7.1 using the [validation report](docs/migration/m7-validation.md). S1 and M0–M6 are complete within the scopes below. The standard SDL path still depends on private coordination.
+**Start here.** S1, M0–M6, M7.2 and M7.3 are complete within their recorded scopes. The [M7.1 post-review retest](docs/migration/m7-validation.md#post-review-retest-2026-12-17) passed all stock suites, including `smoke-ssh-loss`. Local echo and SSH picker latency recovered. Physical Hyprland, hardware key-to-display latency and live tailnet/WAN checks remain open. Next, retire private SDL coordination and start the [research tracks](#research-driven-improvements-proposed).
 
 ### M0 — Establish the baseline
 
@@ -21,13 +21,13 @@ This is the forward plan. The v0.3 working tree and earlier phases below record 
 
 - [x] **M1.1 Specify discovery.** Define the standard and user plugin directories, roles, IDs, compatibility, explicit overrides and conflict reporting. Prefer a single executable that describes itself. Resolve trust, bounded discovery and failure handling before running descriptors. Document when a manifest is needed. Distinguish installed apps from live sessions. See [discovery specification](docs/migration/discovery.md).
 - [x] **M1.2 Replace the fixed catalog.** Replaced the compiled `programs` table and Lua app allowlist with a unified discovery-backed catalog ([catalog.cpp](tools/cli/native/catalog.cpp), [descriptor.cpp](tools/cli/native/descriptor.cpp), 14 built-in `*.n2t.json` manifests, and dynamic ID validation in [n2t_config.lua](tools/cli/n2t_config.lua)) driving CLI dispatch, help, [picker forms](tools/cli/native/picker.cpp), SSH catalog queries and launch validation. Verified 6/6 suites (57/57 smoke cases) plus trust, conflict, pagination, positional-gap and install/removal refresh checks.
-- [x] **M1.3 Prove discovery outside the tree.** Shipped standalone Python app [n2t-counter](examples/external-app/n2t-counter) with zero core edits. Verified 8/8 via [test_m1_3_discovery.sh](tests/test_m1_3_discovery.sh): local and OpenSSH server-only discovery, descriptor help, picker visibility, missing required argument rejection, duplicate ID conflict, broken neighbor isolation, and removal removing launch choices while keeping both running sessions interactive. See [M7 fixture failures and managed retries](docs/migration/m7-validation.md#regression-suites).
+- [x] **M1.3 Prove discovery outside the tree.** Shipped standalone Python app [n2t-counter](examples/external-app/n2t-counter) with zero core edits. Verified 8/8 via [test_m1_3_discovery.sh](tests/test_m1_3_discovery.sh): local and OpenSSH server-only discovery, descriptor help, picker visibility, missing required argument rejection, duplicate ID conflict, broken neighbor isolation, and removal hiding launch choices while keeping both running sessions interactive. The [M7 retest](docs/migration/m7-validation.md#post-review-retest-2026-12-17) confirmed the fixture fix in the stock script.
 
 ### M2 — Separate the headless core from the viewer
 
 - [x] **M2.1 Provide one entry point.** Added `make core` headless build (zero SDL, display, Ghostty, CEF or desktop plugin dependencies; verified via `ldd` and stripped `pkg-config`), shared `n2t_server_main()` between `n2t server run` and `n2t-server`, and preserved `start`, `status`, `stop` and local autostart independently of viewer lifetime. See [headless split](docs/migration/headless-split.md).
 - [x] **M2.2 Resolve the viewer locally.** Wired `n2t gui` (`--viewer`, Lua `Config.viewer`) and bare `n2t` to resolve viewers through the public `viewer` role with `n2t plugins --viewers` and actionable guidance when none is installed. Audited bridge, connect helper, relative executable lookup and relocatable `$ORIGIN` Ghostty `RUNPATH`, preserving compatibility entry points. Verified via `test-cli-native`, `smoke-cli` (8/8) and `smoke-continue` (5/5).
-- [x] **M2.3 Verify the split.** Verified 12/12 via [test_m2_split.sh](tests/test_m2_split.sh): clean headless `make core` with graphics libraries denied, zero graphics linkage, real OpenSSH connection to a headless server with `n2t-alt-viewer`, viewer exit leaving the service running, reconnect preserving session state, and missing optional apps (`web`, `pdf`) leaving core and remaining apps usable. See [M7 attachment regression and managed retry](docs/migration/m7-validation.md#regression-suites).
+- [x] **M2.3 Verify the split.** Verified 12/12 via [test_m2_split.sh](tests/test_m2_split.sh): clean headless `make core` with graphics libraries denied, zero graphics linkage, real OpenSSH connection to a headless server with `n2t-alt-viewer`, viewer exit leaving the service running, reconnect preserving session state, and missing optional apps (`web`, `pdf`) leaving core and remaining apps usable. The [M7 retest](docs/migration/m7-validation.md#post-review-retest-2026-12-17) confirmed the fixture fix in the stock script.
 
 ### M3 — Make session management public
 
@@ -43,7 +43,7 @@ This is the forward plan. The v0.3 working tree and earlier phases below record 
 
 ### M5 — Provide replaceable desktop plugins
 
-The plugins below implement the public desktop path. The standard SDL workflow still links picker UI code and uses local shortcuts and the CLI tab coordinator.
+Server-hosted `n2t-commands` and `n2t-picker` accept a stop confirmation only after the viewer sends `FRAME_ACK` for the prompt on its private desktop UI. Standard SDL still uses a local dialog.
 
 - [x] **M5.1 Provide commands and help.** Implemented contextual command registry, Lua mapping/disabling resolver, conflict detector, dynamic `Leader+?` help generator, prefix/modal/stop-confirmation engine in [n2t_commands.c](libn2t/n2t_commands.c) and replaceable server-hosted plugin [plugins/commands/main.c](plugins/commands/main.c) (`commands.n2t.json`), with destination Lua validation in [n2t_config.lua](tools/cli/n2t_config.lua). Verified via [test_commands.c](tests/test_commands.c) (regular, Lua 5.1/5.4/5.5, ASan/UBSan/LSan), conflict diagnostics across all modes, headless linkage checks and live `n2t-alt-viewer` rendering without SDL. See [commands-help spec](docs/migration/commands-help.md).
 - [x] **M5.2 Provide the picker and Overview.** Implemented All, Running, Folders, launch forms, Overview grouped rows (up to 9 live preview-only cards) and Esc restoration in server-hosted [plugins/picker](plugins/picker/main.c) (`default-picker.n2t.json`, `roles: ["desktop"]`, `provides: ["picker", "overview"]`) reusing [picker_core.c](plugins/picker/picker_core.c) and public catalog/session/drawing/input operations with read-only enforcement. Demonstrated the independent substitute picker [n2t-alt-picker](examples/external-picker/n2t-alt-picker) against the server and verified all four modes under `-Werror` and ASan/UBSan/LSan in [test_picker.c](tests/test_picker.c).
@@ -54,13 +54,14 @@ The plugins below implement the public desktop path. The standard SDL workflow s
 - [x] **M6.1 Support desktop presentation and input in SDL.** Added protocol 1.2 desktop negotiation, scene rendering, routed input, multibyte IME (`TEXT_EDITING`) and frame acknowledgements to [gui/main.c](gui/main.c) and [n2t_gui_render.c](gui/n2t_gui_render.c), removed hardcoded app catalogs, app-name branches and app help tables, isolated legacy coordinator compatibility into [legacy_tabs.inc](gui/legacy_tabs.inc), and retained the linked picker UI for coordinator-driven windows. Verified via `test_gui`, `gui_leader`, `smoke-readonly`, and Xvfb protocol 1.2 desktop/IME/destination-isolation checks with zero warnings.
 - [x] **M6.2 Run three external implementations.** Built three standalone Python stdlib implementations outside core — app [n2t-counter](examples/external-app/n2t-counter), desktop picker/overview [n2t-alt-picker](examples/external-picker/n2t-alt-picker), and second viewer [n2t-alt-viewer](examples/external-viewer/n2t-alt-viewer) — requiring zero private headers, zero SDL and zero core edits. Independently verified 8/8 via [test_m6_2_external.sh](tests/test_m6_2_external.sh): user-dir discovery, Unicode app launch, dynamic `Leader+?` help, live preview-only without changing leases, shared updates across both `n2t-sdl` (Xvfb) and `n2t-alt-viewer`, `n2t-tabs` tab switching, and reconnect on both viewers.
 - [x] **M6.3 Inventory compatibility code.** Documented executable, socket, environment and built-in dependencies, installation migration, protocol 1.0–1.2 interoperability and [retirement criteria](docs/migration/compatibility.md#retirement-decision). No deletion was verified safe.
-- [ ] Retire private coordination and legacy paths once their replacements pass local, SSH and mixed-version checks.
+- [ ] **Retire private SDL coordination.** Verify the M5 plugins locally, over SSH, with external implementations and across mixed versions. Then replace the embedded picker, local shortcut handling and CLI tab coordinator with `n2t-picker`, `n2t-commands` and `n2t-tabs`.
 
 ### M7 — Validate daily use and distribution
 
-- [ ] **M7.1 Daily-drive the result.** [Validation](docs/migration/m7-validation.md) and its [post-review retest](docs/migration/m7-validation.md#post-review-retest-2026-12-17) pass all stock regression, discovery, split, external, install and `smoke-ssh-loss` suites; local echo returned to M0 speed (0.472 ms p50 vs 0.477 ms M0), delayed SSH Running picker sped up 3.62× (2,874 → 795 ms) and Overview 2.14× (3,643 → 1,705 ms), and Xvfb visible variance was isolated to SDL/Xvfb presentation scheduling. Complete the [physical Hyprland, hardware key-to-display latency and live tailnet/WAN checks](docs/migration/m7-validation.md#hardware-and-external-checks-remaining-for-the-users-physical-desktop).
+- [ ] **M7.1 Daily-drive the result.** Complete the [physical Hyprland, hardware key-to-display latency and live tailnet/WAN checks](docs/migration/m7-validation.md#hardware-and-external-checks-remaining-for-the-users-physical-desktop). The [retest](docs/migration/m7-validation.md#post-review-retest-2026-12-17) measured 0.472 ms local echo p50. In single delayed SSH samples, Running was 3.62× faster and Overview 2.14× faster than initial M7.
 - [x] **M7.2 Decide the last-close policy after daily use.** Finalized the decision in [last-close-policy.md](docs/migration/last-close-policy.md) and updated [docs/guide.md](docs/guide.md) together with [tests/native/cli.cpp](tests/native/cli.cpp): preserve distinct normal close (stops temporary apps immediately, keeps pinned apps), explicit detach (`Leader+d` / `Leader+Shift+d`), viewer/process loss grace (`expires_in`), identity-checked reconnection, and writer-only continuation (`-c`/`--continue`, spectator close never records relaunch recipes, explicit stop never relaunched), keeping optional follow mode strictly separate from default independent desktops. Verified `smoke-cli` (8/8), `smoke-continue` (6/6), Lua mapping examples and all 29 links.
 - [x] **M7.3 Ship and verify clean installations.** Added repeatable [test_m7_3_install.sh](tests/test_m7_3_install.sh) verifying selected extracted ZIP files against source (the current manifest expands to 330 unique files including notices, developer materials and examples), relocated headless `make core` install (zero graphics/Ghostty/CEF linkage, start/status/stop), relocated standard desktop bundle (14/14 standard plugins, relocatable `$ORIGIN` Ghostty `RUNPATH`, optional `web`/`pdf` omission), and all 8/8 external demonstrations against the packaged build. Updated [docs/packaging.md](docs/packaging.md), [docs/guide.md](docs/guide.md), [docs/paper/n2t-paper.typ](docs/paper/n2t-paper.typ) (18 pp.) and [docs/rfc/n2t-protocol.typ](docs/rfc/n2t-protocol.typ) (29 pp.), verifying both compile with `typst compile`.
+- [ ] **Follow mode.** Decide whether to support it. Define consent, privacy, input authority and exit criteria before implementation.
 
 ## Research-driven improvements (proposed)
 
@@ -73,8 +74,8 @@ Follow the [research proposals and comparison protocol](docs/migration/research-
 
 ### [Network File System (NFS) Version 4 Minor Version 1 Protocol](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2)
 
-- [ ] **Check** — Count `_rpc` calls before `_view` for All, Running and Overview, with fresh and reused SSH connections.
-- [ ] **Proposal** — Compare combined startup against separate start and present requests. Verify All starts once and Running reuses the returned window. Preserve scoped viewing and old peers. Test partial failure and lost replies for duplicate leases and orphan windows.
+- [ ] **Check** — [tabs.cpp](tools/cli/native/tabs.cpp) already combines startup requests. Count remaining `_rpc` exchanges before `_view` for All, Running and Overview with fresh and reused SSH connections.
+- [ ] **Proposal** — Compare the existing combined request with separate start and present requests. Verify All starts once and Running reuses the returned window. Preserve scoped viewing and old peers. Test partial failure and lost replies for duplicate leases and orphan windows.
 
 ### [The VCDIFF Generic Differencing and Compression Data Format](https://www.rfc-editor.org/rfc/rfc3284.html)
 
@@ -126,46 +127,46 @@ This section records the original design and implementation milestones. The [pro
   - SSH stdio transport (`ssh host n2t-bridge`) with zero extra auth setup.
   - Encrypted/authenticated TCP (`libsodium`/Noise or TLS) — works natively over Tailscale/WireGuard/LAN.
   - RFC 6455 WebSocket upgrade on the C server so WASM browser clients speak the exact same binary protocol.
-  - Optional `tsnet` Tailscale sidecar adapter later (`contrib/n2t-tsnet`) without pulling a Go runtime into the C server.
+  - The optional Go sidecar in `contrib/n2t-tsnet` connects to Tailscale without adding Go to the C server.
 - **Windowing & composition:**
   - **Native app tabs:** The CLI coordinates one SDL window with a viewer lease per app tab. Switching tabs attaches the viewer to the selected app while the other sessions keep running. Each tab has independent persistence and shows one app at a time without pane splits.
   - **In-server composition:** Plugins can compose child surfaces for compound apps. The layout plugin supports splits independently of the managed tab workflow.
-- **Screen sharing by default:** Multiplayer input by default (all attached clients can interact, with `--read-only` spectator mode) and configurable resize policies (`active-client`, `min`, `fixed-scaled`).
-- **Terminal engine:** Pin `ghostty-org/ghostty` (MIT) as a git submodule (`thirdparty/ghostty`) and build `libghostty-vt` via Zig (`-Demit-lib-vt`) behind a clean `vt_backend.h` interface.
+- **Screen sharing by default:** Multiplayer input by default (all attached clients can interact, with `--read-only` spectator mode) and configurable resize policies (`active`, `min`, `fixed`).
+- **Terminal engine:** Pin `ghostty-org/ghostty` (MIT) in `thirdparty/ghostty` and build `libghostty-vt` via Zig (`-Demit-lib-vt`) behind a clean `vt_backend.h` interface.
 - **Research & Typst documentation:** For every major design problem, search and cite relevant systems/academic papers and record the rationale, alternatives, and benchmarks in:
   - `docs/paper/n2t-paper.typ` (IEEE format via `wired-ieee`)
   - `docs/rfc/n2t-protocol.typ` (IETF RFC format via `teletype-rfc`)
 
-## Planned Repository Layout
-
-This layout describes the existing source tree. Runtime plugin discovery and distribution are tracked in M1, M2 and M7.
+## Repository Layout
 
 ```text
 n2t/
 ├── Makefile
 ├── protocol/           # n2t.json schema + generated C/multi-lang protocol specs
-├── tools/              # n2t CLI, schema code generator & dev utilities
-├── thirdparty/         # flag.h, conf.h, cum.h, fstr.h, utf8proc, ghostty (submodule)
+├── tools/              # Native C++ CLI (cli/native/), schema generator and dev tools
+├── thirdparty/         # flag.h, conf.h, cum.h, fstr.h, utf8proc, pinned Ghostty
 ├── libn2t/             # Core C library: framing, draw lists, transport, plugin SDK
 ├── server/             # n2t-server: event loop, sessions, surfaces, composition, sharing
 ├── gui/                # n2t-gui: SDL3 desktop + WASM client & hybrid renderer
 ├── plugins/            # First-party plugins (term, picker, image, imgui, layout, nvim, ...)
+├── examples/           # External app, picker and viewer
 ├── contrib/            # Optional adapters (e.g. n2t-tsnet Tailscale sidecar)
 ├── tests/              # Unit, integration, protocol, and benchmark suites
 └── docs/
     ├── product.md      # Intended user experience and component responsibilities
+    ├── migration/      # Contracts, validation reports and measurements
     ├── paper/          # Typst IEEE technical decisions paper + refs.bib
     └── rfc/            # Typst RFC wire protocol specification
 ```
 
 ## Development Workflow
 
-1. Pick one open item from the [product migration](#product-migration) or the remaining issue lists. For parallel work, choose two or three items that touch separate files.
-2. Run separate `codex exec -s workspace-write` sessions per todo, using only the `job1` and `job2` Codex accounts for workers:
-   - **Session 1 (Implement):** Implement the scoped todo cleanly.
-   - **Session 2 (Test):** Write and run unit/integration tests verifying the behavior.
-   - **Session 3 (Review):** Independent code review; if issues are found, run a focused fix session and re-verify.
-3. Perform a brief orchestrator verification, record any research citations in the Typst paper/RFC, mark the todo done, and add follow-up todos as needed.
+1. Pick one scoped task. Parallel tasks must be independent and touch separate files.
+2. **Implement** the smallest clean change. Use native C or C++ for the core, first-party plugins and benchmarks.
+3. **Test** with a focused regression test and the full suites. For performance-sensitive work, compare native benchmarks before and after on identical hardware with the same flags and inputs.
+4. **Independent Review & Verify** — Have a fresh reviewer check correctness, simplicity and performance. Fix issues and repeat verification until clean.
+
+Update affected docs alongside the change, including `README.md`, `ROADMAP.md`, `docs/guide.md`, `docs/product.md`, `docs/paper/n2t-paper.typ` and `docs/rfc/n2t-protocol.typ`.
 
 ---
 
@@ -187,7 +188,7 @@ n2t/
 
 - [x] **P2.1 Server event loop & connection lifecycle**: Implement `n2t-server` (`epoll`/`poll` non-blocking loop), `flag.h` CLI, `conf.h` Lua configuration, listener multiplexing (Unix + TCP + WebSocket), handshake, and clean client/plugin disconnect handling.
 - [x] **P2.2 Persistent sessions, surfaces & composition tree**: Implement persistent surface & session state (survives GUI disconnect/reconnect), retained latest draw-list + raster-tile cache for instant re-attach, and hierarchical surface composition (parent plugins embedding/positioning child surfaces).
-- [x] **P2.3 Multiplayer screen sharing & event routing**: Implement multi-client attach to the same surface, multiplayer input fan-in + `--read-only` spectator mode, configurable viewport resize policies (`active-client`, `min`, `fixed-scaled`), focus/clipboard routing, and server-side custom event pub/sub between plugins (e.g., cwd/nvim sync).
+- [x] **P2.3 Multiplayer screen sharing & event routing**: Implement multi-client attach to the same surface, multiplayer input fan-in + `--read-only` spectator mode, configurable viewport resize policies (`active`, `min`, `fixed`), focus/clipboard routing, and server-side custom event pub/sub between plugins (e.g., cwd/nvim sync).
 
 ## Phase 3 — Multiplatform `n2t-gui` Client (C + SDL3 + WASM)
 
@@ -198,7 +199,7 @@ n2t/
 ## Phase 4 — Plugin SDK, `libghostty-vt` Terminal & Picker
 
 - [x] **P4.1 Plugin SDK (`libn2t` C API + multi-language codegen)**: Expose a minimal ergonomic plugin API in `libn2t`, extend `tools/n2t-gen` to emit Lua and Zig wire codecs, and build two tiny demo plugins (C + Lua) proving remote/multi-language operation.
-- [x] **P4.2 Vendor `libghostty-vt` & VT backend interface**. Use the Git submodule for `ghostty-org/ghostty` (MIT) at the pinned revision in `thirdparty/ghostty`, wire `zig build -Demit-lib-vt` into the build system, and wrap it behind a clean `plugins/term/vt_backend.h` interface with unit tests.
+- [x] **P4.2 Vendor `libghostty-vt` & VT backend interface**. Use `ghostty-org/ghostty` (MIT) at the pinned revision in `thirdparty/ghostty`, wire `zig build -Demit-lib-vt` into the build system, and wrap it behind a clean `plugins/term/vt_backend.h` interface with unit tests.
 - [x] **P4.3 `n2t-term` terminal plugin**: Build the networked terminal plugin (PTY spawning, `libghostty-vt` emulation, incremental cell-grid delta emission, cursor/selection/scrollback, mouse/keyboard/focus/OSC52 clipboard, truecolor + Gogh theme, full persistence across GUI detach/reattach).
 - [x] **P4.4 `n2t-picker` generic fuzzy picker plugin**: Build a reusable, fast fuzzy-picker plugin backed by Hugo's `fstr.h` (keyboard navigation, live fuzzy scoring, customizable preview pane, returns selected item + modifier action over events).
 - [x] **P4.5 Terminal workspace (v0.1 milestone).** The v0.2 workflow moves tabs, the session tree and detach into the shared CLI and SDL viewer. See the [v0.2 checklist](#v02-release-checklist).
@@ -282,11 +283,11 @@ The [thesis](docs/paper/n2t-paper.typ) records the workloads and limits. These c
 - [x] **Interaction measurements.** Local software Xvfb showed a 30.88 ms p95 for 256 Bash edits and 31.35 ms for 256 screen erases. In ten paired OpenSSH trials, connection sharing improved repeat listings and close times without a consistent first-frame gain. These experiments predate draw compression.
 - [x] **SSH compatibility.** Private OpenSSH and Xvfb checks covered live Tree preview, reattach and read-only viewing. A frozen beta server or beta receiving stack kept draw lists raw. Current endpoints compressed with either terminal version. All 24 decoded lists matched their respective initial or updated state.
 - [x] **Folder picker regression.** After intermittent selection timeouts, the [test](tests/native/picker.cpp) explicitly focuses the viewer and waits for cancellation, the named folder window and shell input before reuse. All 22 focused repeats and 13 picker cases passed on Xvfb. The original timeout’s cause remains uncertain.
-- [x] **Benchmark baseline.** The [reconstruction patch](tools/bench/baseline.patch) also reverses raster recovery, draw compression and the generated capability header. Run `bash tools/bench/build-pair.sh` from the current tree. Use the private beta’s own script and patch with its extracted source. Server-only builds exclude UI and Unicode sources. Two current builds matched the original 35-file pin and produced byte-identical manifests, servers, pipe servers and SDK archives for each role.
+- [x] **Benchmark baseline.** The [reconstruction patch](tools/bench/baseline.patch) also reverses raster recovery, draw compression and the generated capability header. `tools/bench/build-pair.sh` defaults to the current directory, and the patch applies cleanly to the `v0.3.0-rc3` (RC1–RC3) snapshot rather than the post-M7 tree or the earlier frozen private beta. Use the private beta’s own script and patch with its extracted source. Server-only builds exclude UI and Unicode sources. Two builds of the snapshot matched the original 35-file pin and produced byte-identical manifests, servers, pipe servers and SDK archives for each role.
 - [x] **Source capture.** [Packaging checks](docs/packaging.md) cover untracked sources, generated bindings, native benchmarks and pinned Ghostty. `make dist` writes `n2t-snapshot.tar.gz` and `n2t-snapshot.tar.gz.sha256` under `DIST_DIR` (default `build/dist`) and refuses to replace either. The archive extracts into `n2t-snapshot/`.
 - [x] **Private beta.** Keep `build/n2t-source.zip` frozen at the [verified beta digest](docs/packaging.md#private-beta-zip). It predates draw compression. Use `make package BUILD_DIR=build/candidate` for current sources. [Collaborators](COLLABORATORS.md) identify their exact ZIP by SHA-256.
 - [x] **Cleanup scope.** The old recipe selected all of `build` and `tests/bin` even with overrides. Simulated removal now selects listed outputs in the configured directories and excludes `dist`. The cause of the missing archives remains unknown.
-- [x] **Source tracking and Ghostty pin.** Added the 224 missing project files to the Git index. [Submodule metadata](.gitmodules) and the gitlink pin Ghostty at `ebb232093749521599599e4f9455b6cad84d7ac8`. The full snapshot includes the pinned source. Private ZIP recipients fetch it separately.
+- [x] **Ghostty pin.** The full snapshot includes Ghostty at `ebb232093749521599599e4f9455b6cad84d7ac8`. ZIP users fetch it separately. If Git does not track `.gitmodules` or the Ghostty gitlink, use the [pinned standalone checkout](COLLABORATORS.md#build-and-test).
 - [x] **Fixed-size sessions.** The [viewer](gui/main.c) fits a fixed canvas into the content area and maps input back to surface coordinates. The [Xvfb regression](tests/native/readonly.cpp) verified pixels, terminal mouse reports, wheel input, margin suppression and drag release on focus loss. It covers both server and viewer fixed modes alongside active and minimum sizing. See the [usage guide](docs/guide.md#fixed-size-sessions).
 - [x] **Browser message boundaries.** The [adapter](gui/wasm/n2t_wasm_ws.c) rejects incomplete and concatenated frames before queuing them. The [native tests](tests/test_gui.c) cover both cases, descriptor rejection and consecutive valid messages. [Build instructions](gui/wasm/README.md) use `make wasm`.
 - [x] **Isolated network tests.** Two [local tsnet nodes](contrib/n2t-tsnet/README.md#local-integration-test) verified every byte of a retained 32 × 32 RGBA tile through the sidecar, first with Zstd replay and then raw after reconnect. A separate TCP test verified both viewers over three rounds each with and without 1% emulated loss. The loss run recorded 529 drops and 629 retransmitted segments.
@@ -488,7 +489,7 @@ Run `make smoke-terminal` for the X11 GUI regressions. Run `make smoke-terminal-
   - [x] Show existing sessions and tabs. Enter opens the focused card.
   - [x] Navigate rows with ↑/↓ or `k`/`j`. Ctrl+N moves down. Use ←/→ or `h`/`l` between cards.
   - [x] [Tab tests](tests/native/tabs.cpp) verified one top-level window on X11 and nested Qt Wayland. A separate X11 check using the [local OpenSSH fixture](tests/native/ssh_cli.cpp) opened Tree in the attached window, verified the preview and unchanged viewer count, then returned to the session with Enter.
-- [x] **B10 — Stop confirmation.** Leader+X draws a confirmation in the viewer while SDL keeps processing events. Cancel is the default. [Tab checks](tests/native/tabs.cpp) exercise cancellation, repaint and confirmed stop, including an X11 window-manager ping while the prompt is open. The original desktop warning still needs a direct recheck.
+- [x] **B10 — Stop confirmation.** In standard SDL, Leader+X opens a local dialog with Cancel selected. `n2t-commands` and `n2t-picker` require the viewer’s `FRAME_ACK` before accepting confirmation. `n2t-tabs` checks `modal.presented`. [Tab checks](tests/native/tabs.cpp) exercise cancellation, repaint and confirmed stop, including an X11 window-manager ping while the prompt is open. The original desktop warning still needs a direct recheck.
 
 - [x] **B11 — Launch every app without arguments.** Verified all ten managed apps start without content arguments. Image, PDF, Web and Layout prompt in the app tab. Supplied arguments open directly. [Plugin smoke tests](tests/smoke_plugins.lua) cover bad inputs, retries and direct launches. [Browser checks](tests/smoke_web.lua) exercise both URL entry and direct startup.
 
@@ -510,11 +511,11 @@ Run `make smoke-terminal` for the X11 GUI regressions. Run `make smoke-terminal-
 
 ## Long-term future — Portability (Windows, macOS, BSD, all architectures)
 
-Very long-term goal: one codebase that builds on Windows, macOS, Linux and the BSDs on every common architecture, where any client, server or plugin can connect to any other regardless of platform. Today the code is POSIX with Linux-specific parts and has no `_WIN32` or `__APPLE__` paths. Findings from a grep audit on 16 December 2026, not verified by building on other systems:
+The long-term goal is interoperability across Windows, macOS, Linux and the BSDs. The code uses POSIX and Linux-specific APIs. S1 added `getpeereid()` for macOS and several BSDs in `server/n2t_server.c`. The 16 December 2026 audit inspected source only.
 
 - [ ] **macOS and BSD build and startup.** Replace `/proc/self/exe` in [main.cpp](tools/cli/native/main.cpp), guard `<sys/prctl.h>` and `PR_SET_PDEATHSIG` in [support.cpp](tools/cli/native/support.cpp), and use libsodium `randombytes_buf` instead of `getrandom` in [n2t_client.c](libn2t/n2t_client.c). Add fallbacks for `accept4`, `pipe2`, `MSG_NOSIGNAL` and `SOCK_CLOEXEC`/`SOCK_NONBLOCK`, which macOS lacks. Check `setlocale("C.UTF-8")`. Replace `-lutil`, `-Wl,--wrap` and the hardcoded `.so` with per-platform link settings.
 - [ ] **Peer credentials outside Linux.** Verify the implemented [S1](#security-fix-first) checks on native BSD and macOS hosts.
-- [ ] **Socket location.** Move the five copies of the `XDG_RUNTIME_DIR` → `/tmp/n2t-UID.sock` fallback (C, bridge and [Lua](protocol/n2t_proto.lua)) into one place. Prefer per-user `$TMPDIR` on macOS and respect the 104-byte `sun_path` limit on macOS and BSD.
+- [ ] **Socket location.** Move the six copies of the `XDG_RUNTIME_DIR` → `/tmp/n2t-UID.sock` fallback (server, SDK, GUI, bridge, [CLI manager](tools/cli/native/manager.cpp) and [Lua](protocol/n2t_proto.lua)) into one place. Prefer per-user `$TMPDIR` on macOS and respect the 104-byte `sun_path` limit on macOS and BSD.
 - [ ] **Linux-only features.** Live terminal cwd (`/proc/PID/cwd`), pidfd exit tracking and `PR_SET_CHILD_SUBREAPER` compile out elsewhere. Add equivalents (`proc_pidinfo`, `kqueue` `EVFILT_PROC`, `procctl`) or document the gaps.
 - [ ] **Windows platform layer.** Put spawn, IPC, PTY, shared memory and the event loop behind `libn2t`. Windows needs replacements for Unix sockets with `SCM_RIGHTS` fd passing, `fork`/`exec`/`waitpid`/signals, `posix_openpt` (ConPTY), `poll` over mixed handles, `flock`, `shm_open` and POSIX paths. Consider a client-only Windows build (GUI + SSH) first.
 - [ ] **Cross-platform protocol semantics.** The wire encoding is already platform-neutral. Decide whether paths, working directories and commands are opaque host-owned strings or normalized, and handle Windows drive letters, separators and UTF-16. The SSH remote path runs `n2t-bridge` through the remote login shell, which is cmd or PowerShell on Windows OpenSSH. Review TCP transport authentication for non-SSH peers.

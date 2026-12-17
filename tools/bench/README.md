@@ -16,13 +16,16 @@ pkg-config, JsonCpp, libcrypto, zlib, Lua, libsodium, LZ4, Zstd, SDL3 and SDL3_t
 Neovim, Typst and a monospace font. Fontconfig locates the default font.
 Supply `--font` to choose a specific font file. The terminal build needs the
 vendored Ghostty VT library and headers already built or installed. The runner
-uses `build/ghostty-vt` by default. Supply `--ghostty-prefix` to use another
-installation. If using a Neovim AppImage on a machine without FUSE, use an
+builds `n2t-term` in a temporary directory. Set `ghostty` to the absolute
+prefix so the build and runtime loader use the same library. If using a
+Neovim AppImage on a machine without FUSE, use an
 extracted executable with `--nvim`, or set `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ```sh
 make benchmarks
-build/bench/run
+ghostty="$PWD/build/ghostty-vt"
+export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+build/bench/run --ghostty-prefix "$ghostty"
 ```
 
 This writes `p7.2-benchmark.typ`, its compiled PDF and the raw JSON to
@@ -36,7 +39,7 @@ descriptor. It needs neither root nor traffic-control setup.
 This shorter run writes results outside the checkout.
 
 ```sh
-build/bench/run --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-bench-smoke
+build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-bench-smoke
 ```
 
 ## Cases
@@ -73,9 +76,10 @@ setup.
 
 Run the following to also replay both live text fixtures against the
 archived hashes and exercise incorrect job numbers and a stale counter.
+Reuse the Ghostty prefix and `LD_LIBRARY_PATH` above.
 
 ```sh
-APPIMAGE_EXTRACT_AND_RUN=1 P72_TEXT=1 make test-bench-native
+APPIMAGE_EXTRACT_AND_RUN=1 P72_TEXT=1 make test-bench-native BENCH_GHOSTTY="$ghostty"
 ```
 
 This requires a PTY, Neovim, GNU linker wrapping and the archived font
@@ -126,7 +130,7 @@ its private Unix sockets. It also works with a Neovim AppImage on a host
 without FUSE.
 
 ```sh
-APPIMAGE_EXTRACT_AND_RUN=1 build/bench/run --ssh \
+APPIMAGE_EXTRACT_AND_RUN=1 build/bench/run --ghostty-prefix "$ghostty" --ssh \
   --actions 3 --warmup 1 --repeats 1 --output "$(mktemp -d /tmp/n2t-ssh-smoke.XXXXXX)"
 ```
 

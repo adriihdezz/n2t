@@ -8,16 +8,15 @@ development files, and the native benchmark build (`make benchmarks`). The defau
 For preconnected pipes on Linux, follow [PATHBENCH.md](PATHBENCH.md)
 after building the pair. The SDK benchmark needs Unix socket pairs.
 
-The current patch expects sources with draw compression, including the
-generated capability header. To use the earlier private beta ZIP, run its
-own script and patch inside a private extraction. Both reconstruct the same
-pinned baseline. For a modified candidate, set `release` to a clean tree
-matching the script's patch. It defaults to the current directory. Keep
-the candidate sources stable while the script copies them.
+By default, `build-pair.sh` uses the current directory as patch input.
+Reconstructing the pre-M1 baseline requires the `v0.3.0-rc3` (RC1–RC3)
+snapshot. The patch does not apply to the post-M7 tree. From the candidate
+root, set `release` to the unpacked `v0.3.0-rc3` snapshot root and keep both
+trees stable. For the earlier private beta ZIP, use its own script and patch.
 
 ```bash
 set -e
-bench=$(bash tools/bench/build-pair.sh "${release:-.}")
+bench=$(bash tools/bench/build-pair.sh "${release:?Set release to the v0.3.0-rc3 snapshot root}")
 src=$bench/baseline-src
 
 # Both SDK binaries use the same source snapshots as the servers.
@@ -43,7 +42,7 @@ server hashes include machine-specific paths. To check repeatability
 with the same inputs and toolchain, run this after the first build.
 
 ```bash
-again=$(bash tools/bench/build-pair.sh "${release:-.}")
+again=$(bash tools/bench/build-pair.sh "${release:?Set release to the v0.3.0-rc3 snapshot root}")
 for role in base new; do
   cmp "$bench/$role.sha256" "$again/$role.sha256"
   cmp "$bench/$role/n2t-server" "$again/$role/n2t-server"

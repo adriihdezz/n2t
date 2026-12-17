@@ -8,6 +8,8 @@ This guide covers the current build. See the [product vision](product.md) for de
 
 Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
+The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, or for a ZIP, follow the [pinned Ghostty setup](../COLLABORATORS.md#build-and-test). ZIP users should [record the snapshot](../COLLABORATORS.md#record-the-snapshot) first.
+
 The CLI uses the `lua` executable for optional configuration. The native picker reuses the SDL3 viewer libraries. Install Neovim to use the `nvim` app. Keep the programs, `n2t_config.lua` and Ghostty shared library in place after building.
 
 ```sh
@@ -32,7 +34,9 @@ With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **We
 
 For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
 
-For a [relocated desktop](packaging.md#clean-linux-installations), export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing.
+For a [relocated desktop](packaging.md#clean-linux-installations), export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
+
+The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL still opens its embedded picker. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
 
 ### Tabs and picker
 
@@ -71,7 +75,9 @@ Unspecified commands keep their defaults. Use `false` or `""` to disable a bindi
 
 A **◆** beside a tab name means the session is persistent. The same diamond appears in green on Overview cards. Press the prefix then **Shift+p** to toggle it.
 
-When you press the prefix followed by **x**, the viewer asks before stopping the active app for all viewers. **Cancel** is selected by default. Press **y** or **Y** to stop, or **n**, **N** or Esc to cancel. You can also select a button with ← or → and press Enter, or click either button.
+In standard SDL, press the prefix then **x** to open a local confirmation dialog. Stopping the active app ends it for all viewers. **Cancel** is selected by default. Press **y** or **Y** to stop, or **n**, **N** or Esc to cancel. You can also select a button with ← or → and press Enter, or click either button.
+
+Server-hosted `n2t-commands` and `n2t-picker` accept a stop confirmation only after the viewer sends `FRAME_ACK` for the prompt on its private desktop UI.
 
 A read-only viewer ignores **Shift+p**, **x**, **Shift+d** and **d** after the prefix. Use the window’s normal close control to leave.
 
@@ -216,7 +222,7 @@ New terminals use the configured grid, scrollback limit (zero disables history) 
 
 For C plugins, [`n2t_ui.h`](../plugins/imgui/n2t_ui.h) exposes immediate-mode widgets linked through `libn2t.a`. Pass zero for both cell dimensions to `n2t_ui_init` to use the launch profile. For custom layouts, read `n2t_grid_env()` once at startup, use the same grid for drawing and hit testing, and emit labels with `n2t_grid_text`. The renderer chooses the font size. [UI tests](../tests/test_ui.c) show the input and drawing sequence.
 
-The [roadmap](../ROADMAP.md) and its [v0.2 release checklist and limits](../ROADMAP.md#v02-release-checklist) are available only in the full source tree.
+See the [M7 validation retest](migration/m7-validation.md#post-review-retest-2026-12-17) for current results and the [packaging notes](packaging.md) for verified installations.
 
 ## Development and verification
 
@@ -229,17 +235,26 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make test` | Native unit suites, SDL shortcuts and CLI policy tests |
 | `make test-clean` | Simulate cleanup and check that the build root and `dist` are excluded |
 | `make test-gen` | Generated files, invalid schemas, Lua framing and Zig round trips |
+| `protocol/tests/check.sh build` | Protocol interoperability, compatibility and invalid frames |
+| `tests/test_m1_3_discovery.sh` | Local and SSH discovery |
+| `tests/test_m2_split.sh` | Headless server and separate viewer |
+| `tests/test_m6_2_external.sh` | External app, picker and viewer |
+| `tests/test_m7_3_install.sh` | Relocated headless and desktop installations |
 | `make smoke` | Live plugins and terminal recovery with LuaSocket, Typst and optional Neovim |
 | `make smoke-cli smoke-continue` | Process lifetime, persistence, reconnect and history |
 | `make smoke-picker smoke-tabs smoke-readonly smoke-terminal` | Interactive viewer behavior under Xvfb |
 | `make smoke-multiview` | Two writers and a read-only viewer share a named terminal under Xvfb |
 | `make smoke-tabs-wayland smoke-terminal-wayland smoke-viewer-close` | Nested Qt Wayland compositor and viewer loss |
 | `make smoke-ssh-cli smoke-bridge` | Local OpenSSH over pipes and bridge replay |
-| `make smoke-ssh-loss` | OpenSSH reconnect after 100% packet loss on private loopback. Requires Linux user and network namespaces, iproute2 and netem |
+| `make smoke-connect` | SSH connection workflow under Xvfb |
+| `make smoke-ssh-loss` | OpenSSH recovery after 100% loopback loss. Needs Linux user, mount and network namespaces, subordinate UID/GID mappings (`unshare --map-auto`), `setpriv`, iproute2 and netem |
+| `make smoke-network-loss` | TCP replay with 0% and 1% loopback loss |
+| `make smoke-hyprland` | Headless Hyprland |
+| `make test-tsnet` | Go tests for the Tailscale sidecar |
 | `make smoke-web` | Sandboxed CEF with a loopback page |
 | `make benchmarks test-bench-native` | [Native workloads](../tools/bench/native/README.md) and archived results |
 
-Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The original release files are currently missing. Before creating a new archive, see the [packaging notes](packaging.md).
+Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The v0.1.0 and v0.2.0 archives are missing. Before creating a new archive, see the [packaging notes](packaging.md).
 
 The desktop smoke runner needs X11 and Xtst development files and Xvfb. Wayland checks use Qt 6 QML and Qt Wayland Compositor. The SSH fixture uses local OpenSSH client and server binaries with temporary keys. The benchmark build also needs OpenSSL libcrypto and zlib development files. The codec comparison uses pdftoppm and ImageMagick.
 

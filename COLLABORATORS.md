@@ -6,7 +6,7 @@ Hugo maintains n2t locally. There is no hosted n2t repository. We exchange sourc
 
 Read the [product vision](docs/product.md) before adding a feature that crosses process boundaries. In the full tree, identify the relevant [migration milestone](ROADMAP.md#product-migration). Record what runs on the destination host, what input and drawing cross the connection, and what happens to other viewers sharing the app.
 
-For new integration points, demonstrate how a separately distributed component could use the interface. Include a local example, an SSH example and a failure case. Keep existing clients usable during migration and label proposed protocol changes separately from implemented messages. An older snapshot may predate these documents.
+For new integration points, demonstrate how a separately distributed component could use the interface. Include a local example, an SSH example and a failure case. Keep existing clients usable during migration and label proposed protocol changes separately from implemented messages. Update the affected `docs/guide.md`, `ROADMAP.md`, `docs/paper/n2t-paper.typ` and `docs/rfc/n2t-protocol.typ` alongside behavior or wire changes.
 
 ## Record the snapshot
 
@@ -43,9 +43,9 @@ make -j4 programs
 make -j4 test
 ```
 
-Run the tests on the baseline and again after your change. Add a focused regression test. Keep new code and benchmarks native C or C++, with no Rust or Python.
+Run the baseline tests, add a focused regression test and rerun the suites after your change. Use native C or C++ for the core, first-party plugins and benchmarks. Examples in `examples/` and optional sidecars in `contrib/` may use any language.
 
-The guide also covers the full tree. Its roadmap, packaging notes, PDFs and archived results are absent from the ZIP. Use the full tree for `make docs`, `make smoke`, `make test-bench-native`, the archived codec comparison and `make dist`.
+The current ZIP includes packaging notes, migration reports, baseline and M7 JSON, and RFC sources. It omits the roadmap, paper, PDFs and Ghostty. Use the full tree for `make docs`, `make smoke`, `make test-bench-native`, the archived codec comparison and `make dist`.
 
 For performance-sensitive work, run `make -j4 benchmarks` and compare the affected native workload on both versions with identical hardware, build flags and inputs. Report the command, environment, sample count and before/after numbers with units, such as median latency and peak memory. Investigate noise and fix regressions before submission.
 
@@ -73,4 +73,4 @@ changes=$(git status --porcelain) && test -z "$changes" &&
     git am ../n2t.patch
 ```
 
-If application fails, run `git am --abort` while the series is in progress and request a revised patch. After success, run `git diff --check beta-base..HEAD`, `make -j4 test` and the reported workload. Integrate only after confirming there are no functional or performance regressions.
+If application fails, run `git am --abort` while the series is in progress and request a revised patch. After success, run `git diff --check beta-base..HEAD` and `make -j4 test`. Before integration, independently verify the regression tests and reproduce the reported measurements. Resolve any regressions and repeat the checks.

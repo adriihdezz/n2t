@@ -1,6 +1,6 @@
 # Native benchmarks and bridge smoke test
 
-For the [desktop migration](../../../ROADMAP.md#product-migration), capture the existing viewer as a baseline before moving picker and shortcut handling to the server. Compare local and delayed connections at the same viewport, renderer, dataset and link settings. Measure first usable picker frame, search update, first preview, tab switch and key-to-frame time separately. Record bytes and idle cost with one viewer and a slow second viewer. The existing terminal and transport measurements cover only part of this workload.
+For the [desktop migration](../../../ROADMAP.md#product-migration), compare the [M0 baseline](../../../docs/migration/baseline.md) with the [M7 validation](../../../docs/migration/m7-validation.md) and [post-review retest](../../../docs/migration/m7-validation.md#post-review-retest-2026-12-17). Physical Hyprland, hardware latency, live tailnet/WAN and per-operation traffic measurements remain open. Keep the viewport, renderer, dataset and link settings fixed across runs.
 
 Run from the repository root on Linux. For a separate build, pass
 `BUILD_DIR=/tmp/my-build TEST_DIR=/tmp/my-tests` to make and substitute
@@ -25,30 +25,36 @@ The test target checks the archived path summaries, frame hashes, CPU and
 traffic calculations, burst and snapshot checks, replay timing and input
 probes, per-commit sizes and both P7.2 tables. Exact archived Zstd sizes
 require the recorded library version. For live text replay and corruption
-checks, install Neovim and run with the archived font.
+checks, install Neovim and run with the archived font. Set `ghostty` to
+the absolute prefix so the temporary build can load the shared library.
 
 ```sh
-P72_TEXT=1 make test-bench-native
-P72_TEXT=1 P72_FONT=/path/to/NimbusMonoPS-Regular.otf make test-bench-native
+ghostty="$PWD/build/ghostty-vt"
+export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+P72_TEXT=1 make test-bench-native BENCH_GHOSTTY="$ghostty"
 ```
 
-The optional font must match the archived SHA-256. The independent
+Set `P72_FONT` if the font moved. It must match the archived SHA-256. The independent
 `tests/bin/bench/smoke_bridge [BUILD_DIR]` test starts a private server and
 checks default, hinted and non-Zstd bridge viewers for identical pixels,
 the large replay sizes and a single raw pixel delta.
 
 ## One-key terminal echo (S1)
 
-Build the optional SDK probe from the current tree. Use an existing Ghostty
-prefix as below or omit `GHOSTTY` to build it. Run the entire block in Bash
+Build the optional SDK probe with an existing Ghostty prefix. Stage its
+library under `$ORIGIN/ghostty-vt/lib` because `env -i` clears
+`LD_LIBRARY_PATH`. Run the entire block in Bash
 with Linux user/network namespaces and iproute2. Set `profile=shaped` for
 a second run with independent 20 ms, 10 Mbit/s queues in each direction.
 As in `tests/native/network_loss.sh`, only the new namespace touches
 loopback. Never run the inner commands on the host.
 
 ```bash
-B=/tmp/n2t-echo-build
-make -j4 BUILD_DIR="$B" TEST_DIR=/tmp/n2t-echo-tests GHOSTTY="$PWD/build/ghostty-vt" bench-echo
+B=$(mktemp -d)
+ghostty="$PWD/build/ghostty-vt"
+make -j4 BUILD_DIR="$B" TEST_DIR="$B/tests" GHOSTTY="$ghostty" bench-echo
+mkdir -p "$B/ghostty-vt"
+cp -a "$ghostty/lib" "$B/ghostty-vt/"
 profile=plain
 unshare -Urn env -i PATH=/usr/bin:/bin bash -eu -s -- "$B" "$profile" <<'NS'
 ip link set lo mtu 1500 gso_max_segs 1 up
@@ -86,13 +92,14 @@ zero. Latency depends on host load.
 
 ## Path, fanout and replay
 
-Use the paired build helper with the matching release sources. It verifies
-the full-replay baseline before building both servers in a temporary directory.
-If the current tree no longer matches the reference, pass the unpacked release
-root to `build-pair.sh`. Keep reports outside the checkout.
+By default, `build-pair.sh` applies `baseline.patch` in a copy of the current
+directory. The patch requires the `v0.3.0-rc3` (RC1–RC3) snapshot to
+reconstruct the pre-M1 baseline (the earlier private beta uses its own script
+and patch). From the post-M7 tree, set `release` to the unpacked `v0.3.0-rc3`
+snapshot root. Keep reports outside the checkout.
 
 ```sh
-pair=$(bash tools/bench/build-pair.sh)
+pair=$(bash tools/bench/build-pair.sh "${release:?Set release to the v0.3.0-rc3 snapshot root}")
 build/bench/pathbench --baseline "$pair/base/n2t-server" --new "$pair/new/n2t-server" \
   --samples 30 --warmup 3 --rtt-ms 10 --mbps 10 --costs --check-damage > /tmp/path.json
 build/bench/pathbench --pipes --baseline "$pair/base/pipe-server" --new "$pair/new/pipe-server" \
@@ -189,10 +196,14 @@ font. The runner builds the peers, server and plugins in a private temporary
 directory. It uses a Unix socket and loopback TCP for standard trials.
 SSH trials use the current user, private ephemeral keys, a local OpenSSH
 daemon in inetd mode, and a bridge. They need ssh, ssh-keygen and sshd.
+Set `ghostty` to the absolute prefix. The temporary build needs
+`LD_LIBRARY_PATH` to find the shared library at runtime.
 
 ```sh
-build/bench/run --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-trials
-build/bench/run --ssh --output /tmp/n2t-ssh-trials
+ghostty="$PWD/build/ghostty-vt"
+export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-trials
+build/bench/run --ghostty-prefix "$ghostty" --ssh --output /tmp/n2t-ssh-trials
 ```
 
 Defaults are 30 actions, 6 warmups, 3 repeats, 40 ms RTT and 20 Mbit/s per
