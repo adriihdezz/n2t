@@ -220,37 +220,58 @@ p50: 48.5 ms</pre>
           </div>
         </div>
 
-        <div class="arch-diagram">
-          <svg viewBox="0 0 840 220" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="How n2t connects apps, server, and viewers">
-            <rect x="8" y="18" width="230" height="184" fill="#161615" stroke="#4A453E" stroke-width="1.5"/>
-            <text x="28" y="54" fill="#DF91AC" font-family="monospace" font-size="15" font-weight="700">1. APPS</text>
-            <text x="28" y="92" fill="#F5EEDB" font-family="monospace" font-size="16">Terminal, PDF, Image</text>
-            <text x="28" y="122" fill="#F5EEDB" font-family="monospace" font-size="16">Neovim, Whiteboard</text>
-            <text x="28" y="164" fill="#B5AA8D" font-family="monospace" font-size="14">Keep running in background</text>
+        <div class="arch-flow" role="region" aria-label="How n2t connects apps, server, and viewers">
+          <div class="arch-node">
+            <span class="arch-step">01 / Apps</span>
+            <h3>Keep running in background</h3>
+            <p>Each app runs as an independent process and speaks the binary protocol to the server.</p>
+            <div class="arch-tags">
+              <span>n2t-term</span>
+              <span>n2t-pdf</span>
+              <span>n2t-image</span>
+              <span>n2t-nvim</span>
+              <span>n2t-board</span>
+            </div>
+          </div>
 
-            <line x1="238" y1="110" x2="290" y2="110" stroke="#DF91AC" stroke-width="2.5"/>
-            <polygon points="290,102 306,110 290,118" fill="#DF91AC"/>
+          <div class="arch-link" aria-hidden="true">
+            <span class="arch-arrow">draw &amp; tiles &rarr;</span>
+            <span class="arch-arrow rev">&larr; input</span>
+          </div>
 
-            <rect x="306" y="10" width="228" height="200" fill="#161615" stroke="#DF91AC" stroke-width="2"/>
-            <text x="326" y="48" fill="#DF91AC" font-family="monospace" font-size="15" font-weight="700">2. n2t-server</text>
-            <text x="326" y="88" fill="#F5EEDB" font-family="monospace" font-size="16">Holds surface state</text>
-            <text x="326" y="118" fill="#F5EEDB" font-family="monospace" font-size="16">Compresses diffs</text>
-            <text x="326" y="156" fill="#DDD3B5" font-family="monospace" font-size="14">Zstd &middot; SHM &middot; Credit flow</text>
-            <text x="326" y="184" fill="#B5AA8D" font-family="monospace" font-size="14">Unix &middot; SSH &middot; Tailscale</text>
+          <div class="arch-node core">
+            <span class="arch-step">02 / n2t-server</span>
+            <h3>Retains state &amp; compresses diffs</h3>
+            <p>Holds every surface in memory, paces slow links, and replays snapshots on reconnect.</p>
+            <div class="arch-tags">
+              <span>12B header</span>
+              <span>Zstd &ge;512B</span>
+              <span>Local SHM</span>
+              <span>Credit flow</span>
+              <span>SSH / Tailscale</span>
+            </div>
+          </div>
 
-            <line x1="534" y1="110" x2="586" y2="110" stroke="#DF91AC" stroke-width="2.5"/>
-            <polygon points="586,102 602,110 586,118" fill="#DF91AC"/>
+          <div class="arch-link" aria-hidden="true">
+            <span class="arch-arrow">diffs &amp; frames &rarr;</span>
+            <span class="arch-arrow rev">&larr; keys &amp; ACKs</span>
+          </div>
 
-            <rect x="602" y="18" width="230" height="184" fill="#161615" stroke="#4A453E" stroke-width="1.5"/>
-            <text x="622" y="54" fill="#DF91AC" font-family="monospace" font-size="15" font-weight="700">3. VIEWERS</text>
-            <text x="622" y="92" fill="#F5EEDB" font-family="monospace" font-size="16">n2t-gui (SDL3)</text>
-            <text x="622" y="122" fill="#F5EEDB" font-family="monospace" font-size="16">Browser (WASM)</text>
-            <text x="622" y="164" fill="#B5AA8D" font-family="monospace" font-size="14">Attach &amp; detach anytime</text>
-          </svg>
-          <p class="arch-note">
-            Every metric above is measured and documented in the technical paper (<code>docs/paper/n2t-paper.pdf</code>).
-          </p>
+          <div class="arch-node">
+            <span class="arch-step">03 / Viewers</span>
+            <h3>Attach &amp; detach anytime</h3>
+            <p>Connect from Linux or a browser. Multiple viewers can share or spectate the same tab.</p>
+            <div class="arch-tags">
+              <span>n2t-gui (SDL3)</span>
+              <span>Browser (WASM)</span>
+              <span>Multi-viewer</span>
+              <span>Read-only</span>
+            </div>
+          </div>
         </div>
+        <p class="arch-note">
+          Every metric above is measured and documented in the <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">technical paper (PDF)</a>.
+        </p>
       </div>
     </section>
 
