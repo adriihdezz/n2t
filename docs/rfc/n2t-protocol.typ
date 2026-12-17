@@ -1,10 +1,10 @@
 #import "rfc.typ": *
 
 #show: rfc.with(
-  draft: "draft-n2t-protocol-00",
+  draft: "draft-n2t-protocol-01",
   workgroup: "n2t project",
-  front-left: ("n2t project", "Project Draft 00"),
-  header-left: "Draft 00",
+  front-left: ("n2t project", "Project Draft 01"),
+  header-left: "Draft 01",
   footer-center: "Work in progress",
   authors-front: (("n2t contributors",),),
   authors: "n2t contributors",
@@ -22,19 +22,19 @@ Multiple viewers may attach to one retained scene.
 
 #unnumbered(outlined: false)[Status of This Memo]
 
-Draft 00 documents the version 1.0 wire format and the reference
+Draft 01 documents the version 1.2 wire format and the reference
 implementation's transport bindings. The direct TCP encryption
 mode is project-specific. This document has no IETF standing.
 See @Schema and @Server for the field layouts and server behavior.
 
-The #link("../../docs/product.md")[product vision] describes a planned
-desktop service. Version 1.0 provides application surfaces, input,
-composition within a session and retained delivery. It does not define
-plugin installation, an application catalog, desktop management across
-sessions or a shortcut registry. The native CLI and viewer currently
-coordinate those workflows outside this wire specification. Independent
-implementations should use only documented operations supported by
-their peers. Future extensions require separate specification and
+The #link("../../docs/product.md")[desktop service] builds on the
+version 1.0 surface, input, in-session composition and retained delivery
+operations. Version 1.1 adds optional destination-scoped catalog, lease,
+session and continuation operations. Version 1.2 adds per-viewer desktops
+and source-specific input. Use only negotiated operations within the
+connection’s grant. Plugin installation, shortcut registration and the
+bundled SDL viewer’s private tab coordination remain outside this wire
+specification. Future extensions require separate specification and
 interoperability tests.
 
 #toc()
@@ -283,6 +283,393 @@ per client per session. A publication is forwarded once to each
 matching subscriber, excluding the publisher. There is no retained
 publication history or delivery acknowledgment.
 
+== Catalog and session management (minor 1)
+
+All targets and flags are zero. The managed list and attach
+operations are distinct from the original lifecycle messages.
+The wire order below uses the same fixed-width integers, strings
+and byte counts as the rest of the protocol.
+
+```
+ 0x0600  MGMT_ERROR  global
+    request_id:u32 failed_opcode:u16 code:u16 message:string
+ 0x0601  CATALOG_LIST  global
+    request_id:u32 generation:u64 offset:u32
+    priority_id:string
+ 0x0602  CATALOG_REFRESH  global
+    request_id:u32
+ 0x0603  CATALOG_REPLY  global
+    request_id:u32 generation:u64 next_offset:u32
+    entries:bytes
+ 0x0610  SESSION_LAUNCH  global
+    request_id:u32 generation:u64 plugin_id:string
+    name:string argv:bytes cwd:string cols:u16 rows:u16
+    persistent:u8 mode:u16 grace_seconds:u32
+ 0x0611  SESSION_LIST_MANAGED  global
+    request_id:u32
+ 0x0612  SESSION_WATCH  global
+    request_id:u32 enable:u8
+ 0x0613  SESSION_SNAPSHOT  global
+    request_id:u32 sessions:bytes
+ 0x0614  SESSION_EVENT  global
+    watch_id:u32 sequence:u64 change:u16 reason:u16 row:bytes
+ 0x0615  SESSION_ATTACH_MANAGED  global
+    request_id:u32 session_id:u32 launch_id:bytes mode:u16
+ 0x0616  SESSION_RENEW  global
+    request_id:u32 session_id:u32 launch_id:bytes lease:bytes
+    mode:u16
+ 0x0617  SESSION_VIEW_REPLY  global
+    request_id:u32 row:bytes mode:u16 lease:bytes
+    ttl_seconds:u32 prefix:string
+ 0x0618  SESSION_RELEASE  global
+    request_id:u32 session_id:u32 launch_id:bytes lease:bytes
+    reason:u16 save_history:u8 prefix:string deferred:u8
+ 0x0619  SESSION_RELEASED  global
+    request_id:u32 persistent:u8 ended:u8 history:u16
+ 0x061a  SESSION_RENAME  global
+    request_id:u32 session_id:u32 launch_id:bytes name:string
+ 0x061b  SESSION_SET_PERSIST  global
+    request_id:u32 session_id:u32 launch_id:bytes action:u16
+ 0x061c  SESSION_STOP  global
+    request_id:u32 session_id:u32 launch_id:bytes
+ 0x061d  SESSION_RESULT  global
+    request_id:u32 row:bytes
+ 0x061e  SESSION_HISTORY_GET  global
+    request_id:u32
+ 0x061f  SESSION_HISTORY_REPLY  global
+    request_id:u32 revision:u64 kind:u16 session_id:u32
+    launch_id:bytes mode:u16 prefix:string
+ 0x0620  SESSION_CONTINUE  global
+    request_id:u32 revision:u64 launch_id:bytes
+    allow_relaunch:u8
+```
+
+Record sequences contain no padding or item count. Decode whole
+records until the byte field ends. The argv sequence contains
+text_item records, entries contains catalog_item records and
+sessions contains managed_info records. Each row field contains
+exactly one managed_info. Require progress and exact consumption.
+Reject invalid UTF-8, NUL, trailing bytes, unknown enum values
+and Boolean values other than zero or one. Preserve all 64 bits
+of revisions, generations and sequences.
+
+```
+ text_item
+    value:string
+ catalog_item
+    plugin_id:string tier:string origin:string
+    metadata_source:string state:u16 diagnostic:string
+    descriptor:string
+ managed_info
+    session_id:u32 launch_id:bytes name:string
+    plugin_id:string persistent:u8 viewers:u32 writers:u32
+    expiring:u8 expires_in:u32 managed:u8
+```
+
+The following values apply to the corresponding fields. Change
+uses session_change. Event reason uses end_reason and release
+reason uses release_reason. Error code uses mgmt_code.
+
+```
+ mgmt_code
+    1=UNSUPPORTED 2=DENIED 3=NOT_FOUND 4=STALE_LAUNCH
+    5=CONFLICT 6=INVALID_ARGUMENT 7=CATALOG_CHANGED
+    8=INCOMPATIBLE 9=SPAWN_FAILED 10=EARLY_EXIT
+    11=START_TIMEOUT 12=LEASE_GONE 13=MODE_MISMATCH
+    14=HISTORY_CHANGED 15=NO_HISTORY 16=NOT_RUNNING 17=BUSY
+    18=LIMIT 19=INTERNAL
+ catalog_state
+    0=SELECTED 1=CONFLICT 2=OVERRIDDEN 3=BROKEN 4=INCOMPATIBLE
+    5=RESERVED 6=DEFERRED
+ view_mode
+    0=NONE 1=WRITER 2=SPECTATOR 3=PREVIEW
+ persist_action
+    0=PIN 1=UNPIN 2=TOGGLE
+ release_reason
+    0=CLOSE 1=DETACH 2=LOST
+ session_change
+    0=CREATED 1=UPDATED 2=RENAMED 3=PINNED 4=EXITED 5=EXPIRED
+ end_reason
+    0=NONE 1=CLOSED 2=STOPPED 3=APP_EXIT 4=TIMEOUT
+ history_kind
+    0=EMPTY 1=LIVE 2=RELAUNCH
+ history_result
+    0=UNCHANGED 1=SAVED 2=SUPERSEDED
+```
+
+=== Correlation and errors
+
+Increase request_id from a nonzero value and reconnect before
+wrap. Each request gets one terminal reply while connected.
+Use the request ID and expected type, even with interleaved
+events and out-of-order replies. The following table abbreviates
+`SESSION_` on both sides.
+
+```
+ CATALOG_LIST, CATALOG_REFRESH       CATALOG_REPLY
+ LIST_MANAGED, WATCH                 SNAPSHOT
+ LAUNCH, ATTACH_MANAGED, RENEW,
+ CONTINUE                            VIEW_REPLY
+ RELEASE                             RELEASED
+ RENAME, SET_PERSIST, STOP           RESULT
+ HISTORY_GET                         HISTORY_REPLY
+```
+
+MGMT_ERROR replaces the terminal reply on failure. Match both
+the ID and failed_opcode. Its portable positive code determines
+recovery. The message MUST omit secrets, child output and private
+paths. Fit it to the payload limit less 12 octets on UTF-8
+boundaries. Return UNSUPPORTED for a missing feature or raw
+lifecycle action, DENIED for insufficient rights within a feature,
+NOT_FOUND for an invisible or missing object and STALE_LAUNCH
+for a visible ID with a different UUID. Return LIMIT before a
+change if its reply cannot fit. Zero or reused request IDs,
+invalid fields, direction, framing or handshake remain fatal.
+Legacy ERROR never completes a management request. On disconnect
+discard pending IDs and reconcile against a new snapshot before
+acting. Never replay a mutation automatically.
+
+=== Discovery and lifetime
+
+CATALOG authorizes listing. Refresh also requires discovery
+authority. Start with generation and offset zero. An optional
+priority_id on that page prioritizes a probe after selection.
+Use the nonzero generation and next_offset for subsequent pages,
+ending at zero offset. A generation identifies immutable results.
+Restart after CATALOG_CHANGED. Sort by plugin ID, tier and absolute
+origin in UTF-8 byte order. Return complete entries only. Descriptor
+is validated JSON matching the ID or empty. Only a selected app
+can launch. Pass separate argv tokens and absolute destination cwd.
+Grid dimensions are both zero or both positive. The host checks
+provider identity, arguments, permissions and generation again.
+
+LAUNCH reserves the label and pair privately. Publish only after
+the bound producer commits its configured root within eight
+seconds and survives another 80 milliseconds. Detached mode NONE
+requires persistence, MANAGE and detach authority. Otherwise
+launch as WRITER or SPECTATOR. The launch_id is a public UUIDv4
+in 16 canonical octets. Use the exact pair for every subsequent
+action. Raw rooms report managed zero and plugin ID raw. They
+allow scoped viewing without lifecycle control.
+
+LIST returns all visible ready rows. WATCH atomically replaces a
+subscription with a new snapshot. Disabling returns an empty
+snapshot. Events carry the enabling ID and a sequence starting
+at one. Queue the initiating reply first. A gap requires a fresh
+snapshot. Disconnect slow subscribers. EXITED and EXPIRED remove
+the pair with its last live row. Only terminal events have a
+nonzero reason.
+
+VIEW controls acquisition, renewal and release. A random 24-octet
+secret is bound to the verified view, pair and immutable mode.
+NONE has empty lease and zero TTL. Local leases have zero TTL
+and EOF means LOST. Remote full leases last 45 monotonic seconds.
+Renew immediately before input and every ten seconds thereafter.
+A rebound channel fences the former one. A preview receives
+committed content without input, focus, clipboard, resize, history
+or lifetime effects. Only writers and spectators count as viewers.
+
+MANAGE gates rename, persistence and stop with separate grants.
+Labels are printable, nonblank, at most 1800 UTF-8 octets and
+cannot consist solely of ASCII digits. Rename preserves identity.
+A last CLOSE ends an unpinned app. DETACH requires both VIEW and
+MANAGE and atomically pins a writer before release. Last loss or
+unpin without full viewers starts grace. Show remaining seconds
+rounded up. A pin or full view cancels grace. STOP invalidates
+leases and history before termination and reap.
+
+HISTORY scopes a private slot to a destination and caller.
+Explicit CLOSE or DETACH can save a live pair, mode and prefix.
+Only a last temporary writer close may save a private relaunch
+recipe. A deferred release cannot overwrite a newer revision.
+CONTINUE requires HISTORY and VIEW and compares both revision
+and launch_id. LIVE reattaches only that instance. RELAUNCH
+requires explicit consent and LAUNCH, revalidates the provider
+and returns a new pair. EMPTY carries zero ID and mode and empty
+launch_id and prefix.
+
+== Desktop presentation and input (minor 2)
+
+The server assigns one empty desktop to each admitted output.
+A trusted host binds a PLUGIN manager to that output on a separate
+channel. The channel selects the desktop. A supplied client role,
+desktop ID or launch UUID alone grants no access. The output and
+manager each accept payloads of at least 65,536 octets. Both
+advertise the required capabilities before use.
+
+A manager uses separately granted minor 1 operations to discover
+and acquire views on behalf of this output. A lease identifies the
+output view, launch pair and mode. A manager can hold a preview
+and a writer lease for the same launch. Replacing the manager
+fences its predecessor and gives the replacement a complete state
+snapshot. Existing leases, focus and placements survive replacement.
+Output loss ends the binding and applies the ordinary LOST or timed
+renewal rules. A new output starts empty.
+
+The host can also delegate one private room to a UI producer.
+SESSION_CREATE assigns that producer its own session and launch
+UUID. Only that desktop has the local display grant. Such rooms
+MUST be absent from discovery, history, sharing and direct attach.
+A manager receives metadata only. Only a separate producer may
+create UI. The host MUST enforce the originating view's scope and
+read-only ceiling on every delegated channel and replacement.
+
+All flags are zero. Targets are global except for the last two
+messages, which address a producer surface. The following records
+expand inline in wire order. Each bytes field holds a byte count
+and whole records through its end. Each launch ID contains exactly
+16 octets. The zero target T clears focus.
+
+```
+ R = x:i32 y:i32 w:u32 h:u32
+ S = session_id:u32 launch_id:bytes surface_id:u32
+     generation:u64
+ T = placement_id:u32 surface_id:u32 generation:u64
+ P = id:u32 S dst:R clip:R mode:u16 fit:u8
+     overlay:u8 modal:u8
+ A = S parent_id:u32
+ L = placement_id:u32 root_stream_id:u32
+     content:R visible:R
+ N = stream_id:u32 generation:u64 parent_stream_id:u32
+     rect:R width:u32 height:u32 scale:f32
+ Q = request_id:u32 expected_revision:u64
+ W = width:u32 height:u32 scale:f32
+
+ 0x0701  DESKTOP_OUTPUT_SIZE  output to server
+    W
+ 0x0702  DESKTOP_SET_LAYOUT  manager to server
+    Q focus_on_press:u8 focus:T stack:bytes<P>
+ 0x0703  DESKTOP_PLACE  manager to server
+    Q index:u32 P
+ 0x0704  DESKTOP_SET_FOCUS  manager to server
+    Q T
+ 0x0705  DESKTOP_CLEAR_OVERLAY  manager to server
+    Q id:u32 restore:T
+ 0x0706  DESKTOP_RESULT  server to manager
+    request_id:u32 revision:u64
+ 0x0707  DESKTOP_EVENT  server to manager
+    desktop_id:u64 revision:u64 input_epoch:u64 W
+    focused:u8 read_only:u8 focus_on_press:u8 focus:T
+    stack:bytes<P> sources:bytes<A>
+ 0x0708  DESKTOP_SCENE  server to output
+    revision:u64 input_epoch:u64 W
+    layers:bytes<L> nodes:bytes<N>
+ 0x0709  DESKTOP_INPUT  output to server
+    revision:u64 input_epoch:u64 kind:u16 body:bytes
+ 0x070a  INPUT_SOURCE  server to owner
+    viewer_id:u32 epoch:u64 kind:u16
+ 0x070b  TEXT_EDITING  server to owner
+    text:string start:u32 length:u32
+```
+
+=== Layout transactions
+
+Revision and input epoch start at one. Initial dimensions are zero
+and scale is one. Report output dimensions in device pixels and
+finite positive pixels per logical pixel. Invalid reports receive
+ERROR and preserve geometry. The first valid report produces a
+scene even when empty. Reclip on size changes and suspend placements
+that become fully clipped. The manager receives complete snapshots
+on binding and on changes. List authorized roots with parent zero,
+then descendants in paint order, including unplaced trees.
+
+Layout requests share the minor 1 request ID sequence, framing and
+error rules. Reply once with DESKTOP_RESULT or MGMT_ERROR before
+resulting state events. On a revision conflict send the current
+state again. The manager recomputes its request with a fresh ID.
+Advance revision for changes to state, sources, topology or geometry.
+Pixel commits alone preserve revision.
+
+SET_LAYOUT replaces the entire bottom-first stack, selection and
+press policy atomically. PLACE removes a matching ID and inserts
+at the zero-based index in the remaining stack. Append at its count.
+Clear invalidated focus. SET_FOCUS selects a visible writer root
+or descendant. CLEAR_OVERLAY removes one overlay and validates
+the supplied selection after removal. Hiding a tab retains its lease.
+
+Validate the live UUID, creation generation, mode, permissions,
+root and entire subtree before publishing. Reject duplicate or zero
+placement IDs, multiple full placements of a root, empty effective
+clips and unknown modes or booleans. Require nonzero dimensions
+with at most 16,777,216 pixels. Allow signed origins. Limit the
+stack to 256 entries and authorized trees to 512 nodes in total.
+Overlays form a suffix. Only the last overlay may be modal and it
+MUST be private, writable and hold focus. It blocks every lower
+layer, including on a miss.
+
+=== Retained presentation
+
+Each visible layer references a root stream. Nodes appear once per
+output in parent-first paint order. Root rectangles use native bounds
+and parent zero. Child rectangles retain the parent-relative embed
+geometry. Subscriptions use fresh, nonzero output-local stream IDs
+for nodes, frame targets, BLIT_SURFACE references and FRAME_ACK.
+Discard retired stream data and ignore late ACKs. BLIT_SURFACE
+may resolve only within the same authorized source tree. No cross-room
+embed is implied.
+
+Install scenes before new frame traffic. Reuse compatible committed
+images across placements. Reset staged and cached content on generation
+or extent changes. Keep missing images blank until FRAME_COMMIT.
+Use the normal independent credit and damage rules for each stream.
+Clip drawing, including CLEAR, to each layer and all ancestor bounds.
+Project damage through each occurrence, round edges outward and
+intersect the clip. Redraw exposed old and new bounds on movement.
+The receiver needs read authority for the full delivered image.
+
+Only visible WRITER roots vote for a viewport, using unclipped
+destination size and output scale. ACTIVE_CLIENT follows the most
+recent focused writer, including focus in a descendant. MIN takes
+component minima. FIXED_SCALED forces contain. Without votes retain
+geometry. SPECTATOR has a full lease without a vote. PREVIEW has
+delivery credit only and MUST NOT affect focus, resizing, membership,
+viewer counts, grace or lifetime.
+
+Fit zero stretches. Fit one contains the native canvas with the
+largest uniform scale that fits, flooring the reduced dimension
+to at least one pixel. Center with half the spare space rounded
+down. Intersect the fitted content with the destination, clip and
+output. Rectangles are half-open. Convert logical input to output
+pixels once. Subtract the content origin and multiply each axis
+by the corresponding native dimension divided by content extent.
+
+=== Routed input
+
+An output may send control traffic, size, ACKs and DESKTOP_INPUT.
+It MUST NOT use direct lifecycle, clipboard, policy or input requests.
+Read-only outputs and spectators may report native window focus
+but cannot select app focus or inject input. Use the exact payload
+of KEY_EVENT, TEXT_INPUT, POINTER_EVENT, FOCUS_EVENT or TEXT_EDITING
+as the body, with its opcode as kind. For SCROLL_EVENT prefix the
+payload with x:f32 and y:f32 in output pixels. Validate finite
+coordinates and deltas, modifiers, UTF-8 and Unicode scalar selection
+bounds. Pointer buttons are 1 through 32 on transitions and zero
+otherwise.
+
+Apply native focus changes even with stale state. Require native
+focus and the current epoch for input. New hit tests require the
+displayed revision. Discard stale presses and resend the scene.
+Walk layers front to back, skipping previews. Spectators block
+covered targets. Exclude contain margins and apply nested transforms
+in reverse paint order. Check sharing permissions on root and leaf.
+The first press may select its leaf if enabled. Otherwise require
+the selected placement. Capture the leaf until the last button
+release, mapping through current geometry and clamping outside
+coordinates. A matching release may use the initiating epoch when
+the press itself changed focus. Treat lost native grabs as blur.
+
+Route keys and text to the selected leaf. Repeat and release only
+held usages. Preedit goes only to INPUT_CONTEXT owners. Empty preedit
+clears composition and TEXT_INPUT commits once. A source tag precedes
+each opted-in event and any associated POINTER_SOURCE pair. Kind
+zero cancels that viewer's old epoch. On blur, target change,
+removal, lost rights or disconnect, cancel held input and composition,
+withdraw presence and advance the epoch. Legacy owners receive
+balancing releases while authorized. Preserve aggregate first-gain
+and last-loss focus notifications. Discard queued repeats and paired
+text across epochs and reset native composition. Never replay input
+on reconnect.
+
 = Handshake State Machine
 
 Complete transport setup before HELLO. Both HELLO and HELLO_ACK
@@ -325,7 +712,27 @@ CAPABILITIES.
  0x0100  POINTER_SOURCE
  0x0200  REMOTE_REPLAY
  0x0400  DRAW_ZSTD
+ 0x0800  CATALOG
+ 0x1000  SESSION_LIST
+ 0x2000  SESSION_WATCH   requires SESSION_LIST
+ 0x4000  SESSION_VIEW
+ 0x8000  SESSION_LAUNCH  requires SESSION_VIEW
+0x10000  SESSION_MANAGE
+0x20000  SESSION_HISTORY
+0x40000  DESKTOP_OUTPUT  requires DRAW_LIST, RASTER_TILE, COMPOSE
+0x80000  DESKTOP_LAYOUT
+0x100000 INPUT_CONTEXT
 ```
+
+At minor zero both peers MUST omit the seven management bits.
+Below minor two omit the three desktop bits. INPUT_CONTEXT
+requires a PLUGIN and at least 14 payload octets. DESKTOP_OUTPUT
+requires an admitted VIEWER or SPECTATOR. DESKTOP_LAYOUT requires
+a bound PLUGIN. For minor one and later, intersect the offer with the implementation and
+the verified grant. Omit dependent bits without prerequisites.
+If any management bit is set, both advertised limits MUST be at
+least 256 octets. Never probe a peer with a missing bit. Poll the
+managed list if only watch is missing.
 
 The server negotiates REMOTE_REPLAY only for VIEWER and
 SPECTATOR roles. This optional hint indicates that the path
@@ -840,6 +1247,20 @@ Deployments relying on browser access controls must enforce
 TLS, Origin policy and authentication at the gateway.
 Origin alone is insufficient to identify a user.
 
+= Implementation Evidence (Informative)
+
+The #link("../../tests/test_m7_3_install.sh")[Linux installation test]
+repeated the external examples from a relocated source build. A Python
+counter produced a surface shared by the SDL and Python viewers. The
+Python picker received live previews without changing the source session’s
+client or lease counts. Both viewers reattached to the same surface and
+recovered its updated value. The commands plugin rendered a remapped
+shortcut and the tabs plugin switched between two sessions.
+
+The test host supplied separate authorized channels for layout, desktop
+UI and preview. Installation paths and shortcut mappings are local policy.
+Discovery alone grants no session authority.
+
 = Security Considerations
 
 Compressed lengths can reveal patterns when attacker-controlled
@@ -847,15 +1268,27 @@ and sensitive content share a draw list. Each list uses a fresh
 frame. Encryption can still expose variation in traffic sizes.
 Viewers can omit DRAW_ZSTD to avoid this compression channel.
 
-Treat admission to the n2t server as admission to a shared
+Treat admission to the direct surface listener as admission to a shared
 trust domain. The HELLO name is supplied by the caller and
 the role is self-selected, including ADMIN. The server
 checks membership, attachment and ownership for operations.
 It permits global session discovery and joining by session
 ID. SHARE_POLICY requires membership and either the creator
-connection or the ADMIN role. There is no per-session identity
+connection or the ADMIN role. In that domain there is no per-session identity
 ACL, and the TCP handshake, SSH account and tailnet identity
 do not establish distinct n2t authorization profiles.
+
+Management requires a separately verified account, component
+grant and originating view. The reference server accepts these
+through private host admission. Ordinary listeners grant no
+management bits, even to ADMIN. A producer channel is confined
+to its assigned room. Managed rooms are excluded from legacy
+discovery and ID-only joins. Restrict desktop actions to the
+originating view and use separate channels for read-only views.
+Read-only access cannot authorize a writer, pin, detach, stop,
+launch, rename or access to a writer history slot. Revoke by
+disabling delivery, dropping queued data and closing the channel.
+A new grant requires a new handshake.
 
 Spectators and read-only viewer attachments cannot inject
 owner input, focus or resize, or access the session clipboard.
@@ -909,7 +1342,7 @@ or the time spent processing valid inputs.
 
 == Project Sources
 
-#reference("Schema")[Version 1.0 wire schema, `protocol/n2t.json`,
+#reference("Schema")[Version 1.2 wire schema, `protocol/n2t.json`,
   and generated codecs in `protocol/`.]
 
 #reference("Server")[Reference server in `server/n2t_server.c`,

@@ -2,9 +2,9 @@
 
 Run graphical apps in persistent, shareable tabs locally or over SSH.
 
-The [product vision](docs/product.md) describes where n2t is headed. Independent apps and desktop components should integrate through public protocols. The destination server should compose a separate desktop for each viewer, even when several people share the same app.
+The CLI discovers apps and desktop components on the destination host. Protocol 1.2 lets a server compose independent desktops for viewers sharing an app. See the [product vision](docs/product.md).
 
-Today the native CLI has a fixed app catalog and the SDL viewer includes the picker and tab controls. The examples below use this implementation. See the [migration plan](ROADMAP.md#product-migration) in the full source tree.
+The standard SDL workflow below still uses an embedded picker, local shortcuts and a private tab coordinator. The [migration plan](ROADMAP.md#product-migration) tracks replacement plugins and remaining validation in the full tree.
 
 To request the private beta source, email Hugo Coto at <hugo.coto@outlook.com>. Tell him who you are and why you want the source.
 

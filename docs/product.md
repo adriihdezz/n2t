@@ -44,7 +44,7 @@ The unit of integration is a public interface. A bundled component and its repla
 | Application | Handle its events, own its state and draw into the space it is given | The viewer platform, physical window position or whether an SSH link is involved |
 | Viewer | Create a native output, report its geometry, capture input, render received updates and acknowledge presentation work | The installed app list, desktop shortcuts, session grouping or app-specific behavior |
 
-The server has the authoritative view of each desktop and applies changes consistently. Desktop plugins request changes through public operations and supply the drawings for their own UI. For example, a tab manager can ask to show a session in a rectangle. The server checks that the session is available to this desktop, applies the placement and routes subsequent input to the correct surface. The exact division of layout and focus policy between the server and a replacement window manager remains open. Replacing the default tab experience must be possible without changing the viewer.
+The server has the authoritative view of each desktop and applies changes consistently. Desktop plugins request changes through public operations and supply the drawings for their own UI. For example, a tab manager can ask to show a session in a rectangle. The server checks that the session is available to this desktop, applies the placement and routes subsequent input to the correct surface. A replaceable manager chooses placement and focus. The server validates requests, maintains the scene and enforces input routing. [M4 tests](../protocol/tests/desktop.c) exercise manager replacement.
 
 A user can replace one component at a time. A replacement picker should be able to launch an app into the existing tab manager. A replacement Overview should be able to display available sessions and request focus without implementing session persistence. These components need independent interfaces even if a distribution starts several together.
 
@@ -133,7 +133,7 @@ A session name is a label people can change. A launch identity distinguishes a r
 
 ### The standard experience
 
-The default desktop should preserve the useful behavior of today's [tabs and picker](guide.md#tabs-and-picker) while moving its implementation out of the viewer.
+M5 implemented replaceable commands, picker and tab plugins. The standard [tabs and picker](guide.md#tabs-and-picker) still use private CLI coordination and SDL controls. See the [compatibility inventory](migration/compatibility.md).
 
 - Start with a searchable list of installed apps and accessible sessions. Open a choice in the same window. A failed launch leaves the user able to correct it or choose something else.
 - Open All, Running, Folders or Overview without destroying the active session. Esc restores the previous context. Search, text fields and prompts support Unicode editing and paste.
@@ -148,14 +148,14 @@ The user should be able to install a different Overview that presents exactly th
 
 Keep four operations distinct throughout the migration.
 
-| Event | Behavior to preserve while evaluating the final policy |
+| Event | Accepted [last-close policy](migration/last-close-policy.md) |
 | --- | --- |
 | Close one view | Release that view. Preserve other viewers and pinned apps. Today a temporary app stops on its last normal close. |
 | Detach | Keep the intended app or group running. Confirm persistence before releasing the affected views. Leave other tabs alone on single-tab detach. |
 | Lose a connection | Treat the loss separately from a requested close. Preserve the opportunity to reconnect under the applicable lease and timeout rules. Discard stale input and verify the original launch and access mode. |
 | Stop a session | End that specific running instance after confirmation. Remove stale references and inform affected desktops. Do not silently relaunch it through continuation history. |
 
-**The permanent behavior after the last normal close is undecided.** Keep the [current policy](guide.md#persistence-and-ssh) as a regression baseline while using n2t daily. Record cases where people lose work, unexpectedly leave processes running, or want an entire desktop restored. Decide separately what should happen to temporary apps, desktop layout and continuation history. Reattaching to a live process, relaunching a command and restoring state after a reboot are different promises.
+M7.2 adopted the [current policy](guide.md#persistence-and-ssh). Normal last close stops temporary apps immediately and preserves pinned apps. Only writers can record continuation recipes. Reattaching to a live process, relaunching a command and restoring state after a reboot are different promises.
 
 ## Remote use and collaboration
 
@@ -169,7 +169,7 @@ Multiple viewers can connect to the same host. Each gets an independent desktop 
 
 ### Responsiveness and failures
 
-Moving the picker and shortcuts to the destination will add a server round trip to interactions currently handled in the viewer. Measure opening help, typing into search, switching tabs and submitting app input under local and delayed connections. Track time to the first useful frame, tail latency, bytes sent and server cost per viewer. Compare with the [existing measurements](../tools/bench/native/README.md) using the same workload. Optimize delivery and reuse of retained content while keeping desktop behavior on the server host.
+[M7.1](migration/m7-validation.md#managed-desktop) compared local and delayed picker startup, search, preview and tab switching. Under delayed SSH, time to select in Running rose from 726 to 2,874 ms. Trace management and rendering separately, then repeat on a physical display and a real WAN.
 
 A disconnected viewer can show a generic connection status. It must not invent a successful tab switch, replay old keystrokes or apply an action to a replacement process. A failed picker should be restartable without killing the user's shell. Failure of an optional app must leave other sessions and desktop controls usable. Diagnostics should identify the failing component, host and operation.
 
@@ -177,10 +177,7 @@ A disconnected viewer can show a generic connection status. It must not invent a
 
 | Question | How to decide |
 | --- | --- |
-| What survives the last normal close? | Daily-drive local and SSH desktops. Compare explicit detach, viewer close, loss and continuation before changing defaults. |
-| Where does window management policy live? | Prototype a second layout provider. Identify which focus and placement decisions it needs to replace while the server maintains a consistent scene. |
-| Which components may inspect or control other sessions? | Specify access for ordinary apps, desktop components, spectators and administrators before exposing new management operations. Decide how users grant and revoke those capabilities. |
-| How should executable discovery work? | Compare a single executable that reports metadata with a sidecar manifest. Test startup cost, trust, platform support, failure isolation and user installation effort. Prefer one file when practical. |
+| How should users grant and revoke desktop access? | Test the [managed grants](migration/session-ops.md#admission-and-authority) with queued previews, replacement launches and reconnects. |
 | Should there be a follow mode? | Try presenting an independent shared app first. Define consent and privacy boundaries if sharing the whole desktop would add value. |
 
 ## How to review a proposed feature

@@ -2,7 +2,7 @@
 
 A networked graphical environment. A C server retains surfaces and sessions, apps send draw commands and raster tiles, and SDL3 viewers render them locally or over SSH.
 
-This guide covers the current build. The [product vision](product.md) and the full tree’s [migration plan](../ROADMAP.md#product-migration) describe future behavior. In particular, automatic plugin discovery, a replaceable desktop and the proposed `n2t gui` command are planned work.
+This guide covers the current build. See the [product vision](product.md) for design goals and the full tree’s [migration plan](../ROADMAP.md#product-migration) for completed milestones and outstanding validation.
 
 ## Quick start
 
@@ -18,23 +18,27 @@ build/n2t list
 build/n2t attach work
 ```
 
-Bare `n2t` or `n2t picker` opens All in `n2t-gui`. When you choose an app or session, it takes the picker’s place in the same window. Launching an app starts the local server and supervisor as needed. Managed app tabs support `term`, `nvim`, `files`, `image`, `pdf`, `web`, `layout`, `board`, `launcher` and `demo`. Run `build/n2t APP --help` for app arguments.
+Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL viewer starts in **All**. Choose an app or session to open it in the same window. Run `n2t APP --help` for launch arguments.
 
-The CLI currently lists a fixed set of apps. Installing another executable beside it does not add a picker entry. A listed app whose executable is missing will fail when launched. An independent program can already use the [client API](../libn2t/n2t_client.h) or the [wire schema](../protocol/n2t.json) to produce surfaces. Joining the managed catalog is a separate capability.
-
-For a local terminal with the default picker, the executable set is `n2t`, `n2t-server`, `n2t-gui` and `n2t-term`, plus runtime libraries and a shell. The viewer contains the managed picker. The separate `n2t-picker` program can run as a plugin or open its own window. Neither the CLI alone nor an arbitrary copy of the build directory is a portable installation.
-
-Run `n2t -c` or `n2t --continue` to reopen the last viewer recorded by a close or detach on this host. It reconnects to live sessions, restores saved tab groups and can relaunch a closed temporary app with its original options and working directory. A relaunched app starts with fresh process state. Apps you explicitly stopped stay stopped. History records the viewer’s prefix and read-only setting and lasts until the runtime directory is cleared.
+- `n2t plugins` lists discovered plugins and diagnostics. With `--host dev`, it shows the destination catalog and local viewers. Use `n2t plugins --viewers` to list just the local viewers and `n2t gui --viewer sdl` to select the SDL viewer.
+- Launching an app starts the server as needed. Use `n2t server status`, `n2t server start` or `n2t server stop` to manage it. `n2t shutdown` also stops the server and its apps. For a foreground server, run `n2t server run` locally.
+- Use [continuation](#continuation) to return to a session. **Pin or detach before closing** if you need to keep a temporary app’s live work.
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
 
 `n2t --name work` (or `n2t --name=work`) is shorthand for `n2t launcher --name work`. Choosing an app closes the launcher tab. The named session stays available to reattach by default. Use `--temporary` to override this.
 
+### Private installations
+
+For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
+
+For a [relocated desktop](packaging.md#clean-linux-installations), export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing.
+
 ### Tabs and picker
 
 The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
 
-Press and release **Ctrl+Space**, then press a command key within three seconds. The title and tab strip stay in place while the viewer waits. Use `--prefix C-b` to change the prefix.
+By default, **Leader** means **Ctrl+Space**. Press and release it, then press a command key within three seconds. The title and tab strip stay in place while the viewer waits. Use `--prefix C-b` to change the prefix.
 
 | Key | Action |
 | --- | --- |
@@ -47,7 +51,21 @@ Press and release **Ctrl+Space**, then press a command key within three seconds.
 | Shift+p | Toggle persistence for the active app |
 | x | Ask to stop the active app in the current window |
 | Shift+d | Detach only the active tab and keep it running |
-| d | Detach the window and pin all its apps |
+| d | Detach the window and pin its writable apps |
+
+The standard SDL coordinator uses its own shortcuts. Set `prefix = "C-b"` in the local `cli.lua` or pass `--prefix C-b`. The following example applies only to desktops using the destination commands plugin. In `$XDG_CONFIG_HOME/n2t/cli.lua` (normally `~/.config/n2t/cli.lua`) it changes the leader to Ctrl+B, moves new tab to **t** and disables single-tab detach.
+
+```lua
+return {
+    leader = "C-b",
+    mappings = {
+        ["desktop.tab.new"] = "t",
+        ["desktop.tab.detach"] = false,
+    },
+}
+```
+
+Unspecified commands keep their defaults. Use `false` or `""` to disable a binding. **Leader+?** shows the effective bindings for the current context. The shortcut examples in this guide assume defaults.
 
 **Shortcut help** follows the current app and the configured prefix. Scroll with j/k, ↑/↓, Page Up/Down or the mouse wheel. Press Esc or q to dismiss it. The list covers n2t commands. Programs running inside the terminal, Neovim and web pages handle their own shortcuts.
 
@@ -65,7 +83,7 @@ Type immediately to filter the **All**, **Running** and **Folders** lists. Esc c
 
 Press **Enter** to launch the selected app with defaults or attach to an existing session. With an empty query, press **Backspace** on an app to set its session name, working directory or other launch options. Move between fields with Tab or Ctrl+N/P. Press Enter to launch or Esc to go back. In search and text fields, Backspace deletes the previous character.
 
-Every app can start without arguments from the CLI or picker. Image and PDF open a prompt for a file path, Web asks for a URL and Layout asks for a specification using existing surface IDs in the same session. Enter submits, Ctrl+U clears the field and Esc closes the prompt. File paths refer to the app host. Supply the argument at launch to open the content directly.
+Bundled apps can start without arguments from the CLI or picker. Discovered apps can require arguments, such as the [counter](../examples/external-app/README.md) label. Image and PDF open a prompt for a file path, Web asks for a URL and Layout asks for a specification using existing surface IDs in the same session. Enter submits, Ctrl+U clears the field and Esc closes the prompt. File paths refer to the app host. Supply the argument at launch to open the content directly.
 
 **Session Overview** zooms out to show the current window’s tabs, saved groups and other sessions in rows. Open it with the prefix followed by **s**. The current tab starts with a highlighted border. Use ↑/↓ or k/j to move between rows and ←/→ or h/l to move between tabs. Enter opens the focused tab in the same window. You can also click to focus or double-click to open. Esc returns to the previous app. To open a separate viewer from a shell, run `n2t picker --overview`. The old `--tree` flag is an alias.
 
@@ -89,19 +107,35 @@ The overview shows up to nine live read-only previews. Previews use the viewer�
 
 Press / or Ctrl+F to search. While editing, ←/→ move the caret and ↑/↓ change groups without leaving search. F5 reloads sessions. Ctrl+Shift+P toggles persistence (◆), and Ctrl+Delete asks before stopping the focused session. Read-only viewers can search, navigate and open sessions in read-only mode.
 
+### Independent desktops
+
+Viewers attached to the same app share its content. Each viewer controls its own tab order, focus, Overview, searches, help and confirmations. Switching tabs leaves other viewers where they are. Restoring a group or reconnecting preserves independent navigation. Any future follow mode would require separate opt-in and presenter consent.
+
 ### Persistence and SSH
 
-Today the local CLI coordinates tabs, reads the local CLI profile and supplies the picker to the SDL viewer. SSH runs the selected app on the destination host. In the [planned remote experience](product.md#remote-use-and-collaboration), desktop controls and mappings also run on the destination. Sharing a running app will continue to allow independent navigation.
+If you used the retired system monitor, remove its `monitor` entry from the `persistent` table in `cli.lua`. Lua checks ID syntax. The catalog reports stale settings for unavailable apps.
 
-If you used the retired system monitor, remove its `monitor` entry from the `persistent` table in `cli.lua`. The CLI rejects unknown app names.
+Sessions launched with an explicit name, local Neovim and whiteboard sessions, and remote sessions are persistent by default. Other local bundled apps default to temporary. Independent apps can request persistence with `default_persistent: true`. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
 
-Sessions launched with an explicit name, local Neovim and whiteboard sessions, and remote sessions are persistent by default. Other local apps are temporary by default. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
+**Normal close.** Closing a window releases every tab, including hidden tabs. Each app keeps running while another viewer remains. Read-only viewers count. Overview previews do not. On the last normal close a temporary app stops immediately, regardless of `--timeout`. A pinned app (◆) stays running without a countdown while the server and supervisor run.
 
-Closing the last viewer normally stops a temporary app immediately. Deliberate detach pins every app in the window. If the supervisor detects loss of the last viewer, including a managed GUI killed by `SIGTERM`, you have 30 seconds to reattach to a temporary app. Only close and detach record the viewer’s exit in continuation history. Change the grace period with `--timeout SECONDS` at launch. `n2t list` shows each session’s lifetime and any remaining grace time. `n2t list --json` includes `expires_in` in seconds during the countdown.
+**Detach.** Use **Leader+d** to pin the window’s writable apps and save their tab order. Read-only siblings close normally. Attach to a saved member to reopen surviving pinned members with that member focused. **Leader+Shift+d** detaches only the active tab after confirming its pin. If confirmation fails, the tab stays attached. Other tabs keep their pin states. During an SSH outage, check that remote pins took effect once connectivity returns.
 
-Configure defaults in `$XDG_CONFIG_HOME/n2t/cli.lua` (normally `~/.config/n2t/cli.lua`). Persistence keeps processes alive in memory while the server and supervisor run. After detaching a group, attach to one of its sessions to reopen the surviving tabs when available.
+**Viewer loss.** If the supervisor detects loss of the last viewer through a crash, coordinator failure or managed GUI `SIGTERM`, a temporary app gets 30 seconds of grace by default. Set `--timeout SECONDS` at launch, or use zero for immediate expiry. `n2t list --json` shows remaining seconds in `expires_in`. Reattaching during grace clears the countdown and preserves live work. After expiry or app process exit, that work is gone.
 
-All-digit names are reserved for session IDs. Use `list --json`, `attach ID_OR_NAME [--read-only]`, `pin ID_OR_NAME [--name NAME]`, `unpin ID_OR_NAME`, `toggle ID_OR_NAME` or `stop ID_OR_NAME` to manage sessions. Use `server start|status|stop` to manage the server. `shutdown` is an alias for `server stop`.
+Use `n2t attach ID_OR_NAME [--read-only]`, `n2t pin ID_OR_NAME [--name NAME]`, `n2t unpin ID_OR_NAME` or `n2t toggle ID_OR_NAME`. All-digit names are reserved for IDs. **`n2t stop ID_OR_NAME` ends the app for everyone**, including pinned apps.
+
+#### Continuation
+
+Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host. Use `n2t --host dev -c` for that SSH destination. History retains the effective prefix and lasts until the runtime directory is cleared. A window close or detach records only the active writable tab. Detaching that tab alone records it even if the window stays open.
+
+- If the original launch is live, continuation rejoins it and restores eligible group members. A pinned close, detach or close with another viewer remaining saves no command to rerun.
+- Only a writer closing the last view of an active temporary app saves a relaunch recipe. Continuing runs the command again with its saved options and working directory. It gets a new `launch_id` and fresh process state. Commands can repeat side effects.
+- A spectator closing the last view stops a temporary app without recording history or a recipe. Viewer loss and grace expiry also save no recipe. **Explicitly stopped apps stay stopped.** Continuation rejects a replacement even if it reuses the same name or ID.
+
+See the [last-close decision](migration/last-close-policy.md) for the full policy.
+
+#### SSH connections and recovery
 
 Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` and `n2t-bridge` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
 
@@ -132,19 +166,19 @@ By default, SSH viewers require explicit release. A lost acquisition reply or a 
 
 **Enable this only if SSH has spare command channels while the display is connected.** The client confirms each negotiated lease and renews it every 10 seconds, including for hidden tabs. After 45 seconds without renewal, the supervisor counts that viewer as lost. If it was the last viewer, a temporary app stops after its additional `--timeout` grace period unless you reattach, even if the display still works.
 
-Once SSH reports a lost connection for an active managed tab, the window shows **Reconnecting...** and retries after 250 ms, 500 ms, 1 second and 2 seconds. Each attempt has up to 5 seconds to restore the same running session. Read-only viewers stay read-only. Input typed on the reconnect screen is discarded. Input sent before SSH detects the outage can still reach the app. Check the restored screen before repeating a command.
+Once SSH reports a lost connection for an active managed tab, the window shows **Reconnecting...** and retries after 250 ms, 500 ms, 1 second and 2 seconds. Each attempt has up to 5 seconds to restore the same running session. Recovery checks the session ID, wire name, program, `launch_id` and any negotiated lease token. An expired token requires a fresh attach, even during grace. Read-only viewers stay read-only. Input typed on the reconnect screen is discarded. Input sent before SSH detects the outage can still reach the app. Check the restored screen before repeating a command.
 
 If a silent network outage leaves the viewer waiting, consider setting `ServerAliveInterval 5` and `ServerAliveCountMax 3` in the relevant SSH host block. These settings apply when the SSH connection is established. Short intervals can disconnect a slow but working link.
 
 Switching remote tabs and opening the overview require a fresh session list. If the manager cannot answer within two seconds, the viewer stays on the current tab. This can happen even when the display connection works. Retry the shortcut when the host responds.
 
-Closing the window or detaching cancels retries. Releasing remote tabs can take up to two seconds per tab. If SSH is still down, the CLI queues failed releases. Run `n2t --host dev list` once connectivity returns to retry cleanup and check which sessions survived. A queued close or detach can save `--continue` history if its viewer lease still exists and no history for that host was written since the lease opened. Use `n2t --host dev attach ID` to rejoin a surviving session. Automatic recovery never relaunches an app.
+Closing the window or detaching cancels retries. Releasing remote tabs can take up to two seconds per tab. If SSH is still down, the CLI queues failed releases. Run `n2t --host dev list` once connectivity returns to retry cleanup and check which sessions survived. A writer’s queued close or detach can save `--continue` history if its viewer lease still exists and no history for that host was written since the lease opened. Check `launch_id` in `n2t --host dev list --json` before using a reused name or ID. Use `n2t --host dev attach ID` to rejoin a surviving session. Automatic recovery never relaunches an app.
 
 ### Fixed-size sessions
 
 Start `build/n2t-server --resize-policy fixed` to keep the session canvas at its original size for everyone. Each viewer fits the canvas into its own window, preserves its aspect ratio and centers it between any unused margins. Clicks and scrolling in the margins do not reach the app.
 
-To fit one viewer without asking the app to resize, run `build/n2t-gui --session NAME --resize-policy fixed` against an existing session. Other viewers can still change the canvas size if the server allows it. The server's default `active` policy follows the active viewer. Its `min` policy uses the smallest reported width and height independently.
+To fit one viewer without asking the app to resize, run `build/n2t-gui --session NAME --resize-policy fixed` for a session accessible on the direct listener. For managed sessions use `n2t attach NAME` to obtain a scoped connection. Other viewers can still change the canvas size if the server allows it. The server's default `active` policy follows the active viewer. Its `min` policy uses the smallest reported width and height independently.
 
 ### Folder terminals
 
@@ -186,7 +220,7 @@ The [roadmap](../ROADMAP.md) and its [v0.2 release checklist and limits](../ROAD
 
 ## Development and verification
 
-The CLI, session supervisor, tab coordinator and picker dispatcher build into one C++17 executable. It uses JsonCpp for the existing JSON RPC over local sockets and SSH, and the C SDK for server access. The executable finds its helpers beside itself. Deploy `n2t_config.lua` alongside it on each host. Optional trusted settings still come from `n2t/cli.lua` under the user's configuration directory. Local tab transfers pass the open manager connection to the receiving window so a coordinator exit also releases hidden tabs.
+The C++17 CLI uses the [client API](../libn2t/n2t_client.h) for destination session management. Independent apps can use the same API to produce surfaces. The executable finds its helpers beside itself. Deploy `n2t_config.lua` alongside it on each host. Optional trusted settings still come from `n2t/cli.lua` under the user's configuration directory. Local tab transfers pass the open manager connection to the receiving window so a coordinator exit also releases hidden tabs.
 
 The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make gen` needs Lua 5.3 or later and jq. Use `tools/n2t-gen --lang lua protocol/n2t.json --check` to check a single binding without writing. The [Lua demo](../plugins/demo/demo_lua.lua) accepts `--connect unix:///path` or `--connect tcp://host:port` and an optional `--session ID`. Its blocking client requires LuaSocket with Unix socket support. Record codecs use only Lua's standard library. See [the binding tests](../tests/test_bindings.lua) for examples.
 
@@ -205,7 +239,7 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make smoke-web` | Sandboxed CEF with a loopback page |
 | `make benchmarks test-bench-native` | [Native workloads](../tools/bench/native/README.md) and archived results |
 
-Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The original release files are currently missing. Before creating a new archive, see the [packaging notes](packaging.md), available only in the full source tree.
+Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The original release files are currently missing. Before creating a new archive, see the [packaging notes](packaging.md).
 
 The desktop smoke runner needs X11 and Xtst development files and Xvfb. Wayland checks use Qt 6 QML and Qt Wayland Compositor. The SSH fixture uses local OpenSSH client and server binaries with temporary keys. The benchmark build also needs OpenSSL libcrypto and zlib development files. The codec comparison uses pdftoppm and ImageMagick.
 

@@ -1,12 +1,20 @@
 # Reproducible source capture
 
-## Source archives and the planned runtime
+## Clean Linux installations
 
-This page documents source distribution. The [product vision](product.md#what-gets-distributed) describes a future headless core, separately selectable viewer and standard and user plugins. The [migration plan](../ROADMAP.md#product-migration) tracks their delivery. Neither archive below is a standalone binary release.
+Run `tests/test_m7_3_install.sh` from the full tree with the [desktop dependencies](guide.md#quick-start), a built `build/ghostty-vt`, the pinned Ghostty checkout, Info-ZIP, binutils, Python 3.10+, Xvfb, ImageMagick 7 and Typst. The test creates a private `$HOME/.n2t-m73-pkg`, refuses an existing directory and removes its fixture on exit. Both builds use a fresh extraction of the source ZIP. The paper and draft compile from the full tree.
 
-For new captures, check that both formats include `docs/product.md` and `docs/guide.md`. The full snapshot also carries the roadmap, architecture paper and wire draft. Historical hashes below belong to their original inputs. Do not overwrite those artifacts to update the documentation.
+- **Headless** — Build `make core`. Copy `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. The test denies graphics package queries, checks all three executables with `ldd` and starts, queries and stops the relocated service.
+- **Desktop** — Build `make programs`. Copy the same files, the sibling `n2t-*` executables, staged `plugins/` pairs and `ghostty-vt/lib/libghostty-vt.so*` with their relative links intact. After moving, both terminal paths resolve the bundled library via `$ORIGIN`. For a private prefix set `N2T_PLUGIN_PATH="$prefix/plugins"` before starting the manager. This replaces the standard search directory. The system install uses `/usr/lib/n2t/plugins`.
+- **User extensions** — Install the executables from `examples/external-{app,picker,viewer}` under `$HOME/.local/share/n2t/plugins`. The test removes the PDF and web programs and manifest pairs, checks missing-app errors and repeats the [external demonstrations](../tests/test_m6_2_external.sh) using the installed programs. The test host links the extracted server objects to supply authorized channels for preview and layout.
 
-Before offering a runtime bundle, test it outside the build tree. Verify server startup with no graphics libraries, discovery from both plugin locations, remote use without a local copy of the app and continued operation when optional plugins are omitted. Inspect library search paths, optional runtime assets and redistribution notices for each shipped component.
+On the Linux verification host, all 14 standard entries were selected, including web and PDF. After their removal, no remaining executable linked CEF or Poppler. All eight external checks passed, including three user plugin selections, remapped help, live preview, tab switching and reconnection in both viewers.
+
+PDF requires Poppler GLib and Cairo to build with `programs`. Web builds only when CEF is detected and needs [separate runtime assets](../plugins/web/README.md). Neither source archive is a self-contained binary release. Preserve `LICENSE`, the [vendored notices](../thirdparty/README.md), `thirdparty/fstr.LICENSE`, the utf8proc license and the Ghostty license when distributing the corresponding components. Review additional runtime dependencies separately.
+
+Both archives carry the migration notes and baseline JSON, public headers, schema, generated bindings, protocol tests, draft sources and license, plugin manifests and external examples with their READMEs. The full snapshot adds the roadmap, paper, PDFs and pinned Ghostty source. Links to the roadmap and paper require the full tree. Both input lists include `docs/migration/m7-results/` and its repeat samples. Historical hashes below belong to their original inputs.
+
+**Before publishing a full snapshot**, rebuild both documents with `make docs` (which writes to `build/docs`) or `typst compile --root .` into `docs/paper/` and `docs/rfc/`, where the packager reads them. The current copies in `docs/paper/n2t-paper.pdf` (18 pages, includes M7) and `docs/rfc/n2t-protocol.pdf` (29 pages, Draft 01, protocol 1.2) match the Typst sources.
 
 ## Planned release
 
@@ -47,7 +55,7 @@ make package BUILD_DIR=build/candidate &&
   sha256sum -c n2t-source.zip.sha256
 ```
 
-Each run replaces `n2t-source.zip` in `BUILD_DIR` (default `build`). Check the listing under `n2t-source/` for sources, tests, build files, protocol bindings, vendored headers and notices, license and contributor docs. Exclude local state, Git history, binaries, papers, PDFs, reports and the Ghostty checkout. Keep the exact ZIP and digest together for [patch review and pinned Ghostty setup](../COLLABORATORS.md).
+Each run replaces `n2t-source.zip` in `BUILD_DIR` (default `build`). Check the listing under `n2t-source/` for sources, tests, build files, protocol bindings, vendored headers and notices, license and contributor docs. Exclude local state, Git history, binaries, the paper, PDFs, local reports and the Ghostty checkout. Keep the exact ZIP and digest together for [patch review and pinned Ghostty setup](../COLLABORATORS.md).
 
 ## Release recovery and cleanup
 
