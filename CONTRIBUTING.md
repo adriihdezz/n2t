@@ -1,6 +1,6 @@
 # Contributing to n2t by email
 
-Hugo maintains n2t locally. There is no hosted n2t repository. We exchange source snapshots and patches by email. This workflow leaves the [GPLv3 license](LICENSE) unchanged.
+Hugo maintains n2t locally; GitHub is a public mirror and pull requests are closed automatically. Send patches by email / mailing list (`git format-patch` / `git send-email`). This workflow leaves the [GPLv3 license](LICENSE) unchanged.
 
 ## Designing a change
 

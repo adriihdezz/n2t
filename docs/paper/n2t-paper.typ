@@ -7,7 +7,6 @@
   show "CSL-93–2": "CSL-93-2"
   it
 }
-
 #let fixed(value, places) = {
   let parts = str(calc.round(value, digits: places)).split(".")
   let fraction = parts.at(1, default: "")
@@ -26,269 +25,160 @@
 #show: ieee.with(
   title: [Persistent, Shared Graphical Sessions in n2t],
   authors: ((name: "n2t project"),),
-  abstract: [n2t separates application processes from their viewers. A C server retains per-surface drawing commands, pixels, and composition state so multiple viewers can attach to a running session. Version 0.2 adds a supervisor for named application sessions and a native SDL window whose tabs switch among them. Application lifetimes are independent of tab selection. In a recorded pre-v0.2 headless comparison with #pathbench.profiles.shaped.per_leg_rtt_ms ms RTT and #pathbench.profiles.shaped.per_direction_mbps Mbit/s per direction on both legs, raster damage replay cut mean server-to-viewer stream bytes per interaction from #baseline-egress to #damage-egress. Viewer input-to-commit latency fell from #shaped-p50 at p50 and from #shaped-p95 at p95. All reconstructed frames matched. Both builds sent raw viewer tiles. A separate payload experiment favors Zstd over gzip for large updates while LZ4 uses less CPU. A separate local experiment examines WebSocket upgrade and input delivery with queued output in the C SDK. Earlier P7.2 measurements cover structured terminal and editor updates and compressed raster uploads.],
+  abstract: [n2t lets several viewers share a running graphical application. A C server retains commands and pixels for each surface. Once a viewer acknowledges the base image, the server can send just the changes. In a pre-v0.2 headless comparison with #pathbench.profiles.shaped.per_leg_rtt_ms ms RTT and #pathbench.profiles.shaped.per_direction_mbps Mbit/s per direction on both legs, this cut mean viewer-bound bytes per interaction from #baseline-egress to #damage-egress. Input-to-commit latency fell from #shaped-p50 at p50 and from #shaped-p95 at p95. Both builds sent raw tiles. Every reconstructed frame matched.],
   index-terms: ("remote display", "composition", "thin clients", "session sharing"),
   bibliography: bibliography("refs.bib", style: "ieee"),
-  lang: "en",
-)
-
+  lang: "en")
 #let node(body, fill: rgb("#edf2f6")) = block(
   width: 100%, height: 25pt, radius: 3pt, fill: fill,
-  stroke: 0.6pt + rgb("#526478"), align(center + horizon, body),
-)
+  stroke: 0.6pt + rgb("#526478"), align(center + horizon, body))
 #let diagram(body, caption) = figure(
   block(width: 100%, text(size: 8.5pt, font: "TeX Gyre Heros", body)),
-  kind: image, caption: caption,
-)
+  kind: image, caption: caption)
 // Source links resolve relative to the PDF's usual location in docs/paper.
 #let repo(path, body) = link("../../" + path, body)
-
 #let result-table(columns, alignment, header, cells) = table(
   columns: columns, align: alignment, stroke: none, inset: (x: 2.5pt, y: 3pt),
   fill: (_, y) => if y == 0 { luma(222) } else if calc.odd(y) { luma(245) },
-  table.header(..header), ..cells,
-)
-
+  table.header(..header), ..cells)
 = Introduction
+How can a viewer join a running application without replaying its history? In one n2t window, a shell can describe scrolling in cells while a PDF tab supplies pixels. Each app runs in a named session. Plugins keep the live PTY or editor process when viewers switch tabs or leave.
 
-A terminal running a shell and a PDF preview can occupy tabs in the same n2t window. A terminal can describe a scroll in cells, while a PDF renderer can supply pixels. Each managed application runs in its own named server session. The server manages surface ownership, composition, and viewer attachments. Plugins retain application state, such as a PTY or an embedded editor process. A viewer can leave and return while the server and producers continue to run. The server stores its scene in memory and removes a producer's surfaces when its connection is lost.
-
-*Migration status (17 December 2026).* S1, M0–M6, M7.2 and M7.3 are complete. All stock suites passed the post-review retest, including `smoke-ssh-loss`. M7.1 remains open for physical Hyprland testing, hardware key-to-display latency and live tailnet/WAN validation.
-
-@overview shows the process boundaries. A viewer subscribes to surfaces and draws the scene locally. A second viewer attaches to the same scene through its own connection and flow-control window. Sharing creates additional delivery work and can hold raster snapshots in memory while viewers finish receiving them.
-
-#diagram(
-  grid(
-    columns: (1fr, 1fr), gutter: 5pt, align: center,
-    node([Terminal / editor plug-in]), node([PDF / browser plug-in]),
-    [↓ Cells and commands · ↑ Input], [↓ Tiles or SHM · ↑ Input],
-    grid.cell(colspan: 2, node([#strong[n2t-server] · Sessions, surfaces, composition], fill: rgb("#dce8f1"))),
-    [↓ Frames · ↑ ACKs and input], [↓ Frames · ↑ ACKs and input],
-    node([Native SDL3 viewer]), node([Browser SDL3 / WASM viewer]),
-  ),
-  [The server fans out committed surface state and routes permitted input back to producers. Shared-memory descriptors are confined to the Unix-socket path.],
-) <overview>
-
+Input travels viewer → server → producer. Display updates return along the same path (@overview). Both legs add propagation, serialization and queueing. In P7.2, structured terminal and editor commands reduced viewer traffic and compressed raster damage reduced producer traffic. Replaying damage also cut latency for current viewers (@path-evaluation), though software presentation can obscure transport savings.
+#diagram(grid(columns: (1fr, 1fr), gutter: 5pt, align: center,
+  node([Terminal / editor plug-in]), node([PDF / browser plug-in]),
+  [↓ Cells and commands · ↑ Input], [↓ Tiles or SHM · ↑ Input],
+  grid.cell(colspan: 2, node([#strong[n2t-server] · Sessions, surfaces, composition], fill: rgb("#dce8f1"))),
+  [↓ Frames · ↑ ACKs and input], [↓ Frames · ↑ ACKs and input],
+  node([Native SDL3 viewer]), node([Browser SDL3 / WASM viewer]),
+),
+  [The server fans out committed surface state and routes permitted input back to producers. Shared-memory descriptors are confined to the Unix-socket path.]) <overview>
 = Related Work
+X separates applications and display services. LBX optimizes and compresses X traffic on slow links @x @lbx. Pike’s 8½ and Rio expose window services through per-process namespaces @eight @plan @rio. n2t requires application integration. Producers batch asynchronous updates with explicit commits to embedded surfaces, using typed messages accessible to browsers over WebSocket.
 
-X separates applications from the display service. LBX adds compression and protocol optimizations for low-bandwidth X links @x @lbx. n2t uses asynchronous events and explicit frame commits so a producer can batch a visual update. It requires application integration. Pike's 8½ and Rio expose window services through per-process namespaces @eight @plan @rio. n2t uses a tree of embedded surfaces with typed messages that a browser can exchange through WebSocket.
+VNC’s RFB coalesces changes between valid framebuffers into individually encoded rectangles on viewer request @vnc @rfb. THINC intercepts driver operations and pushes low-level commands with nonblocking, shortest-remaining-size-first scheduling. It reported up to a 4.8-fold speedup in its WAN web comparison @thinc. In n2t, plugins send terminal cells or report raster changes. Viewer credit controls server push.
 
-Richardson, Stafford-Fraser, Wood, and Hopper describe RFB updates as coalesced rectangles between valid framebuffer states, with the encoding chosen per rectangle and delivery driven by viewer requests @vnc @rfb. Baratto, Kim, and Nieh's THINC intercepts display-driver operations and pushes low-level commands, using nonblocking delivery and shortest-remaining-size-first scheduling. Its WAN web benchmark reported up to a 4.8-fold speedup against the systems tested @thinc. n2t uses explicit plugin commands to preserve structures such as terminal cells, and takes raster damage from cooperative producers. It pushes committed state to viewers using per-attachment credit.
+Lai and Nieh found latency often dominated bandwidth on Internet2. A 66 ms request wait ruled out 24 fps on their VNC video path @lai-wan. Yang et al. found eager push helped video and forced compression slowed one system on fast links @yang-display. We therefore separate cadence, bytes and CPU by leg. Wayland and Waypipe exchange typed objects and buffers and support proxying existing clients @wayland @waypipe. Mosh synchronizes terminal state with local echo @mosh.
+= Architecture and Design
+== Server and Wire Protocol
+The core and flat SDK use C (native GNU11) for buffer control and direct SDL3, Ghostty VT and CEF access. Out-of-process plugins can vary language and host without a runtime-specific ABI, at the cost of encoding, transport and lifecycle management. The #repo("tests/test_thirdparty.c", [vendor smoke test]) covers bundled `flag.h` (CLI), `conf.h` (Lua), `cum.h` (arrays) and `fstr.h` (fuzzy search). Release validation targets Linux with native libraries and Unix process interfaces. Keep the repository layout for links from `build/docs/n2t-paper.pdf`.
 
-Lai and Nieh's Internet2 study found latency often dominated bandwidth. The tested VNC video path waited 66 ms for another request, precluding 24 fps under those conditions @lai-wan. Yang, Nieh, Selsky, and Tiwari found eager push helped their video workloads and that forced compression slowed one tested system on high-bandwidth links @yang-display. These findings motivate examining delivery cadence, bytes, and CPU separately on each n2t leg. Wayland and Waypipe provide precedents for typed objects, buffer exchange, and proxying existing clients @wayland @waypipe. Mosh demonstrates terminal-specific local echo and state synchronization @mosh.
+*Framing.* The #repo("docs/rfc/n2t-protocol.typ", [protocol draft]) adds per-viewer desktop composition and routed input in 1.2 to 1.1’s catalog and session operations. A packed 12-byte little-endian header carries a 32-bit payload length, 16-bit opcode and flags fields, and 32-bit target ID. The server assigns session and surface IDs. Explicit lengths support validation and command iteration without aligned struct casts. Binary fields allow borrowed slices valid within the receive buffer’s lifetime.
 
-= Architecture Decision Record
+The #repo("protocol/n2t.json", [schema]) in `protocol/n2t.json` defines layouts, opcodes and capabilities. The #repo("tools/n2t-gen", [generator]) produces checked-in C, Lua and Zig codecs. Forgoing a general serializer and its tools leaves compatibility, dispatch and validation to n2t. Wire changes require schema edits, regenerated bindings, behavioral and interoperability updates to the #repo("docs/rfc/n2t-protocol.typ", [RFC]), implementation in #repo("server/n2t_server.c", [the server]) and checks in #repo("protocol/tests/check.sh", [`protocol/tests/check.sh`]). The #repo("libn2t/n2t_frame.c", [framer]) handles partial I/O. The draw iterator checks nested clips. #repo("tests/test_protocol.c", [Codec]) and #repo("tests/test_framing.c", [framing]) tests cover formats, lengths and invalid commands.
 
-This paper covers development through v0.2, including stabilization, raster damage replay, C SDK changes, and management of application sessions. The source tree has since added a native picker, Session Overview, in-window stop confirmation, browser address defaults, changes to browser scrolling and a Foot profile. Keep the repository layout when following project links from `build/docs/n2t-paper.pdf`. The #repo("docs/rfc/n2t-protocol.typ", [protocol draft]) specifies wire behavior. @historical reports the earlier performance evidence. @path-evaluation measures raster replay with both legs shaped, @sdk-evaluation examines local C SDK work, and @codec-evaluation compares lossless encodings for the remaining pixel bytes. These measurements predate the v0.2 supervisor, picker, and native tabs.
+*Negotiation.* After transport setup and any authentication, `HELLO` and `HELLO_ACK` require matching major versions and select the lower minor and intersecting capabilities. The server queues its ACK and `CAPABILITIES` together. The #repo("libn2t/n2t_client.c", [Client SDK]) checks the echoed role and granted mask (possibly a subset), then flushes that mask and its payload limit while awaiting server capabilities. It validates these before synchronous return. Both use the smaller limit, at most 16 MiB. The server gates requests on the echo and times out incomplete setup. Stream order needs no further reply. Pathbench adds a PING/PONG readiness barrier. See #repo("tests/test_client_sdk.c", [SDK tests]) and #repo("tests/test_server.c", [server tests]).
 
-== Where rendering happens
+*Atomicity.* On `FRAME_COMMIT`, the #repo("server/n2t_scene.c", [scene]) replaces changed layers on one surface, concatenating that commit’s draw lists. Private staging preserves untouched pixels and hides failed decodes. A full-width first write need only copy rows outside its band. Independent surface sequences let compositions mix commits. The in-memory #repo("server/n2t_session.c", [session store]) keeps the latest state for reattachment without redraw, per-frame requests or unbounded history. Producer disconnection removes its surfaces. #repo("tests/test_scene_session.c", [scene tests]) cover detach, replay, sequences and atomicity.
+#diagram(grid(columns: (1fr, 1fr), gutter: 5pt, align: center,
+  node([Draw list(s)]), node([Raster tile / SHM damage]),
+  [↓ Append commands], [↓ Patch pending pixels],
+  grid.cell(colspan: 2, node([#strong[Frame commit] · Publish changed layers for one surface], fill: rgb("#dce8f1"))),
+  [↓ Retained commands], [↓ RGBA8 damage or snapshot],
+  grid.cell(colspan: 2, node([Viewer queues · Per-surface ACK and frame credit])),
+),
+  [The server retains the full raster and can send only damaged regions when the viewer has acknowledged the base commit.]) <commit-path>
+*Fan-out.* The #repo("server/n2t_server.c", [server]) multiplexes nonblocking peers in one `poll` loop and tries output after dispatch, including cross-peer replies. Each commit scans clients and serializes per attachment within peer limits. Independent queues share CPU. Per-surface ACKs grant credit within a 64-entry sent window. Ordinary owners get no `FRAME_ACK`. For authorized private desktop UI, the server forwards validated ACKs with the producer’s surface ID replacing the output-local stream ID. Viewers ACK each applied commit before presentation.
 
-The core and flat SDK use C (GNU11 in the native build), giving native access to SDL3, Ghostty VT, and CEF and direct control of buffer ownership. A runtime-specific plugin ABI would tie applications to that runtime. An out-of-process wire interface allows independent plugin languages and hosts at the cost of encoding, transport, and lifecycle management. The project vendors `flag.h` for CLI parsing, `conf.h` for Lua configuration, `cum.h` for array utilities, and `fstr.h` for fuzzy search. The #repo("tests/test_thirdparty.c", [vendor smoke test]) checks their build integration. The release validates Linux, where the application plugins rely on native libraries and Unix process interfaces.
+A 1 MiB output high-water mark pauses replay between tiles. Each output buffer caps at 128 MiB. Stalled viewers can skip commits and recover by snapshot. Paused replays share immutable versions, keeping old pixels alive for coherent tiles and commits. #repo("tests/test_server.c", [Server integration tests]) check replay, credit, ACK validation, recovery after exhaustion and paused pixels across replacement.
 
-Text producers send positioned runs, grid cells, primitives, and clips. The #repo("gui/n2t_gui_render.c", [SDL3 renderer]) uses SDL_ttf and caches glyph textures. Geometry comes from the producer while fonts and rasterization can vary by viewer. An all-pixel path would centralize rendering and transmit the resulting pixels. An all-command path would require mapping PDF or browser painting into the command vocabulary. Hybrid surfaces let those plugins render their own pixels and use commands for structured content. WebRender provides a precedent for separating display lists from painting @wr. Allocation and copying remain in draw, raster, and codec paths.
+*Damage selection.* Like RFB @rfb, n2t needs a valid base. A joining viewer receives composition, commands and full RGBA8 raster tiles. Only an exact ACK of the preceding commit with none outstanding permits damage. Missing or stale ACKs, skipped updates and invalidation on resize force snapshots. Bounded resize history identifies stale tiles and SHM damage through the next commit after shrink (B5).
 
-== What a commit retains
+The scene records overall bounds for deferred delivery and up to eight rectangles covering tile and SHM writes. At the eight-region limit it considers merging an earlier pair for a distant write. For eligible viewers it compares regions of 1,024 to 65,536 pixels against the old raster once per commit, sharing trimmed bounds. This avoids overhead on small writes and long scans on large ones. Immediate replay merges nearby rectangles at no extra byte cost and uses multiple regions only if cheaper than one box including raw headers at that viewer’s tile limit.
 
-On `FRAME_COMMIT`, the server replaces the changed layers for one surface. It concatenates draw lists submitted in that commit and stores the resulting commands. It stages pixel writes privately, preserving untouched pixels from the previous raster. A full-width first write can seed only the rows outside the band. This saves a full image copy on replacement while keeping failed decodes invisible. Each surface has its own sequence. A composition containing several surfaces can therefore expose updates from different commits.
+*Scheduling.* Bulk tiles can precede keys in stream order @thinc @yang-display. To bound hidden decode work the server yields between messages at 4 MiB estimated raster work per client turn, charging at least one full image for the first write over a retained raster. It tries eligible writes before refilling replays. A paused replay saving at least 512 KiB per call waits for writes through that batch. An extra scan and possible idle time limit encoding ahead of input. Burst tests check key progress on plain, encrypted and WebSocket streams without guaranteeing latency @thinc.
 
-A new attachment receives composition information and retained surface state, including the full raster in RGBA8 tiles for a raster surface. The server retains only the latest committed draw payload, and the SDL renderer replaces its list on commit. The terminal and Neovim plugins therefore send complete grids. A one-line edit incurs the cost of a full grid, and a newly attached viewer can reconstruct the text without replaying prior edits.
+For Overview, #repo("server/n2t_server.c", [the server]) uses retained state and dirty flags to defer replaceable `N2T_VIEW_MODE_PREVIEW` frames while bytes or ACKs remain pending @salsify. Foreground writer, spectator and control traffic bypass deferral. Previews resume round-robin after drain and acknowledgment to avoid starvation.
+== Transports, Compression and Security
+The #repo("libn2t/n2t_transport.c", [transport interface]) separates framing from sockets and pipes. Over Unix, producers pass shared memory (SHM) via `SCM_RIGHTS` @unix and hold dirty rectangles until `SHM_RELEASE`. The server copies dirty rows directly into its raster, saving socket bytes. The #repo("server/n2t_server.c", [server]) requires matching effective server UID via `SO_PEERCRED` (Linux, OpenBSD) or `getpeereid()` (macOS, FreeBSD, NetBSD, DragonFly). Lookup failure denies access. Unsupported platforms fail compilation. Tests ran on Linux with mocked compilation elsewhere.
 
-#diagram(
-  grid(
-    columns: (1fr, 1fr), gutter: 5pt, align: center,
-    node([Draw list(s)]), node([Raster tile / SHM damage]),
-    [↓ Append commands], [↓ Patch pending pixels],
-    grid.cell(colspan: 2, node([#strong[Frame commit] · Publish changed layers for one surface], fill: rgb("#dce8f1"))),
-    [↓ Retained commands], [↓ RGBA8 damage or snapshot],
-    grid.cell(colspan: 2, node([Viewer queues · Per-surface ACK and frame credit])),
-  ),
-  [The server retains the full raster and can send only damaged regions when the viewer has acknowledged the base commit.],
-) <commit-path>
+*Remote access.* The SDK opens a non-PTY SSH subprocess to `n2t-bridge` @ssh. An optional Go `tsnet` #repo("contrib/n2t-tsnet/main.go", [sidecar]) forwards a tailnet TCP port @tsnet. Both relay bytes to Unix sockets under the bridge account, leaving remote admission to SSH login or tailnet rules. The GUI offers `REMOTE_REPLAY` on nonlocal paths for compression through either bridge. SSH flow control can delay keys behind bulk traffic @ssh. On Linux, during close or failed setup the SDK polls the child process descriptor when available, reaps via `waitpid` and skips extra sleep after SIGKILL @pidfd. Transport tests mock close and escalation.
 
-Keeping the latest state in the #repo("server/n2t_scene.c", [scene]) allows reattach without a producer redraw, an unbounded update history, or a request for every frame. Reconstructible sparse text would require a retained grid or a checkpoint and delta history. The #repo("server/n2t_session.c", [session store]) is in memory. Application continuity requires the producer and server to remain connected. The #repo("tests/test_scene_session.c", [scene tests]) exercise detach and reattach, sequence checks, and commit atomicity.
+Alongside plain TCP, optional encrypted TCP authenticates a fixed-size reply before sending ChaCha20-Poly1305 records. Its custom libsodium handshake uses static and ephemeral keys, a pinned server key and configured pre-shared key. The native GUI omits SDK crypto options. The WASM #repo("gui/wasm/README.md", [WebSocket adapter and loader]) carry binary n2t messages @ws with documented HTTPS proxy TLS termination. The server accepts requested roles and checks ownership and read-only restrictions. Admission requires a trusted boundary. See #repo("tests/test_crypto_ws.c", [Crypto and WebSocket tests]) and #repo("contrib/n2t-tsnet/main_test.go", [relay tests]). Independent QUIC streams would need explicit cross-stream commit ordering @quic.
 
-== Fan-out and two-leg performance
+*Connection setup.* Both TCP ends disable Nagle with `TCP_NODELAY` @tcp. After synchronous resolution the native SDK allows ten seconds for dialing, separate from protocol setup. Refusal advances immediately. After 250 ms of silence another socket can try the other family or another same-family address. With both slots busy, the oldest eligible attempt can yield after two seconds if its family has a successor and replacement leaves at least 250 ms. This preserves each family’s last chance but risks losing slow successes. Only the winner continues. Lower-level asynchronous connect retains its descriptor on deferred failure. #repo("tests/test_client_sdk.c", [Wrapped socket tests]) simulate refusals, stalls and deadlines, establishing order under controlled readiness. Resolution and selection can still delay Internet setup.
 
-The #repo("server/n2t_server.c", [server]) multiplexes nonblocking peers in a single `poll` loop and attempts output after dispatch, including output generated for another peer. Each commit scans clients for attachments and encodes delivery against each peer's payload limit. Per-surface ACKs advertise frame credit, capped by a 64-entry sent window. Ordinary owners receive no `FRAME_ACK`. For authorized private desktop UI streams, the server forwards validated viewer ACKs to the producer, replacing the output-local stream ID with the producer’s surface ID. An ACK does not certify physical display. A 1 MiB output high-water mark pauses replay between tiles and a separate 128 MiB cap per output buffer limits queued output. Behind a stalled view the server can skip intermediate commits and deliver the latest snapshot. Paused viewers of the same replaced raster share a reference to the immutable image. This preserves tile and commit coherence while retaining old pixels until the corresponding replays finish. Independent queues let viewers progress at different rates. Fan-out still consumes per-viewer serialization and shares server CPU. #repo("tests/test_server.c", [Server integration tests]) cover replay, credit, and ACK validation.
+The C SDK peeks at bounded HTTP upgrade chunks (`recv`, `MSG_PEEK`), polls on would-block, finds split terminators, consumes only HTTP and verifies WebSocket acceptance @ws. Coalesced fragments remain readable (`POLLIN` on `n2t_client_fd`). Reassembly requires exactly one n2t frame per binary message. The #repo("tests/test_client_sdk.c", [SDK regression test]) splits the terminator, appends a fragment and checks external readability before continuation.
 
-An interactive update follows viewer → server → producer for input and producer → server → viewer for display. Each leg contributes propagation, serialization, and queueing. Damage and compression can reduce producer ingress. The saved server baseline replayed full raw rasters, so even a small edit incurred a surface-sized transfer from the server to each viewer. The scene records the preceding commit as the raster base and tracks both the bounds of all tile and SHM writes and a cover of up to eight rectangles. The server considers damage only when the viewer has ACKed the exact base and has no outstanding commits. Deferred delivery uses the overall damage bounds when this condition holds. Joins, stale or missing ACKs, skipped updates, and invalidated bases such as after a resize use a full snapshot. For eligible immediate updates the server compares the sparse cover with one bounding box using raw bytes including headers at the viewer’s tile limit. It merges nearby rectangles when this adds no bytes and uses multiple regions only for a strict saving. The scene still retains a full raster.
+*Duplex I/O.* Draining output delays keys, while prioritizing input can starve replies. SDK `step` offers up to 16 KiB per write during input and 128 KiB after a would-block read, probing again on progress. It may group eight short reads before bulk writes and offers writes on complete frames even under continuous input. Explicit flush and final half-close writes differ. Tests inject input after empty probes, fragment pipe reads, block writes and check descriptor order. Limits bound attempts only. Callers drive I/O.
 
-RFB similarly sends changed rectangles against a valid framebuffer, with refresh requests controlling delivery @rfb. n2t uses its existing per-attachment ACK and credit to establish a safe base for server push. THINC and the earlier remote display studies motivate prompt delivery and limiting bulk traffic in the shared stream @thinc @yang-display. n2t preserves stream order, so queued tiles can still precede interactive messages. @path-evaluation measures both legs with a single viewer. The server tests exercise snapshot recovery after credit exhaustion and verify that a paused replay retains the correct pixels when a later commit replaces the raster.
+*Pixels.* Raw tiles save codec work. The SDK falls back to raw unless the requested lossless codec (LZ4 blocks or Zstd frames) is negotiated and shrinks the tile @lz4 @zstd. The server bounds decoding, checks size against layout and selects a codec per viewer tile after damage selection and row packing, independently of ingress codec or SHM. See #repo("libn2t/n2t_compress.c", [Codec helpers]), #repo("tests/test_framing.c", [codec tests]) and #repo("tests/test_transport.c", [transport tests]) for codecs and descriptor passing.
 
-== Wire protocol and handshake
+*Commands.* Older readers reject compressed draw flags. Viewers and spectators need `DRAW_LIST`, `ZSTD` and `DRAW_ZSTD` plus nonlocal transport or remote replay via a local bridge. To cover compact terminal and UI updates, we lowered #repo("server/n2t_server.c", [the server's]) level-1 Zstd threshold from 4,096 to 512 bytes per unsplit payload. Output including a four-byte size prefix must fit seven eighths of input (12.5% saving). The native SDK checks negotiated limits, single frame, decoded size and inner length before delivering ordinary commands, preserving app and producer interfaces. Immediate broadcasts share one temporary encoding attempt across independent queues, limits and credits. Late joins and deferred replays start from raw commands.
+== Sessions, Tabs and Pickers
+The #repo("tools/cli/native/command.cpp", [native CLI]) contacts a #repo("tools/cli/native/manager.cpp", [supervisor]) via private Unix socket. Managed destinations negotiate lifecycle and viewer leases. The #repo("tools/cli/native/destination.cpp", [destination]) gives the selected app a scoped connection. With standalone listeners the legacy supervisor tracks processes and viewer tokens. Either way the server owns surfaces, replay and routing.
 
-Protocol 1.2 extends the catalog and session operations introduced in 1.1 with per-viewer desktop composition and routed input. It retains the packed 12-byte little-endian header with a 32-bit payload length, 16-bit opcode and flags fields, and a 32-bit target ID. Version and capability negotiation begins with `HELLO` and `HELLO_ACK`. Peers match the major version, select the lower minor version, and intersect capability masks. They exchange payload limits through `CAPABILITIES` and use the smaller limit, with a protocol ceiling of 16 MiB. Session and surface messages address server-assigned IDs. Explicit lengths let readers validate the payload and walk commands without relying on aligned C struct casts.
+*Lifetime.* Explicit names pin sessions by default. Remote apps, Neovim and whiteboard default to persistent, other unnamed local bundled apps to temporary. Independent apps set defaults and launch flags override them. Folder-generated names respect `term` defaults (temporary locally, persistent over SSH). Reuse preserves pin state.
+- Last normal close ends a temporary app immediately. Unexpected loss starts `--timeout` (default 30 seconds). `n2t list` shows remaining seconds (`expires_in` with `n2t list --json`). Reattachment cancels expiry.
+- Deliberate detach pins sessions on lease release. Pinned apps survive viewer exits while supervisor, server and producer run. Restart recovery needs application-specific checkpoints.
 
-The #repo("protocol/n2t.json", [schema]) and #repo("tools/n2t-gen", [generator]) drive the checked-in C, Lua and Zig codecs. Direct binary fields allow borrowed receive slices with buffer-scoped lifetimes. A general-purpose serializer would provide an existing tooling ecosystem. The explicit frame instead keeps codecs independent of a serialization runtime and makes the project responsible for compatibility, dispatch rules, and validation. The #repo("libn2t/n2t_frame.c", [framer]) handles partial I/O, and the draw iterator validates nested clips. #repo("tests/test_protocol.c", [Codec]) and #repo("tests/test_framing.c", [framing]) tests cover wire formats, lengths, and invalid commands.
+*SSH.* With `--host`, JSON requests reach the remote CLI and local supervisor over SSH for destination-side launch. Managed viewers open a separate channel via `n2t _view KEY` to select a scoped bridge endpoint. Direct viewers use `n2t-bridge`. Both use `BatchMode=yes` and can share one authenticated OpenSSH transport. Losing it affects both channels. Automatic fallback needs fresh noninteractive credentials.
 
-*Specification maintenance.* `protocol/n2t.json` defines wire layouts, opcodes and capability values. The #repo("docs/rfc/n2t-protocol.typ", [RFC]) specifies behavior and interoperability, #repo("server/n2t_server.c", [the server]) implements those requirements, and this paper records design decisions, results and proposals. Wire changes require schema updates, regenerated bindings, RFC revisions and corresponding checks in #repo("protocol/tests/check.sh", [`protocol/tests/check.sh`]).
+The #repo("tools/cli/native/connect.cpp", [`n2t connect` command]) accepts only a validated `user@host` line from a #repo("plugins/connect/main.c", [local SDL dialog]). Both fields require ASCII validation with errors visible for correction. OpenSSH invokes the same executable via `SSH_ASKPASS` for fingerprint inspection and explicit confirmation. Masked passphrases have no such ASCII restriction. Passwords and passphrases go directly by pipe to OpenSSH, bypassing supervisor and display protocol. The command opens a private control socket and starts the remote picker. Batch channels share it only for exact destination matches. Exit closes the master and removes its temporary directory.
 
-After transport setup, the server queues `HELLO_ACK` and its own `CAPABILITIES` in response to `HELLO`. The client returns the agreed mask and its limit. The server gates application requests on that exchange and times out incomplete setup. The C SDK validates the echoed role and the granted mask in `HELLO_ACK`, sends and flushes its capability echo, then validates the server's `CAPABILITIES` before returning from the synchronous handshake. This lets the echo travel while the SDK waits for the server's capabilities and preserves stream order for the first application request. Waiting for the granted mask matters because the server can offer a subset of the requested capabilities. The exchange requires no extra server reply to the echo. Pathbench adds a PING/PONG to confirm readiness at the server. Transport authentication, where configured, precedes n2t negotiation. #repo("libn2t/n2t_client.c", [Client SDK]), #repo("tests/test_client_sdk.c", [SDK tests]), and #repo("tests/test_server.c", [server tests]) trace both sides.
+*Recovery.* To avoid repeating unseen commands on reported bridge loss, the #repo("gui/main.c", [viewer]) drops client, scene and queued input, keeps the window and retries on a cancellable worker. The #repo("tools/cli/native/tabs.cpp", [coordinator]) holds the lease and checks fresh session ID, wire name, program and launch ID because replacements may reuse names and IDs. Recovery preserves spectator mode and never launches apps.
 
-== Transports, compression, and admission
+Retries wait 250, 500, 1,000 and 2,000 ms with five seconds each through first surface configuration. Two stable seconds reset the budget. Close or detach cancels recovery. Failed release RPCs leave token and reason in private #repo("tools/cli/native/manager.cpp", [CLI]) storage for a later command to that host. Cleanup needs surviving client runtime and supervisor.
 
-Unix sockets support shared-memory descriptor passing with `SCM_RIGHTS` @unix. The producer submits a dirty rectangle and holds its storage until `SHM_RELEASE`. This avoids putting pixel bytes into the producer's socket stream. The server reads the dirty rows and copies them into its retained raster. On byte-stream transports, a producer can send raw tiles or negotiate LZ4 blocks or Zstd frames for the pixel payload @lz4 @zstd.
+*Native tabs.* Version 0.2’s supervisor and SDL window replaced terminal-specific multiplexing. The #repo("tools/cli/native/tabs.cpp", [CLI coordinator]) manages membership and leases per named app. Background apps run and accept other viewers. Only the active app has a display connection from this window. Switching clears scene and input, reconnects and replays in place, trading setup time for fewer subscriptions.
 
-Raw tiles avoid codec work. LZ4 and Zstd offer lossless alternatives per tile. The SDK falls back to raw if the requested codec was unnegotiated or encoding fails to shrink the bytes. The server decodes into a bounded buffer and checks the decoded size against the tile layout. Each connection negotiates independently. The server selects a fresh encoding for each viewer tile after damage selection and row packing. Producer compression and SHM therefore have no bearing on the viewer’s ability to decode a replay. The historical dirty/full comparison holds the codec fixed. #repo("libn2t/n2t_compress.c", [Codec helpers]), #repo("tests/test_framing.c", [codec tests]), and #repo("tests/test_transport.c", [transport tests]) cover the data paths and descriptor passing.
+An inherited Unix packet socket carries GUI actions and switches. Child CLIs transfer sessions via a private window socket. Existing tabs gain selection. Different hosts and read-only attachments open separate windows. The #repo("tools/cli/native/manager.cpp", [local RPC client and supervisor]) share a C++17 binary with one JSON request per connection. The supervisor watches local viewer connections for loss. Transfers pass open descriptors so hidden leases survive launcher exit.
 
-The #repo("server/n2t_server.c", [server]) admits Unix peers only when their UID matches the server’s effective UID. Linux and OpenBSD use `SO_PEERCRED`. macOS, FreeBSD, NetBSD and DragonFly use `getpeereid()`. Lookup failure denies admission. Unsupported platforms fail compilation. Verification covered Linux at runtime and the other platform branches through mocked compile checks.
+The native GUI handles rendering, input and #repo("libn2t/n2t_keys.h", [default leader bindings]). Ctrl+Space gives three seconds to open a terminal or picker, cycle or select tabs, change persistence or detach the group. The prefix leaves title and strip unchanged. Commands precede app input (B1–B2). When space allows, background highlighting keeps labels constant in width without brackets. Close releases leases. Detach can save private runtime tab order for restoration from matching live pinned sessions.
 
-For SSH, the SDK launches a non-PTY command channel to `n2t-bridge`, which relays bytes to the server's Unix socket @ssh. The optional Go `tsnet` sidecar independently forwards a tailnet TCP port to that socket @tsnet. These bridges are byte relays. The GUI offers `REMOTE_REPLAY` on nonlocal viewer transports so the server can use negotiated compression across either relay. The server’s Unix peer check sees the local bridge account, so tailnet access rules and SSH login policy govern admission at the remote boundary. The sidecar has offline relay checks. A live tailnet deployment is outside the evaluation.
+Stop confirmation defaults to Cancel. An in-tab overlay replaces a blocking system dialog so SDL keeps processing events and frames. The #repo("tools/cli/native/tabs.cpp", [coordinator]) rejects stale wire names before stopping the app and can select a remaining tab. This local workflow uses session and surface messages supported by server and browser.
 
-Draw replay requires a separate opt-in because older readers reject compression flags on draw lists. A viewer or spectator must negotiate `DRAW_LIST`, `ZSTD` and `DRAW_ZSTD` on a nonlocal path or request remote replay through a local bridge. The server keeps the original commands for snapshots and tries level 1 on each eligible unsplit payload of at least 4,096 bytes. The output buffer holds at most seven eighths of the input, including a four-byte size prefix. The native SDK checks the negotiated limit, single frame, decoded size and inner length before delivering ordinary commands. This preserves application and producer interfaces.
+*Picker.* Frozen v0.2 used Tk and optional Pycairo thumbnails. Reusing the SDL3 viewer unifies preview commands, tiles and composition and keeps the window and renderer on selection. The #repo("tools/cli/native/picker.cpp", [coordinator]) calls the #repo("tools/cli/native/command.cpp", [CLI dispatcher]) in process for `list`, launching, attaching, toggling and stopping. All picker tabs share CLI discovery, launch checks, trusted Lua configuration when present, SSH policy and tab management. Remote actions still use SSH.
 
-The server also supports plain TCP and an optional encrypted TCP mode. The latter uses a project-specific libsodium handshake with static and ephemeral keys, a server key pin and a configured pre-shared key, followed by ChaCha20-Poly1305 records. The native GUI connects without supplying the SDK's crypto options. The WASM adapter carries n2t frames in binary WebSocket messages @ws. Its documented HTTPS setup terminates TLS at a proxy. The in-server handshake accepts a client's requested protocol role. Read-only and ownership checks control operations once connected, while the implementation relies on a trusted deployment boundary for admission. Per-session user authorization remains a deployment limitation.
+The coordinator validates IDs, supplies forms for compact All and Running lists, groups Overview sessions and sends NUL-delimited fields over the tab socket. It checks returned actions and keys. F5 refreshes in place. The #repo("plugins/picker/window.c", [C window]) passes labels and aliases to the #repo("plugins/picker/picker_core.c", [shared picker core]). #repo("thirdparty/fstr.h", [fstr]) ranks fuzzy matches mapped back to rows. Local draw lists use the #repo("gui/n2t_gui_render.c", [viewer renderer]) without keystroke or drawing round trips.
 
-The C SDK uses `recv` with `MSG_PEEK` to inspect bounded chunks of the WebSocket HTTP upgrade response and polls if the socket would block. It scans for the HTTP header terminator across chunk boundaries, consumes only the HTTP response, and verifies the server accept value @ws. Any WebSocket bytes received alongside the response stay in the socket, so `poll` on the descriptor returned by `n2t_client_fd` still reports `POLLIN` after the upgrade. The C SDK reassembles fragments and requires exactly one n2t frame per binary message. The #repo("tests/test_client_sdk.c", [SDK regression test]) splits the terminator across writes, appends the first WebSocket fragment to the final write, and checks external readability before the peer sends the continuation. The fixed-size encrypted TCP handshake authenticates the reply before encrypted frames are sent. TCP connect and accept use `TCP_NODELAY`, the socket option for disabling Nagle's algorithm @tcp. Resolver and address selection can still delay setup.
+*Session Overview.* Leader then `o` opens cards grouped by window, saved tab groups and remaining sessions while the coordinator holds leases. `--tree` aliases `n2t picker --overview`. Arrows or `hjkl` navigate rows and cards. Enter selects or adds a tab.
 
-SSH channel flow control can delay small messages sharing a channel with bulk traffic @ssh. On Linux, when a process descriptor is available, the SDK polls it for child exit during SSH cleanup and reaps through `waitpid` @pidfd. After sending SIGKILL it avoids an additional sleep. This affects close and failed setup cleanup. The transport tests include mocked SSH close and signal escalation.
+Up to nine #repo("plugins/picker/preview.c", [live previews]) start immediately as spectators without input or resize. Each slot cancels obsolete work and limits rapid SSH replacements to one start per 100 ms. A worker handles blocking negotiation and destruction. Waiting for the #repo("libn2t/n2t_transport.c", [SSH transport]) to reap its child can delay reuse. SDL processes up to 32 messages per preview step and ACKs commits. Scene coordinates, producer cells and #repo("gui/n2t_gui_render.c", [viewer’s fonts]) feed textures scaled within 1280 × 800 pixels and reusable during search. The #repo("tests/native/picker.cpp", [pixel test]) checks half-size output against a scaled viewer capture.
+== Rendering, Text Grid and Composition
+Producers set geometry via positioned runs, cells, primitives and clips. The #repo("gui/n2t_gui_render.c", [SDL3 renderer]) caches SDL_ttf glyph textures. Fonts and rasterization may vary locally. Hybrid surfaces avoid centralizing all rendering or translating PDF and browser painting into commands. WebRender also separates display lists from painting @wr. Draw, raster and codec paths still allocate and copy.
 
-The common #repo("libn2t/n2t_transport.c", [transport interface]) keeps framing independent of sockets and pipes. SSH reuses existing login policy at the cost of a subprocess and relay. The #repo("contrib/n2t-tsnet/main.go", [sidecar]) isolates the Go dependency. Browser access uses the #repo("gui/wasm/README.md", [WebSocket adapter and loader]) with the same n2t messages. Independent QUIC streams would require explicit ordering for commits spanning streams @quic. #repo("tests/test_crypto_ws.c", [Crypto and WebSocket tests]) and #repo("contrib/n2t-tsnet/main_test.go", [relay tests]) exercise the implemented adapters.
+*Composition.* SDL3 main callbacks share event and rendering structure across native and WASM viewers @sdl. One window composes a selected root and embedded children by parent-relative offsets, clips and stacking order. Separate windows delegate placement to the OS. Shared layout requires the server to reject cycles, hit-test visible surfaces front to back and translate pointer coordinates for owners. Focus follows participants and pointer presence follows surface attachments. Applications resolve concurrent edits.
 
-== Composition, GUI, and input
+Viewers can replay session trees or attach to and detach from individual surfaces. Spectators and read-only viewers cannot control input, resize or write the shared clipboard. Active-viewer sizing, componentwise minima across eligible viewers and fixed canvases trade reflow against clipping or wasted space. The GUI centers and fits fixed trees proportionally, maps pointers back and keeps tabs in window coordinates. Shrinking can hurt legibility without changing the grid.
 
-The native GUI displays a selected root and its embedded children in one SDL window. SDL3's main callbacks let the desktop and WASM viewers share the event-loop structure @sdl. The viewer composes parent-relative offsets, clipping rectangles, and stacking order. The server rejects cycles and hit-tests the visible tree front to back, translating pointer events into the targeted surface's coordinates. The server tracks focus per participant and pointer presence per surface attachment. It forwards permitted input to the surface owner. Concurrent edits are resolved by the application. The whiteboard negotiates `POINTER_SOURCE` to identify the viewer behind each routed event. It tracks each pen separately and cancels that pen when the viewer leaves.
+*Input.* The GUI scales for local density, uses a configurable Gogh-derived palette and uploads staged texture changes. Focus gates clipboard sync. Physical HID transitions and repeats stay separate from committed UTF-8 for shortcuts. Local echo would need terminal prediction and correction @mosh. See #repo("gui/n2t_gui_input.c", [event mapper]), #repo("gui/main.c", [GUI]), #repo("tests/test_gui.c", [GUI tests]) and #repo("tests/test_pubsub_sharing.c", [sharing tests]).
 
-A session attachment can replay its surface trees. Viewers can also attach to or detach from individual surfaces. Spectators and read-only viewers cannot inject controlling input, resize, or write the shared clipboard. The server supports an active-viewer viewport, componentwise minima across eligible viewers, and a fixed canvas. These policies trade reflow against unused space or clipping. For a fixed canvas the GUI fits the entire surface tree into the available area while preserving its aspect ratio. It centers the result and maps pointer positions back into canvas coordinates. The tab strip stays in window coordinates. A smaller window can reduce text legibility without changing the producer’s grid.
+SDL sends bare scancodes. Terminals also accept page 7 in the upper half of a 32-bit usage. Enter (`0x28` or `0x70028`) shares one #repo("plugins/term/vt_backend.c", [key lookup]). Masking all pages would create false shortcuts. Text cannot recover missing controls. #repo("tests/test_vt_backend.c", [encoder tests]) cover Enter, application cursors and page 9 rejection. The #repo("tests/test_term.c", [PTY test]) checks page-qualified Ctrl+C press, repeat and release. Synthetic encodings leave physical desktop shortcuts open (B1).
 
-Separate viewer windows can delegate workspace placement to the OS. An embedded tree shares layout across viewers and requires server-side hit-testing and event routing. SDL shares rendering and callback structure across native and browser builds. The GUI uses a local pixel-density transform, a configurable Gogh-derived palette, and dirty texture uploads from staged pixels. Physical HID transitions and repeats are separate from committed UTF-8 text, so shortcuts and text entry can coexist. The GUI gates clipboard synchronization on focus and acknowledges applied commits before presentation. Routing input to the owner supports arbitrary plugins and shared interaction. Mosh-style local echo requires terminal-specific prediction and correction @mosh. See the #repo("gui/n2t_gui_input.c", [event mapper]), #repo("gui/main.c", [GUI]), #repo("tests/test_gui.c", [GUI tests]), and #repo("tests/test_pubsub_sharing.c", [sharing tests]).
+*Text replay.* SDL replaces its list on commit. Changed rows alone lost prior output. Terminal and Neovim send full visible grids on change (B3–B4), even for one-line edits, so late viewers need no history. Sparse replay would need retained cells or checkpoints and deltas. Tests cover retained rows, idle updates, reattachment and every fixture cell during live Neovim redraw.
 
-== Input and connection decisions
+*Grid geometry.* Terminal cells originally measured 10 × 20 pixels versus 8 × 16 for Neovim and immediate-mode controls. Inferring font size from row height fails for 29 px Iosevka NFM, which needs 37 px rows. Per-app faces also changed the strip on switches. The #repo("plugins/imgui/n2t_grid.h", [shared grid]) maps rows and columns to ordinary fills and runs. Zero-sized runs select the viewer font size and fit cached glyphs to terminal cells. Terminal and Neovim keep per-cell styling. Documents, browser pixels and freehand strokes retain independent coordinates.
 
-*Keyboard identity.* The SDL viewer sends bare scancodes. The terminal also accepts page 7 in the upper half of the 32-bit usage. Enter (`0x28` or `0x70028`) reaches the same #repo("plugins/term/vt_backend.c", [key lookup]). Masking every page would turn unrelated controls into shortcuts. Text commits cannot recover missing control keys. The #repo("tests/test_vt_backend.c", [encoder tests]) check Enter, application cursor mode and page 9 rejection. The #repo("tests/test_term.c", [PTY test]) exercises page-qualified Ctrl+C through press, repeat and release. The keyboard review compared synthetic encodings, leaving desktop shortcut delivery (B1) open.
+The #repo("tools/cli/native/command.cpp", [CLI]) reads terminal settings per window including All and Running, adding Lua work before listing. It clears omitted inherited overrides so child windows can restore defaults. The #repo("contrib/foot.lua", [Foot profile]) separates measured dimensions from font files. The manager sends geometry even over SSH for PTY sizing, controls and pointer mapping. Font paths and pointer visibility stay local. Reattachment can mismatch an existing grid. The terminal enforces history limits and sends selection colors in cell commands.
 
-*Address fallback.* After synchronous resolution the native SDK gives TCP dialing ten seconds, separate from protocol setup. Refusals advance immediately. After 250 ms of silence a second socket can try the other family or another address of the same family. With both slots active, the oldest eligible attempt can yield after two seconds if its family has a successor and the scheduled replacement leaves at least 250 ms. This protects a family's last chance but can discard a slow success. Only the winner continues. The lower-level asynchronous connect keeps its descriptor on deferred failure. #repo("tests/test_client_sdk.c", [Wrapped socket tests]) simulate refusals, stalls and deadlines. The transport review uses controlled readiness, so these checks establish selection order without predicting Internet setup times.
-
-*Duplex progress.* Draining output first delays keys. Always returning input first can starve replies. C SDK `step` offers up to 16 KiB of frame bytes per write with active input and 128 KiB after a would-block read, then probes again on progress. It can group eight short reads before a bulk write and gives complete frames a write opportunity even under continuous input. Explicit flush and the final half-close write follow separate rules. SDK tests inject input just after an empty probe, fragment pipe reads, block writes and check descriptor ordering. These limits bound individual attempts. The caller still drives I/O.
-
-== Managed application lifecycle
-
-The #repo("tools/cli/native/command.cpp", [native CLI]) contacts a #repo("tools/cli/native/manager.cpp", [supervisor]) over a private Unix socket. On managed destinations the supervisor uses negotiated operations for session lifecycle and viewer leases. The #repo("tools/cli/native/destination.cpp", [destination]) supplies a scoped connection to the selected application. When reusing a standalone listener the legacy supervisor tracks processes and viewer tokens itself. The server owns surfaces, replay and input routing in both cases.
-
-An explicit name pins a session by default. Among bundled apps, unnamed local sessions default to temporary except for Neovim and the whiteboard. Independent apps can declare their own persistence default. Remote sessions default to persistent. Launch flags override these defaults. A name generated by the folder picker leaves a new terminal subject to the configured `term` defaults (temporary locally, persistent over SSH). Reusing a terminal preserves its pin state. A temporary app exits immediately on the last normal viewer close. Unexpected loss of the last viewer starts a reconnect countdown (`--timeout`, default 30 seconds). `n2t list` shows the remaining seconds and `n2t list --json` reports them as `expires_in`. Reattachment cancels that deadline. Deliberate detach pins the affected sessions as their leases are released. A pinned app can survive all viewer exits while its supervisor, server, and producer continue to run. Persistence preserves a live process, so recovering its application state across host or server restarts would require an application-specific checkpoint.
-
-With `--host`, the CLI sends management requests as JSON over SSH to the remote CLI, which uses its local supervisor and launches the plugin on that host. The managed viewer opens a separate SSH channel through `n2t _view KEY`, which selects the scoped endpoint for the bridge. Direct viewers use bare `n2t-bridge`. Both commands use `BatchMode=yes`. OpenSSH can multiplex them over one authenticated connection. If the master exits, automatic sharing can fall back to fresh noninteractive authentication.
-
-In the #repo("tests/native/ssh_cli.cpp", [local OpenSSH test]), an initial list established a persistent master. After removal of the fixture's only private client key, management operations succeeded and both writer and spectator received frames. Closing the master then caused authentication to fail independently for listing and viewing. This checks reuse with a pipe-connected daemon and a headless viewer. Password entry and idle expiry were outside the test.
-
-For interactive login, the #repo("tools/cli/native/connect.cpp", [`n2t connect` command]) reads only a validated `user@host` line from a #repo("plugins/connect/main.c", [local SDL dialog]). The dialog keeps invalid characters visible for correction and checks both fields before submission. The ASCII restrictions on the destination do not apply to masked passphrases. OpenSSH invokes the same executable through `SSH_ASKPASS`. The user can inspect a host fingerprint before explicitly confirming it. Passwords and passphrases travel directly to OpenSSH through its pipe. Neither the supervisor nor the display protocol handles those answers.
-
-The command opens a private OpenSSH control socket and starts the remote picker. Management and display subprocesses use the socket only for an exact destination match and retain batch mode. This allows separate SSH channels to share authentication and the underlying transport. Loss of that transport affects both channels. A fresh batch connection requires noninteractive credentials. The command closes the master and removes its temporary directory on exit.
-
-== Universal tabs and picker
-
-The v0.2 native window takes over the tab workflow from the terminal-specific multiplexer. Each tab represents one named app session and the CLI coordinator holds a lease for each managed tab. Only the active session has a display connection from that window. Background apps continue to run and can still be viewed through other attachments. On a switch the GUI clears the previous session's surface and input state, opens a fresh display connection, and attaches to the selected session in the same SDL window. The server then replays retained state. This limits the window's display subscriptions to one app at the cost of connection setup and replay on each switch. Tabs show one session at a time, with embedded surfaces handled by composition within that session.
-
-The #repo("tools/cli/native/tabs.cpp", [CLI coordinator]) owns tab membership and lifetime policy. The native GUI handles rendering, input, and #repo("libn2t/n2t_keys.h", [default leader bindings]) and exchanges tab actions and switch requests with the coordinator over an inherited Unix packet socket. A private window socket lets a child CLI hand a newly opened session to the same coordinator. Opening a session already present selects its tab. A different host or a read-only attachment uses a separate window. With the default Ctrl+Space leader, users can open a terminal tab, cycle or select tabs, open the picker, change the active session's persistence, or detach the group. When space permits, the window draws a tab strip. The active tab has a highlighted background. Removing brackets keeps the label width constant as the selection moves. Closing the window releases its leases. A confirmed stop ends the current app, and the window can switch to a remaining tab. On detach the coordinator can record tab order in private runtime state. Attaching again can restore the group from matching sessions that are still running and pinned. Tab control is local to the native client. The server and browser viewer continue to use session and surface messages.
-
-Waiting for a system confirmation dialog used to block the SDL callback that handled the stop shortcut. The viewer now draws the confirmation over the active tab and returns to the event loop. It can process window events and incoming frames while the user decides. Cancel is the default. The #repo("tools/cli/native/tabs.cpp", [coordinator]) compares the requested session’s wire name with the active one before acting, rejecting delayed requests for a different wire name.
-
-== Native picker after v0.2
-
-The frozen v0.2 archive shipped a Tk picker with an optional Pycairo thumbnail renderer. The current picker reuses the viewer's SDL3 stack. A preview must interpret the same drawing commands, raster tiles and embedded surfaces as a full viewer. Sharing that implementation removes a second place to maintain composition semantics and drops the Tk and Pycairo dependencies. The CLI starts the same viewer for a picker and an app. Selecting a result keeps the SDL window and renderer alive.
-
-For a picker tab, the #repo("tools/cli/native/picker.cpp", [coordinator]) calls the #repo("tools/cli/native/command.cpp", [CLI dispatcher]) in process for `list`, launch, attach, toggle and stop. No local action recursively starts another CLI process. Remote management still uses SSH. The coordinator validates IDs, groups sessions in Overview, supplies application forms in All and Running, then sends NUL-delimited fields over the tab socket and validates the returned action and key. F5 refreshes the snapshot in place.
-
-The #repo("tools/cli/native/manager.cpp", [local RPC client and supervisor]) share a C++17 executable. The client sends one JSON request per connection. For a managed local viewer, the supervisor also watches the connection for an unexpected exit. A tab transfer passes the open descriptor to the receiving coordinator. A hidden tab keeps its lease even when the launching process returns.
-
-Commands and picker actions share launch validation, SSH policy and tab management. The CLI invokes Lua for a trusted configuration file when present.
-
-The #repo("plugins/picker/window.c", [C window]) handles SDL events and passes labels with their aliases to the #repo("plugins/picker/picker_core.c", [shared picker core]). The core uses #repo("thirdparty/fstr.h", [fstr]) to filter and rank fuzzy matches and maps hits back to row indices. The window builds an n2t draw list locally for the #repo("gui/n2t_gui_render.c", [viewer renderer]). Neither keystrokes nor picker drawing require a server round trip.
-
-The separate `n2t-picker` tool retains its earlier optimization. After SDL initializes video, All and Running set the overridable hints `SDL_RENDER_DRIVER=software` and `SDL_FRAMEBUFFER_ACCELERATION=0` only if SDL selected X11. A software renderer can still use an accelerated window surface. On Wayland, disabling acceleration can leave the window without framebuffer support. The managed viewer keeps SDL defaults across picker and app tabs.
-
-In five randomized rounds after warmup under Xvfb (X11, software GL), the standalone All picker with fixed application rows mapped in a median 251 ms at SDL defaults and 40 ms with both hints. Median RSS 450 ms after mapping fell from 106 to 14 MiB. Either hint alone left RSS near 106 MiB. These noisy spawn-to-`MapNotify` samples exclude discovery and Python. They measure neither first paint nor final CLI latency and may differ on hardware GPUs.
-
-== Session Overview preview lifetime
-
-All and Running show compact lists. Session Overview groups cards by current window, saved tab groups and remaining sessions. Arrow keys or `hjkl` move between rows and cards. Enter selects an existing tab or adds one. The leader followed by `o` opens Overview in the current SDL window. The coordinator retains app leases and sends the grouped list over the tab socket. The old Tree option, `--tree`, aliases `n2t picker --overview`.
-
-The embedded picker can show up to nine simultaneous #repo("plugins/picker/preview.c", [live previews]). A new preview starts immediately. The worker throttles rapid SSH replacements to one start per 100 ms per slot. It negotiates spectator access. The SDL thread processes up to 32 messages per preview step and acknowledges commits. Previews send neither input nor resize events.
-
-Each slot cancels obsolete work when its session changes. The worker handles the blocking handshake and client destruction, including waiting for the #repo("libn2t/n2t_transport.c", [SSH transport]) to reap its child. Slow cleanup can delay reuse of that slot.
-
-The picker uses the #repo("gui/n2t_gui_render.c", [viewer’s fonts]) and the producer’s cell geometry. It draws in scene coordinates, scaling each thumbnail texture to fit within 1280 × 800 pixels. Search edits can reuse the cached texture. The #repo("tests/native/picker.cpp", [pixel test]) compares a half-size preview with a scaled viewer capture.
-
-== A shared text grid
-
-The terminal originally used 10 × 20 pixel cells while Neovim and the immediate-mode toolkit defaulted to 8 × 16. Some controls estimated the font size from row height. The viewer also selected a face by application, so changing tabs could change the strip itself. A font’s pixel size and its line height are distinct. At 29 px, the configured Iosevka NFM face needs a 37 px row.
-
-The #repo("plugins/imgui/n2t_grid.h", [shared grid]) converts rows and columns to surface coordinates and emits ordinary fills and text runs. A zero run size selects the viewer’s font size. The native renderer fits these glyphs to the same cells as terminal text. Terminal and Neovim retain their cell commands for per-cell styling. The viewer can reuse cached glyphs across controls. The grid leaves document pixels, browser painting and freehand strokes in their own coordinates.
-
-The #repo("tools/cli/native/command.cpp", [CLI]) reads the terminal profile for each new window, including All and Running. This adds configuration work before the first list appears when a Lua profile exists. The manager passes geometry at launch, including over SSH. A remote producer needs the cell dimensions to place controls and interpret input. The viewer loads font files locally. Reattaching with different settings can leave an existing producer on its old grid. The historical picker timings above predate this change.
-
-In an Xvfb check with SDL software rendering, a repeated lowercase m in terminal output, a Neovim buffer and the tab labels used the same cached glyph texture across a switch. The default face on this host was Adwaita Mono at 16 px with 10 × 20 cells. With the local profile, the same check gave Iosevka NFM at 29 px with 15 × 37 cells. The picker windows used the corresponding face and spacing. Both Overview entry points reused the preview texture during search. These checks cover rendering and cache reuse. They give no estimate of hardware presentation latency.
-
-== Plugin boundaries
-
-*Discovery and launch.* The CLI and headless server share one entry point. The destination discovers installed applications and checks the selected executable before launch. The display host resolves the viewer independently.
-
-*Desktop implementations.* The server composes committed content across sessions for each negotiated desktop and routes input to authorized components. Replaceable commands, picker and tabs plugins use these interfaces. `n2t-commands` and `n2t-picker` gate stop confirmation on the forwarded private UI `FRAME_ACK` for the prompt. Two viewers can share an application while keeping their navigation independent. The bundled SDL workflow still uses a private coordinator, embedded picker, tab strip and local leader shortcuts.
-
-The 17 December retest measured a 3.62× speedup for Running and 2.14× for Overview relative to initial M7 after consolidating SSH requests (@m7-results). Each SSH value is a single sample. Instrumentation isolated 92% of the after-idle timing gap between fast and slow Xvfb keys to presentation scheduling. Physical latency remains unverified.
-
-#figure(
-  result-table(
-    (1fr, auto, auto, auto), (left, right, right, right),
-    ([*Measurement (ms)*], [*M0*], [*Initial M7*], [*17 Dec retest*]),
-    (
-      [Local decoded echo p50, Zstd off], [0.477], [1.806], [0.472],
-      [Running to selection], [726.33], [2,874.43], [794.58],
-      [Overview to first preview], [1,465.21], [3,642.74], [1,704.73],
-    ),
-  ),
-  caption: [Local echo and delayed SSH timings (one sample per SSH result).],
-) <m7-results>
+For explicit regular faces the viewer seeks matching family bold. Synthetic bold widened 29 px Iosevka NFM M from 15 to 17 pixels before fitting it back into a 15-pixel cell. Dedicated bold preserves width. A #repo("tests/test_gui.c", [pixel comparison]) checks direct bold loading. The cursor defaults to foreground unless configured. Opaque blocks change cell background and contrast the character. Movement restores even unchanged rows. Translucent overlay measurements apply only to archived code.
+== Plugins and Sandboxing
+CLI and headless server share an entry point. The destination discovers and checks app executables before launch. The display host resolves its viewer independently. Negotiated desktops compose across sessions and route authorized input so viewers can share apps with independent navigation. Replaceable commands, picker and tabs use these interfaces. `n2t-commands` and `n2t-picker` require the prompt’s forwarded private `FRAME_ACK` before stop confirmation. The bundled local SDL workflow retains its coordinator, picker, strip and shortcuts.
 
 - *Terminal and editor.* #repo("plugins/term/vt_backend.h", [The VT interface]) wraps the Zig-built Ghostty VT library pinned at `ebb2320` for the release. A PTY connects the plugin to the shell, while the plugin owns scrollback, cursor, selection, and clipboard integration. #repo("plugins/nvim/nvim_ui.c", [Neovim]) uses MessagePack RPC and `ext_linegrid` for a single grid. Session-scoped `cwd.changed` events connect producers through the #repo("server/n2t_pubsub.c", [broker]), avoiding direct coupling while requiring topic and payload agreement. See #repo("tests/test_vt_backend.c", [VT]) and #repo("tests/test_nvim.c", [editor tests]).
 - *UI and composition.* #repo("plugins/imgui/n2t_ui.c", [The immediate-mode helper]) rebuilds commands from plugin-owned state and leaves retained visual output to the server. It avoids putting widget objects into the wire protocol. The #repo("examples/layout/layout_tree.c", [layout example]) manages split, tab, and floating placement. The #repo("plugins/picker/picker_core.c", [picker]) supplies fuzzy selection. See #repo("tests/test_ui.c", [UI]), #repo("tests/test_layout.c", [layout]), and #repo("tests/test_picker.c", [picker]).
 - *Pixel producers.* #repo("plugins/image/main.c", [Image]) uses tiles or SHM for pan and zoom. #repo("plugins/pdf/pdf_core.c", [PDF]) uses Poppler/Cairo and compares output tiles, with polling-based live reload in the plugin. #repo("plugins/web/web_core.c", [Web]) tracks CEF paint damage in tiles and forwards input to the off-screen browser. This reuses mature source renderers at the cost of extra native dependencies. #repo("plugins/files/main.c", [Files]) reads directories on the plugin host. It sends draw commands for the tree and text previews and raster tiles for image previews. See #repo("tests/test_image.c", [image]), #repo("tests/test_pdf.c", [PDF]), #repo("tests/test_files.c", [files]), and #repo("tests/smoke_web.lua", [CEF smoke coverage]).
-- *Shared drawing.* #repo("plugins/board/board_core.c", [Whiteboard]) keeps vector strokes and individual pen state at the owner. App-side state allows geometry to be replayed as commands while the server remains application-agnostic. See #repo("tests/test_board.c", [whiteboard]) and #repo("tests/smoke_plugins.lua", [live plugin coverage]).
+- *Shared drawing (B6).* #repo("plugins/board/board_core.c", [Whiteboard]) owns vector strokes for command replay. Negotiated `POINTER_SOURCE` separates overlapping pens and cancels each on departure or target loss. Scene, server and #repo("tests/test_board.c", [whiteboard]) tests cover resize races, interleaved drags, disconnect and focus loss. See #repo("tests/smoke_plugins.lua", [live plugin coverage]).
 
-*Browser scrolling.* CEF can report a large repaint even when parts of the page stay fixed. After the first full paint, the #repo("plugins/web/web_core.c", [web plugin]) compares the affected parts of 64 × 64 tiles with its retained view. It carries pending damage across paints and merges adjacent dirty tiles before upload. This trades local comparisons for fewer redundant pixel transfers. The #repo("plugins/web/main.c", [event loop]) shortens its network wait from 10 ms to 2 ms for 250 ms after wheel input. This can increase wakeups during scrolling. The 30 frames/s setting still limits browser paint cadence. The #repo("tests/smoke_web.lua", [loopback test]) checks delivered pixels with both shared memory and tile uploads. It does not measure physical display latency.
+*Synchronized output.* The #repo("plugins/term/main.c", [terminal plugin]) queries Ghostty’s `DEC 2026` mode @dec-2026. Mode 2026 defers `FRAME_COMMIT` for at most 32 ms to avoid freezes, torn TUI redraws and redundant SSH commits. Reset, deadline, resize, theme reload or exit flushes one atomic frame.
 
-*Browser addresses.* The #repo("plugins/web/main.c", [web plugin]) accepts an initial address at launch or collects it in the tab before starting CEF. Image, PDF and Layout use the same #repo("plugins/imgui/n2t_prompt.h", [input control]) when launched without content. The prompt and content share one surface, so remote input follows the usual event route. Resolving a bare host to HTTPS there gives direct launches and managed tabs the same default. An explicit HTTP URL still works for a local development server. The default applies only at startup. The navigation callback continues to check the scheme of each top-level URL supplied by CEF.
+*Browser.* After initial full paint, the #repo("plugins/web/web_core.c", [web plugin]) compares affected portions of 64 × 64 tiles against retained pixels, carries damage across paints and merges adjacent dirty tiles. Local comparisons reduce redundant uploads on broad CEF invalidations. For 250 ms after wheel input the #repo("plugins/web/main.c", [event loop]) cuts network waits from 10 ms to 2 ms, potentially increasing wakeups. Paint stays capped at 30 frames/s. The #repo("tests/smoke_web.lua", [loopback test]) checks SHM and tile pixels without physical timing.
 
-*Cursor contrast.* The terminal uses an explicit cursor color when supplied and otherwise follows the default foreground. An opaque block over text changes the cell background and draws the character in contrasting ink. Movement restores the previous cell even when the underlying row is unchanged. Earlier measurements of translucent cursor overlays describe the archived implementation.
+The #repo("plugins/web/main.c", [web plugin]) takes a launch address or prompts before starting CEF. Image, PDF and Layout share that #repo("plugins/imgui/n2t_prompt.h", [input control]) for empty launches. Reusing the content surface preserves remote routing. Direct and managed launches default bare hosts to HTTPS only at startup and allow explicit HTTP for local development. Navigation checks every top-level CEF URL scheme.
 
-*Terminal configuration.* The #repo("contrib/foot.lua", [Foot profile]) records measured cell dimensions separately from the font file. The terminal needs those dimensions to size the PTY and map pointer coordinates, even when it runs on a host without the viewer’s fonts. For an explicitly configured regular face, the viewer looks for a matching bold face in the same family. At 29 px, synthetic bold widened the Iosevka NFM letter M from 15 to 17 pixels before fitting it back into a 15-pixel cell. The dedicated bold face keeps the original width. A #repo("tests/test_gui.c", [pixel comparison]) checks the styled cell against a directly loaded bold face. Each new viewer takes its font and pointer settings from the current CLI configuration. The CLI clears inherited overrides for omitted settings so that a new window can return to the defaults even when its parent still uses the profile. The terminal applies the history limit and encodes selection colors in the existing cell commands. This keeps font paths and pointer visibility off the wire. Changing the viewer font alone can leave it mismatched with an existing session’s cell dimensions.
+*Isolation.* #repo("libn2t/n2t_sandbox.h", [A 62-line inline helper]) applies unprivileged Linux Landlock @landlock after opening startup sockets and targets for `n2t-tabs`, `n2t-commands`, `n2t-image` and `n2t-pdf`. It uses `PR_SET_NO_NEW_PRIVS` and filesystem rules without user namespaces or `bwrap`, skipping unsupported kernels. Live reload keeps only read access to the watched PDF. Landlock, synchronized output, preview pacing and reusable Zstd contexts required no new dependencies or wire changes.
+= Evaluation
+P7.2, Pathbench (@path-evaluation), C SDK (@sdk-evaluation) and codec results predate v0.2’s supervisor, picker and tabs. Later tests use the v0.3 working tree. Matching viewers can share a one-frame lag. The #repo("tools/bench/native/p72.cpp", [P7.2 checks]) therefore compared archived hashes with regenerated rasters and terminal/editor replay using the archived font (`P72_TEXT=1`). #repo("tools/bench/native/pathbench.cpp", [Pathbench checks]) regenerated the seed and 120 measured raster hashes and recomputed summaries. Both audits reuse fixture code and preserve original timings.
+== Display Representations (P7.2) <historical>
+The pre-stabilization #repo("tools/bench/README.md", [P7.2 harness]) ran the real server and SDK viewer on one Linux Intel Core i5-12450H host at 640 × 432. Each case used three runs of 30 actions after setup and six warmups per run. To catch merged or discarded updates @slow, each action awaited a verified visual result. Separate transport invocations checked per-action RGBA hashes across modes and repeats per workload. Compilation checks both `bench-results` archives, which include raw samples and binary hashes @bench.
 
-== Stabilization and remaining limits
+- `n2t-term` and Ghostty VT appended four lines to a full PTY viewport. Embedded Neovim replaced the first buffer line. Both compared commands against a near-server adapter rasterizing identical commands to full raw RGBA over n2t with the same SDL software renderer and font.
+- One deterministic 64 × 64 patch compared Unix SHM against raw dirty tiles and emulated dirty against full Zstd uploads.
 
-- *Leader input and discovery (B1–B2).* The prefix leaves the title and tab strip unchanged while the viewer waits up to three seconds for a command. The native viewer consumes leader commands before forwarding input to the app. The CLI supplies the session list for all picker tabs.
-- *Text state (B3–B4).* Changed-row submissions dropped earlier terminal output across commits. Terminal and Neovim now emit complete visible grids for changed views. Coverage includes retained rows, idle updates and reattach, and a live Neovim redraw that checks every cell in its fixture. This preserves replay at the cost of full-grid traffic.
-- *Raster and shared input (B5–B6).* Bounded resize history lets the scene recognize stale tiles and SHM damage through the next commit after shrink. Per-viewer pointer sources keep overlapping whiteboard gestures independent, with cancellation on leave or loss of the routed target. Scene, server, and board tests cover resize races, interleaved drags, disconnect, and focus loss.
+*Accounting.* Latency spans SDK input submission to complete viewer-memory frame. User and system CPU include post-timer hashing, server, viewer, producer, adapter and children. Peak RSS takes the maximum sampled sum, potentially double-counting shared pages. Both exclude harness and relay. Stream counts omit TCP/IP headers and local traffic. Plaintext includes framing and payload.
 
-*Nested Wayland.* The #repo("plugins/picker/window.c", [picker]) passes dialog results to the SDL event loop. Initializing the full user event gives cancellation a null path and prevents an invalid free. On Qt Wayland under Xvfb, the GTK portal and Zenity returned the selected file and folder paths and left the form editable on cancellation. The #repo("tests/native/tabs.cpp", [tab suite]) also checked Foot selection colors and opening a tab with right Ctrl+Space followed by `c`. On Hyprland 0.57.2 under headless labwc at scale 1, the #repo("tests/test_hyprland_headless.sh", [focused window test]) measured 15 × 37 pixel cells and opened a tab without a keyboard leave event. Separate checks covered both Ctrl keys, all 16 palette entries, selection, the block cursor and pointer visibility. Physical input on the original desktop remains unverified.
-
-*Packet loss.* A separate #repo("tests/native/network_loss.sh", [Linux loopback test]) ran TCP raster replay in fresh network namespaces. With netem configured for 1% loss, three runs recorded 493, 483 and 552 packet drops. Controls recorded zero drops. TCP retransmissions occurred in both conditions. In each run, both raw and Zstd viewers completed three rounds of tiny, noisy and full-frame updates. Reconstructed pixels, application byte counts and tile counts matched the reference throughout. This checks replay integrity while TCP remains connected. WAN latency and recovery from WAN outages remain unmeasured.
-
-*Sidecar reconnect.* In a loopback-only namespace the #repo("contrib/n2t-tsnet/tailnet_test.go", [two-node test]) used temporary tsnet identities and local control and DERP servers. The native server allowed one client. After a half-close and EOF, a second connection received a new client ID. Both connections negotiated capabilities and exchanged ping and pong. This verifies slot reuse. Production login, access rules and raster replay over tsnet remain untested.
-
-The checked-in bindings cover C, Lua and Zig. The editor uses a single grid. Durable sessions, per-session user authorization and live tailnet verification remain open. The release evidence covers Linux, with X11 and nested Wayland terminal runs, separate browser and CEF paths, and an offline sidecar relay.
-
-== Raster decisions under load
-
-The raster review isolates overdraw from coarse browser invalidations. At the eight-region limit the scene also considers merging an earlier pair to admit a distant write. For eligible viewers the server compares regions of 1,024 to 65,536 pixels with the previous image once per commit, sharing trimmed bounds before estimating each viewer’s raw cost. Smaller writes avoid comparison overhead and larger ones avoid long scans. Two distant 64 × 64 RGBA writes with one changed pixel each cost 32,844 raw bytes upstream in a synthetic pipe replay. Downstream they needed just 84 bytes, or zero on an identical repeat, excluding the common 20-byte commit. Each tile costs 38 bytes plus pixels. The commit still consumes credit. #repo("tests/test_server.c", [Two-viewer tests]) check that withholding an ACK forces full replay even on a repeat.
-
-Small compressed messages can hide substantial decode work. The server yields between messages at 4 MiB of estimated raster work per client turn, charging at least a full image for the first write over a retained raster. It attempts eligible writes before refilling replays. A paused replay saving at least 512 KiB in one call waits for transport writes through that batch. This trades an extra client scan and possible idle time for fewer encodes ahead of input. Server burst tests check key progress across plain, encrypted and WebSocket streams. These are scheduling checks without a latency guarantee @thinc.
-
-= Pre-stabilization Evaluation <historical>
-
-The archived P7.2 trials predate the stabilization pass. The following tables and timings apply to the recorded binaries and fixtures. The current harness can exercise damage replay to an acknowledged raster viewer. The later two-leg benchmark in @path-evaluation uses a different workload and timing endpoint.
-
-*Archive verification.* Agreement across viewers can miss a shared one-frame delay. In this audit the #repo("tools/bench/native/p72.cpp", [P7.2 checks]) matched archived hashes against regenerated raster images and terminal and editor replay with the archived font (`P72_TEXT=1`). The #repo("tools/bench/native/pathbench.cpp", [Pathbench checks]) regenerated the seed and 120 measured raster hashes and recomputed summaries. These checks reuse fixture code and leave the original timings unchanged.
-
-== Method
-
-P7.2 uses the real server, an SDK viewer, and a 640 × 432 viewport on one Linux host with an Intel Core i5-12450H. Each case has three runs of 30 measured actions after setup and six warm-up actions per run. The relay emulates 40 ms RTT and 20 Mbit/s in each direction. Nieh, Yang, and Novik showed that ordinary benchmark sequences can hide merged or discarded display updates @slow. The #repo("tools/bench/README.md", [P7.2 harness]) serializes actions and checks the completed visual result for each action.
-
-Terminal inputs append four lines to a full PTY viewport through `n2t-term` and Ghostty VT. Each Neovim input replaces the first buffer line in a real embedded editor. Text cases compare draw commands with an adapter that rasterizes the same commands near the server and sends a full raw RGBA image through n2t. Both use the same SDL software renderer and font. The raster fixture changes one deterministic 64 × 64 patch. Unix compares shared-memory damage with raw dirty tiles. The emulated link compares dirty and full-frame Zstd uploads. The runner checks matching per-action RGBA hashes across modes and repetitions for each workload. Each transport uses a separate invocation. The paper checks frame hashes across both datasets at compile time. The two P7.2 archives in the paper's `bench-results` directory record raw samples and binary hashes @bench.
-
-Latency runs from just before SDK input submission to a complete frame in viewer memory. CPU includes user and system time for the server, viewer, producer, and any adapter, including their children. Peak RSS is the largest sampled sum over those processes and can double-count shared pages. CPU and RSS exclude the harness and relay. CPU includes frame hashing after the latency timer stops. The plaintext stream counters include framing and payloads. Both configurations exclude TCP/IP headers and local traffic.
-
-The SSH cases use the same nominal link settings with OpenSSH over private pipes, a temporary host key, an authenticated client, and a forced `n2t-bridge` command. The relay shapes ciphertext with SSH compression disabled. Byte counts exclude session establishment and teardown. Channel control traffic can cross the measurement boundaries. CPU and RSS include the bridge and SSH endpoints. The two suites ran concurrently on one host. Scheduling and pipe buffering affect achieved rates. We use these measurements to compare display representations within each transport. They cannot isolate the cost of encryption.
-
+The relay imposed 40 ms RTT and 20 Mbit/s each way. OpenSSH used private pipes, temporary host key, authenticated client and forced `n2t-bridge`. The relay shaped ciphertext with SSH compression off. Counts exclude setup and teardown but channel control can cross boundaries. CPU and RSS include bridge and SSH endpoints. Concurrent suites shared one host. Scheduling and pipe buffers affect rates, preventing isolation of encryption cost.
 #let runs = json("bench-results/p7.2-benchmark.json").runs
 #let encrypted = json("bench-results/p7.2-ssh-benchmark.json").runs
 #let runs = runs + encrypted
@@ -299,25 +189,16 @@ The SSH cases use the same nominal link settings with OpenSSH over private pipes
          message: "Inconsistent frame hashes for " + workload)
 }
 #let cases = (
-  ("terminal", "local", "draw", "Term. draw"),
-  ("terminal", "local", "framebuffer", "Term. full"),
-  ("nvim", "local", "draw", "Nvim draw"),
-  ("nvim", "local", "framebuffer", "Nvim full"),
-  ("raster", "local", "dirty-raw", "Raster raw"),
-  ("raster", "local", "shm", "Raster SHM"),
-  ("terminal", "wan", "draw", "Term. draw"),
-  ("terminal", "wan", "framebuffer", "Term. full"),
-  ("nvim", "wan", "draw", "Nvim draw"),
-  ("nvim", "wan", "framebuffer", "Nvim full"),
-  ("raster", "wan", "dirty-zstd", "Raster dirty"),
-  ("raster", "wan", "full-zstd", "Raster full"),
-)
+  ("terminal", "local", "draw", "Term. draw"), ("terminal", "local", "framebuffer", "Term. full"),
+  ("nvim", "local", "draw", "Nvim draw"), ("nvim", "local", "framebuffer", "Nvim full"),
+  ("raster", "local", "dirty-raw", "Raster raw"), ("raster", "local", "shm", "Raster SHM"),
+  ("terminal", "wan", "draw", "Term. draw"), ("terminal", "wan", "framebuffer", "Term. full"),
+  ("nvim", "wan", "draw", "Nvim draw"), ("nvim", "wan", "framebuffer", "Nvim full"),
+  ("raster", "wan", "dirty-zstd", "Raster dirty"), ("raster", "wan", "full-zstd", "Raster full"))
 #let cases = cases + cases.filter(c => c.at(1) == "wan").map(
-  c => (c.first(), "ssh-wan", c.at(2), c.last()),
-)
+  c => (c.first(), "ssh-wan", c.at(2), c.last()))
 #let case-runs(workload, link, mode) = runs.filter(
-  r => r.workload == workload and r.link == link and r.mode == mode,
-)
+  r => r.workload == workload and r.link == link and r.mode == mode)
 #let metrics = cases.map(((workload, link, mode, label)) => {
   let trials = case-runs(workload, link, mode)
   let times = trials.map(r => r.samples.map(s => s.latency_ns)).flatten().sorted()
@@ -327,17 +208,11 @@ The SSH cases use the same nominal link settings with OpenSSH over private pipes
   (label, if link == "local" { "Unix" } else if link == "wan" { "WAN" } else { "SSH" },
    quantile(0.5), quantile(0.95), fixed(cpu.at(calc.floor(cpu.len() / 2)), 2), fixed(rss, 2))
 }).flatten()
-
-#figure(
-  result-table(
-    (auto, auto, 1fr, 1fr, 1fr, 1fr),
-    (left, left, right, right, right, right),
-    ([*Case*], [*Link*], [*p50 ms*], [*p95 ms*], [*CPU ms*], [*RSS MiB*]),
-    metrics,
-  ),
-  caption: [Input-to-frame latency (pooled nearest-rank percentiles), median run CPU per action, and peak sampled RSS.],
-) <performance>
-
+#figure(result-table(
+  (auto, auto, 1fr, 1fr, 1fr, 1fr), (left, left, right, right, right, right),
+  ([*Case*], [*Link*], [*p50 ms*], [*p95 ms*], [*CPU ms*], [*RSS MiB*]),
+  metrics,
+), caption: [Input-to-frame latency (pooled nearest-rank percentiles), median run CPU per action, and peak sampled RSS.]) <performance>
 #let wire = cases.filter(c => c.at(1) != "local").map(((workload, link, mode, label)) => {
   let trials = case-runs(workload, link, mode)
   let total(direction) = str(calc.round(
@@ -346,59 +221,31 @@ The SSH cases use the same nominal link settings with OpenSSH over private pipes
   ))
   (label, if link == "wan" { "WAN" } else { "SSH" }, total("toward_server"), total("from_server"))
 }).flatten()
+#figure(result-table(
+  (auto, auto, 1fr, 1fr), (left, left, right, right),
+  ([*Case*], [*Link*], [*Toward server*], [*From server*]), wire,
+), caption: [Mean plaintext (WAN) or encrypted (SSH) stream bytes per action across the emulated link, rounded to bytes. The viewer is remote for text and the producer is remote for raster.]) <traffic>
+*Text egress.* In @performance and @traffic, plaintext WAN terminal and Neovim commands averaged 28,613 and 29,268 downstream bytes/action versus 1,106,016 for either full frame. Even one edited line sent all pixels. At 20 Mbit/s, about 442 ms of serialization explains much of the gap. Rendering, forwarding and scheduling also contribute. Incremental rectangles and RFB compression could alter results @rfb.
 
-#figure(
-  result-table(
-    (auto, auto, 1fr, 1fr), (left, left, right, right),
-    ([*Case*], [*Link*], [*Toward server*], [*From server*]), wire,
-  ),
-  caption: [Mean plaintext (WAN) or encrypted (SSH) stream bytes per action across the emulated link, rounded to bytes. The viewer is remote for text and the producer is remote for raster.],
-) <traffic>
+Commands also lowered pooled Unix medians. Neovim full-frame run medians spanned 14.742–28.734 ms. Across four Unix and plaintext WAN text pairs, draw peak RSS was about 13 MiB lower. @performance includes the adapter’s rendering, extra local viewer and producer path and input forwarding.
 
-== Text results
+SSH terminal bytes averaged 28,664 versus 1,107,264 and Neovim 29,328 versus 1,107,271. Neovim draw medians varied enough to obscure small transport differences (SSH 78.720, 79.798, 64.771 ms versus plaintext 74.806, 74.621, 74.957 ms).
 
-As @performance and @traffic show, terminal draw traffic averaged 28,613 downstream bytes per action and Neovim averaged 29,268. The baseline sent 1,106,016 for either workload. The Neovim fixture edited one line. The full-frame adapter sent the same number of pixels for both text workloads. At 20 Mbit/s its downstream bytes alone require about 442 ms of serialization per action. This explains much of the WAN latency gap, with the adapter, rendering, and scheduling also contributing. RFB's compressed encodings and incremental rectangles could change the result @rfb.
+*Raster ingress.* With the producer remote and Zstd fixed, dirty uploads cut plaintext WAN upstream bytes about 67 times and median latency from 97.027 to 48.477 ms. Downstream stayed at 19 bytes/action because full raw replay was local. SSH averaged 1,041 versus 67,581 upstream bytes. Unix paths both copied into retained rasters and replayed full raw frames. Pooled SHM and raw medians were 4.647 and 4.210 ms. Overlapping run medians (4.372–5.045 and 3.726–4.445 ms) establish no stable advantage. Today’s harness supports acknowledged damage replay (@path-evaluation).
+== Two-Leg Raster Replay (Pathbench) <path-evaluation>
+Unlike @historical, this #repo("tools/bench/README.md#path-fanout-and-replay", [benchmark method]) measures raster egress too. Both the saved C baseline and damage build sent raw tiles before sparse selection and viewer compression. See the #repo("tools/bench/build-pair.sh", [baseline reconstruction instructions]). Headless Python peers on one Linux host reached TCP through separate plaintext proxies. Local forwarding ran unpaced. Shaping independently added #int(pathbench.profiles.shaped.per_leg_rtt_ms / 2) ms propagation and #pathbench.profiles.shaped.per_direction_mbps Mbit/s serialization per direction per leg @lai-wan.
 
-On Unix, the draw path also had lower pooled medians. The Neovim full-frame Unix run medians ranged from 14.742 to 28.734 ms. Across the four Unix and plaintext WAN text pairs, the draw cases used about 13 MiB less peak sampled RSS. The full-frame adapter adds rendering, a local viewer and producer path, and input forwarding. The CPU and RSS differences in @performance reflect the entire pipeline.
+For each build and profile, the plugin negotiated with a fresh server and seeded one #pathbench.width × #pathbench.height RGBA8 surface. Each key committed a deterministic raw #pathbench.patch_xywh.at(2) × #pathbench.patch_xywh.at(3) patch at (#pathbench.patch_xywh.at(0), #pathbench.patch_xywh.at(1)). Before another key @slow, the viewer checked sequence and all pixels and ACKed one credit. After #pathbench.warmup warmups each recorded raster got a SHA-256 hash. Seeds, frames and final UTF-8 draw responses matched throughout. The #link("bench-results/pathbench.json")[archive] includes binary hashes, samples and counters @pathbench-data.
 
-Over SSH, terminal draw commands used 28,664 downstream bytes per action against 1,107,264 for full frames. Neovim used 29,328 against 1,107,271. The three Neovim draw run medians were 78.720, 79.798 and 64.771 ms over SSH, compared with 74.806, 74.621 and 74.957 ms on the plaintext link. This variation makes small differences between transports difficult to interpret.
-
-== Raster results
-
-For the WAN raster runs the shaped link is on the producer side. Holding the codec fixed, sending a dirty Zstd tile cut upstream bytes by about 67 times and lowered median latency from 97.027 to 48.477 ms. Downstream shaped-link bytes stayed at 19 per action because the full raw pixel replay went to a local viewer. This historical comparison measures damage selection on ingress. @path-evaluation measures raster egress with both peers across shaped links.
-
-Over SSH, dirty raster uploads averaged 1,041 bytes per action against 67,581 for full uploads. Both use Zstd.
-
-On Unix, SHM had a pooled median of 4.647 ms versus 4.210 ms for raw tiles. The individual run medians overlapped (4.372–5.045 ms for SHM and 3.726–4.445 ms for raw), so this sample does not establish a stable latency advantage. In those P7.2 runs both paths copied pixels into the retained server raster and sent a full raw replay to the viewer.
-
-== Limits and next measurements
-
-The experiment covers one host, viewport, link profile, and viewer, with one action outstanding at a time. It does not measure optical presentation, GPU or browser performance, a physical WAN, encrypted TCP, loss, or congestion. The reported percentiles describe pooled samples. With three repetitions and a scripted workload, they provide limited evidence about tail latency under sustained interactive load. Three runs also give limited resolution for per-process resource differences, and periodic RSS sampling can miss transient peaks.
-
-The data cannot identify a break-even point between raw, LZ4, and Zstd across content, damage rates, and link speeds. Raster ingress and text egress place different peers across the link and do not support a direct comparison between their WAN timings. The later two-leg comparison quantifies raster egress for an uninterrupted viewer. Comparing joins or stalls against uninterrupted playback would quantify the frequency and cost of snapshot recovery. Burst tests with concurrent inputs would show how often slow viewers skip commits and how much queueing delays interaction.
-
-= Two-Leg Server Evaluation <path-evaluation>
-
-== Method
-
-The archived Pathbench run compared a saved C server baseline with a damage-replay build. Both sent raw viewer tiles. This comparison predates sparse region selection and viewer compression. Both ran on one Linux host with headless Python viewer and plugin peers. Each peer connected to the server's TCP listener through a dedicated plaintext proxy. The local profile forwarded without pacing. In the shaped profile, each direction on each leg independently added #int(pathbench.profiles.shaped.per_leg_rtt_ms / 2) ms propagation and serialized at #pathbench.profiles.shaped.per_direction_mbps Mbit/s. This models propagation and bandwidth separately, following the wide-area work @lai-wan. See the #repo("tools/bench/README.md#path-fanout-and-replay", [benchmark method]) and #repo("tools/bench/build-pair.sh", [baseline reconstruction instructions]). TCP handshakes, packet overhead, loss, jitter and congestion are outside the emulation.
-
-Each build and profile starts a fresh server. After negotiation, the plugin seeds one #pathbench.width × #pathbench.height RGBA8 surface. Each key press causes the plugin to send one deterministic raw #pathbench.patch_xywh.at(2) × #pathbench.patch_xywh.at(3) patch at (#pathbench.patch_xywh.at(0), #pathbench.patch_xywh.at(1)) and commit. Following slow-motion benchmarking, the viewer completes each update before issuing the next input @slow. It checks the commit sequence, compares the full retained raster with the expected pixels, and sends a one-credit ACK. The first #pathbench.warmup interactions warm up the path. Each recorded raster gets a SHA-256 hash. Initial rasters, recorded frames, and the UTF-8 draw-command response matched across both binaries and profiles. The #link("bench-results/pathbench.json")[archived run] records the binary hashes, all samples, and counters @pathbench-data.
-
-Raster timing starts just before the viewer encodes and sends input and stops when it decodes the matching commit after applying all its tiles. The end timestamp precedes verification, hashing, and ACK. The raster p50 is the median and p95 is the nearest-rank observation. Each percentile describes one run per case. The final UTF-8 input gets one timed, verified draw-text response per case. Whole-case counters in the archive include handshake, setup, warm-up, raster and text. Per-interaction counters include the viewer ACK and n2t headers. The counters exclude IP/TCP headers, ACK packets and retransmissions.
-
+Timing covers viewer input encoding through matching commit decode after tile application, before verification, hashing and ACK. Each case gives one run (median and nearest-rank p95) and one timed verified text response without a distribution. Whole-case counters include handshake, setup, warmup, raster and text. Interaction counts include n2t headers and viewer ACK but exclude IP/TCP headers, ACK packets and retransmissions.
 #let path-cases = (
-  ("baseline", "local", [Baseline], [Local]),
-  ("new", "local", [Damage], [Local]),
-  ("baseline", "shaped", [Baseline], [Shaped]),
-  ("new", "shaped", [Damage], [Shaped]),
-)
+  ("baseline", "local", [Baseline], [Local]), ("new", "local", [Damage], [Local]),
+  ("baseline", "shaped", [Baseline], [Shaped]), ("new", "shaped", [Damage], [Shaped]))
 #let directions = ("viewer_to_server", "server_to_viewer", "plugin_to_server", "server_to_plugin")
 #let frame-hashes(case) = (
   case.initial_sha256,
   case.raster.per_interaction.map(row => row.sha256),
-  case.text.draw_command_sha256,
-)
+  case.text.draw_command_sha256)
 #for (build, profile, _, _) in path-cases {
   let case = path-case(build, profile)
   assert(frame-hashes(case) == frame-hashes(baseline-shaped), message: "Pathbench output hashes differ")
@@ -409,309 +256,225 @@ Raster timing starts just before the viewer encodes and sends input and stops wh
       message: "Pathbench byte count differs")
   }
 }
+#figure(result-table(
+  (auto, auto, 1fr, 1fr, 1fr), (left, left, right, right, right),
+  ([*Server*], [*Profile*], [*Raster p50*], [*Raster p95*], [*Text*]),
+  path-cases.map(((build, profile, label, link)) => {
+    let case = path-case(build, profile)
+    (label, link, fixed(case.raster.p50_ms, 2), fixed(case.raster.p95_ms, 2), fixed(case.text.ms, 2))
+  }).flatten(),
+), caption: [Viewer input-to-commit latency in ms. Each row has #baseline-shaped.raster.samples raster samples and one text observation.]) <path-latency>
+#figure(result-table(
+  (auto, auto, 1fr, 1fr, 1fr, 1fr), (left, left, right, right, right, right),
+  ([*Server*], [*Profile*], [*V→S*], [*S→V*], [*P→S*], [*S→P*]),
+  path-cases.map(((build, profile, label, link)) => (
+    label, link, ..directions.map(direction => str(path-bytes(path-case(build, profile), direction))),
+  )).flatten(),
+), caption: [Mean stream bytes per recorded raster interaction. V is viewer, S is server, and P is plugin.]) <path-traffic>
+@path-traffic matches predictions for one raw viewer tile plus commit. Producer patches match. Sending only the acknowledged change cuts egress #fixed(baseline-egress / damage-egress, 1)-fold. Serialization falls from about #fixed(baseline-egress * 8 / (pathbench.profiles.shaped.per_direction_mbps * 1000), 1) to #fixed(damage-egress * 8 / (pathbench.profiles.shaped.per_direction_mbps * 1000), 1) ms, explaining most of @path-latency’s shaped gap. All four directions add #int(2 * pathbench.profiles.shaped.per_leg_rtt_ms) ms propagation before serialization, forwarding and processing.
+#figure(result-table(
+  (auto, auto, auto, 1fr, 1fr, 1fr), (left, left, left, right, right, right),
+  ([*Server*], [*Profile*], [*Peer*], [*TCP*], [*Confirm*], [*Total*]),
+  path-cases.map(((build, profile, label, link)) => {
+    let case = path-case(build, profile)
+    ("viewer", "plugin").map(role => {
+      let ready = case.readiness.at(role)
+      (label, link, role, fixed(ready.connect_ms, 2),
+       fixed(ready.connected_to_confirmed_ready_ms, 2), fixed(ready.connect_to_confirmed_ready_ms, 2))
+    }).flatten()
+  }).flatten(),
+), caption: [Connection setup in ms, one observation per peer for each server build and profile.]) <path-setup>
+*Setup.* @path-setup separates client-to-proxy TCP from confirmation (HELLO, capabilities and PING/PONG, potentially including upstream TCP setup). Shaping covers two sequential round trips per peer including the probe. Each Python peer sends #damage-shaped.readiness.viewer.bytes.client_to_server and receives #damage-shaped.readiness.viewer.bytes.server_to_client stream bytes through readiness in every plain TCP case, before session, surface and seed.
 
-== Raster response and traffic
+*Delayed ACKs.* Credit can expire while the base remains valid. To check scheduling and correctness together @thinc @slow, the #repo("tools/bench/README.md#path-fanout-and-replay", [experiment]) withheld one ACK until a producer ping confirmed the next commit. With identical patch size and links, retained damage bounds cut viewer-bound bytes/update from 196,706 to 3,170. Viewer and producer ingress stayed at 43 and 3,150 bytes, server-to-producer at 39, including 20 each for ping and pong.
+#figure(table(columns: (auto, auto, auto, auto, auto),
+  table.header([Link and replay], [p50], [p95], [CPU], [RSS]),
+  [Local full], [3.51], [4.77], [681], [4480],
+  [Local bounds], [3.11], [3.55], [618], [4436],
+  [Shaped full], [194.98], [195.81], [997], [4408],
+  [Shaped bounds], [39.88], [40.61], [725], [4412],
+), caption: [Delayed ACK trials. Input to viewer commit in ms, mean server CPU in µs per action and maximum server peak RSS in KiB.])
+The #link("bench-results/deferred-ack.json")[four comparisons] alternated build order, pooling 120 actions/row with byte-identical frames. Median viewer/producer readiness (ms) changed locally from 2.21/2.57 to 2.22/2.46 and on shaped TCP from 23.07/23.76 to 23.05/23.72. Local times varied. The headless barrier cannot predict real credit exhaustion.
 
-#figure(
-  result-table(
-    (auto, auto, 1fr, 1fr, 1fr),
-    (left, left, right, right, right),
-    ([*Server*], [*Profile*], [*Raster p50*], [*Raster p95*], [*Text*]),
-    path-cases.map(((build, profile, label, link)) => {
-      let case = path-case(build, profile)
-      (label, link, fixed(case.raster.p50_ms, 2), fixed(case.raster.p95_ms, 2), fixed(case.text.ms, 2))
-    }).flatten(),
-  ),
-  caption: [Viewer input-to-commit latency in ms. Each row has #baseline-shaped.raster.samples raster samples and one text observation.],
-) <path-latency>
+After multiple skips, sending only the latest damage would lose earlier writes. A three-viewer test retained 196,706-byte recovery for a missing base even with blocked output. Prompt ACKs used 3,130 bytes/update on both builds.
 
-#figure(
-  result-table(
-    (auto, auto, 1fr, 1fr, 1fr, 1fr),
-    (left, left, right, right, right, right),
-    ([*Server*], [*Profile*], [*V→S*], [*S→V*], [*P→S*], [*S→P*]),
-    path-cases.map(((build, profile, label, link)) => (
-      label, link, ..directions.map(direction => str(path-bytes(path-case(build, profile), direction))),
-    )).flatten(),
-  ),
-  caption: [Mean stream bytes per recorded raster interaction. V is viewer, S is server, and P is plugin.],
-) <path-traffic>
+*Sparse damage.* In synthetic pipe replay, two distant 64 × 64 RGBA writes changing one pixel each cost 32,844 raw upstream bytes and 84 downstream, then zero on identical repeat (38 bytes/tile plus pixels, excluding the common 20-byte commit that still consumes credit). #repo("tests/test_server.c", [Two-viewer tests]) force full replay without ACK even on repeat.
+== SDK Setup and Queued Input <sdk-evaluation>
+Local write counts predate current SDK limits and apply only to this revision.
 
-The byte counts in @path-traffic match the source-level predictions for one raw viewer tile and its commit in each build. Both builds receive the same patch on the producer leg. On the viewer leg, the revised server sends the acknowledged viewer just the patch, reducing egress by a factor of #fixed(baseline-egress / damage-egress, 1). At the shaped rate, those two viewer responses require about #fixed(baseline-egress * 8 / (pathbench.profiles.shaped.per_direction_mbps * 1000), 1) and #fixed(damage-egress * 8 / (pathbench.profiles.shaped.per_direction_mbps * 1000), 1) ms of serialization, respectively. The timed input, forwarding, and reply traverse all four directions, adding #int(2 * pathbench.profiles.shaped.per_leg_rtt_ms) ms of configured propagation before serialization, forwarding and processing. The egress reduction accounts for most of the shaped latency difference in @path-latency. The single text observation exercises input forwarding and command delivery and supplies no latency distribution.
-
-== Connection setup
-
-#figure(
-  result-table(
-    (auto, auto, auto, 1fr, 1fr, 1fr),
-    (left, left, left, right, right, right),
-    ([*Server*], [*Profile*], [*Peer*], [*TCP*], [*Confirm*], [*Total*]),
-    path-cases.map(((build, profile, label, link)) => {
-      let case = path-case(build, profile)
-      ("viewer", "plugin").map(role => {
-        let ready = case.readiness.at(role)
-        (label, link, role, fixed(ready.connect_ms, 2),
-         fixed(ready.connected_to_confirmed_ready_ms, 2), fixed(ready.connect_to_confirmed_ready_ms, 2))
-      }).flatten()
-    }).flatten(),
-  ),
-  caption: [Connection setup in ms, one observation per peer for each server build and profile.],
-) <path-setup>
-
-@path-setup splits client-to-proxy TCP connect time from the interval after connect through confirmed n2t readiness. Confirmation covers HELLO and the capability exchange plus a PING/PONG barrier. Proxy-to-server TCP setup can contribute to the confirmation interval. The shaped confirmation includes two sequential n2t round trips on that peer's leg, including the readiness probe. In every case, each peer sends #damage-shaped.readiness.viewer.bytes.client_to_server stream bytes toward the server and receives #damage-shaped.readiness.viewer.bytes.server_to_client through readiness. The single observations cover the Python harness and plain TCP protocol exchange. Session and surface creation and the raster seed follow readiness.
-
-== Scope
-
-This workload exercises one small rectangle, one viewer, one host and one interaction in flight. Its ACK cadence keeps the viewer eligible for damage replay and leaves the cost of joins, resize, and backpressure-driven snapshots to other workloads. It measures the headless response through viewer commit. Application rendering, monitor presentation, multi-viewer scaling, resource use, and live WAN behavior are outside its scope. The Python peers bypass the C SDK. @sdk-evaluation uses a separate local workload.
-
-=== Delayed acknowledgements
-
-A viewer can run out of credit while still holding exactly the image the producer changed. Following the emphasis on scheduling in THINC @thinc and on checking output quality alongside latency @slow, we withheld one ACK until a producer ping confirmed the next commit. The #repo("tools/bench/README.md#path-fanout-and-replay", [experiment]) used the same patch dimensions and link settings as above. The previous server replayed 196,706 bytes to the viewer per update. Sending the latest damage bounds with the retained metadata reduced this to 3,170. Viewer ingress stayed at 43 bytes, producer ingress at 3,150 and server traffic to the producer at 39. The ping and pong contribute 20 bytes each.
-
-#figure(
-  table(
-    columns: (auto, auto, auto, auto, auto),
-    table.header([Link and replay], [p50], [p95], [CPU], [RSS]),
-    [Local full], [3.51], [4.77], [681], [4480],
-    [Local bounds], [3.11], [3.55], [618], [4436],
-    [Shaped full], [194.98], [195.81], [997], [4408],
-    [Shaped bounds], [39.88], [40.61], [725], [4412],
-  ),
-  caption: [Delayed ACK trials. Input to viewer commit in ms, mean server CPU in µs per action and maximum server peak RSS in KiB.],
-)
-
-The #link("bench-results/deferred-ack.json")[four comparisons] alternated build order and pooled 120 actions per row. Every frame matched byte for byte. Median viewer and producer connection readiness in ms was 2.21 and 2.57 locally before the change, 2.22 and 2.46 after it. On shaped TCP the corresponding pairs were 23.07 and 23.76 before, 23.05 and 23.72 after. Local timings varied across runs. These are headless measurements with a deliberate barrier, so they cannot predict how often real viewers exhaust credit.
-
-We rejected applying the latest damage after multiple missed commits. It would omit earlier writes. The three-viewer test kept the full 196,706-byte recovery for a viewer missing the base, including when its output pipe was blocked. A control with prompt ACKs used 3,130 bytes per viewer update on both builds.
-
-
-= C SDK Evaluation <sdk-evaluation>
-
-The archived revision below predates the current write limits. Its write counts describe that experiment alone.
-
+#[#set heading(offset: 1)
 #include "sdk-results.typ"
+]
+== Raster Compression <codec-evaluation>
+The archived 4 KiB policy predates crop handling.
 
-= Compression After Damage Selection <codec-evaluation>
-
-The following experiments and 4 KiB policy describe the archived comparison. The current server also handles cropped damage as described below.
-
+#[#set heading(offset: 1)
 #include "codec-comparison.typ"
+]
 
-== Current replay policy and evidence
+*Current policy.* If viewer tiles hold 1,024 pixels and comparison shrinks a region from at least that size below it, its selected group qualifies for level-1 Zstd from 64 bytes. This targets small solid patches without testing every tiny write. Negotiation and one-eighth savings still apply @zstd. #repo("tests/replay_zstd.c", [Replay tests]) verify flags, sizes and pixels. Server tests include a compressed 16 × 16 crop.
 
-If a viewer tile can hold 1,024 pixels and comparison shrinks a region from at least that size to fewer pixels, the selected group containing that crop qualifies for level-1 Zstd from 64 bytes. This keeps small solid patches compressible without trying every tiny write. Negotiation and the one-eighth saving requirement still apply @zstd. #repo("tests/replay_zstd.c", [Replay tests]) check flags, sizes and decoded pixels. Server tests cover a compressed 16 × 16 crop.
+*Interaction cost.* Duplicating a one-pixel tile preserved pixels but raised per-commit bytes from 62 to 104 in fault injection. In two synthetic 100 Mbit/s viewer trials (30 rounds each, unpaced producer), compression cut median frame delivery from about 268 to 19–30 ms while median viewer-to-plugin key time rose from about 2.9 to 9.8–14 ms. Raw ran first and viewer decoding shared the relay loop, confounding codec costs and current latency. #repo("tools/bench/native/replay.cpp", [offline checks]) validate archived counts and timing controls without reruns.
+== Terminal Throughput and Compression
+*Dense grids.* Even forwarding requires builder and iterator checks per cell. The #repo("libn2t/n2t_draw.c", [validator]) skips 14 unrestricted coordinate, color and style bytes, checks four-byte little-endian length against payload and remaining bytes, then validates UTF-8. Full snapshots and wire bytes remain intact. The 18-byte prefix must match the #repo("protocol/n2t_proto.c", [generated decoder]). #repo("tests/test_framing.c", [Framing tests]) check malformed cells, unrestricted fields, length offset and decoded slice. A sanitizer run compared 100,000 mutations against decode plus text validation.
 
-The two-leg review separates pixel equality from per-commit byte checks. In a fault injection test, duplicating a one-pixel tile preserved the image but raised traffic from 62 to 104 bytes. In two synthetic 100 Mbit/s viewer trials (30 rounds each, unpaced producer), compression shortened median frame delivery from about 268 ms to 19–30 ms while median viewer-to-plugin key time rose from about 2.9 ms to 9.8–14 ms. Raw ran first and viewer decoding shared the relay event loop. These observations cannot isolate codec cost or predict current interactive latency. The #repo("tools/bench/native/replay.cpp", [offline checks]) validate archived counts and timing controls without repeating those trials.
+A temporary C++ harness encoded one row-major 120 × 40 `CELL_GRID_DELTA` with 8 × 16 pixel cells. Each trial initialized and read it 5,000 times (mixed case U+754C among ASCII A). The #repo("tools/bench/native/wire.hpp", [native fixture]) sent 91,200 ASCII cell bytes/commit over unshaped pipes. After 20 warmups each viewer verified sequences and commands, ACKed one credit and synchronized by ping for 500 commits.
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([Work per grid], [Before (µs)], [After (µs)]),
+  [Iterator, all A], [34.17], [28.30],
+  [Iterator, all é], [42.70], [31.33],
+  [Iterator, every tenth cell CJK], [58.29], [28.66],
+  [Server, one viewer], [118.80], [108.90],
+  [Server, three viewers], [222.30], [218.65],
+), caption: [Median process CPU time per grid across nine paired runs per case on one pinned Linux x86-64 CPU (GCC 16.2, `-O2 -g`). Run order alternated. Only the draw object differed.])
+Server CPU improved in eight of nine one-viewer pairs (median 8.3%) and six three-viewer pairs (1.6%, inconclusive). An independent rebuild repeated the #repo("tools/bench/README.md", [paired workload]) nine times. Iterator medians (µs) fell from 37.53 to 30.22 for ASCII, 42.88 to 33.20 for é and 53.67 to 30.42 for mixed cells. Server medians fell from 123.55 to 112.49 with one viewer and 232.19 to 222.71 with three. All nine three-viewer repeats improved but magnitude remains uncertain. Dense grids tell little about sparse updates.
 
-= Reliability and Performance in the v0.3 Working Tree
+*Snapshot redundancy.* A populated 64 × 24 ASCII echo added one 19-byte cell while repeating 11,276.5 bytes on average at unchanged coordinates. Independent compression preserves replay after skips. Across 30 captured echoes, mean offline bytes were 11,357.5 raw, 3,038.3 length-prefixed LZ4 and 1,031.3 level-1 Zstd frame alone. No payload fell between 822 and 11,082 bytes, so the optimal threshold remains unknown.
 
-== SSH startup and connection sharing
+With preallocated buffers on an i5-12450H (41 batches of 600 operations after warmup), mean encode/decode thread CPU was 62.2/38.3 µs for Zstd wrappers and 18.7/8.1 µs for LZ4. Zstd repeated at 45.8/28.4 µs.
 
-Ten paired trials alternated fresh SSH connections and OpenSSH multiplexing over local pipes after a warmup pair. The manager and a detached terminal were already running. Median time for a repeat listing fell from 196.4 to 30.4 ms and close through CLI exit fell from 204.3 to 98.5 ms. Both improved in all ten pairs. The first list, which created the master in the shared case, took 165.4 and 188.5 ms respectively.
+*Context reuse.* #repo("libn2t/n2t_compress.c", [The compression helper]) replaced per-packet `ZSTD_compress` and `ZSTD_decompress` allocation and release with lazy per-thread `ZSTD_CCtx` and `ZSTD_DCtx` plus `pthread` destructors. Across ten alternating batches of 10,000 frames, median DrawList compression CPU (µs) fell from 12.436 to 10.453 at 1 KiB (1.19×), 24.744 to 22.908 at 4 KiB (1.08×) and 68.722 to 63.847 at 16 KiB (1.08×). Decoding stayed byte-identical.
 
-Read-only attach still launched a management request and a display bridge. Sharing avoided two authentications, yet median time to the first green terminal marker on software Xvfb was 632.1 versus 634.7 ms. Only six pairs favored sharing. These trials give no reliable estimate of a first-paint benefit on a wide-area network.
+*Live replay.* A native raw PTY probe over unshaped loopback TCP used two credits/viewer, three alternating pairs and 30 serial actions/case after warmup. It verified text and sequences. Downstream counts include four-byte original lengths on Zstd frames, headers and commits. Synchronization probes count toward server process CPU only.
+#figure(table(columns: (auto, auto, auto), align: (left, right, right),
+  table.header([Action], [Mean bytes], [Median CPU (µs)]),
+  [Prompt echo], [579 → 579], [126 → 114],
+  [Populated echo], [11,390 → 1,067], [135 → 237],
+  [Scroll four lines], [15,363 → 1,449], [122 → 260],
+), caption: [One viewer before and after draw compression, 90 actions per row and setting.])
+Populated echo and scroll saved about 91% each. Identical rows generated no display traffic in either build. Legacy viewers retained raw counts. With two opted-in viewers both saved equally but separate encodes raised median server CPU/echo from 180 to 396 µs.
 
-== Reattaching a managed SSH viewer
+Varying only encoding sharing with compression on (three alternating pairs of 30 actions after warmup) preserved viewer bytes. Median populated echo CPU fell from 476 to 339 µs for two TCP viewers and 1,490 to 819 µs for eight. With eight, scrolling fell from 1,636 to 861 µs while prompt echoes rose from 490 to 533 µs. Shared-host timings show no consistent single-viewer benefit.
 
-A display bridge can fail while the application and its supervisor remain healthy. Replaying a keystroke risks repeating a command whose effect the viewer never saw. On reported transport loss the #repo("gui/main.c", [viewer]) discards the old client, scene and queued input, keeps the window and starts a fresh handshake on a cancellable worker. The #repo("tools/cli/native/tabs.cpp", [coordinator]) keeps the lease and checks session ID, wire name, program and launch ID against a fresh listing before reattachment. A name and numeric ID alone can identify a replacement. Recovery preserves spectator mode and never starts a new application.
+*Compatibility.* The private OpenSSH #repo("tests/native/ssh_cli.cpp", [CLI fixture]) used software Xvfb with live Tree preview, writer and read-only viewer. Frozen beta lacks `DRAW_ZSTD`. Beta server stack or beta GUI and picker yielded 13,837/13,932 raw bytes initially/updated. Current endpoints sent 1,073/1,092 even with beta terminal alone. All 24 decoded lists matched raw state. Shared encoding reproduced flags, sizes and decoding across four combinations. These tests cover fresh connections and retained replay. Live server rollback remains untested.
+== Latency from Keypress to Display
+*Decoded echo.* Before sharing, one native SDK viewer sent serial printable keys to a populated 64 × 24 terminal connected by Unix to the server. Private Linux netem imposed 20 ms delay and 10 Mbit/s each way on viewer plaintext TCP versus unshaped loopback. Only draw capability varied within pairs. SDK keypress through commit includes decoding, cell and sequence checks, excluding subsequent ACK, SSH, rendering, display and added loss.
+#figure(table(columns: (auto, auto, auto), align: (left, right, right),
+  table.header([Viewer path], [Median (ms)], [p95 (ms)]),
+  [Loopback], [0.497 → 0.632], [0.705 → 0.805],
+  [Shaped], [50.451 → 42.007], [51.070 → 43.699],
+), caption: [Raw → Zstd. Nearest ranks over five pairs of 30 keys per setting after three warmups per trial.])
+Downstream draw and commit bytes/key including headers fell from 11,408.5 to 1,110.8. Decoded streams matched. Shaped medians improved and loopback medians rose in every pair, raw always first.
 
-Delays of 250, 500, 1,000 and 2,000 ms bound repeated attempts. Each has five seconds through the first surface configuration. Two stable seconds restore the retry budget. Close and detach cancel recovery. If a separate release RPC fails, the #repo("tools/cli/native/manager.cpp", [CLI]) stores the token and release reason privately for a later command to that host. Cleanup requires the client runtime and supervisor to survive.
+Two integrated #repo("tools/bench/README.md", [native echo benchmark]) repeats reproduced digest and traffic. Median/p95 in ms changed as follows.
+- Shaped 50.752/51.798 → 43.169/43.901 and 50.471/51.645 → 42.097/43.464.
+- Loopback 1.436/1.977 → 1.838/2.422 and 0.857/1.871 → 0.714/2.341.
 
-The #repo("tests/native/ssh_cli.cpp", [pipe-connected OpenSSH fixture]) cut the bridge under Xvfb. The writer recovered in the same window with one lease. Only the line entered after recovery reached the PTY. A spectator recovered without write access. Other cases rejected a replacement with the same name and ID, detached during a stalled handshake and restored a surviving session manually after retry exhaustion. The timeout bounds begin after failure detection. A silent network stall can last longer.
+Raw controls and loopback median direction varied. One-viewer comparisons isolate enabling compression within runs only, leaving sharing costs unresolved.
 
-An additional two-tab test replaced the inactive session, interrupted the active bridge and blocked manager requests while allowing a new bridge. A shortcut selected the replacement by cached name during recovery. The coordinator now ignores the switch if it cannot refresh the session list. The replacement's green pixel count fell from 675 to zero. Remote tab refresh and opening Tree use a two-second lookup timeout even on a connected host. In one stalled Tree trial, detach took 15.15 s before the change and 2.11 s after it, with no remaining leases. Releases can still take two seconds per tab in sequence. The manager check and bridge attachment remain separate operations.
+*Visible pixels.* On private 1024 × 768 Xvfb the #repo("tools/bench/native/visible.cpp", [native probe]) checks prior color, injects XTEST press/release and times the first correct center pixel via `XGetImage`, sleeping 100 µs per miss. Xlib paints a 4 × 4 square. For 800 × 480 SDL software, a server-side raw PTY checks alternating `r` and `g`, erasing the terminal red or green. Only viewer transport changes (Unix or pipe-connected local OpenSSH bridge).
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([Path], [Median (ms)], [p95 (ms)]),
+  [Direct Xlib], [0.30–0.76], [0.34–0.97],
+  [Unix socket], [11.81–28.11], [16.27–31.65],
+  [Local SSH], [15.23–30.13], [20.44–32.85],
+), caption: [Ranges of per-run statistics for three runs per path on a fixed development build (Linux x86-64, SDL 3.4.22). Each retained 100 keys after six warmups with 10–30 ms pauses. The 95th percentile uses nearest rank.])
+Path order varied, direct controls shifted and Unix and SSH exchanged rank. The #repo("tools/bench/README.md", [experiment]) includes polling and scheduling, excludes startup, WAN, physical input and scanout and cannot isolate transport or grid validation by subtraction.
 
-== Dense terminal grids
+*Editing versus erase.* Local software Xvfb alternated 16 Bash insertions and 16 deletions, checking cursor and cell. With 90–110 ms pauses after responses, 256 edits gave median/p95 18.93/30.88 ms versus 14.35/31.35 ms for 256 matched erases. At 10–30 ms pauses erase median reached 26.35 ms. Separate traces showed median 2.40 ms to swap and 15.89 ms inside through presentation. Probes sample different areas. Pacing and presentation constrain predictions from byte savings.
 
-The draw builder and iterator validate each cell even when the caller only needs to forward the command. The first 14 bytes contain unrestricted coordinates, colors and style. The #repo("libn2t/n2t_draw.c", [validator]) now skips those fields, checks the four-byte little-endian length against the payload limit and remaining buffer, then checks UTF-8. This saves decoding work while preserving complete snapshots for late viewers. The 18-byte prefix must track the #repo("protocol/n2t_proto.c", [generated decoder]). #repo("tests/test_framing.c", [Framing tests]) cover malformed cells. A separate sanitizer run compared 100,000 mutated inputs with decoding followed by text validation.
+Two Unix traces gave median terminal read-to-send 0.45 and 1.31 ms versus 10.66 and 23.34 ms in `SDL_RenderPresent`. Pixels may appear before return. Scheduling contributes and percentiles do not add. Disabling X11 software framebuffer acceleration lowered p95 in four of four pairs and median in two. Pooled median/p95 over 400 keys/setting fell from 14.50/33.36 to 8.68/20.25 ms. Driver specificity precluded production changes.
 
-A temporary C++ harness encoded one row-major 120 × 40 `CELL_GRID_DELTA` with 8 × 16 pixel cells. Each iterator trial initialized and read that command 5,000 times. The server trials instead sent 91,200 bytes of ASCII cell data per commit through unshaped pipes using the #repo("tools/bench/native/wire.hpp", [native fixture]). After 20 warmups, each viewer checked sequence and command bytes, acknowledged with one credit and synchronized by ping on each of 500 commits.
+*Active polling.* Eight runs crossed Unix/local SSH and 16/29 pixel fonts, reversing start order and alternating two keys per mode. Replacing one-millisecond sleep with equal socket polling cut median paired callback-to-first-list time by 0.434 ms and injection-to-pixel by 0.311 ms across 1,600 same-color pairs. Visible p95 rose in six runs including all four SSH runs (default SSH font pooled 33.88 to 35.52 ms). Idle CPU effects reversed across fonts. Sleep remains.
 
-#figure(
-  table(
-    columns: (1fr, auto, auto), align: (left, right, right),
-    table.header([Work per grid], [Before (µs)], [After (µs)]),
-    [Iterator, all A], [34.17], [28.30],
-    [Iterator, all é], [42.70], [31.33],
-    [Iterator, every tenth cell CJK], [58.29], [28.66],
-    [Server, one viewer], [118.80], [108.90],
-    [Server, three viewers], [222.30], [218.65],
-  ),
-  caption: [Median process CPU time per grid across nine paired runs per case on one pinned Linux x86-64 CPU (GCC 16.2, `-O2 -g`). Run order alternated. Only the draw object differed.],
-)
+*OpenSSH compression.* We filled 23 rows of a 64 × 24 terminal above a Bash prompt, typed `echo hello world` and erased with 16 backspaces. Each fresh local OpenSSH connection carried one warmup and one measured cycle. The native GUI on software Xvfb used 15 × 37 pixel cells. After 90–110 ms pauses we timed XTEST through cursor movement readback, verified cells and hashed windows. All 1,024 captures including warmups matched by edit state.
+#figure(table(columns: (auto, auto, auto), align: (left, right, right),
+  table.header([SSH path], [Median (ms)], [p95 (ms)]),
+  [Shaped], [86.65 → 70.42], [116.40 → 104.63],
+  [Unshaped], [23.93 → 62.49], [69.84 → 66.70],
+), caption: [Raw → Zstd draw replay. Pooled nearest ranks over 128 edits per setting and path. Each setting ran first in two of four pairs. SSH compression was off.])
+Changing only GUI `DRAW_ZSTD` reduced mean payload from 11,157 to 1,083 bytes excluding headers, commits and transport. At 10 Mbit/s and 20 ms each way, paired median savings were 7.56, 46.58, 7.58 and 7.45 ms, three near the 8.06 ms serialization difference. Both unshaped modes clustered near 23 and 63 ms. Compression saved 39 ms once and cost 39–41 ms three times. Four shared-host pairs cannot separate scheduling, transport and rendering or predict physical latency.
 
-The mixed grid used U+754C among ASCII A cells. Server CPU fell in eight of nine pairs with one viewer (8.3% lower median). With three viewers only six pairs improved and the 1.6% difference is inconclusive. These dense grids say little about sparse updates. The wire bytes are unchanged.
+Across four local SSH connections, splitting 128 unshaped edits at 43 ms gave 61 fast and 67 slow (median key-to-pixel 23.10 and 63.70 ms). All decoded within 6.63 ms (medians 3.03 and 5.68 ms). SDL flush and presentation dominated the gap at 19.85 and 56.77 ms on software Xvfb. Unix controls also slowed. Low sampled CPU frequency correlated with slow frames. GUI thread pinning raised both paths’ p95. With shaping and normal affinity (64 edits/mode), Zstd cut median bridge-output to last pre-dispatch SSH read from 29.60 to 21.13 ms.
+== Memory and Idle CPU
+*Draw buffers.* A private prototype released buffers over 2 MiB after 64 uses of at most 64 KiB leaving them empty. With two raw pipe viewers, one 16,760,836-byte draw and 96 small replacements, allocator usage fell from 49,178 to 38 KiB versus current. Both reused consecutive large draws.
 
-An independent rebuild repeated the #repo("tools/bench/README.md", [paired workload]) nine times. Median iterator CPU fell from 37.53 to 30.22 µs for ASCII, 42.88 to 33.20 µs for é and 53.67 to 30.42 µs for mixed cells. Server medians fell from 123.55 to 112.49 µs with one viewer and 232.19 to 222.71 µs with three. All nine three-viewer pairs improved in the repeat, though the first series leaves the effect size uncertain. A new framing check compares the length offset and decoded slice with the generated codec and exercises unrestricted fixed fields.
+Eight cycles each sent a 4,190,212-byte draw then 72 of 4,095 bytes (six alternating pairs/mode on one CPU). Final glibc usage fell from 12,314 to 38 KiB with identical sampled peaks of 16,406 KiB. Reallocations rose from 603 to 714. Median server CPU across eight cycles rose from 99.7 to 141.2 ms raw and 207.5 to 242.2 ms Zstd. All 12 instrumented pipe pairs increased and verified decoded bytes and sequences. Idle or backlogged peers may never qualify. We omitted routine trimming.
 
-== Remote terminal draw replay
+*Retained versions.* Four viewers stalled on successive 1024 × 1024 RGBA versions held five distinct 4 MiB images including current, outside queue budgets. At 30 MiB server address space, staging a one-pixel change on frame six hit `ENOMEM`. The producer disconnected. All three responsive viewers received surface removal and could ping.
 
-One new character can replace a full retained list. In a populated 64 × 24 ASCII terminal, an echo added a 19-byte cell while an average of 11,276.5 bytes of cells repeated at the same coordinates. Independent compression preserves the ability to replay the latest snapshot after skipped commits.
+Three controls at that limit completed 200 mixed commits and 100 reattachments with four viewers stalled together, drained before withholding credit or disconnected mid-replay. At 48 MiB staggered stalls also completed with five images at commits 50, 100, 150 and 200. Disconnect freed four old images. All 306 compression scratch allocations cleared. Synthetic thresholds depend on allocator, staging and distinct versions.
 
-An offline comparison on 30 captured populated echoes produced mean payloads of 11,357.5 bytes raw, 3,038.3 with a length-prefixed LZ4 block and 1,031.3 for a level-1 Zstd frame alone. On an i5-12450H the Zstd wrapper used 62.2 µs to encode and 38.3 µs to decode on average, versus 18.7 and 8.1 µs for LZ4. These thread CPU measurements used preallocated buffers and 41 batches of 600 operations after warmup. Zstd fell to 45.8 and 28.4 µs on repeat. No payloads fell between 822 and 11,082 bytes, so this sample cannot pinpoint the best threshold.
+*Reclaiming memory.* Initially, on pre-write staging `ENOMEM` the #repo("server/n2t_server.c", [server]) freed drained output buffers over 2 MiB and retried once on reclamation. Reader-held tiles preserved partial writes and replay images. This covered raw and scratch-decoded tiles only. Scratch allocation, direct compressed staging and SHM remained exposed. Buffers could regrow.
 
-The live comparison added the four-byte original length to each transmitted Zstd frame. A native probe drove a raw PTY over unshaped loopback TCP with two credits per viewer. Three alternating pairs each measured 30 serial actions per case after warmup. The probe checked decoded text and frame sequences. The table counts downstream n2t bytes including headers and commit, excluding synchronization probes. CPU covers the server process including synchronization.
+After a 4,190,212-byte draw four viewers stalled on frames two through five. At 46 MiB reclaiming 12 MiB let the producer complete 200 commits and 100 reattachments instead of disconnecting on frame seven. At 30 MiB nothing qualified and staging failed. Prototype eviction saved the producer but dropped a viewer within 83 ms. At 48 MiB it resumed after that pause, favoring retry first. All 24 draw-only controls kept 603 reallocations each, leaving raster retry cost unknown.
 
-#figure(
-  table(columns: (auto, auto, auto), align: (left, right, right),
-    table.header([Action], [Mean bytes], [Median CPU (µs)]),
-    [Prompt echo], [579 → 579], [126 → 114],
-    [Populated echo], [11,390 → 1,067], [135 → 237],
-    [Scroll four lines], [15,363 → 1,449], [122 → 260],
-  ),
-  caption: [One viewer before and after draw compression, 90 actions per row and setting.],
-)
+*Pressure candidate.* Estimates now include direct compressed staging, decode scratch and SHM damage. Freeing stale images triggers retry. After 250 ms the server may evict all holders of one stale image if each was write-blocked for 250 ms. Unresolved pressure permits producer disconnect after one second. In the #repo("tests/test_server_pressure.c", [regression]) four viewers survived the grace period, the server then evicted one and three ACKed the next frame. Resize drops deferred pixels but releases SHM.
 
-Populated echo and scroll each saved about 91% downstream. Rewriting identical rows produced no display traffic in either build. A legacy viewer retained the original byte counts. With two opted-in viewers each received the same savings, while median server CPU per populated echo rose from 180 to 396 µs. This first implementation encoded separately for each eligible peer.
+With four viewers stalled on successive full frames on 30 MiB Linux pipes, the old server lost producers on updates six (832 × 832) and four (1024 × 1024). A responsive spectator verified ten commits in all 12 candidate runs (two sizes, two pause patterns, three repeats). Without resumption one and two viewers respectively were evicted. At both sizes the first viewer returning 83 ms into update six received correct commits 1, 5 and 10.
 
-The current server shares a single encoding attempt during immediate broadcast. Each peer still has its own credit, payload limit and output queue. The server frees the temporary result after traversal. Late joins and delayed replays start from raw state. A prototype comparison kept compression enabled on both sides and varied only sharing. Three pairs of 30 actions after warmup alternated which build ran first. Median server CPU per populated echo fell from 476 to 339 µs for two TCP viewers and from 1,490 to 819 µs for eight. With eight viewers, scrolling fell from 1,636 to 861 µs while prompt echoes rose from 490 to 533 µs. Viewer byte counts matched. Timings varied on the shared host and show no consistent single-viewer benefit.
+*Idle shell.* Private software Xvfb ran one managed viewer then added a read-only viewer, settling three seconds before each ten-second sample. Two runs/server followed current, pinned, pinned, current order with identical clients and supervisor. A saved earlier draw validator matched pinned SDK and server sources. The #repo("tools/bench/baseline.patch", [patch]) reconstructs pre-compression from `v0.3.0-rc3` (RC1–RC3), distinct from post-M7 and frozen private beta. Two fresh builds matched the original 35-file manifest digest. Server, pipe server and SDK archive matched bytewise per role on the same toolchain.
 
-=== Time to a decoded echo
+Linux thread scheduler time totaled 3.35–4.31% of one core alone and 6.72–7.03% combined for current viewers. Voluntary switches approximating wakeups rose from 885–895 to 1,790–1,808/s. Six seconds separately gave 5,412 one-millisecond SDL delays and 5,411 switches for one viewer. Across eight windows supervisor time was 2.92–5.06 ms/window. Terminal and server recorded no CPU or switches. Successful `sendmsg`, `readv` and `recvmsg` bytes stayed flat. Short samples exclude X server cost and establish neither power nor server-version savings.
 
-In a separate experiment before sharing, one native SDK viewer sent serial printable keys to a populated 64 × 24 terminal. The server and terminal communicated over Unix. Linux netem in a private namespace applied 20 ms delay and 10 Mbit/s independently in each direction on the viewer’s plaintext TCP connection. The control used unshaped loopback. Only the draw capability changed within each pair. The timer ran from the SDK key press through commit receipt, including draw decoding, cell checks and sequence validation. ACKs followed the timer.
+The #repo("tools/bench/native/visible.cpp", [native probe]) `visible idle` samples one local viewer’s threads around ten quiet seconds then times keys to pixels after 300–330 ms pauses. It omits supervisor and may miss transient threads.
 
-#figure(
-  table(columns: (auto, auto, auto), align: (left, right, right),
-    table.header([Viewer path], [Median (ms)], [p95 (ms)]),
-    [Loopback], [0.497 → 0.632], [0.705 → 0.805],
-    [Shaped], [50.451 → 42.007], [51.070 → 43.699],
-  ),
-  caption: [Raw → Zstd. Nearest ranks over five pairs of 30 keys per setting after three warmups per trial.],
-)
+*Idle waits.* After 250 ms idle (two four-second intervals/setting), managed CPU used 4.40% of one core with original sleep, 1.46% with 4 ms socket polling and 3.75% with 2 ms SDL waits. Poll misses SDL wakeups (local first-key dispatch p95 1.30 to 4.20 ms). SDL misses socket wakeups (median unsolicited local SSH output to draw dispatch 1.94 to 2.36 ms, reversed repeat 1.86 to 2.35 ms). With 100 samples/case/setting after warmup and variable shared-load pixel times neither consistently preserved responsiveness.
+== Startup and Session Reliability
+*Local startup.* Timing fresh default CLI processes from before fork (12 observations each) gave median exits of 4.74 ms for help and 4.85 ms for empty list. Visible Xvfb content took 98.36 ms for empty picker and 370.67 ms for running terminal attach. Two fresh-manager launches with empty viewer caches took 746 and 910 ms. The probe did not flush host caches.
 
-Mean downstream draw and commit traffic including headers fell from 11,408.5 to 1,110.8 bytes per key. All decoded streams matched. The shaped median improved in every pair and the unshaped median rose in every pair. Raw always ran first. This controlled workload excludes SSH, rendering, display and added loss.
+*Renderer choice.* Standalone `n2t-picker` All and Running set overridable `SDL_RENDER_DRIVER=software` and `SDL_FRAMEBUFFER_ACCELERATION=0` after SDL video selects X11 only. Before shared grid configuration, five randomized post-warmup Xvfb rounds (X11 software GL, fixed All rows) cut median mapping from 251 to 40 ms with both hints. Median RSS 450 ms later fell from 106 to 14 MiB. Either hint alone stayed near 106 MiB. Noisy spawn-to-`MapNotify` excludes discovery and Python and measures neither first paint nor final CLI latency.
 
-A repeat with the integrated server and #repo("tools/bench/README.md", [native echo benchmark]) matched the original decoded stream digest and byte counts. Shaped median and p95 fell from 50.752 and 51.798 ms to 43.169 and 43.901 ms. Unshaped median and p95 rose from 1.436 and 1.977 ms to 1.838 and 2.422 ms. The raw control also varied between runs. This one-viewer experiment measures the effect of enabling compression within each run and cannot isolate the cost of the sharing change.
+Two alternating attachments per terminal across six sessions favored both hints in all six pairs. Median green marker time fell from 284.89 to 90.12 ms (first default 689 ms with fresh shader cache). X11 readback includes scheduling and polling and establishes neither input readiness nor physical GPU performance.
 
-Another integrated run reproduced the digest and traffic. With shaping, median and p95 fell from 50.471 and 51.645 ms to 42.097 and 43.464 ms. On loopback the median fell from 0.857 to 0.714 ms while p95 rose from 1.871 to 2.341 ms. The direction of the loopback median therefore varied across runs.
+Six warm-cache attachments/configuration gave Xvfb medians of 466 ms at defaults, 487 ms software only and 172 ms with both. Nested Wayland gave 892 and 926 ms then failed startup without framebuffer acceleration. Both used Mesa llvmpipe. Software rendering alone still presented via OpenGL. All 30 timed attachments repainted after input and detached by shortcut. Managed picker and app tabs keep SDL defaults.
 
-=== Mixed deployments
+*SSH sharing.* After a warmup pair, ten alternating pairs compared fresh and multiplexed local pipe SSH with running manager and detached terminal. First list took 165.4 versus 188.5 ms including master creation for sharing. Repeat list median fell from 196.4 to 30.4 ms and close through CLI exit from 204.3 to 98.5 ms, both improving every pair. Read-only attach still needed management and bridge. Saving two authentications yielded software Xvfb marker medians of 632.1 versus 634.7 ms. Only six favored sharing, insufficient for WAN first-paint estimates.
 
-A private OpenSSH and software Xvfb check used the #repo("tests/native/ssh_cli.cpp", [CLI fixture]) with live Tree preview, writer and read-only attachment. The frozen beta lacks `DRAW_ZSTD`. Using either a beta server stack or beta GUI and picker yielded raw draw payloads of 13,837 and 13,932 bytes for the initial and updated displays. Current endpoints sent 1,073 and 1,092 bytes even when only the terminal came from the beta. All 24 decoded lists matched the corresponding raw state. Repeating the four combinations after integrating shared encoding gave identical flags, sizes and decoded results. These checks cover fresh connections and retained replay. Live server rollback remains untested.
+In the headless pipe #repo("tests/native/ssh_cli.cpp", [local OpenSSH test]), listing created a persistent master. Removing the only private client key still allowed management and writer/spectator frames. Closing the master broke both listing and viewing authentication independently. Passwords and idle expiry remain untested.
 
-== From an injected key to a visible pixel
+*Reattachment.* Cutting the Xvfb bridge in the #repo("tests/native/ssh_cli.cpp", [pipe-connected OpenSSH fixture]) restored a writer in place with one lease. Only post-recovery input reached the PTY. Spectators stayed read-only. Tests rejected same-name/ID replacement, detached during stalled negotiation and manually restored a survivor after retry exhaustion. Timeouts start at detection so silent stalls may last longer.
 
-Commit receipt excludes viewer rendering. The #repo("tools/bench/native/visible.cpp", [native probe]) times XTEST press and release through the first correct center pixel read by `XGetImage` on a private 1024 × 768 Xvfb display. It checks the prior color before injection and sleeps 100 µs after missed reads. The direct Xlib control paints a 4 × 4 square. In the 800 × 480 SDL software viewer, a server-side raw PTY responder checks alternating `r` and `g` bytes and erases the entire terminal to red or green. Only the viewer connection changes between Unix and pipe-connected local OpenSSH with the bridge.
+Replacing an inactive tab, cutting the active bridge and blocking management while allowing a new bridge exposed cached-name selection by shortcut. Refusing switches on failed refresh reduced replacement green pixels from 675 to zero. Remote refresh and Tree lookup now time out after two seconds even when connected. One stalled Tree detach fell from 15.15 s to 2.11 s without leftover leases. Sequential release can still take two seconds/tab. Management check and attachment remain separate.
 
-#figure(
-  table(
-    columns: (1fr, auto, auto), align: (left, right, right),
-    table.header([Path], [Median (ms)], [p95 (ms)]),
-    [Direct Xlib], [0.30–0.76], [0.34–0.97],
-    [Unix socket], [11.81–28.11], [16.27–31.65],
-    [Local SSH], [15.23–30.13], [20.44–32.85],
-  ),
-  caption: [Ranges of per-run statistics for three runs per path on a fixed development build (Linux x86-64, SDL 3.4.22). Each retained 100 keys after six warmups with 10–30 ms pauses. The 95th percentile uses nearest rank.],
-)
+*Early exit.* `SURFACE_CONFIGURE` can precede shell startup. Accepting first commit alone misclassified all 36 short launches across three fixtures. The #repo("tools/cli/native/manager.cpp", [supervisor]) initially watched 80 ms after configuration. Linux process descriptors where available allow early wake on exit.
 
-Path order varied. Even the direct control shifted substantially, and Unix and SSH exchanged rank. Subtracting these measurements would give an unreliable estimate of transport overhead. The #repo("tools/bench/README.md", [experiment]) includes scheduling and polling. It excludes startup, WAN delay, physical input and scanout. A full-screen erase also differs from typing one glyph. These runs cannot attribute a latency change to grid validation.
+Across 12 alternating pairs/case, fresh detached terminal median CLI time changed from 139.82 to 140.06 ms. With running manager, failure medians fell from 91.06 to 13.74 ms for `/bin/false` and 90.94 to 40.15 ms for a live-marker mimic exiting after 25 ms. Both builds rejected all 48 failures including missing executable and `/bin/true`.
 
-A follow-up on local software Xvfb used an interactive Bash prompt, alternating 16 insertions with 16 deletions and checking the moved cursor and edited cell. With 90–110 ms pauses after each response, 256 edits took 18.93 ms at the median and 30.88 ms at p95. The matched erase control measured 14.35 and 31.35 ms over 256 actions. Shortening pauses to 10–30 ms moved the erase median to 26.35 ms. In separate traces the median edit reached the viewer's swap routine in 2.40 ms and spent 15.89 ms there through presentation. The cursor and color probes read different pixel areas. The pacing sensitivity and presentation cost limit what a reduction in stream bytes can predict about visible latency.
+Delaying a missing shell by 300 ms caused four premature successes. For the #repo("plugins/term/main.c", [terminal]), the supervisor now starts its 80 ms watch at the first commit on the configured surface, after the PTY child passes its execution check. Other plugins retain configuration timing. All four repeats rejected the missing shell after attempted execution. Later exits remain possible.
 
-In two traced Unix runs, median terminal processing from first input read to frame send took 0.45 and 1.31 ms. Median time in `SDL_RenderPresent` took 10.66 and 23.34 ms. The pixel can become readable before that call returns. These intervals include scheduling delays and their percentiles do not add. Disabling SDL framebuffer acceleration in the X11 software fixture lowered p95 in four of four pairs but lowered the median in only two. Pooled over 400 keys per setting, median and p95 were 14.50 and 33.36 ms by default and 8.68 and 20.25 ms with acceleration disabled. This driver-specific result leaves the production setting unchanged.
-
-Another experiment replaced the active viewer's one-millisecond sleep with a socket poll of the same duration. Eight runs crossed Unix and local SSH with 16 and 29 pixel fonts and reversed the starting order. Within each run the viewer alternated two keys per mode. Across 1,600 same-color pairs, polling shortened the median paired interval from key callback to first draw list by 0.434 ms and the corresponding time from injection to visible pixel by 0.311 ms. Visible p95 increased in six runs, including all four SSH runs. With the default font over SSH, pooled p95 rose from 33.88 to 35.52 ms. Idle CPU moved in opposite directions across fonts. The viewer retains the sleep.
-
-=== Draw compression over OpenSSH
-
-We filled 23 rows of a 64 × 24 terminal above a Bash prompt, typed `echo hello world` and erased it with 16 backspaces. Each fresh local OpenSSH connection carried one warmup cycle and one measured cycle. The native GUI ran on software Xvfb with 15 × 37 pixel cells. After a 90–110 ms pause, we timed XTEST injection through the first readback of the moved cursor. We then checked the edited cell and hashed the full window. All 1,024 captures including warmups matched by edit state.
-
-#figure(
-  table(columns: (auto, auto, auto), align: (left, right, right),
-    table.header([SSH path], [Median (ms)], [p95 (ms)]),
-    [Shaped], [86.65 → 70.42], [116.40 → 104.63],
-    [Unshaped], [23.93 → 62.49], [69.84 → 66.70],
-  ),
-  caption: [Raw → Zstd draw replay. Pooled nearest ranks over 128 edits per setting and path. Each setting ran first in two of four pairs. SSH compression was off.],
-)
-
-Only the GUI offer of `DRAW_ZSTD` changed within pairs. Mean draw payload fell from 11,157 to 1,083 bytes, excluding headers, commits and transport overhead. At 10 Mbit/s with 20 ms delay each way, paired median savings were 7.56, 46.58, 7.58 and 7.45 ms. Three were close to the 8.06 ms difference in payload serialization time. Unshaped medians clustered near 23 and 63 ms in both modes. Compression saved 39 ms in one pair and cost 39–41 ms in three. Four pairs on a shared host cannot separate scheduling, transport and rendering effects or predict physical display latency.
-
-A follow-up traced 128 unshaped edits across four local SSH connections. Splitting at 43 ms gave 61 fast and 67 slow edits with median key-to-pixel times of 23.10 and 63.70 ms. All reached decoded draw within 6.63 ms (medians 3.03 and 5.68 ms). Most of the gap came after dispatch. Median SDL flush and presentation took 19.85 and 56.77 ms on software Xvfb. A Unix socket control also showed slow edits. Low sampled CPU frequency correlated with slow frames on this shared host. Pinning the GUI thread raised p95 on both paths.
-
-With shaping, Zstd reduced median time from bridge output to the last SSH socket read before draw dispatch from 29.60 to 21.13 ms, with 64 edits per mode at normal affinity. Reporting both draw arrival and visible pixels separates that saving from presentation variability.
-
-== Memory held between updates
-
-*Draw buffers.* A private prototype released buffers larger than 2 MiB after 64 uses of at most 64 KiB each that left the buffer empty. After a single 16,760,836-byte draw and 96 small replacements with two raw pipe viewers, server allocator usage fell from 49,178 to 38 KiB relative to the current server. Consecutive large draws could reuse capacity in both builds.
-
-To test regrowth, we repeated a 4,190,212-byte draw followed by 72 draws of 4,095 bytes eight times. Six pairs per mode alternated build order on one CPU. Final glibc usage fell from 12,314 to 38 KiB, but both sampled peaks reached 16,406 KiB. Reallocation calls rose from 603 to 714. Median server CPU for the eight cycles rose from 99.7 to 141.2 ms with raw replay and from 207.5 to 242.2 ms with Zstd. All 12 pairs showed an increase. These instrumented pipe trials checked decoded bytes and sequences. Idle or backlogged peers may never reach the release threshold. We omitted routine trimming.
-
-*Raster versions.* An unfinished replay can hold an entire earlier image outside the output queue. In an early trial, four viewers stopped reading on successive versions of a 1024 × 1024 RGBA surface. With the current image, five distinct 4 MiB images remained live. Under a 30 MiB server address-space limit, staging a one-pixel change for frame six failed with `ENOMEM`. The server disconnected the producer and removed its surface. All three responsive viewers received the removal and could still ping the server.
-
-At the same limit, three controls completed 200 mixed draw and raster commits and 100 reattachments. The four viewers either stalled on the same image, drained their snapshots before withholding credit, or disconnected mid-replay. At 48 MiB the staggered case also completed. Five images remained live at commits 50, 100, 150 and 200. Disconnecting the stalled viewers released all four older images. All 306 draw compression scratch allocations were freed. These synthetic limits depend on the allocator. A memory budget must cover distinct retained versions and staging space as well as queued bytes.
-
-*Initial recovery.* On staging `ENOMEM` before pixel writes, the #repo("server/n2t_server.c", [server]) freed drained output buffers over 2 MiB and retried once if it reclaimed space. The reader retained the tile, preserving partial writes and replay images. This covered raw and scratch-decoded tiles but excluded scratch allocation, direct compressed staging and SHM. Buffers could later regrow.
-
-After a 4,190,212-byte draw, four viewers stalled on frames two through five. At 46 MiB the producer previously disconnected at frame seven. Reclaiming 12 MiB allowed 200 commits and 100 reattachments. At 30 MiB no buffer qualified and staging still failed. An eviction prototype saved the producer but dropped a viewer within 83 ms. At 48 MiB the viewer resumed after the same pause, so the initial retry avoided eviction. All 24 draw-only burst controls still used 603 reallocations each, leaving raster retry cost unmeasured.
-
-*Current candidate.* Allocation estimates now cover direct compressed staging, decode scratch and SHM damage. Freeing a stale image triggers a retry. After 250 ms the server may disconnect all holders of one stale image if each has been write-blocked for 250 ms. After one second of unresolved pressure the server can disconnect the producer. In the #repo("tests/test_server_pressure.c", [regression]), four viewers survived the grace period, one was then evicted and three ACKed the next frame. Resize discards deferred pixels but still releases SHM.
-
-In 30 MiB Linux pipe trials, four viewers stalled on successive full frames. At 832 × 832 and 1024 × 1024 the previous server lost the producer on updates six and four respectively. A responsive spectator verified pixels for ten commits in all 12 candidate runs (two sizes, two pause patterns, three repeats). Without resumption the server evicted one and two viewers respectively. At both sizes the first viewer, resuming 83 ms into update six, received correct pixels on commits 1, 5 and 10.
-
-== Idle terminal cost
-
-On a private software-rendered Xvfb display, a managed shell sat idle with one viewer, then with an additional read-only viewer. Each measurement lasted ten seconds after three seconds of settling. Two runs per server used current, pinned, pinned, current order with the same clients and supervisor. This comparison used a saved copy of the earlier draw validator to match the pinned server and SDK sources. The #repo("tools/bench/baseline.patch", [patch]) reconstructs the pre-compression baseline from the `v0.3.0-rc3` (RC1–RC3) snapshot rather than the post-M7 working tree or the earlier frozen private beta. Two fresh builds matched the original 35-file manifest digest. For each role, the server, pipe server and SDK archive were byte-identical across builds on the same toolchain.
-
-Summing Linux thread scheduler time, the current viewer used 3.35–4.31% of one core alone and both viewers together used 6.72–7.03%. Voluntary context switches rose from 885–895 to 1,790–1,808 per second. These approximate wakeups. A separate six-second check counted 5,412 one-millisecond SDL delays and 5,411 voluntary switches for one viewer. Across all eight windows the supervisor used 2.92–5.06 ms per window. The terminal and server recorded no CPU time or switches, and counters for successful `sendmsg`, `readv` and `recvmsg` bytes stayed flat. These short intervals exclude X server cost and cannot establish a power saving or a difference between server versions.
-
-The #repo("tools/bench/native/visible.cpp", [native probe]) now offers `visible idle`. It samples one local viewer's threads before and after ten quiet seconds, then measures key-to-pixel time after 300–330 ms pauses. It omits the supervisor and can miss threads that start and finish between samples.
-
-Separate trials tested longer waits after 250 ms of inactivity. Across two four-second intervals per setting, the managed viewer used 4.40% of one core with the original sleep, 1.46% with a 4 ms socket poll and 3.75% with a 2 ms SDL event wait. The poll cannot wake on SDL input. Local first-key dispatch p95 rose from 1.30 to 4.20 ms. The SDL wait cannot wake on socket activity. Median time from unsolicited terminal output over local SSH to draw-list dispatch rose from 1.94 to 2.36 ms and from 1.86 to 2.35 ms in a reverse-order repeat. Each setting had 100 samples per case after warmup. Pixel timings varied under shared load. Neither alternative consistently preserved responsiveness.
-
-== Native startup
-
-A local probe timed fresh CLI processes from before fork. In the initial default series (12 observations each), median time to exit was 4.74 ms for help and 4.85 ms for an empty list. Median time to visible content under Xvfb was 98.36 ms for the empty picker and 370.67 ms to attach to a running terminal. Two launches with a fresh manager and empty viewer caches took 746 and 910 ms. The probe did not flush host caches.
-
-In a separate six-session comparison, each terminal received two attachments in alternating order. Median time to a green marker fell from 284.89 ms at SDL defaults to 90.12 ms with both `SDL_RENDER_DRIVER=software` and `SDL_FRAMEBUFFER_ACCELERATION=0`. All six pairs favored software, including the first default run at 689 ms with a fresh shader cache. X11 readback includes polling and scheduling delays. These observations establish neither input readiness nor performance on a physical GPU.
-
-To separate the two settings, a follow-up measured six warm-cache attachments per configuration. On Xvfb, median time to the marker was 466 ms at defaults, 487 ms with software rendering alone and 172 ms with both settings. On nested Wayland the first two medians were 892 and 926 ms. Disabling framebuffer acceleration there prevented startup. Both displays used Mesa llvmpipe. Software rendering alone still used OpenGL for presentation. All 30 timed attachments repainted after input and detached by shortcut. The viewer retains SDL defaults.
-
-== Detecting early exits
-
-The server can send `SURFACE_CONFIGURE` before the terminal starts its shell. Even a first frame can precede shell exit. A prototype that accepted the first commit reported success for all 36 short-lived launches across three fixtures. The #repo("tools/cli/native/manager.cpp", [supervisor]) initially watched for exit for 80 ms after configuration. A Linux process file descriptor let it wake early on plugin exit where available.
-
-In 12 alternating pairs per case, median CLI time for a fresh detached terminal was 139.82 ms before and 140.06 ms after the change. With the manager running, median time to report failure fell from 91.06 to 13.74 ms for `/bin/false` and from 90.94 to 40.15 ms for a fixture that printed the same marker as the live program and exited after 25 ms. Both builds rejected all 48 failures, including a missing executable and `/bin/true`.
-
-Delaying execution of a missing shell by 300 ms exposed a gap in that check. In four trials the supervisor reported success before the terminal attempted to run the shell. It now starts the 80 ms interval for terminals at the first frame commit on the configured surface. The #repo("plugins/term/main.c", [terminal]) reaches that point only after the PTY child has passed its execution check. Other plugins retain the configuration-based interval. All four repeated trials rejected the missing shell after the execution attempt. A process can still exit after the interval.
-
-An earlier producer can leave a surface behind after detaching. Its replayed frame could satisfy the startup check for another terminal. The server now reports at least one client for any room with retained surfaces, keeping it out of the pool of empty rooms. To detect a competing producer, the terminal reports its own surface ID over a private socket before starting the shell. The supervisor checks this ID against the surface that committed the frame.
-
-Failed launches also consumed session slots. The supervisor now explicitly detaches its launch spectator on failure when it created the room. The #repo("server/n2t_server.c", [server]) checks for reclamation on explicit detach and disconnect. It reclaims a cancelled room once no attachments or surfaces remain. A new attachment cancels reclamation. A failed launch into an existing room leaves that room intact. Cleanup depends on the supervisor delivering the detach request.
-
-== Capturing the sources
-
-At review time Git tracked only 28 project files. A Git-only export would omit the build and application. The #repo("tools/dist.sh", [packager]) selects working files including generated bindings, native tests and benchmark sources. The full snapshot adds a clean pinned Ghostty archive and the paper with its datasets. By default, `make dist` writes `n2t-snapshot.tar.gz` and its `.sha256` sidecar in `build/dist`. The archive expands under `n2t-snapshot/`. The smaller `make package BUILD_DIR=build/candidate` output, `build/candidate/n2t-source.zip`, omits Ghostty, the paper and its benchmark datasets. The earlier private beta remains separate at `build/n2t-source.zip`. Normalizing ordering, timestamps and ownership permits byte comparisons across full captures of unchanged inputs. The #repo("docs/guide.md#packaging", [packaging instructions]) describe how to review the manifest before capture. Binary reproduction still depends on external toolchains and libraries.
-
-Both frozen source archives passed checksum checks before the local `build/dist` directory disappeared. Only the v0.2.0 digest was available for comparison. None of eight later test archives matched it. Repeating a capture of today's sources cannot recover the earlier release. The old cleanup recipe could remove the entire build tree even with private overrides. The cause of the loss is unknown. Simulated removal with the revised #repo("Makefile", [recipe]) selected generated outputs under the configured directories and excluded the distribution directory.
-
-== Migration and installation evidence
-
-The M0 baseline separates retained measurements from desktop observations without raw traces. M1 and M2 verified #repo("tests/test_m1_3_discovery.sh", [executable discovery]) and #repo("tests/test_m2_split.sh", [SSH reconnection]) with the app installed only at the destination. M3 and M4 #repo("protocol/tests/check.sh", [tested]) negotiated session operations, server-owned desktop layout and routed input. M5 and M6 exercised replaceable commands, picker and tabs with #repo("tests/test_m6_2_external.sh", [independent Python peers]). The #repo("tools/cli/native/tabs.cpp", [legacy coordinator]) remains available.
+To exclude detached producers’ replayed frames from launch checks, rooms retaining surfaces report at least one client and stay outside the empty pool. Before shell start the terminal sends its surface ID privately for supervisor comparison against the committing producer. Failed launches previously consumed slots. For newly created rooms the supervisor now explicitly detaches its launch spectator. On detach or disconnect the #repo("server/n2t_server.c", [server]) reclaims cancelled rooms without attachments or surfaces. New attachment cancels reclamation. Existing rooms survive failed launches. Cleanup requires detach delivery.
+== Desktop Integration and Reproducibility
+*Migration.* As of 17 December 2026, S1, M0–M6, M7.2 and M7.3 were complete. All stock suites passed post-review including `smoke-ssh-loss`. M0 distinguishes retained measurements from desktop observations lacking traces. M1–M2 verified #repo("tests/test_m1_3_discovery.sh", [executable discovery]) and #repo("tests/test_m2_split.sh", [SSH reconnection]) with destination-only installation. M3–M4 #repo("protocol/tests/check.sh", [tested]) negotiated operations, server desktop layout and routed input. M5–M6 exercised replaceable commands, picker and tabs with #repo("tests/test_m6_2_external.sh", [independent Python peers]). The #repo("tools/cli/native/tabs.cpp", [legacy coordinator]) remains available.
 
 M7.2 distinguished #repo("docs/guide.md#persistence-and-ssh", [normal close, detach and viewer loss]). The #repo("tests/test_m7_3_install.sh", [M7.3 installation test]) rebuilt a source ZIP on Linux. The relocated core started and stopped without graphics linkage. The desktop selected 14 standard plugins on a host with CEF. After web and PDF removal, all eight external checks passed. Both viewers recovered the same counter surface and value. These functional checks do not measure physical display latency or live tailnet performance.
+#figure(result-table(
+  (1fr, auto, auto, auto), (left, right, right, right),
+  ([*Measurement (ms)*], [*M0*], [*Initial M7*], [*17 Dec retest*]),
+  (
+    [Local decoded echo p50, Zstd off], [0.477], [1.806], [0.472],
+    [Running to selection], [726.33], [2,874.43], [794.58],
+    [Overview to first preview], [1,465.21], [3,642.74], [1,704.73],
+  ),
+), caption: [Local echo and delayed SSH timings (one sample per SSH result).]) <m7-results>
+Consolidating SSH requests yielded 3.62× faster Running and 2.14× faster Overview relative to initial M7 in the 17 December retest (@m7-results). Each SSH result is one sample. Instrumentation attributed 92% of the fast/slow after-idle Xvfb key gap to presentation scheduling.
 
-== Research-driven performance and sandboxing decisions
+*Grid and input.* On software Xvfb a repeated lowercase m shared a cached glyph across terminal, Neovim and tab labels through switching. Host default Adwaita Mono used 16 px and 10 × 20 cells, local Iosevka NFM 29 px and 15 × 37. Picker spacing and faces matched. Both Overview paths reused textures during search. These checks cover rendering and caching only.
 
-Four research-backed improvements were implemented directly without changing wire formats or adding external dependencies:
+The #repo("plugins/picker/window.c", [picker]) fully initializes SDL dialog events so cancellation supplies a null path without invalid free. On Qt Wayland under Xvfb, GTK portal and Zenity returned file and folder paths and preserved editing after cancellation. The #repo("tests/native/tabs.cpp", [tab suite]) checked Foot selection colors and right Ctrl+Space then `c`. Under headless labwc at scale 1 on Hyprland 0.57.2 the #repo("tests/test_hyprland_headless.sh", [focused window test]) measured 15 × 37 pixel cells and opened a tab without keyboard leave. Separate tests covered both Ctrl keys, all 16 palette entries, selection, block cursor and pointer visibility. Physical desktop input remains unverified.
 
-- *Synchronized terminal commits (`DEC 2026`).* The #repo("plugins/term/main.c", [terminal plugin]) queries Ghostty's synchronized-output mode @dec-2026 and defers `FRAME_COMMIT` while mode 2026 is active, bounded by a 32 ms safety deadline so a stalled application cannot freeze output. Resetting mode 2026, reaching the deadline, resizing, reloading theme state or exiting flushes one atomic frame, avoiding torn TUI redraws and redundant SSH commits.
-- *Reusable Zstandard contexts and 512-byte draw-list compression.* #repo("libn2t/n2t_compress.c", [The compression helper]) previously called one-shot `ZSTD_compress` and `ZSTD_decompress` per frame, allocating and freeing contexts on every packet. Lazy per-thread `ZSTD_CCtx` and `ZSTD_DCtx` contexts with `pthread` destructors reduced median DrawList compression CPU time across ten alternating batches of 10,000 frames from 12.436 to 10.453 #sym.mu\s at 1 KiB (1.19#sym.times), from 24.744 to 22.908 #sym.mu\s at 4 KiB (1.08#sym.times), and from 68.722 to 63.847 #sym.mu\s at 16 KiB (1.08#sym.times) with byte-identical decoding. Lowering #repo("server/n2t_server.c", [the server's]) `DRAW_ZSTD` threshold from 4,096 to 512 bytes (while keeping the 12.5% minimum savings gate) extends compression to compact terminal and UI updates.
-- *Salsify-style replaceable preview pacing.* Rather than adding a separate preview queue, #repo("server/n2t_server.c", [the server]) reuses its retained scene and dirty-view tracking to defer replaceable `N2T_VIEW_MODE_PREVIEW` frames whenever a viewer has queued transmit bytes or unacknowledged commits @salsify. Foreground writer, spectator and control frames bypass preview deferral, and pending previews resume round-robin once the transport drains and acknowledges, preventing Overview thumbnails from stalling typing without starving previews.
-- *Unprivileged Linux Landlock self-sandboxing.* #repo("libn2t/n2t_sandbox.h", [A 62-line inline helper]) applies Linux Landlock @landlock (`PR_SET_NO_NEW_PRIVS` plus filesystem rulesets, gracefully skipped on unsupported kernels) to `n2t-tabs`, `n2t-commands`, `n2t-image` and `n2t-pdf` after startup socket and target-file open, without requiring user namespaces or `bwrap`. On Linux Landlock ABI 11, #repo("tests/test_sandbox.c", [enforcement tests]) verified `EACCES` on `/etc/passwd`, preserved `getcwd()` and inherited descriptors, and confirmed byte-identical rendering across all 18 pages of this paper in `n2t-pdf` (retaining read-only access only to the watched PDF file when live reload is enabled).
+*Sandbox.* On Linux Landlock ABI 11, #repo("tests/test_sandbox.c", [enforcement tests]) verified `EACCES` for `/etc/passwd`, working `getcwd()` and inherited descriptors, and byte-identical `n2t-pdf` rendering of all 18 pages of the paper version tested.
 
+*Loss and reconnect.* In fresh namespaces the #repo("tests/native/network_loss.sh", [Linux loopback test]) applied 1% netem loss to TCP raster replay. Three runs dropped 493, 483 and 552 packets versus zero in controls. Both conditions saw retransmissions. Raw and Zstd viewers each completed three rounds/run of tiny, noisy and full updates with reference pixels, application bytes and tile counts throughout. This covers connected TCP only.
+
+In a loopback namespace the #repo("contrib/n2t-tsnet/tailnet_test.go", [two-node test]) used temporary tsnet identities and local control and DERP servers. With the native server limited to one client, half-close and EOF freed the slot for a new ID. Both connections negotiated and exchanged ping/pong. Production login, access rules and tsnet raster replay remain untested.
+
+*Source capture.* Git tracked only 28 files at review, omitting build and application. The #repo("tools/dist.sh", [packager]) selects working sources including generated bindings, native tests and benchmarks. `make dist` adds clean pinned Ghostty, paper and datasets to `n2t-snapshot.tar.gz` with its `.sha256` sidecar in `build/dist` by default, expanding under `n2t-snapshot/`. `make package BUILD_DIR=build/candidate` omits those additions from `build/candidate/n2t-source.zip`. Private beta remains at `build/n2t-source.zip`. Review the manifest via #repo("docs/guide.md#packaging", [packaging instructions]). Normalized order, timestamps and ownership allow byte comparisons for unchanged inputs. Binaries depend on external libraries and toolchains.
+
+Both frozen archives passed checksums before `build/dist` vanished for unknown reasons. Eight recaptures missed the only available digest (v0.2.0). Current sources cannot recreate that release. Old cleanup risked the entire build tree despite private overrides. Simulating the revised #repo("Makefile", [recipe]) selected configured generated outputs and spared distributions.
+== Scope and Limitations
+*Comparability.* P7.2 covers one host, viewport, link profile and viewer with one outstanding action. Compare representations within transports. Remote text viewers and remote raster producers make WAN latencies incomparable. Three scripted runs give limited tail and per-process resource evidence. Pooled percentiles cannot establish sustained behavior and periodic RSS can miss peaks. P7.2 excludes optical presentation, GPU, browser, physical WAN, encrypted TCP, loss and congestion. No general raw/LZ4/Zstd break-even follows across content, damage rates and speeds.
+
+*Endpoints.* @path-evaluation uses one host, viewer, small rectangle and outstanding interaction. Prompt ACKs maintain eligibility, excluding join, resize and backpressure snapshot costs. Proxies omit TCP handshake emulation, packet overhead, jitter, loss and congestion. Headless Python bypasses the C SDK and excludes app rendering, monitor presentation, scaling, resource use in the main comparison and live WAN behavior. @sdk-evaluation uses separate local workloads. @codec-evaluation isolates payload trade-offs under its stated conditions.
+
+*Deployment.* Linux evidence spans X11, nested Wayland, separate browser and CEF paths and offline sidecar relay. Durable sessions, per-session user authorization, sustained multi-viewer performance and WAN outage recovery remain open. M7.1 still needs physical Hyprland tests, hardware key-to-display latency and live tailnet/WAN validation.
 = Future Work
+The #repo("docs/product.md", [desktop design]) moves commands, picker, tabs and shortcuts to destination-owned M5 plugins hosted by the server through negotiated desktop interfaces. Standard SDL now defaults to Protocol 1.2 desktop output. Retiring the legacy workflow requires updating the legacy smoke suites and adding dynamic desktop window titles.
 
-The #repo("docs/product.md", [desktop design]) moves commands, picker, tabs and shortcuts to destination-owned M5 plugins hosted by the server through negotiated desktop interfaces. Standard SDL now defaults to Protocol 1.2 desktop output; remaining retirement work updates the legacy smoke suites and adds dynamic desktop window titles.
+*Measurement.* Compare joins and stalls with uninterrupted replay for snapshot frequency and cost. Test concurrent input bursts for skipped commits and queue delays. Isolate viewer decoding from key timing under current scheduling. Trace startup and presentation across layers @xtrace with Wayland `wp_presentation` scanout timestamps @wp-presentation and test further picker startup consolidation @nfsv41.
 
-== Research-driven future work
+*Protocol and trust.* The #repo("docs/research.md", [remaining research proposals]) include comparing Zstandard prefix deltas (`ZSTD_CCtx_refPrefix`) @zstd with VCDIFF @vcdiff on acknowledged DrawList bases, QUIC streams and unreliable datagrams for head-of-line isolation and roaming @quic @quic-datagram, Qubes-style compositor trust badges @qubes-gui and bounded raster scroll blits (`CopyRect`) @thinc @rfb. Other goals include narrower desktop authority @capsicum, user gestures for clipboard transfers @eros-window and offline speculative echo evaluation @client-speculation.
 
-The #repo("docs/research.md", [remaining research proposals]) would trace startup and presentation across layers @xtrace together with Wayland `wp_presentation` scanout timestamps @wp-presentation, test further picker startup consolidation @nfsv41, compare Zstandard prefix-dictionary deltas (`ZSTD_CCtx_refPrefix`) @zstd against VCDIFF @vcdiff on acknowledged DrawList bases, evaluate QUIC streams and unreliable datagrams for head-of-line isolation and roaming @quic @quic-datagram, add Qubes-style compositor trust-domain badges @qubes-gui and bounded `CopyRect` scroll blits for raster apps @thinc @rfb, narrow desktop component authority @capsicum, require a user gesture for clipboard transfers @eros-window and evaluate speculative echo offline @client-speculation.
-
-Reproduce the M7 fixtures, then alternate baseline and prototype on one host for 30 paired launches per profile. Separate fresh SSH from warm control connections. Keep Unix sockets and unshaped pipe SSH as controls. Publish raw samples, median, p95, failures, bytes per action in each direction and CPU per viewer. Confirm gains on a real WAN and physical display.
-
+Repeat M7 fixtures with 30 alternating baseline/prototype launch pairs per profile on one host. Separate fresh and multiplexed SSH, retaining Unix and unshaped pipe SSH controls. Publish raw samples, median, p95, failures, directional bytes/action and CPU/viewer. Verify on physical displays and real WANs.
 = Conclusion
-
-n2t lets applications choose display representations per surface while viewers share a retained scene. In the archived P7.2 trials, structured text reduced viewer egress and compressed damage reduced producer ingress in their respective workloads. In the recorded two-leg C server comparison with both legs shaped, raw damage replay lowered raster input-to-commit p50 from #shaped-p50 and p95 from #shaped-p95 while preserving the reconstructed frames. The ACK requirement gives the server a known base for small updates, and full snapshots let viewers join or recover after skipped commits. For the remaining pixels, the archived page sample favors Zstd over gzip in both bytes and CPU. LZ4 trades more bytes for less CPU. The synthetic key delays warrant a controlled comparison with viewer decoding isolated from input timing and current scheduling. The local C SDK experiment covers WebSocket upgrade and input delivery with queued output. Deployment measurements under sustained multi-viewer load remain open.
-
-As of 17 December 2026, S1, M0–M6, M7.2 and M7.3 are complete within scope. All post-review stock suites passed, including `smoke-ssh-loss`. M7.1 still requires physical Hyprland tests, hardware key-to-display measurements and live tailnet/WAN checks.
+Snapshots let viewers join live apps. ACKs make smaller updates safe. Structured text cut viewer traffic and raster damage saved bytes on both legs in separate trials. For remaining page pixels, Zstd beat gzip on size and CPU. LZ4 traded bytes for lower CPU. Presentation can hide these gains, making physical display tests essential.
