@@ -19,9 +19,12 @@ Users enter through `n2t`. The core executable contains the command interface an
 | `n2t server start` | Start the headless service. Report an already running instance without disturbing it. |
 | `n2t gui` | Start the selected local viewer and connect it to the desktop service. |
 | `n2t` | Open the default desktop experience. A normal installation starts in the picker and keeps the same window when an app opens. |
+| `n2t wl firefox` | Run an existing software-rendered Wayland app in a persistent tab through `n2t-wl`. |
 | `n2t music song.ogg` | Resolve the installed app on the target host and launch it with the requested file. |
 | `n2t --host studio music song.ogg` | Use the catalog, file, configuration and app on studio. Display the result in the local viewer. |
 | `n2t list` and `n2t attach work` | Inspect running sessions and reconnect by a permitted name or ID, independently of the current desktop layout. |
+
+The [Wayland launcher](guide.md#wayland-apps-and-favorites) reloads favorites from `cli.lua` live. Launch one by ID or press `<leader>Space` to browse favorites and, when enabled, installed `.desktop` apps.
 
 The default GUI ships separately as a replaceable viewer plugin. A user who installs a different viewer can keep the same command line and desktop. The server can outlive every viewer. Local use follows the same protocol as remote use, with local transport optimizations where available.
 

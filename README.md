@@ -1,6 +1,8 @@
 # n2t
 
-Run graphical apps in persistent, shareable tabs locally or over SSH.
+Run terminals, Wayland/X11 apps, and GPU-rendered games in persistent, shareable tabs locally or over SSH.
+
+![n2t Overview showing Balatro, a bash terminal, and a web browser running side by side](site/assets/screenshot.png)
 
 ## Quick start
 
@@ -9,6 +11,7 @@ git submodule update --init thirdparty/ghostty
 make -j4 programs                 # or make -j4 core for a headless host
 build/n2t                         # open the app picker
 build/n2t term --name work        # open a persistent terminal
+build/n2t wl firefox              # run a Wayland app in a persistent tab
 build/n2t attach work             # join as a second viewer (--read-only to watch)
 build/n2t picker --overview       # preview and manage sessions by group
 build/n2t connect                 # sign in over SSH and open the remote picker

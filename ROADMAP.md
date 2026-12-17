@@ -19,7 +19,9 @@
 
 ### Desktop features
 
-- [ ] **Wayland app bridge (`n2t-wl`).** Minimal headless Wayland compositor plugin (~600–850 LOC C11) so any existing Wayland app (and optionally X11 via Xwayland) runs inside an `n2t` tab with `RASTER_TILE` damage forwarding, persistence, reconnect, and multi-viewer support.
+- [x] **Wayland app bridge (`n2t-wl`).** Run `wl_shm` apps in persistent tabs with exact damage forwarding to `RASTER_TILE`.
+- [x] **Wayland GPU / DMA-BUF support (`n2t-wl`).** `zwp_linux_dmabuf_v1` v4 + headless GBM/EGL/GLESv2 readback with automatic `wl_shm` / `--software` fallback (verified with real GBM buffers and Alacritty on Mesa Intel OpenGL 4.6).
+- [x] **Legacy X11-only app bridge (`n2t-x11`).** Standalone `Xvfb` (`:100+`) + `XDamage` + `XShm` + `XTest` bridge (`449` LOC C11), selectable per-favorite via `backend = "x11"` in `cli.lua`.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional

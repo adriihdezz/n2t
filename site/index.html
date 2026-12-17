@@ -33,7 +33,7 @@
           <img class="hero-logo" src="assets/logo.svg" alt="n2t" />
           <h1>Your remote workspace.<br /><span class="hl">Fast as a local terminal.</span></h1>
           <p class="hero-lead">
-            Like <code>tmux</code>, but for both terminals and graphical apps. Keep shells, PDFs, images, and editors alive on any Linux machine — attach anytime over SSH, Tailscale, or a browser.
+            Keep Firefox beside your terminal in a persistent tab. Run software-rendered Wayland apps with <code>n2t-wl</code> and reconnect over SSH, Tailscale, or a browser.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart">Get Started</a>
@@ -162,8 +162,8 @@ p50: 48.5 ms</pre>
           </article>
 
           <article class="feat">
-            <h3>Open PDFs &amp; images <span class="accent">right beside your shell</span></h3>
-            <p>View live-reloading PDFs, inspect PNG/JPEG plots, run native Neovim, or opt into the embedded web plugin — all as tabs in the same remote session.</p>
+            <h3>Run Wayland &amp; X11 apps <span class="accent">in a tab</span></h3>
+            <p>Run Firefox, Chromium, Alacritty, Zathura, VLC, or legacy X11 apps via portable bridges: <code>n2t-wl</code> (hardware DMA-BUF GPU + <code>wl_shm</code>) and <code>n2t-x11</code>.</p>
           </article>
 
           <article class="feat">
@@ -178,7 +178,7 @@ p50: 48.5 ms</pre>
 
           <article class="feat">
             <h3>Live Lua <span class="accent">hot-reload</span></h3>
-            <p>Change fonts, colors, or keybindings in <code>~/.config/n2t/cli.lua</code> and watch running windows and terminals update immediately — without restarting a single app.</p>
+            <p>Set favorite app shortcuts, fonts, colors, and keybindings in <code>cli.lua</code>. Save to update live. Press <code>&lt;leader&gt;Space</code> to launch a favorite or browse optional <code>.desktop</code> entries.</p>
           </article>
 
           <article class="feat">
@@ -224,9 +224,11 @@ p50: 48.5 ms</pre>
           <div class="arch-node">
             <span class="arch-step">01 / Apps</span>
             <h3>Keep running in background</h3>
-            <p>Each app runs as an independent process and speaks the binary protocol to the server.</p>
+            <p>Plugins speak the server protocol. The Wayland bridge sends only the regions each app updates.</p>
             <div class="arch-tags">
               <span>n2t-term</span>
+              <span>n2t-wl</span>
+              <span>n2t-x11</span>
               <span>n2t-pdf</span>
               <span>n2t-image</span>
               <span>n2t-nvim</span>
@@ -327,8 +329,9 @@ git clone --recursive https://github.com/hugoocoto/n2t
 cd n2t
 make -j$(nproc) programs
 
-<span class="t-dim"># 2. Open a local persistent terminal</span>
+<span class="t-dim"># 2. Open a persistent terminal or Wayland app</span>
 ./build/n2t term
+./build/n2t wl firefox
 
 <span class="t-dim"># 3. Connect to any remote host over SSH</span>
 ./build/n2t connect prod-box</pre>

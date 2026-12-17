@@ -13,7 +13,7 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 | --- | --- | --- | --- |
 | W01 | Service stopped | Run `n2t`, `n2t gui` or `n2t picker` | Start the service as needed and show All in one window. Selecting a result reuses it. |
 | W02 | Cold local host | Run `n2t term` | One temporary terminal gets focus and accepts shell input immediately. |
-| W03 | Installed app | Run `n2t <app>` with valid arguments | Open that app directly. Named launches, local Board and Neovim, and remote CLI launches default to pinned. Other unnamed local bundled apps default to temporary. |
+| W03 | Installed app | Run `n2t <app>` with valid arguments | Open that app directly. Named and remote CLI launches default to pinned, as do local Board, Neovim and direct `n2t wl` launches. Other unnamed local bundled apps default to temporary. |
 | W04 | Default persistence applies | Launch with `--temporary`, `-p` or `--detach` | Respect the override. Detach starts a pinned session without opening a viewer. |
 | W05 | Tabs A, B, C with B active | Exit B, then C | Remove each departed tab and renumber. Focus C, then A. Exiting a hidden tab leaves active focus alone. |
 | W06 | One tab left, even pinned | Let its process exit normally | Remove the session. With zero tabs the GUI exits. Other windows stay up. |
@@ -94,7 +94,8 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 
 | ID | State | Action | Expected Result |
 | --- | --- | --- | --- |
-| P01 | App focused | Press `<leader>Space` or `<leader>w` | All combines destination apps and sessions. Running lists sessions only, as does `n2t picker --running`. The current app keeps running underneath. |
+| P01 | App focused | Press `<leader>Space` or `<leader>w` | All combines destination apps and sessions, including `n2t-wl` favorites from `apps` and, when `discover_desktop_apps = true`, installed `.desktop` apps. Running lists sessions only, as does `n2t picker --running`. The current app keeps running underneath. |
+| P01a | `n2t-wl` installed | Save `helium = { "helium" }` under `apps` in `cli.lua` | The picker updates live. Selecting Helium or running `n2t helium` launches Helium through `n2t-wl`. Local favorites default to temporary unless configured with `persistent = true`. |
 | P02 | Any list | Type immediately, use Backspace or Ctrl+U, then arrows or Ctrl+N/P or Ctrl+J/K | Filter on committed text, delete one character or clear the query, and move among matches. Enter with no match launches nothing. |
 | P03 | Filtered picker over an app | Press Esc twice | Clear query first, then dismiss to the same window, tabs and focus. An initially empty query takes one Esc. Canceling a standalone picker closes its viewer. |
 | P04 | All app selected | Press Enter with defaults or select an app requiring arguments | Launch in this window or collect required fields first. A rejected launch displays an error and keeps the picker usable. |

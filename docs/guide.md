@@ -30,7 +30,45 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
 
-Run a native Wayland command in a persistent tab with `n2t wl <cmd...>`, for example `build/n2t wl foot` or `build/n2t wl -- chromium --ozone-platform=wayland`. Put tab options like `--width 1280 --height 720` before the command. The private compositor supports software rendering through `wl_shm`. X11-only programs and clients requiring DMA-BUF need a different display. The build detects wayland-server, wayland-protocols, xkbcommon and pixman-1 and uses wayland-scanner. The integration test also needs wayland-client.
+### Wayland apps and favorites
+
+Run `n2t wl <cmd...>` on the app host to open a persistent tab. Put tab options before the command. Use `--` to separate the app and its arguments from bridge options.
+
+```sh
+build/n2t wl firefox
+build/n2t wl --width 1280 --height 720 -- chromium --ozone-platform=wayland
+```
+
+The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1`. **Apps must support software rendering through `wl_shm`.** X11-only and GPU-only DMA-BUF clients are unsupported.
+
+The bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. A focused writable viewer can exchange UTF-8 text with the session clipboard. Stopping the session terminates the child process group.
+
+To add favorites, merge these fields into the table returned by `~/.config/n2t/cli.lua` on the destination. Use an argument list for a simple shortcut or a full table for a custom label, environment, persistence and initial size.
+
+```lua
+return {
+  apps = {
+    helium = { "helium" },
+    zathura = { "zathura" },
+    vlc = { "vlc" },
+    browser = {
+      name = "Firefox",
+      cmd = { "firefox", "--private-window" },
+      env = { MOZ_ENABLE_WAYLAND = "1" },
+      persistent = true,
+      width = 1280,
+      height = 720,
+    },
+  },
+  discover_desktop_apps = false,
+}
+```
+
+Save to reload the launcher live. Press `<leader>Space` to find favorites in **All**, or run `n2t <app-id>` (for example, `n2t helium` or `n2t browser`). To run the executable directly, use `n2t wl helium`. A local favorite is temporary by default. Set `persistent = true` as in the `browser` example to keep it running after the last viewer closes.
+
+Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default.
+
+The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
 
 ### Private installations
 
@@ -126,7 +164,7 @@ Viewers attached to the same app share its content. Each viewer controls its own
 
 If you used the retired system monitor, remove its `monitor` entry from the `persistent` table in `cli.lua`. Lua checks ID syntax. The catalog reports stale settings for unavailable apps.
 
-Sessions launched with an explicit name, local Neovim and whiteboard sessions, and remote sessions are persistent by default. Other local bundled apps default to temporary. Independent apps can request persistence with `default_persistent: true`. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
+Sessions launched with an explicit name, local Neovim, whiteboard and direct `n2t wl` sessions, and remote sessions are persistent by default. Other local bundled apps default to temporary. Independent apps can request persistence with `default_persistent: true`. Use `-p` or `--persistent` to keep a session running, `--temporary` to override a default, or `--detach` to launch a persistent session without a viewer.
 
 **Normal close.** Closing a window releases every tab, including hidden tabs. Each app keeps running while another viewer remains. Read-only viewers count. Overview previews do not. On the last normal close a temporary app stops immediately, regardless of `--timeout`. A pinned app (◆) stays running without a countdown while the server and supervisor run.
 
