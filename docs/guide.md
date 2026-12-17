@@ -22,6 +22,8 @@ build/n2t attach work
 
 Bare `n2t`, `n2t gui` and `n2t picker` open the local viewer. The standard SDL viewer starts in **All**. Choose an app or session to open it in the same window. Run `n2t APP --help` for launch arguments.
 
+Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The destination runs `n2t-tabs`, `n2t-picker` and `n2t-commands --route`.
+
 - `n2t plugins` lists discovered plugins and diagnostics. With `--host dev`, it shows the destination catalog and local viewers. Use `n2t plugins --viewers` to list just the local viewers and `n2t gui --viewer sdl` to select the SDL viewer.
 - Launching an app starts the server as needed. Use `n2t server status`, `n2t server start` or `n2t server stop` to manage it. `n2t shutdown` also stops the server and its apps. For a foreground server, run `n2t server run` locally.
 - Use [continuation](#continuation) to return to a session. **Pin or detach before closing** if you need to keep a temporary app’s live work.
@@ -36,28 +38,28 @@ For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` 
 
 For a [relocated desktop](packaging.md#clean-linux-installations), export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
 
-The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL still opens its embedded picker. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
+The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL uses the destination’s `n2t-picker`. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
 
 ### Tabs and picker
 
 The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
 
-By default, **Leader** means **Ctrl+Space**. Press and release it, then press a command key within three seconds. The title and tab strip stay in place while the viewer waits. Use `--prefix C-b` to change the prefix.
+By default, **Leader** means **Ctrl+Space**. Press and release it, then press a command key within three seconds. Use `--prefix C-b` to change the prefix.
 
 | Key | Action |
 | --- | --- |
-| ? | Show the current app’s n2t commands |
-| Space, w | Open All or Running in a temporary tab |
+| ? | Request Help |
+| Space, w | Open All or Running |
 | s | Open Session Overview in this window |
 | c, Shift+c | Open a terminal tab or a separate terminal window |
-| f | Open Folders in a temporary tab and choose a terminal directory |
+| f | Open Folders and choose a terminal directory |
 | n, p, 1–9 | Select the next, previous, or numbered tab |
 | Shift+p | Toggle persistence for the active app |
 | x | Ask to stop the active app in the current window |
 | Shift+d | Detach only the active tab and keep it running |
 | d | Detach the window and pin its writable apps |
 
-The standard SDL coordinator uses its own shortcuts. Set `prefix = "C-b"` in the local `cli.lua` or pass `--prefix C-b`. The following example applies only to desktops using the destination commands plugin. In `$XDG_CONFIG_HOME/n2t/cli.lua` (normally `~/.config/n2t/cli.lua`) it changes the leader to Ctrl+B, moves new tab to **t** and disables single-tab detach.
+Configure shortcuts on the destination in `$XDG_CONFIG_HOME/n2t/cli.lua` (normally `~/.config/n2t/cli.lua`). This example changes the leader to Ctrl+B, moves new tab to **t** and disables single-tab detach.
 
 ```lua
 return {
@@ -69,13 +71,13 @@ return {
 }
 ```
 
-Unspecified commands keep their defaults. Use `false` or `""` to disable a binding. **Leader+?** shows the effective bindings for the current context. The shortcut examples in this guide assume defaults.
+Unspecified commands keep their defaults. Use `false` or `""` to disable a binding. The shortcut examples in this guide assume defaults.
 
-**Shortcut help** follows the current app and the configured prefix. Scroll with j/k, ↑/↓, Page Up/Down or the mouse wheel. Press Esc or q to dismiss it. The list covers n2t commands. Programs running inside the terminal, Neovim and web pages handle their own shortcuts.
+Standard SDL still lacks dynamic desktop window titles and a visible **Leader+?** overlay. Use the table above for default shortcuts.
 
 A **◆** beside a tab name means the session is persistent. The same diamond appears in green on Overview cards. Press the prefix then **Shift+p** to toggle it.
 
-In standard SDL, press the prefix then **x** to open a local confirmation dialog. Stopping the active app ends it for all viewers. **Cancel** is selected by default. Press **y** or **Y** to stop, or **n**, **N** or Esc to cancel. You can also select a button with ← or → and press Enter, or click either button.
+Press **Leader+x** to request confirmation on the destination desktop. Press **y** to stop the active app for all viewers or Esc to cancel.
 
 Server-hosted `n2t-commands` and `n2t-picker` accept a stop confirmation only after the viewer sends `FRAME_ACK` for the prompt on its private desktop UI.
 
@@ -176,7 +178,7 @@ Once SSH reports a lost connection for an active managed tab, the window shows *
 
 If a silent network outage leaves the viewer waiting, consider setting `ServerAliveInterval 5` and `ServerAliveCountMax 3` in the relevant SSH host block. These settings apply when the SSH connection is established. Short intervals can disconnect a slow but working link.
 
-Switching remote tabs and opening the overview require a fresh session list. If the manager cannot answer within two seconds, the viewer stays on the current tab. This can happen even when the display connection works. Retry the shortcut when the host responds.
+In the CLI’s non-desktop fallback, switching remote tabs and opening the overview require a fresh session list. If the manager cannot answer within two seconds, the viewer stays on the current tab. This can happen even when the display connection works. Retry the shortcut when the host responds.
 
 Closing the window or detaching cancels retries. Releasing remote tabs can take up to two seconds per tab. If SSH is still down, the CLI queues failed releases. Run `n2t --host dev list` once connectivity returns to retry cleanup and check which sessions survived. A writer’s queued close or detach can save `--continue` history if its viewer lease still exists and no history for that host was written since the lease opened. Check `launch_id` in `n2t --host dev list --json` before using a reused name or ID. Use `n2t --host dev attach ID` to rejoin a surviving session. Automatic recovery never relaunches an app.
 
@@ -188,7 +190,7 @@ To fit one viewer without asking the app to resize, run `build/n2t-gui --session
 
 ### Folder terminals
 
-Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter, use ↑/↓ to select, then press Enter. Esc cancels. The picker searches the active host’s home directory, Documents, code, .config, Downloads and uni, including one level of subdirectories. To replace the roots, add `folder_roots = {"~/code", "~/projects", "/srv/work"}` to the table returned by your local `cli.lua`. The SSH host expands `~` for remote sessions.
+Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter, use ↑/↓ to select, then press Enter. Esc cancels. The picker searches the active host’s home directory, Documents, code, .config, Downloads and uni, including one level of subdirectories. To replace the roots, add `folder_roots = {"~/code", "~/projects", "/srv/work"}` to the table returned by the destination’s `cli.lua`. The SSH host expands `~` for remote sessions.
 
 Selecting a folder reuses a managed terminal launched there without changing its pin state, even if the shell has since changed directory. New folder terminals use the usual `term` settings. By default they are temporary locally and persistent over SSH.
 
@@ -206,9 +208,15 @@ Use h/j/k/l like ←/↓/↑/→. Press / to fuzzy-search filenames in the expan
 
 The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. Both already match n2t defaults. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
 
-Tabs are numbered from one, renumber on close and appear at the top. The terminal supports truecolor, mouse and focus events. The shared Gogh palette and tab styling are built in. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
+Tabs are numbered from one, renumber on close and appear at the top. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
 
 The profile does not import pane splitting, pane navigation, status formatting, vi copy mode, shell clipboard commands, fzf options or the script’s Neovim directory sync. If you run tmux inside n2t, use a different outer prefix such as `n2t --prefix C-b term` so Ctrl+Space reaches tmux.
+
+### Colors
+
+Add `theme = { base00 = "#141617", base0D = "7daea3", tab_active = "#4b5f9bff" },` to the table returned by `~/.config/n2t/cli.lua`. Colors accept six RGB or eight RGBA hex digits with an optional `#`. Unset palette entries keep their Gogh defaults. The viewer and Connect use the local profile. Desktop plugins and apps use the destination’s profile when they start.
+
+Change `base00` through `base0f` to update related colors together, including the terminal ANSI palette. Override individual colors with `bg`, `fg`, `cursor`, `border`, `accent`, `selection`, `status_bg`, `status_fg`, `tab_bg`, `tab_active`, `tab_inactive`, `tab_fg` or `tab_pin`. Terminal text selection has its own `term.selection` setting.
 
 ### Terminal settings
 
@@ -226,13 +234,13 @@ See the [M7 validation retest](migration/m7-validation.md#post-review-retest-202
 
 ## Development and verification
 
-The C++17 CLI uses the [client API](../libn2t/n2t_client.h) for destination session management. Independent apps can use the same API to produce surfaces. The executable finds its helpers beside itself. Deploy `n2t_config.lua` alongside it on each host. Optional trusted settings still come from `n2t/cli.lua` under the user's configuration directory. Local tab transfers pass the open manager connection to the receiving window so a coordinator exit also releases hidden tabs.
+The C++17 CLI uses the [client API](../libn2t/n2t_client.h) for destination session management. Independent apps can use the same API to produce surfaces. The executable finds its helpers beside itself. Deploy `n2t_config.lua` alongside it on each host. Optional trusted settings still come from `n2t/cli.lua` under the user's configuration directory.
 
 The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make gen` needs Lua 5.3 or later and jq. Use `tools/n2t-gen --lang lua protocol/n2t.json --check` to check a single binding without writing. The [Lua demo](../plugins/demo/demo_lua.lua) accepts `--connect unix:///path` or `--connect tcp://host:port` and an optional `--session ID`. Its blocking client requires LuaSocket with Unix socket support. Record codecs use only Lua's standard library. See [the binding tests](../tests/test_bindings.lua) for examples.
 
 | Command | Coverage |
 | --- | --- |
-| `make test` | Native unit suites, SDL shortcuts and CLI policy tests |
+| `make test` | Native unit suites, desktop commands and CLI policy tests |
 | `make test-clean` | Simulate cleanup and check that the build root and `dist` are excluded |
 | `make test-gen` | Generated files, invalid schemas, Lua framing and Zig round trips |
 | `protocol/tests/check.sh build` | Protocol interoperability, compatibility and invalid frames |
@@ -255,6 +263,8 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make benchmarks test-bench-native` | [Native workloads](../tools/bench/native/README.md) and archived results |
 
 Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The v0.1.0 and v0.2.0 archives are missing. Before creating a new archive, see the [packaging notes](packaging.md).
+
+The `smoke-tabs`, `smoke-picker`, `smoke-ssh-cli` and `smoke-viewer-close` fixtures still match legacy window titles and need Protocol 1.2 updates.
 
 The desktop smoke runner needs X11 and Xtst development files and Xvfb. Wayland checks use Qt 6 QML and Qt Wayland Compositor. The SSH fixture uses local OpenSSH client and server binaries with temporary keys. The benchmark build also needs OpenSSL libcrypto and zlib development files. The codec comparison uses pdftoppm and ImageMagick.
 

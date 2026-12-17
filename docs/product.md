@@ -75,7 +75,7 @@ The viewer forwards key transitions, text composition and committed text, pointe
 
 The server routes events in the context of the viewer's desktop. An active modal receives input before the covered app. Desktop bindings apply in their declared contexts. The focused app receives ordinary input and interprets its own commands. A consumed binding must also consume the corresponding text and repeat events. Losing focus cancels an incomplete leader sequence. The terminal must never see a stray character from opening help.
 
-The default desktop provides a configurable leader and **Leader+?**. Help combines commands from the desktop, active component and focused app. Each command needs a stable identity, a human-readable description, its applicable context and its default bindings. The active binding is what help displays. A disabled command disappears from the relevant shortcut list. A conflict should identify both commands and the affected context. A search box must accept letters that navigate the surrounding list.
+The default desktop binds Help to **Leader+?**. Presenting the Help overlay and updating desktop window titles dynamically remain open in `destination.cpp`. Help combines commands from the desktop, active component and focused app. Each command needs a stable identity, a human-readable description, its applicable context and its default bindings. The active binding is what help displays. A disabled command disappears from the relevant shortcut list. A conflict should identify both commands and the affected context. A search box must accept letters that navigate the surrounding list.
 
 Apps can advertise commands that only exist in a particular mode. For example, a player can expose Pause while playing and Play while paused. A terminal can expose its own paste command without claiming to know the shortcuts of every program running inside it. Lua configuration can remap declared commands without editing a plugin or recompiling the core. Apps may be written in any language.
 
@@ -133,13 +133,13 @@ A session name is a label people can change. A launch identity distinguishes a r
 
 ### The standard experience
 
-M5 provides replaceable commands, picker and tab plugins. Until the [cutover](migration/compatibility.md#retirement-decision), standard SDL uses an embedded picker, local shortcuts and the CLI [tab coordinator](guide.md#tabs-and-picker).
+Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The destination runs `n2t-tabs`, `n2t-picker` and `n2t-commands --route`. See the [cutover notes](migration/compatibility.md#retirement-decision) and [keyboard workflow](guide.md#tabs-and-picker).
 
 - Start with a searchable list of installed apps and accessible sessions. Open a choice in the same window. A failed launch leaves the user able to correct it or choose something else.
 - Open All, Running, Folders or Overview without destroying the active session. Esc restores the previous context. Search, text fields and prompts support Unicode editing and paste.
 - Show a tab strip and a visible persistence marker. Use a shape as well as color. Preserve tab order, session identity and the selected app while editing another tab.
 - Show live previews in grouped rows. Keep the selected card centered, show neighbors where available and update only the visible previews. A missing preview must still leave a selectable entry.
-- Let users move tabs between groups, rename, pin, detach or request a stop. A single-tab detach keeps the app running. Stopping a session affects everyone using it, so show the target and default to cancellation. Standard SDL uses a local dialog.
+- Let users move tabs between groups, rename, pin, detach or request a stop. A single-tab detach keeps the app running. Stopping a session affects everyone using it, so show the target and default to cancellation.
 - Provide the current keyboard workflow as defaults. In Overview, hjkl moves focus, Shift+hjkl moves the selected tab, g/G jumps within a row, r renames, p toggles persistence, d detaches and x asks to stop. Leader+Shift+d detaches the active tab and Leader+d detaches the window. A replacement component may choose other interactions.
 
 The user should be able to install a different Overview that presents exactly the same permitted sessions as a list. A person using that desktop from a different viewer should immediately see the chosen Overview. A person using a separate desktop should retain their own selection and search state.
@@ -159,9 +159,9 @@ M7.2 adopted the [current policy](guide.md#persistence-and-ssh). Normal last clo
 
 ## Remote use and collaboration
 
-After the M5 cutover, the destination will control shortcuts and desktop configuration for standard SDL. The local machine will still handle the connection, physical input and display.
+The destination controls shortcuts and desktop configuration for standard SDL. The local machine handles the connection, physical input and display.
 
-For example, connecting a laptop to a studio machine will use the studio’s picker, leader key, apps and filesystem. The laptop will need only a viewer and a connection. Local file access would require explicit sharing.
+For example, connecting a laptop to a studio machine uses the studio’s picker, leader key, apps and filesystem. The laptop needs only a viewer and a connection. Local file access would require explicit sharing.
 
 Multiple viewers can connect to the same host. Each gets an independent desktop by default. Sharing an app grants access to that app according to the sharing policy. It must not reveal another viewer's private Overview, other sessions, help popup, pending confirmation or typed search.
 
