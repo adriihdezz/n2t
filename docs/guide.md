@@ -2,13 +2,13 @@
 
 A networked graphical environment. A C server retains surfaces and sessions, apps send draw commands and raster tiles, and SDL3 viewers render them locally or over SSH.
 
-This guide covers the current build. See the [product vision](product.md) for design goals and the full tree’s [migration plan](../ROADMAP.md#product-migration) for completed milestones and outstanding validation.
+This guide covers the current build. See the [product vision](product.md) for design goals and the [roadmap](../ROADMAP.md) for active work.
 
 ## Quick start
 
 Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
-The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, or for a ZIP, follow the [pinned Ghostty setup](../COLLABORATORS.md#build-and-test). ZIP users should [record the snapshot](../COLLABORATORS.md#record-the-snapshot) first.
+The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, or for a ZIP, follow the [pinned Ghostty setup](../CONTRIBUTING.md#build-and-test). ZIP users should [record the snapshot](../CONTRIBUTING.md#record-the-snapshot) first.
 
 The CLI uses the `lua` executable for optional configuration. The native picker reuses the SDL3 viewer libraries. Install Neovim to use the `nvim` app. Keep the programs, `n2t_config.lua` and Ghostty shared library in place after building.
 
@@ -30,13 +30,11 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
 
-`n2t --name work` (or `n2t --name=work`) is shorthand for `n2t launcher --name work`. Choosing an app closes the launcher tab. The named session stays available to reattach by default. Use `--temporary` to override this.
-
 ### Private installations
 
 For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
 
-For a [relocated desktop](packaging.md#clean-linux-installations), export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
+For a relocated desktop, run `make programs`. Copy the core files, sibling `n2t-*` programs, staged `plugins/` directory and `ghostty-vt/lib/libghostty-vt.so*` together, preserving relative symlinks. Export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
 
 The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL uses the destination’s `n2t-picker`. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
 
@@ -50,7 +48,8 @@ By default, **Leader** means **Ctrl+Space**. Press and release it, then press a 
 | --- | --- |
 | ? | Request Help |
 | Space, w | Open All or Running |
-| s | Open Session Overview in this window |
+| s | Open the text tree session picker |
+| o | Open graphical Overview in this window |
 | c, Shift+c | Open a terminal tab or a separate terminal window |
 | f | Open Folders and choose a terminal directory |
 | n, p, 1–9 | Select the next, previous, or numbered tab |
@@ -85,15 +84,17 @@ A read-only viewer ignores **Shift+p**, **x**, **Shift+d** and **d** after the p
 
 Press **Ctrl+Space**, release both keys, then press **Space** to open **All** alongside the current app. Esc returns to that app. Choosing a result closes the picker and opens or focuses the selected app. A failed launch leaves the picker open.
 
-Type immediately to filter the **All**, **Running** and **Folders** lists. Esc clears the query or closes an empty picker. The Launcher plugin, Files and Session Overview start in navigation mode. Press **/** there to search. While search is open, printable keys such as h, j, k, l and / enter text. Ctrl+U clears the query. Esc exits search in the overview and plugins.
+Type immediately to filter the **All**, **Running** and **Folders** lists. Esc clears the query or closes an empty picker. Files and Session Overview start in navigation mode. Press **/** there to search. While search is open, printable keys such as h, j, k, l and / enter text. Ctrl+U clears the query. Esc exits search in the overview and Files.
 
 **All** searches apps and sessions. **Running** (`n2t picker --running`) lists sessions only. In picker menus, Ctrl+N moves down and Ctrl+P moves up. The arrow keys and Ctrl+J/K also work.
 
 Press **Enter** to launch the selected app with defaults or attach to an existing session. With an empty query, press **Backspace** on an app to set its session name, working directory or other launch options. Move between fields with Tab or Ctrl+N/P. Press Enter to launch or Esc to go back. In search and text fields, Backspace deletes the previous character.
 
-Bundled apps can start without arguments from the CLI or picker. Discovered apps can require arguments, such as the [counter](../examples/external-app/README.md) label. Image and PDF open a prompt for a file path, Web asks for a URL and Layout asks for a specification using existing surface IDs in the same session. Enter submits, Ctrl+U clears the field and Esc closes the prompt. File paths refer to the app host. Supply the argument at launch to open the content directly.
+Bundled apps can start without arguments from the CLI or picker. Discovered apps can require arguments, such as the [counter](../examples/external-app/README.md) label. Image and PDF open a prompt for a file path and Web asks for a URL. Enter submits, Ctrl+U clears the field and Esc closes the prompt. File paths refer to the app host. Supply the argument at launch to open the content directly.
 
-**Session Overview** zooms out to show the current window’s tabs, saved groups and other sessions in rows. Open it with the prefix followed by **s**. The current tab starts with a highlighted border. Use ↑/↓ or k/j to move between rows and ←/→ or h/l to move between tabs. Enter opens the focused tab in the same window. You can also click to focus or double-click to open. Esc returns to the previous app. To open a separate viewer from a shell, run `n2t picker --overview`. The old `--tree` flag is an alias.
+Use `<leader>s` for the text tree session picker and `<leader>o` for graphical Overview. Builds that still bind both keys to Overview have the earlier shortcut layout.
+
+**Session Overview** zooms out to show the current window’s tabs, saved groups and other sessions in rows. The current tab starts with a highlighted border. Use ↑/↓ or k/j to move between rows and ←/→ or h/l to move between tabs. Enter opens the focused tab in the same window. You can also click to focus or double-click to open. Esc returns to the previous app. To open a separate viewer from a shell, run `n2t picker --overview`. The CLI also accepts `--tree` as an Overview alias.
 
 With search closed, use these keys on the focused card.
 
@@ -140,8 +141,6 @@ Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host.
 - If the original launch is live, continuation rejoins it and restores eligible group members. A pinned close, detach or close with another viewer remaining saves no command to rerun.
 - Only a writer closing the last view of an active temporary app saves a relaunch recipe. Continuing runs the command again with its saved options and working directory. It gets a new `launch_id` and fresh process state. Commands can repeat side effects.
 - A spectator closing the last view stops a temporary app without recording history or a recipe. Viewer loss and grace expiry also save no recipe. **Explicitly stopped apps stay stopped.** Continuation rejects a replacement even if it reuses the same name or ID.
-
-See the [last-close decision](migration/last-close-policy.md) for the full policy.
 
 #### SSH connections and recovery
 
@@ -214,7 +213,7 @@ The profile does not import pane splitting, pane navigation, status formatting, 
 
 ### Colors
 
-Add `theme = { base00 = "#141617", base0D = "7daea3", tab_active = "#4b5f9bff" },` to the table returned by `~/.config/n2t/cli.lua`. Colors accept six RGB or eight RGBA hex digits with an optional `#`. Unset palette entries keep their Gogh defaults. The viewer and Connect use the local profile. Desktop plugins and apps use the destination’s profile when they start.
+Add `theme = { base00 = "#141617", base0D = "7daea3", tab_active = "#4b5f9bff" },` to the table returned by `~/.config/n2t/cli.lua`. Colors accept six RGB or eight RGBA hex digits with an optional `#`. Unset palette entries keep their Gogh defaults. The viewer and Connect use the local profile. On the destination, save the `theme` table in `~/.config/n2t/cli.lua` to hot-reload colors in the running desktop. Try changing `tab_active` with two tabs open. If the file fails to load, the desktop keeps the previous configuration.
 
 Change `base00` through `base0f` to update related colors together, including the terminal ANSI palette. Override individual colors with `bg`, `fg`, `cursor`, `border`, `accent`, `selection`, `status_bg`, `status_fg`, `tab_bg`, `tab_active`, `tab_inactive`, `tab_fg` or `tab_pin`. Terminal text selection has its own `term.selection` setting.
 
@@ -230,13 +229,38 @@ New terminals use the configured grid, scrollback limit (zero disables history) 
 
 For C plugins, [`n2t_ui.h`](../plugins/imgui/n2t_ui.h) exposes immediate-mode widgets linked through `libn2t.a`. Pass zero for both cell dimensions to `n2t_ui_init` to use the launch profile. For custom layouts, read `n2t_grid_env()` once at startup, use the same grid for drawing and hit testing, and emit labels with `n2t_grid_text`. The renderer chooses the font size. [UI tests](../tests/test_ui.c) show the input and drawing sequence.
 
-See the [M7 validation retest](migration/m7-validation.md#post-review-retest-2026-12-17) for current results and the [packaging notes](packaging.md) for verified installations.
+## Packaging
+
+Both archives contain source and require the [build dependencies](#quick-start).
+Review [the input list](../tools/dist.sh)
+and [installation check](../tests/test_m7_3_install.sh) before packaging.
+Pause edits and generators, then inspect all selected paths for omissions and
+private files. Globs can include ignored and untracked files.
+
+- **Source ZIP.** Run `make package BUILD_DIR=build/candidate` with Info-ZIP.
+  It replaces `build/candidate/n2t-source.zip` and leaves the frozen beta in
+  `build/` alone. Check with `unzip -tq` and `unzip -Z1`. The ZIP omits
+  Ghostty and the paper. Follow the [pinned setup](../CONTRIBUTING.md#build-and-test).
+- **Full tarball.** Use the clean pinned Ghostty checkout. Run `make docs`
+  and copy the verified `build/docs/n2t-paper.pdf` to `docs/paper/` and
+  `build/docs/n2t-protocol.pdf` to `docs/rfc/`. Run `make dist` with GNU tar and gzip. It writes
+  `n2t-snapshot.tar.gz` and its `.sha256` file under `build/dist/` without
+  overwriting either. Verify with `(cd build/dist && sha256sum -c n2t-snapshot.tar.gz.sha256)`.
+  Extract into a fresh directory and build from `n2t-snapshot/`. For a second
+  capture, set a fresh `DIST_DIR` and compare the tarballs with `cmp`.
+
+Keep archives and checksums together outside the build tree. Preserve
+`LICENSE`, [vendored notices](../thirdparty/README.md) and applicable
+dependency licenses when redistributing. See [private installations](#private-installations)
+for the runtime layout.
 
 ## Development and verification
 
 The C++17 CLI uses the [client API](../libn2t/n2t_client.h) for destination session management. Independent apps can use the same API to produce surfaces. The executable finds its helpers beside itself. Deploy `n2t_config.lua` alongside it on each host. Optional trusted settings still come from `n2t/cli.lua` under the user's configuration directory.
 
-The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make gen` needs Lua 5.3 or later and jq. Use `tools/n2t-gen --lang lua protocol/n2t.json --check` to check a single binding without writing. The [Lua demo](../plugins/demo/demo_lua.lua) accepts `--connect unix:///path` or `--connect tcp://host:port` and an optional `--session ID`. Its blocking client requires LuaSocket with Unix socket support. Record codecs use only Lua's standard library. See [the binding tests](../tests/test_bindings.lua) for examples.
+`make programs` builds the [counter demo](../examples/demo/demo_c.c) and [layout example](../examples/layout/main.c) outside the default catalog. To try either through the CLI, copy its binary (`build/n2t-demo` or `build/n2t-layout`) and matching `.n2t.json` from the example directory into your user plugin directory. Layout takes a specification with surface IDs from the same session.
+
+The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make gen` needs Lua 5.3 or later and jq. Use `tools/n2t-gen --lang lua protocol/n2t.json --check` to check a single binding without writing. The [Lua demo](../examples/demo/demo_lua.lua) accepts `--connect unix:///path` or `--connect tcp://host:port` and an optional `--session ID`. Its blocking client requires LuaSocket with Unix socket support. Record codecs use only Lua's standard library. See [the binding tests](../tests/test_bindings.lua) for examples.
 
 | Command | Coverage |
 | --- | --- |
@@ -260,9 +284,9 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make smoke-hyprland` | Headless Hyprland |
 | `make test-tsnet` | Go tests for the Tailscale sidecar |
 | `make smoke-web` | Sandboxed CEF with a loopback page |
-| `make benchmarks test-bench-native` | [Native workloads](../tools/bench/native/README.md) and archived results |
+| `make benchmarks test-bench-native` | [Native workloads](../tools/bench/README.md) and archived results |
 
-Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. The v0.1.0 and v0.2.0 archives are missing. Before creating a new archive, see the [packaging notes](packaging.md).
+Pass `BUILD_DIR` and `TEST_DIR` on the Make command line for a private build. Use the same overrides for cleanup. `make clean` removes listed outputs, including generated subdirectories, and leaves `build/dist` in place. See [Packaging](#packaging) before creating an archive.
 
 The `smoke-tabs`, `smoke-picker`, `smoke-ssh-cli` and `smoke-viewer-close` fixtures still match legacy window titles and need Protocol 1.2 updates.
 

@@ -21,6 +21,7 @@ build/n2t -c                      # continue the last session
 
 - [Guide](docs/guide.md) — setup, shortcuts and configuration
 - [Expected behavior](docs/expected-behavior.md) — concrete behavior matrix
-- [Product vision](docs/product.md) · [Roadmap](ROADMAP.md) · [License (GPLv3)](LICENSE)
+- [Product vision](docs/product.md) · [Roadmap](ROADMAP.md) · [Research proposals](docs/research.md)
+- [Benchmarks](tools/bench/README.md) · [Contributing](CONTRIBUTING.md) · [License (GPLv3)](LICENSE)
 
-Private beta source requests: Hugo Coto `<hugo.coto@outlook.com>`.
+Copyright (C) 2026 Hugo Coto Flórez. Licensed under [GNU GPLv3](LICENSE). Contact: `<hugo.coto@outlook.com>`.

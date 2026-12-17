@@ -1,6 +1,6 @@
 # n2t-web
 
-The browser is an application that produces a surface. It is separate from the [WASM viewer](../../gui/wasm/README.md), which displays surfaces. The CLI lists Web when [discovery on the destination](../../docs/migration/discovery.md) finds the installed plugin. The Makefile skips staging Web when CEF is absent. Remote viewers need no local CEF installation.
+The browser is an application that produces a surface. It is separate from the [WASM viewer](../../gui/wasm/README.md), which displays surfaces. The CLI lists Web when [discovery on the destination](../../docs/product.md#discovery) finds the installed plugin. The Makefile skips staging Web when CEF is absent. Remote viewers need no local CEF installation.
 
 A Linux CEF 158 off-screen browser surface. It sends dirty BGRA tiles using
 negotiated LZ4 with raw fallback. With local shared memory, it submits dirty

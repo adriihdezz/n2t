@@ -1,48 +1,68 @@
-# P7.2 end-to-end benchmark
+# n2t benchmarks
 
-See [the native benchmark guide](native/README.md) for all drivers, archive checks and bridge tests.
-
-The P7.2 text peers use raw draw lists. For the separate remote terminal
-experiment in the [paper](../../docs/paper/n2t-paper.pdf), the viewer
-offered `DRAW_LIST | ZSTD | DRAW_ZSTD` over TCP. Include `REMOTE_REPLAY`
-through a Unix bridge. Omit only `DRAW_ZSTD` for a raw control. Count
-bytes before SDK expansion, including the four-byte prefix, frame header
-and commit. Compare decoded commands and sequences across both settings.
-The [server regression](../../tests/test_server.c) checks the 4 KiB
-boundary, slow spectators, snapshots, splitting and raw fallback.
-
-Run from the repository root on Linux with GNU Make, C and C++17 compilers,
-pkg-config, JsonCpp, libcrypto, zlib, Lua, libsodium, LZ4, Zstd, SDL3 and SDL3_ttf development packages,
-Neovim, Typst and a monospace font. Fontconfig locates the default font.
-Supply `--font` to choose a specific font file. The terminal build needs the
-vendored Ghostty VT library and headers already built or installed. The runner
-builds `n2t-term` in a temporary directory. Set `ghostty` to the absolute
-prefix so the build and runtime loader use the same library. If using a
-Neovim AppImage on a machine without FUSE, use an
-extracted executable with `--nvim`, or set `APPIMAGE_EXTRACT_AND_RUN=1`.
+Run from the repository root on Linux. For a separate build, pass
+`BUILD_DIR=/tmp/my-build TEST_DIR=/tmp/my-tests` to make and substitute
+those paths below. The default benchmark commands share one C++17 executable
+and the generated protocol codecs in `libn2t.a`. The PTY fixture is C.
 
 ```sh
-make benchmarks
+make -j4 benchmarks
+make test-bench-native
+make smoke-bridge
+```
+
+Install the normal n2t build dependencies, a C++17 compiler, pkg-config
+and development packages for jsoncpp, OpenSSL libcrypto, liblz4, libzstd
+and zlib. The P7.2 archive tests and runner also need SDL3, SDL3_ttf,
+Lua, libsodium and a built Ghostty VT prefix with headers and shared
+library. The test target uses the configured Ghostty build when available
+and falls back to `build/ghostty-vt`. Override with
+`make test-bench-native BENCH_GHOSTTY=/path/to/prefix`.
+
+The test target checks the [archived path summaries](../../docs/paper/bench-results/), frame hashes, CPU and
+traffic calculations, burst and snapshot checks, replay timing and input
+probes, per-commit sizes and both P7.2 tables. Exact archived Zstd sizes
+require the recorded library version. For live text replay and corruption
+checks, install Neovim and run with the archived font. Set `ghostty` to
+the absolute prefix so the temporary build can load the shared library.
+
+```sh
 ghostty="$PWD/build/ghostty-vt"
 export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-build/bench/run --ghostty-prefix "$ghostty"
+P72_TEXT=1 make test-bench-native BENCH_GHOSTTY="$ghostty"
 ```
 
-This writes `p7.2-benchmark.typ`, its compiled PDF and the raw JSON to
-a fresh `/tmp/n2t-bench-results-*` directory after every case succeeds. Use
-`--output` to choose another directory. Build products, fixtures,
-sockets and process logs live in an isolated temporary directory. The run
-connects only to a private Unix socket and loopback TCP. It needs permission to
-bind those sockets and to allocate and pass a Linux shared-memory file
-descriptor. It needs neither root nor traffic-control setup.
+Set `P72_FONT` if the font moved. It must match the archived SHA-256. The independent
+`tests/bin/bench/smoke_bridge [BUILD_DIR]` test starts a private server and
+checks default, hinted and non-Zstd bridge viewers for identical pixels,
+the large replay sizes and a single raw pixel delta.
 
-This shorter run writes results outside the checkout.
+## P7.2 end-to-end trials
+
+Install Neovim, Typst and a monospace font. Fontconfig locates the default
+font. The runner builds the peers, server and plugins in a private temporary
+directory. It uses a Unix socket and loopback TCP for standard trials.
+SSH trials use the current user, private ephemeral keys, a local OpenSSH
+daemon in inetd mode, and a bridge. They need ssh, ssh-keygen and sshd.
+Set `ghostty` to the absolute prefix. The temporary build needs
+`LD_LIBRARY_PATH` to find the shared library at runtime.
 
 ```sh
-build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-bench-smoke
+ghostty="$PWD/build/ghostty-vt"
+export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-trials
+build/bench/run --ghostty-prefix "$ghostty" --ssh --output /tmp/n2t-ssh-trials
 ```
 
-## Cases
+Defaults are 30 actions, 6 warmups, 3 repeats, 40 ms RTT and 20 Mbit/s per
+direction. Use `--rtt-ms`, `--mbps`, `--jobs`, `--nvim`, `--font`,
+`--ghostty-prefix` and `--sshd` to select the profile, build parallelism
+and local dependencies. The default prefix is `build/ghostty-vt`. The
+default output is a fresh directory under /tmp for standard runs and
+`/tmp/n2t-bench-ssh` for SSH. A successful run publishes JSON, Typst and PDF.
+JSON retains per-action hashes and latency, per-role process-tree CPU and
+sampled RSS, stream totals and build metadata. Native reports identify the
+runner compiler in the `compiler` field. Archived reports stay unchanged.
 
 | Workload | Main path | Baseline |
 | --- | --- | --- |
@@ -50,109 +70,144 @@ build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 -
 | Neovim edit | `n2t-nvim` with real embedded Neovim and its line-grid UI. Each F5 replaces the first buffer line. | The same full RGBA path as terminal scroll. |
 | Raster update | SDK producer changes one deterministic 64 × 64 patch. Unix sends that damage via a shared buffer with descriptor passing and release. WAN sends a Zstd dirty tile. | Unix sends the same damage as raw socket bytes. WAN sends the entire frame as one Zstd tile. |
 
-All cases use the real `n2t-server`, an SDK viewer and a 640 × 432
-viewport. For text, the framebuffer adapter uses an extra local viewer
-and producer session to consume the same plugin output and forward input
-to the plugin. Both paths use the project's SDL software renderer with
-the same retained cell state and font. The runner compares a hash of each
-measured RGBA frame across variants and repetitions. A mismatched frame,
-a missing frame, or an unexpected frame sequence fails the run.
-After timing each draw frame, the viewer checks the retained characters
-against the expected terminal viewport or editor buffer, including setup
-and warm-up. It treats absent and empty cells as spaces and excludes the
-editor command line. The framebuffer path remains a pixel comparison.
+The SDK viewer checks frame hashes across variants and repetitions at
+640 × 432. Separate setup from measured actions. Compare stream bytes by
+direction and report CPU and sampled RSS alongside latency.
 
-For raster, the runner first paints the entire sequence offline with the
-producer fixture, including initialization and warm-up. It checks every
-measured viewer hash against the corresponding source image. This catches
-stale or damaged frames even when all transports agree. The reference
-process exits before trials begin and shares the producer's paint logic.
+## Path, fanout and replay
 
-Run `make test-bench-native` from the repository root to build
-in a temporary directory, verify both archived P7.2 tables and frame hashes,
-and test a one-action replay delay. This uses the default Ghostty build and
-the benchmark build dependencies. It needs no listening network socket or SSH
-setup.
+By default, [build-pair.sh](build-pair.sh) applies [baseline.patch](baseline.patch) in a copy of the current
+directory. The patch requires the `v0.3.0-rc3` (RC1–RC3) snapshot to
+reconstruct the pre-M1 baseline (the earlier private beta uses its own script
+and patch). From the post-M7 tree, set `release` to the unpacked `v0.3.0-rc3`
+snapshot root. Keep reports outside the checkout.
 
-Run the following to also replay both live text fixtures against the
-archived hashes and exercise incorrect job numbers and a stale counter.
-Reuse the Ghostty prefix and `LD_LIBRARY_PATH` above.
+Install GNU patch, GNU ld and a C compiler with `-fdebug-prefix-map`.
+Keep the source trees stable while the script checks source hashes and
+builds both revisions with the candidate Makefile. Save `base.sha256`,
+`new.sha256` and toolchain versions with the reports.
 
 ```sh
-APPIMAGE_EXTRACT_AND_RUN=1 P72_TEXT=1 make test-bench-native BENCH_GHOSTTY="$ghostty"
+pair=$(bash tools/bench/build-pair.sh "${release:?Set release to the v0.3.0-rc3 snapshot root}")
+build/bench/pathbench --baseline "$pair/base/n2t-server" --new "$pair/new/n2t-server" \
+  --samples 30 --warmup 3 --rtt-ms 10 --mbps 10 --costs --check-damage > "$pair/path.json"
+build/bench/pathbench --pipes --baseline "$pair/base/pipe-server" --new "$pair/new/pipe-server" \
+  --burst --burst-echo 3 --rtt-ms 100 --mbps 2 --check-damage > "$pair/bursts.json"
+build/bench/fanout "$pair/new/pipe-server" --blocked --check-damage
+build/bench/fanout "$pair/new/pipe-server" --large-replay --check-damage
+build/bench/zstd_replay "$pair/new/n2t-server" --rounds 5 --check-wire
+build/bench/zstd_replay "$pair/new/pipe-server" --pipes --probe-input --defer-decode \
+  --latency --check-wire --check-latency --rounds 3 --rtt-ms 40 --mbps 10 --timeout 120
 ```
 
-This requires a PTY, Neovim, GNU linker wrapping and the archived font
-(set `P72_FONT` if it moved). The test verifies the font SHA-256. Changes
-in the editor or rendering dependencies can also change the pixels.
-Only the temporary test executables substitute preconnected pipes for
-URI connections. This check measures no network performance.
+* `pathbench` compares local and shaped paths, including readiness, input
+  delivery, committed raster updates and text. It measures each direction
+  separately. `--costs` adds server process CPU and signed mean deltas.
+  `--burst` sends eight keys during the initial raster and `--burst-echo N`
+  adds N committed responses. Damage checking expects a full-frame baseline.
+* `fanout` rotates three viewer credit schedules. Omit both blocking switches
+  for normal operation. Large replay implies blocking and records server CPU.
+* `zstd_replay` shapes only the viewer. RTT and bandwidth default to zero
+  for an unpaced link. Latency checking requires positive bandwidth and at
+  least three rounds. Input probing requires pipes. Deferred decoding moves
+  pixel processing past the commit and key timers. All modes verify RGBA.
 
-## Measurement
+For delayed ACKs, compare against the preceding scheduler from
+[deferred-baseline.patch](deferred-baseline.patch) in a separate compatible
+source copy. Run `build/bench/pathbench --baseline OLD --new NEW --costs --defer-ack`
+with the two server paths. Check the [recorded results](../../docs/paper/bench-results/deferred-ack.json)
+for both pixel equality and per-commit bytes. Duplicate tiles can pass a pixel check.
 
-- **Latency** starts immediately before the viewer submits the SDK input
-  and ends after the matching committed frame is rendered to host memory
-  or all raster tiles for that commit are copied into the viewer framebuffer.
-  Actions are serialized. Initialization and warm-up are excluded.
-- **WAN bytes** are counted on the shaped stream in both directions
-  between commit/ACK boundaries. The full-duplex relay schedules byte
-  serialization and propagation separately in each direction. The default
-  profile is 40 ms RTT and 20 Mbit/s per direction. Text places the viewer
-  across the link. Raster places the producer across the link to measure
-  upload traffic. The local raster viewer receives raw RGBA tiles, with a
-  full snapshot on attach or resync and damage tiles when it has acknowledged
-  the preceding raster base commit.
-  The counters include n2t headers and exclude TCP/IP headers and local
-  Unix and shared-memory traffic.
-- **CPU and RSS** come from Linux `/proc` for the server, viewer, producer
-  and any framebuffer adapter, including their children. CPU is user plus
-  system time with kernel tick granularity. RSS is sampled every 20 ms
-  and at measurement boundaries. Summing RSS can count shared pages more
-  than once. CPU includes the viewer’s full-frame checksum and draw grid
-  validation, which run after the latency timer stops. The orchestrator
-  and relay are excluded.
-- The Typst table pools latency samples across runs and reports nearest-rank
-  p50/p95, median run CPU per action, largest sampled RSS sum, and mean WAN
-  bytes per action. JSON retains each sample and per-role run totals, plus
-  the environment and dependency information. Use `--repeats`, `--actions`,
-  `--warmup`, `--rtt-ms` and `--mbps` to vary the run.
-
-The default link models rate and propagation on one host using plaintext n2t.
-Packet loss, congestion, and IP-level byte overhead are outside its scope. Latency
-ends at a software framebuffer. The text baseline uses raw RGBA without a
-desktop compression codec. The benchmark covers one viewer and one action
-at a time.
-
-## Optional OpenSSH WAN cases
-
-Run this smoke test outside the network sandbox so the benchmark can bind
-its private Unix sockets. It also works with a Neovim AppImage on a host
-without FUSE.
+For a standalone TCP compression comparison, run
 
 ```sh
-APPIMAGE_EXTRACT_AND_RUN=1 build/bench/run --ghostty-prefix "$ghostty" --ssh \
-  --actions 3 --warmup 1 --repeats 1 --output "$(mktemp -d /tmp/n2t-ssh-smoke.XXXXXX)"
+build/bench/zstd_replay "$pair/new/n2t-server" --rounds 5 --latency --rtt-ms 10 --mbps 100
 ```
 
-`--ssh` runs the six WAN cases with the same workloads, baselines, frame hash
-checks and WAN settings. It writes `p7.2-ssh-benchmark.typ`, PDF and JSON to
-`/tmp/n2t-bench-ssh` by default. It requires OpenSSH `ssh`, `ssh-keygen` and
-`sshd` (`--sshd` can select an executable), and a local account that the
-installed OpenSSH server can authenticate by key with PAM disabled. On
-distributions with a privilege separation directory requirement, the directory
-must already exist.
+The same server receives raw RGBA in both trials. Only the viewer negotiates
+Zstd. Each round tests one pixel, a 128 × 128 noise patch and a full striped
+frame. Increase `--timeout` on slow links.
 
-Each invocation generates disposable Ed25519 host and user keys inside its
-private temporary directory. Each trial starts a fresh `sshd -i` on pipes
-and uses the SDK's SSH stdio transport. The client pins the generated host
-key, and the server accepts the generated user key and forces the repository's
-`n2t-bridge` command. ProxyCommand connects only to a private Unix socket. The
-run opens no TCP listeners and needs no SSH system configuration changes.
+## SDK and codec comparisons
 
-The existing WAN shaper schedules and counts encrypted bytes in both
-directions with SSH compression disabled. A plaintext tap after decryption
-supplies the warm-up and final commit/ACK boundaries. The byte interval
-excludes connection setup and teardown. SSH channel control bytes scheduled
-near either boundary may fall into the adjacent interval. CPU and RSS include
-the SSH and bridge processes. The JSON reports directional totals under
-`ssh_stream_bytes`, and the Typst table reports mean bytes per action.
+```sh
+build/bench/sdkbench "$pair/baseline-src" /tmp/sdk.json "$pair/new-src"
+build/bench/sdkbench "$pair/baseline-src" /tmp/input.json --check-input
+build/bench/sdkbench "$pair/baseline-src" /tmp/upgrade.json --check-upgrade
+build/bench/codec_compare > /tmp/codecs.json
+```
+
+SDK comparisons compile the existing C harnesses with cc and GNU linker
+wrappers. The optional third positional argument selects the candidate
+source tree and defaults to this checkout. The two check modes are mutually
+exclusive. Each report includes two runs of 500 retained attempts per case
+and build, status counts, timings, operation counts and sample hashes.
+Codec comparison needs pdftoppm and ImageMagick convert, the paper source
+and its PDF. It verifies gzip, Zstd and LZ4 round trips and reports process
+CPU and estimated transfer time alongside raw sizes.
+
+For paired grid validation, time a 120 × 40 row-major CELL_GRID_DELTA
+with identical compiler flags. Alternate nine pairs on one CPU and compare
+median process CPU per grid for ASCII, é and mixed text.
+
+## Terminal echo
+
+Build the optional SDK probe with an existing Ghostty prefix. Stage its
+library under `$ORIGIN/ghostty-vt/lib` because `env -i` clears
+`LD_LIBRARY_PATH`. Run the entire block in Bash
+with Linux user/network namespaces and iproute2. Set `profile=shaped` for
+a second run with independent 20 ms, 10 Mbit/s queues in each direction.
+As in `tests/native/network_loss.sh`, only the new namespace touches
+loopback. Never run the inner commands on the host.
+
+```bash
+B=$(mktemp -d)
+ghostty="$PWD/build/ghostty-vt"
+make -j4 BUILD_DIR="$B" TEST_DIR="$B/tests" GHOSTTY="$ghostty" bench-echo
+mkdir -p "$B/ghostty-vt"
+cp -a "$ghostty/lib" "$B/ghostty-vt/"
+profile=plain
+unshare -Urn env -i PATH=/usr/bin:/bin bash -eu -s -- "$B" "$profile" <<'NS'
+ip link set lo mtu 1500 gso_max_segs 1 up
+if [[ $2 == shaped ]]; then
+    tc qdisc add dev lo root handle 1: prio
+    tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip sport 7420 0xffff flowid 1:1
+    tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip dport 7420 0xffff flowid 1:2
+    tc qdisc add dev lo parent 1:1 handle 10: netem delay 20ms rate 10mbit
+    tc qdisc add dev lo parent 1:2 handle 20: netem delay 20ms rate 10mbit
+fi
+"$1/bench/echo-zstd"
+sleep .15
+tc -s qdisc show dev lo
+grep '^Tcp:' /proc/net/snmp
+NS
+```
+
+Compare `decoded_sha256` and downstream bytes per key with DRAW_ZSTD off
+and on. Check both shaped queues for traffic, drops and retransmissions.
+Timing ends at decoded commit, before display rendering.
+
+## Terminal key to visible pixel
+
+The optional Linux probe needs procfs, Xvfb with XTEST and the X11 and
+Xtst development files used by the desktop smoke tests. SSH also needs
+OpenSSH client, keygen, server and an account usable by the local fixture.
+
+```sh
+make -j4 bench-visible GHOSTTY="$PWD/build/ghostty-vt"
+build/bench/visible baseline
+build/bench/visible local --samples 20
+build/bench/visible idle --samples 20
+build/bench/visible ssh
+```
+
+Each invocation starts a cookie-protected 1024×768×24 Xvfb with TCP disabled
+and verifies the X socket peer against its child PID and UID before input.
+It ignores the inherited display and uses a temporary home. The supervisor
+allows 50 seconds plus the idle pauses and up to three seconds for
+descendant cleanup. Use TERM or INT to cancel. A forced kill of the
+supervisor bypasses cleanup.
+
+Use `baseline` for direct Xlib, `local` for SDL and a PTY, `idle` for viewer
+CPU after settling and `ssh` for the bridge. Report the first key after idle
+separately. Xvfb readback excludes physical display latency.

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>n2t — Brand Kit</title>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <style>
+    :root {
+      --bg: #161615;
+      --surface: #1e1e1c;
+      --surface-2: #262522;
+      --border: #33302b;
+      --text: #ddd3b5;
+      --text-strong: #f5eedb;
+      --muted: #b5aa8d;
+      --accent: #df91ac;
+      --accent-dim: rgba(223, 145, 172, 0.14);
+      --mono: "JetBrains Mono", "Iosevka", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: "Inter", "Space Grotesk", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 56px 24px 96px;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 28px;
+      margin-bottom: 44px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 13px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 38px;
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      color: var(--text-strong);
+    }
+    p.lead {
+      margin: 0;
+      color: var(--muted);
+      max-width: 60ch;
+      font-size: 17px;
+    }
+    h2 {
+      font-family: var(--mono);
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+      margin: 48px 0 18px;
+    }
+    .logo-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 28px;
+      display: grid;
+      gap: 20px;
+    }
+    .stage {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 56px 24px;
+      display: grid;
+      place-items: center;
+    }
+    .stage img { max-width: 280px; width: 100%; height: auto; display: block; }
+    .scales {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 28px;
+      padding: 16px 20px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .scale-item { display: inline-flex; align-items: center; gap: 10px; }
+    .scales img.sm { height: 24px; width: auto; }
+    .scales img.xs { height: 16px; width: auto; }
+    .scales img.fav { height: 32px; width: 32px; }
+    .swatches {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 14px;
+    }
+    .swatch {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .swatch-color { height: 68px; border-bottom: 1px solid var(--border); }
+    .swatch-meta {
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 13.5px;
+    }
+    .swatch-meta strong { display: block; color: var(--text-strong); margin-bottom: 2px; }
+    .swatch-meta span { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="eyebrow">n2t / Brand Kit</div>
+        <h1>Logo &amp; Palette</h1>
+        <p class="lead">Official Bevel Cut vector mark and warm-dark palette shared between the native UI and web showcase.</p>
+      </div>
+      <a href="index.html">&larr; Back to n2t</a>
+    </header>
+
+    <h2>01 / Official Mark (Bevel Cut)</h2>
+    <article class="logo-card">
+      <div class="stage"><img src="assets/logo.svg" alt="n2t official logo" /></div>
+      <div class="scales">
+        <span class="scale-item">NAV (24px): <img class="sm" src="assets/logo.svg" alt="" /></span>
+        <span class="scale-item">SMALL (16px): <img class="xs" src="assets/logo.svg" alt="" /></span>
+        <span class="scale-item">FAVICON (32px): <img class="fav" src="assets/favicon.svg" alt="" /></span>
+        <span class="scale-item"><a href="assets/logo.svg">logo.svg</a> &middot; <a href="assets/favicon.svg">favicon.svg</a></span>
+      </div>
+    </article>
+
+    <h2>02 / Palette Tokens</h2>
+    <div class="swatches">
+      <div class="swatch"><div class="swatch-color" style="background:#161615"></div><div class="swatch-meta"><strong>Canvas</strong><span>#161615</span></div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#1e1e1c"></div><div class="swatch-meta"><strong>Surface</strong><span>#1E1E1C</span></div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#33302b"></div><div class="swatch-meta"><strong>Hairline</strong><span>#33302B</span></div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#f5eedb"></div><div class="swatch-meta"><strong>Ink Strong</strong><span>#F5EEDB</span></div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#c9bd99"></div><div class="swatch-meta"><strong>Sand</strong><span>#C9BD99</span></div></div>
+      <div class="swatch"><div class="swatch-color" style="background:#df91ac"></div><div class="swatch-meta"><strong>Rose Accent</strong><span>#DF91AC</span></div></div>
+    </div>
+  </div>
+</body>
+</html>

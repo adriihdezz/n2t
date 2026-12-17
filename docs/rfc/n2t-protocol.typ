@@ -1264,8 +1264,7 @@ Origin alone is insufficient to identify a user.
 
 = Implementation Evidence (Informative)
 
-The #link("../../ROADMAP.md")[roadmap] records S1, M0–M6, M7.2 and M7.3 as complete.
-#link("../../docs/migration/m7-validation.md")[M7.1] remains open for physical desktop, hardware latency and live
+#link("../../ROADMAP.md")[M7.1] remains open for physical desktop, hardware latency and live
 tailnet/WAN validation. Private SDL coordination remains outside
 the normative protocol.
 

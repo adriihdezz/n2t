@@ -1,6 +1,6 @@
 # The n2t product
 
-This is the intended experience and the design that should guide new work. The [guide](guide.md) describes the software you can run today. In the full source tree the [migration plan](../ROADMAP.md#product-migration) tracks the work between the two. Command examples below describe the target interface. They do not promise that today's CLI accepts every example.
+This is the intended experience and the design that should guide new work. The [guide](guide.md) describes the software you can run today. In the full source tree the [roadmap](../ROADMAP.md) tracks the work between the two. Command examples below describe the target interface. They do not promise that today's CLI accepts every example.
 
 ## What success looks like
 
@@ -85,7 +85,7 @@ Apps can advertise commands that only exist in a particular mode. For example, a
 
 A standard plugin directory and a user plugin directory are the two starting points. The host that runs a component discovers it. The server host advertises apps and desktop components. The local machine discovers its viewers. A remote app never needs a local copy for its name, help, launch form or preview to appear.
 
-The CLI implements the [discovery contract](migration/discovery.md). A plugin can describe itself or supply a manifest. Run `n2t plugins` to see which component was selected and where it came from.
+The CLI implements the [plugin search path](guide.md#private-installations). A plugin can describe itself or supply a manifest. Run `n2t plugins` to see which component was selected and where it came from.
 
 Discovery must have predictable behavior.
 
@@ -117,7 +117,7 @@ A new app should need only the parts of the protocol relevant to it. A simple co
 
 Keep the [schema](../protocol/n2t.json), [generator](../tools/n2t-gen), bindings and [wire specification](rfc/n2t-protocol.typ) aligned. Identify which features are required, which are optional and what to do when a peer lacks one. An older drawing client should still be able to present a surface when it does not advertise application metadata. An unsupported desktop operation should fail explicitly without disrupting an existing session.
 
-M6.2 verified discovery and interoperability with three standalone Python examples using only public interfaces. The [app](../examples/external-app/), [picker](../examples/external-picker/) and [viewer](../examples/external-viewer/) passed again in the [M7.3 installation checks](packaging.md#clean-linux-installations).
+M6.2 verified discovery and interoperability with three standalone Python examples using only public interfaces. The [app](../examples/external-app/), [picker](../examples/external-picker/) and [viewer](../examples/external-viewer/) passed again in the [M7.3 installation checks](../tests/test_m7_3_install.sh).
 
 ## The desktop people use every day
 
@@ -133,10 +133,10 @@ A session name is a label people can change. A launch identity distinguishes a r
 
 ### The standard experience
 
-Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The destination runs `n2t-tabs`, `n2t-picker` and `n2t-commands --route`. See the [cutover notes](migration/compatibility.md#retirement-decision) and [keyboard workflow](guide.md#tabs-and-picker).
+Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The destination runs `n2t-tabs`, `n2t-picker` and `n2t-commands --route`. See the [keyboard workflow](guide.md#tabs-and-picker).
 
 - Start with a searchable list of installed apps and accessible sessions. Open a choice in the same window. A failed launch leaves the user able to correct it or choose something else.
-- Open All, Running, Folders or Overview without destroying the active session. Esc restores the previous context. Search, text fields and prompts support Unicode editing and paste.
+- Open All, Running, Folders, the session tree or Overview without destroying the active session. Esc restores the previous context. Search, text fields and prompts support Unicode editing and paste.
 - Show a tab strip and a visible persistence marker. Use a shape as well as color. Preserve tab order, session identity and the selected app while editing another tab.
 - Show live previews in grouped rows. Keep the selected card centered, show neighbors where available and update only the visible previews. A missing preview must still leave a selectable entry.
 - Let users move tabs between groups, rename, pin, detach or request a stop. A single-tab detach keeps the app running. Stopping a session affects everyone using it, so show the target and default to cancellation.
@@ -148,7 +148,7 @@ The user should be able to install a different Overview that presents exactly th
 
 Keep four operations distinct throughout the migration.
 
-| Event | Accepted [last-close policy](migration/last-close-policy.md) |
+| Event | Accepted [last-close policy](guide.md#persistence-and-ssh) |
 | --- | --- |
 | Close one view | Release that view. Preserve other viewers and pinned apps. Today a temporary app stops on its last normal close. |
 | Detach | Keep the intended app or group running. Confirm persistence before releasing the affected views. Leave other tabs alone on single-tab detach. |
@@ -169,7 +169,7 @@ Multiple viewers can connect to the same host. Each gets an independent desktop 
 
 ### Responsiveness and failures
 
-In the [M7.1 post-review retest](migration/m7-validation.md#post-review-retest-2026-12-17), the Running picker reached selection over delayed SSH in **794.58 ms** (one sample, **3.62×** faster than initial M7). Local echo p50 was **0.472 ms** with Zstd off. Physical display and live WAN checks remain open.
+In the [M7.1 post-review retest](paper/n2t-paper.typ), the Running picker reached selection over delayed SSH in **794.58 ms** (one sample, **3.62×** faster than initial M7). Local echo p50 was **0.472 ms** with Zstd off. Physical display and live WAN checks remain open.
 
 A disconnected viewer can show a generic connection status. It must not invent a successful tab switch, replay old keystrokes or apply an action to a replacement process. A failed picker should be restartable without killing the user's shell. Failure of an optional app must leave other sessions and desktop controls usable. Diagnostics should identify the failing component, host and operation.
 
@@ -177,7 +177,7 @@ A disconnected viewer can show a generic connection status. It must not invent a
 
 | Question | How to decide |
 | --- | --- |
-| How should users grant and revoke desktop access? | Test the [managed grants](migration/session-ops.md#admission-and-authority) with queued previews, replacement launches and reconnects. |
+| How should users grant and revoke desktop access? | Test the [managed grants](rfc/n2t-protocol.typ) with queued previews, replacement launches and reconnects. |
 | Should there be a follow mode? | Try sharing one app first. Before implementation, define consent, privacy, input authority and how to exit. |
 
 ## How to review a proposed feature
