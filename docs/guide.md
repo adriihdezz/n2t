@@ -30,6 +30,8 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
 
+Run a native Wayland command in a persistent tab with `n2t wl <cmd...>`, for example `build/n2t wl foot` or `build/n2t wl -- chromium --ozone-platform=wayland`. Put tab options like `--width 1280 --height 720` before the command. The private compositor supports software rendering through `wl_shm`. X11-only programs and clients requiring DMA-BUF need a different display. The build detects wayland-server, wayland-protocols, xkbcommon and pixman-1 and uses wayland-scanner. The integration test also needs wayland-client.
+
 ### Private installations
 
 For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.

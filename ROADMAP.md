@@ -19,6 +19,7 @@
 
 ### Desktop features
 
+- [ ] **Wayland app bridge (`n2t-wl`).** Minimal headless Wayland compositor plugin (~600–850 LOC C11) so any existing Wayland app (and optionally X11 via Xwayland) runs inside an `n2t` tab with `RASTER_TILE` damage forwarding, persistence, reconnect, and multi-viewer support.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional
