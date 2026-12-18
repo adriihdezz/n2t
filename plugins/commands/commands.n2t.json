@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "commands",
+  "name": "Commands",
+  "description": "Resolve desktop shortcuts and show contextual help and stop confirmation.",
+  "version": "0.3",
+  "roles": ["desktop"],
+  "protocol_version": "1.2",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["INPUT_CONTEXT", "SESSION_LIST", "SESSION_WATCH", "SESSION_MANAGE"]},
+  "arguments": [],
+  "provides": ["commands"]
+}

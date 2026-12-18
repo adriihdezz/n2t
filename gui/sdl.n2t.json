@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "sdl",
+  "name": "SDL viewer",
+  "description": "Display a desktop and forward local input.",
+  "version": "0.3",
+  "roles": ["viewer"],
+  "protocol_version": "1.2",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST", "RASTER_TILE"], "optional": ["SHM", "SHM_REPLAY", "LZ4", "ZSTD", "DRAW_ZSTD", "ZSTD_PREFIX", "COMPOSE", "DESKTOP_OUTPUT"]},
+  "arguments": []
+}

@@ -41,13 +41,13 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 | T01 | Default 10 × 20 px cells | Open a tab and resize | Bottom strip reserves 32 px. App fills the remainder. Strip height is max(32, cell height), capped at window height. No negative app area. |
 | T02 | Several tabs including pinned work | Narrow the window and switch tabs | Show one-based `1:work`, green ◆ only for pins, and highlight the active slot. Slots use max(160 px, 16 cells). Keep active visible and truncate names at a UTF-8 boundary within 12 bytes. |
 | T03 | Focused writable app | Press `<leader>c` | Append and focus a terminal in this window. Background processes keep running. |
-| T04 | Three tabs | Try `<leader>n`, `<leader>p` and `<leader>1` through `<leader>9` | Next and previous wrap. Valid numbers focus that position. Missing positions leave focus unchanged. |
-| T05 | Active writer | Press `<leader>P` twice | Toggle persistence and ◆ for this session on each press. Lowercase p still selects the previous tab. |
+| T04 | Three tabs | Try `<leader>Tab`, `<leader>Shift+Tab` and `<leader>1` through `<leader>9` | Next and previous wrap. Valid numbers focus that position. Missing positions leave focus unchanged. |
+| T05 | Active writer | Press `<leader>p` twice | Toggle persistence and ◆ for this session on each press. |
 | T06 | Active writer with siblings | Press `<leader>D` | Pin and release only this tab. Preserve siblings’ order and pins. On pin failure retain the tab. Detaching the last tab exits the GUI. |
 | T07 | Active writer | Press `<leader>x` | Private full-window `n2t_ui` modal names the target and defaults to Cancel. Apply M01–M05. After dismissal the app or surviving tab responds immediately. |
 | T08 | App focused | Press `<leader>?`, scroll with j/k or PgUp/PgDn, dismiss with q or Esc | Show private Help with active contextual bindings. Restore focus without sending keys to the app. |
 | T09 | Writable active tab | Press `<leader>r`, edit, then Enter or Esc | Open the rename modal. Enter saves the name and Esc cancels (see O16). |
-| T10 | Spectator | Try leader suffixes c, C, Space, w, f, P, x, r, D and d, then Overview mutations | No launch, write, rename, reorder, pin, detach or stop. Private navigation and tab selection remain available. Normal close releases the view. |
+| T10 | Spectator | Try leader suffixes c, C, Space, w, f, p, x, r, D and d, then Overview mutations | No launch, write, rename, reorder, pin, detach or stop. Private navigation and tab selection remain available. Normal close releases the view. |
 | T11 | Pending leader | Wait past timeout or lose focus, then type c | No new tab. Ordinary input resumes. A completed shortcut consumes its paired text and repeats. |
 | T12 | Destination `cli.lua` remaps `desktop.tab.new` to t and disables `desktop.tab.detach` | Start with `--prefix C-b`, try Ctrl+B then t, c and D | Only t creates a tab. Disabled detach stays inactive. Unchanged bindings retain their defaults. |
 | T13 | Two tabs on a writable desktop | Change `theme.tab_active` in the destination’s `~/.config/n2t/cli.lua` and save | Hot-reload the active tab color without restarting the desktop or losing either session. |
@@ -193,12 +193,3 @@ Install the [examples](guide.md#development-and-verification) before running the
 | R11 | New window spawned but acknowledgment lost | Reconnect and replay that sequence | Acknowledge the duplicate again without spawning. Only the matching acknowledgment retires the pending request. After display recovery Leader+Shift+C still opens one window per new request. |
 | R12 | SSH leases negotiated with `N2T_SSH_LEASES=1` | Hide a tab, then interrupt renewals | Renew even hidden leases every 10 s. After 45 s without renewal count the view lost, then apply last-view grace. Without leases, remote cleanup can require explicit release. |
 | R13 | SSH down during close or detach | Restore connectivity and run `n2t --host dev list` | Retry queued releases and verify actual pins and surviving launch IDs. A lost reply alone gives no assurance of persistence. |
-
-## Tailnet relay · n2t-tsnet
-
-| ID | State | Action | Expected Result |
-| --- | --- | --- | --- |
-| TN01 | Local `n2t-server` Unix socket available to the same UID | Start `n2t-tsnet -hostname n2t-tsnet -port 7420 -state-dir DIR` | Authorize the node via TS_AUTHKEY or login URL. Listen on the tailnet port and reuse the private state directory for the same identity on restart. |
-| TN02 | Tailnet grants allow access | Run `n2t-gui --connect tcp://n2t-tsnet:7420` | Relay bidirectional traffic to the configured Unix socket. Server sees the relay UID. TCP carries neither shared memory nor file descriptors. |
-| TN03 | Retained raster frame on server | Reconnect with ZSTD and REMOTE_REPLAY, then ZSTD alone | Allow adaptive compression with both hints and raw replay with ZSTD alone. Decoded pixels match in both cases. |
-| TN04 | Connected viewer | Disconnect and reconnect, then send SIGTERM to the sidecar | Release the old connection slot, accept a fresh stream, then close listener and relays on shutdown. The separate local server remains available. |

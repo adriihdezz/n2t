@@ -1,0 +1,11 @@
+/* Decoded slices borrow buf. Strings have byte lengths and no terminator. */
+typedef struct { const uint8_t *data; uint32_t len; } n2t_bytes;
+typedef struct { const char *data; uint32_t len; } n2t_string;
+
+/* Return bytes written/consumed, or -EINVAL (invalid argument or format),
+ * -ENOBUFS (short buffer), -EMSGSIZE (wire limit exceeded).
+ * Pass disjoint message and buffer storage, including encoder input slices.
+ * Message codecs handle payloads only. Compare consumed bytes to payload_len.
+ * Draw command codecs include the draw header. Record codecs read one record.
+ * Callers validate UTF-8, nested sequences and message-specific semantics. */
+

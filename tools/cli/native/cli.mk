@@ -1,0 +1,39 @@
+CLI_SRC := tools/cli/native
+CLI_OBJ := $(BUILD_DIR)/obj/tools/cli/native
+CLI_COMMON := $(addprefix $(CLI_OBJ)/,support.o catalog.o descriptor.o manager.o connect.o command.o tabs.o picker.o)
+CLI_CFLAGS := $(shell $(PKG_CONFIG) --cflags jsoncpp)
+CLI_CFLAGS += -DN2T_BUILD_DIR=\"$(abspath $(BUILD_DIR))\"
+CLI_LIBS := $(shell $(PKG_CONFIG) --libs jsoncpp)
+CONFIG_VARS += CXX CXXFLAGS CLI_CFLAGS CLI_LIBS
+
+.PHONY: check-jsoncpp
+check-jsoncpp:
+	@$(PKG_CONFIG) --print-errors --exists jsoncpp
+
+$(CLI_OBJ)/%.o: $(CLI_SRC)/%.cpp $(CLI_SRC)/cli.mk $(CONFIG) | check-jsoncpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(INCLUDES) $(CLI_CFLAGS) $(N2T_LIB_CFLAGS) $(WARNINGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
+
+-include $(CLI_COMMON:.o=.d) $(CLI_OBJ)/destination.d $(CLI_OBJ)/main.d $(CLI_OBJ)/test_cli.d
+
+$(BUILD_DIR)/n2t_config.lua: tools/cli/n2t_config.lua
+	@mkdir -p $(@D)
+	install -m 644 $< $@
+
+$(BUILD_DIR)/n2t: $(CLI_OBJ)/main.o $(CLI_OBJ)/destination.o $(SERVER_CORE) | $(BUILD_DIR)/n2t_config.lua
+$(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -DN2T_SOURCE_DIR=\"$(CURDIR)\"
+$(TEST_DIR)/test_cli_native: $(CLI_OBJ)/test_cli.o
+$(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native: $(CLI_COMMON) $(CORE_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CORE_LIB) -o $@ $(LDLIBS) $(CLI_LIBS) $(LUA_LIBS) $(N2T_LIB_LIBS) -lm
+
+.PHONY: test-cli-native
+test-cli-native: $(TEST_DIR)/test_cli_native $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board bridge term)
+	$(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))"
+
+# Keep native CLI title handling outside the shared SDL and browser callbacks.
+$(OBJ_DIR)/gui/main.o: private DEP_CFLAGS += -DSDL_MAIN_HANDLED -DSDL_AppIterate=n2t_gui_iterate
+$(OBJ_DIR)/gui/main.o: $(CLI_SRC)/cli.mk
+$(CLI_OBJ)/desktop_title.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3)
+$(BUILD_DIR)/n2t-gui: $(CLI_OBJ)/desktop_title.o
+-include $(CLI_OBJ)/desktop_title.d

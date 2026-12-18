@@ -103,7 +103,7 @@ Jana Iyengar and Martin Thomson · IETF RFC 9000, 2021; Tommy Pauly, Eric Kinnea
 Over SSH/TCP, a single lost packet stalls foreground typing behind background Overview previews and raster tiles, and Wi-Fi/network handoffs tear down the connection. QUIC provides independent multiplexed streams, 0-RTT connection migration, and congestion-controlled unreliable datagrams (RFC 9221) suited to replaceable preview thumbnails.
 
 - [ ] **Check** — Measure foreground key-to-visible p95 under 1–3% packet loss while 4+ Overview previews or a raster app (`n2t-web`/`n2t-pdf`) stream over TCP/SSH vs. an independent-stream prototype.
-- [ ] **Change** — Evaluate a QUIC transport sidecar (paralleling `contrib/n2t-tsnet`) mapping control/input, foreground draw lists, and replaceable previews onto separate streams/datagrams, while keeping SSH stdio as the zero-setup fallback.
+- [ ] **Change** — Evaluate a QUIC transport sidecar mapping control/input, foreground draw lists, and replaceable previews onto separate streams/datagrams, while keeping SSH stdio as the zero-setup fallback.
 
 ## 10. Sandbox untrusted plugins without namespaces using Landlock LSM
 
@@ -124,7 +124,7 @@ Joanna Rutkowska and Rafal Wojtczuk · Qubes OS Project.
 
 Qubes prevents remote or untrusted apps from spoofing trusted local prompts by rendering window decorations and per-domain color borders exclusively in the trusted GUI domain.
 
-- [ ] **Check** — Audit how `n2t-tabs` and `n2t-picker` visually distinguish local tabs from remote SSH/tailnet tabs and read-only spectator views.
+- [ ] **Check** — Audit how `n2t-tabs` and `n2t-picker` visually distinguish local tabs from remote SSH tabs and read-only spectator views.
 - [ ] **Change** — Add compositor-owned host/trust-domain color badges (configurable via `theme` in `cli.lua`) on the tab strip and Overview headers so users can tell local, remote and read-only surfaces apart at a glance.
 
 ## 12. Close presentation-latency blind spots and accelerate raster scrolling

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "tabs",
+  "name": "Tabs",
+  "description": "Manage session tabs and restore window groups.",
+  "version": "0.3",
+  "roles": ["desktop"],
+  "provides": ["tabs"],
+  "protocol_version": "1.2",
+  "min_protocol": "1.2",
+  "capabilities": {
+    "required": ["DRAW_LIST"],
+    "optional": ["SESSION_LIST", "SESSION_WATCH", "SESSION_VIEW", "DESKTOP_LAYOUT", "SESSION_MANAGE", "SESSION_HISTORY", "CATALOG", "SESSION_LAUNCH"]
+  },
+  "arguments": []
+}

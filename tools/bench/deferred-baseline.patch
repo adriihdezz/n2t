@@ -1,0 +1,39 @@
+--- a/server/n2t_server.c
++++ b/server/n2t_server.c
+@@ -435,6 +435,7 @@
+ static void select_damage(client *c, view *v, replay_delta *delta)
+ {
+     const n2t_scene_frame *frame = &v->surface->committed;
++    v->replay.rects[0] = frame->raster_damage;
+     uint32_t pixels = tile_pixels(c);
+     if (!pixels)
+         return;
+@@ -663,9 +664,6 @@
+         return;
+     }
+     bool snapshot = v->dirty || (updates & SNAPSHOT);
+-    /* A resize clears raster_base_seq, even if the original size returns. */
+-    bool has_base = !v->initial && !v->count && v->acked && f->raster_base_seq &&
+-                    v->attachment->last_acked_seq == f->raster_base_seq;
+     v->dirty = false;
+     if (snapshot) {
+         if (!v->initial)
+@@ -686,13 +684,11 @@
+         v->cropped_mask = 0;
+         v->replay.count = 1;
+         v->replay.rects[0] = (n2t_scene_rect){0, 0, f->width, f->height};
+-        n2t_scene_rect damage = f->committed.raster_damage;
+-        if (has_base && damage.w && damage.h && damage.x < f->width && damage.y < f->height &&
+-            damage.w <= f->width - damage.x && damage.h <= f->height - damage.y) {
+-            v->replay.rects[0] = damage;
+-            if (!snapshot && delta)
+-                select_damage(c, v, delta);
+-        }
++        /* A delta requires the previous scene commit to be ACKed. Deferred
++         * delivery can skip commits, so it always uses the retained image. */
++        if (!snapshot && !v->count && v->acked && f->raster_base_seq &&
++            v->attachment->last_acked_seq == f->raster_base_seq)
++            select_damage(c, v, delta);
+         if (v->replay.count)
+             replay_pixels(c, v);
+         else {

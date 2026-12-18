@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "default-picker",
+  "name": "Picker",
+  "description": "Launch apps or folder terminals and manage sessions in Overview.",
+  "version": "0.3",
+  "roles": ["desktop"],
+  "protocol_version": "1.2",
+  "min_protocol": "1.2",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": []},
+  "arguments": [],
+  "provides": ["picker", "overview"]
+}

@@ -70,8 +70,8 @@ For both snapshots and damage the server first splits regions to fit
 raw, then packs each tile. Adaptive replay requires negotiated `ZSTD`.
 On direct TCP, even on loopback, that suffices. On a Unix socket the
 server also requires the viewer to negotiate `REMOTE_REPLAY` (`0x0200`).
-This hint lets a viewer signal a remote path through an SSH bridge or
-tailnet relay. Without the hint, Unix replay stays raw.
+This hint lets a viewer signal a remote path through an SSH bridge.
+Without the hint, Unix replay stays raw.
 
 For at least 4,096 packed pixel bytes the
 server tries level 1 with scratch space capped at seven eighths of that

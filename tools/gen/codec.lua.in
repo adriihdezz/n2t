@@ -1,0 +1,135 @@
+-- Lua 5.3+. Offsets are one-based. Unsigned 64-bit values use integer bit patterns.
+local formats = {u8="I1",u16="I2",u32="I4",u64="I8",i16="i2",i32="i4",f32="f",string="s4",bytes="s4"}
+local messages, draws = {}, {}
+for name, r in pairs(records) do
+    local opcode, draw, layout = table.unpack(r,1,3)
+    if opcode then
+        local index = draw and draws or messages
+        index[opcode] = name
+    end
+    r.format, r.keys, r.text = "<", {}, {}
+    for key,kind in layout:gmatch("([%w_]+):(%w+)") do
+        r.format = r.format..formats[kind]
+        table.insert(r.keys,key)
+        if kind=="string" then table.insert(r.text,#r.keys) end
+    end
+end
+
+local function check(name,r,values)
+    for _,i in ipairs(r.text) do assert(utf8.len(values[i]),"invalid UTF-8") end
+    if name=="header" then
+        assert(values[1]<=p.MAX_PAYLOAD_LEN and values[3]&3~=3,"invalid header")
+    elseif name=="draw_header" then
+        assert(values[2]<=p.MAX_PAYLOAD_LEN-p.DRAW_HEADER_SIZE,"oversized draw")
+    elseif name=="hello" or name=="hello_ack" then
+        assert(values[1]==p.MAGIC_U32,"invalid magic")
+    end
+end
+
+function p.pack(name,...)
+    local r = assert(records[name],"unknown record")
+    assert(select("#",...)==#r.keys,"wrong field count for "..name)
+    check(name,r,{...})
+    local data = string.pack(r.format,...)
+    if r[2] then data = p.pack("draw_header",r[1],#data)..data end
+    assert(#data<=p.MAX_PAYLOAD_LEN,"oversized payload")
+    return data
+end
+
+function p.unpack_from(name,data,pos)
+    pos = pos or 1
+    assert(pos>=1 and pos<=#data+1,"invalid offset")
+    local start,limit = pos
+    if name=="draw" or (records[name] and records[name][2]) then
+        local h
+        h,pos = p.unpack_from("draw_header",data,pos)
+        if name=="draw" then name=assert(draws[h.opcode],"unknown draw command") end
+        limit = pos+h.body_len
+        assert(h.opcode==records[name][1] and limit<=#data+1,"invalid draw header")
+    end
+    local r = assert(records[name],"unknown record")
+    local values = {string.unpack(r.format,data,pos)}
+    local nextpos = table.remove(values)
+    assert(nextpos-start<=p.MAX_PAYLOAD_LEN and (not limit or nextpos==limit),"bad record size")
+    check(name,r,values)
+    local msg = {}
+    for i,k in ipairs(r.keys) do msg[k]=values[i] end
+    return msg,nextpos,name
+end
+
+function p.unpack(name,data)
+    local msg,pos = p.unpack_from(name,data)
+    assert(pos==#data+1,"trailing data")
+    return msg
+end
+
+local Client = {}
+Client.__index = Client
+function p.client(sock)
+    return setmetatable({sock=sock,max_payload_len=p.MAX_PAYLOAD_LEN},Client)
+end
+local function command_line(command)
+    local f=assert(io.popen(command))
+    local line=assert(f:read())
+    assert(f:close())
+    return line
+end
+function p.connect_unix(path)
+    local system
+    if not path then
+        local root=os.getenv("XDG_RUNTIME_DIR")
+        if not root or root=="" then
+            system=command_line("uname -s")
+            if system=="Darwin" then root=os.getenv("TMPDIR") end
+        end
+        if root and root~="" then path=root:gsub("/?$","/").."n2t.sock"
+        else path="/tmp/n2t-"..command_line("id -u")..".sock" end
+    end
+    if #path>=104 then
+        assert(#path<108 and (system or command_line("uname -s"))=="Linux","socket path too long")
+    end
+    local sock=assert(require("socket.unix").stream())
+    assert(sock:connect(path))
+    return p.client(sock)
+end
+function p.connect_tcp(host,port)
+    return p.client(assert(require("socket").connect(host,port)))
+end
+function Client:close() self.sock:close() end
+function Client:send_flags(name,target,flags,...)
+    local r=assert(records[name])
+    assert(r[1] and not r[2] and name~="shm_attach" and flags&p.flag.HAS_FD==0,"unsupported frame")
+    if name=="frame_commit" then flags=flags|p.flag.END_OF_FRAME end
+    local data=p.pack(name,...)
+    assert(#data<=self.max_payload_len,"peer limit")
+    assert(self.sock:send(p.pack("header",#data,r[1],flags,target or 0)..data))
+end
+function Client:send(name,target,...) self:send_flags(name,target,0,...) end
+function Client:recv()
+    local data,err=self.sock:receive(p.HEADER_SIZE)
+    if not data and err=="closed" then return nil end
+    local h=p.unpack("header",assert(data,err))
+    assert(h.flags&p.flag.HAS_FD==0 and h.payload_len<=self.max_payload_len,"unsupported frame")
+    local name=assert(messages[h.opcode],"unknown message")
+    local body=h.payload_len==0 and "" or assert(self.sock:receive(h.payload_len))
+    return name,p.unpack(name,body),h
+end
+function Client:handshake(role,caps,name)
+    caps=caps & ~p.cap.SHM
+    self:send("hello",0,p.MAGIC_U32,p.VERSION_MAJOR,p.VERSION_MINOR,caps,role,name)
+    local function reply(expected)
+        local kind,msg,h=self:recv()
+        assert(kind==expected and h.target_id==0 and h.flags==0,"expected "..expected)
+        return msg
+    end
+    local ack=reply("hello_ack")
+    assert(ack.client_id~=0 and ack.major==p.VERSION_MAJOR and ack.minor<=p.VERSION_MINOR
+        and ack.caps & ~caps==0 and ack.role>=1 and ack.role<=4,"invalid hello_ack")
+    self.client_id,self.role,self.caps=ack.client_id,ack.role,ack.caps
+    self:send("capabilities",0,self.caps,p.MAX_PAYLOAD_LEN)
+    local peer=reply("capabilities")
+    assert(peer.caps==self.caps and peer.max_payload_len>=10,"invalid capabilities")
+    self.max_payload_len=math.min(p.MAX_PAYLOAD_LEN,peer.max_payload_len)
+    return ack
+end
+return p

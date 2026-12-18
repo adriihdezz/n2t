@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "layout",
+  "name": "Layout",
+  "description": "Open a layout.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST", "COMPOSE"], "optional": ["PUBSUB"]},
+  "arguments": [
+    {"name": "spec", "type": "string", "required": false, "positional": true, "prompt": "Layout specification", "option": true},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true}
+  ],
+  "default_persistent": false
+}

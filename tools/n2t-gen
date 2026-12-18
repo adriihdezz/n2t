@@ -1,0 +1,174 @@
+#!/usr/bin/env lua
+-- Schema order is significant for deterministic output. jq parses JSON and
+-- emits a prefix traversal with percent-encoded strings, never executable code.
+local dir = (arg[0]:match("^(.*[/])") or "./") .. "gen/"
+local function quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+local function read(path)
+    local f = assert(io.open(path, "rb"))
+    local s = assert(f:read("a"))
+    f:close()
+    return s
+end
+local function schema(path)
+    local jq = [[def visit:
+      if type=="object" then "o\(length)", (to_entries[] | (.key,.value) | visit)
+      elif type=="array" then "a\(length)", (.[] | visit)
+      elif type=="string" then "s"+@uri
+      elif type=="number" then "n\(.)"
+      else error("unsupported schema value") end; visit]]
+    local f = assert(io.popen("jq -r " .. quote(jq) .. " <" .. quote(path)))
+    local function take()
+        local token = assert(f:read(), "invalid JSON")
+        local kind, value = token:sub(1,1), token:sub(2)
+        if kind == "s" then
+            return (value:gsub("%%(%x%x)", function(h) return string.char(tonumber(h,16)) end))
+        elseif kind == "n" then return assert(tonumber(value)) end
+        local obj, keys = {}, {}
+        for i=1,tonumber(value) do
+            local key = kind == "o" and take() or i
+            keys[i], obj[key] = key, take()
+        end
+        return setmetatable(obj, { __pairs=function()
+            local i = 0
+            return function()
+                i = i+1
+                local k = keys[i]
+                if k then return k, obj[k] end
+            end
+        end })
+    end
+    local result = take()
+    assert(not f:read() and f:close(), "expected one JSON document")
+    return result
+end
+
+local width = {u8=1,u16=2,u32=4,u64=8,i16=2,i32=4,f32=4,bytes=4,string=4}
+local function minimum(fields)
+    local size = 0
+    for _,field in ipairs(fields) do size = size + width[field[2]] end
+    return size
+end
+local function prepare(s)
+    assert(s.byte_order=="little" and s.magic:match("^[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]$"))
+    for k in pairs(width) do assert(s.types[k]) end
+    for k in pairs(s.types) do assert(width[k]) end
+    assert(math.type(s.max_payload_len)=="integer" and s.max_payload_len>=12 and s.max_payload_len<=0x7fffffff)
+    local function layout(fields,expected)
+        local a = {}
+        for i,f in ipairs(fields) do a[i] = f[1]..":"..f[2] end
+        assert(table.concat(a,",")==expected,"unsupported header")
+    end
+    layout(s.header,"payload_len:u32,opcode:u16,flags:u16,target_id:u32")
+    layout(s.draw_header,"opcode:u16,body_len:u32")
+    for _,f in ipairs(s.draw_header) do assert(#f==2) end
+    local lower, upper = "^[a-z][a-z0-9_]*$", "^[A-Z][A-Z0-9_]*$"
+    local ids = {}
+    local function claim(name)
+        assert(not ids[name],"duplicate generated identifier "..name)
+        ids[name] = true
+    end
+    for id in ([[
+        n2t_bytes n2t_string n2t_float_size_check n2t_opcode_name n2t_opcode
+        n2t_draw_opcode N2T_PROTO_H N2T_VERSION_MAJOR N2T_VERSION_MINOR N2T_MAGIC
+        N2T_MAGIC_U32 N2T_MAX_PAYLOAD_LEN N2T_HEADER_SIZE N2T_DRAW_HEADER_SIZE
+    ]]):gmatch("%S+") do claim(id) end
+    local enums, records, messages = {}, {}, {}
+    for name,values in pairs(s.enums) do
+        assert(name:match(lower))
+        claim("n2t_"..name)
+        local entries = {}
+        for key,value in pairs(values) do
+            assert(key:match(upper) and math.type(value)=="integer" and value>=0)
+            claim("N2T_"..name:upper().."_"..key)
+            table.insert(entries,{name=key,opcode=value})
+        end
+        table.insert(enums,{name=name,prefix=name:upper(),entries=entries})
+    end
+    local function add(name,fields,op,draw,target)
+        assert(name:match(lower))
+        for _,p in ipairs({"n2t_","n2t_encode_","n2t_decode_"}) do claim(p..name) end
+        local seen, slices = {}, {}
+        for _,field in ipairs(fields) do
+            local k,t,h = table.unpack(field)
+            assert(#field<=3 and k:match(lower) and not seen[k] and width[t],"invalid field in "..name)
+            seen[k] = true
+            if h then
+                assert(s.enums[h] or s.records[h] or h=="draw_commands","unknown annotation "..h)
+                if s.enums[h] then
+                    assert(t:match("^[iu]"))
+                    local bits = width[t]*8 - (t:sub(1,1)=="i" and 1 or 0)
+                    for _,v in pairs(s.enums[h]) do assert(v<2^bits,"enum overflow "..h) end
+                end
+            end
+            if t=="bytes" or t=="string" then table.insert(slices,k) end
+        end
+        local fixed = minimum(fields)+(draw and 6 or 0)
+        assert(fixed<=s.max_payload_len)
+        table.insert(records,{name=name,fields=fields,op=op,draw=draw,target=target,fixed=fixed,slices=slices})
+    end
+    add("header",s.header)
+    add("draw_header",s.draw_header)
+    for name,fields in pairs(s.records) do add(name,fields) end
+    for _,group in pairs(s.groups) do
+        for _,msg in ipairs(group) do table.insert(messages,msg) end
+    end
+    for _,draw in ipairs({false,true}) do
+        local entries, prefix = draw and s.draw_commands or messages, draw and "DRAW" or "OP"
+        local seen = {}
+        for _,e in ipairs(entries) do
+            local code = tonumber(e.opcode)
+            assert(e.name:match(upper) and tostring(e.opcode):match("^0[xX]%x+$") or
+                   (e.name:match(upper) and tostring(e.opcode):match("^%d+$")))
+            assert(code>=0 and code<=65535 and not seen[code],"duplicate or invalid opcode "..e.name)
+            seen[code] = true
+            claim("N2T_"..prefix.."_"..e.name)
+            if not draw then assert(e.target and not e.target:find("%*/")) end
+            add((draw and "draw_" or "")..e.name:lower(),e.fields,e.name,draw,e.target)
+        end
+        table.insert(enums,{name=draw and "draw_opcode" or "opcode",prefix=prefix,entries=entries})
+    end
+    local constants = {{"VERSION_MAJOR",s.version.major},{"VERSION_MINOR",s.version.minor},
+        {"MAGIC_U32",string.unpack("<I4",s.magic)},{"MAX_PAYLOAD_LEN",s.max_payload_len},
+        {"HEADER_SIZE",minimum(s.header)},{"DRAW_HEADER_SIZE",minimum(s.draw_header)}}
+    for _,c in ipairs(constants) do assert(math.type(c[2])=="integer") end
+    return {magic=s.magic,constants=constants,enums=enums,records=records,messages=messages,
+        width=width,template=function(file) return read(dir..file..".in") end,
+        banner="Generated by tools/n2t-gen from n2t.json. Do not edit."}
+end
+
+local function main()
+    local lang,path,out,check = "c"
+    local i=1
+    while i<=#arg do
+        local a=arg[i]
+        if a=="--check" then check=true
+        elseif a=="--lang" then i=i+1; lang=assert(arg[i])
+        elseif a=="--out" then i=i+1; out=assert(arg[i])
+        elseif a:match("^%-%-lang=") then lang=a:sub(8)
+        elseif a:match("^%-%-out=") then out=a:sub(7)
+        elseif a=="--help" or a=="-h" then
+            print("usage: n2t-gen [--lang c|zig|lua] schema [--out DIR] [--check]")
+            return true
+        else assert(not path and a:sub(1,1)~="-","unexpected argument "..a); path=a end
+        i=i+1
+    end
+    assert(path and (lang=="c" or lang=="zig" or lang=="lua"),"expected schema and supported language")
+    out=out or path:match("^(.*[/])") or "."
+    local files = dofile(dir..lang..".lua")(prepare(schema(path)))
+    if not check then assert(os.execute("mkdir -p -- "..quote(out))) end
+    local fresh=true
+    for name,data in pairs(files) do
+        local dest=out.."/"..name
+        if check then
+            local ok,old=pcall(read,dest)
+            if not ok or old~=data then io.stderr:write(dest," missing or stale\n"); fresh=false end
+        else
+            local f=assert(io.open(dest,"wb"))
+            assert(f:write(data)); assert(f:close())
+        end
+    end
+    return fresh
+end
+local ok,result=pcall(main)
+if not ok then io.stderr:write("n2t-gen: ",result,"\n"); os.exit(2) end
+os.exit(result and 0 or 1)

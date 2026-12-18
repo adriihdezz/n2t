@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "files",
+  "name": "Files",
+  "description": "Browse a directory.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["RASTER_TILE", "LZ4"]},
+  "arguments": [
+    {"name": "dir", "type": "dir", "required": false, "positional": true, "prompt": "Directory"},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true}
+  ],
+  "default_persistent": false
+}

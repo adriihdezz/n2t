@@ -8,9 +8,9 @@ This guide covers the current build. See the [product vision](product.md) for de
 
 Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
-The full tarball includes Ghostty. In Git, run `git submodule update --init thirdparty/ghostty` if Git tracks both `.gitmodules` and the gitlink. Otherwise, follow the [standalone libghostty-vt setup](../CONTRIBUTING.md#build-and-test).
+The full tarball and `git clone --recursive` include Ghostty (`thirdparty/ghostty`). You can also download the single-file executable ZIP `n2t` from [GitHub Releases](https://github.com/hugoocoto/n2t/releases/latest) (`chmod +x n2t && ./n2t`, or `unzip n2t` to inspect the source).
 
-For `n2t-source.zip`, [record the snapshot](../CONTRIBUTING.md#record-the-snapshot) first. From the extracted source directory, download and extract libghostty-vt 1.1.0.
+If you build manually from `n2t-source.zip`, extract it and download `libghostty-vt` 1.1.0 into `thirdparty/ghostty`:
 
 ```sh
 mkdir -p thirdparty/ghostty
@@ -36,7 +36,11 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 - Launching an app starts the server as needed. Use `n2t server status`, `n2t server start` or `n2t server stop` to manage it. `n2t shutdown` also stops the server and its apps. For a foreground server, run `n2t server run` locally.
 - Use [continuation](#continuation) to return to a session. **Pin or detach before closing** if you need to keep a temporary app’s live work.
 
-With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles over the connection instead of using local shared memory.
+With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles from Web to the server instead of using local shared memory.
+
+The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default is `$XDG_RUNTIME_DIR/n2t.sock`. If that directory variable is unset or empty, macOS tries `$TMPDIR/n2t.sock` next. The fallback is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
+
+For local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. Smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles.
 
 ### Configuration
 
@@ -45,6 +49,36 @@ Run these commands on the host whose CLI settings you want to configure.
 - `n2t config path` prints the path to `cli.lua`, normally `~/.config/n2t/cli.lua`.
 - `n2t config default` prints the default Lua configuration without writing a file.
 - `n2t config init [--force]` creates the directory and writes the defaults to that path. Use `--force` only to replace an existing file. It overwrites all custom settings.
+
+The CLI reads a Lua table from `$XDG_CONFIG_HOME/n2t/cli.lua`. This example shows the defaults for new windows and sessions.
+
+```lua
+return {
+    leader = "C-Space",
+    timeout = 30,
+    persistent = {},
+    remote_persistent = true,
+    window = { width = 1280, height = 800 },
+    tabs = { position = "bottom", height = 32 },
+    desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
+    background_fps = 2,
+    term = {
+        font_size = 29,
+        hide_mouse = true,
+        scrollback = 10000,
+        -- font_path = "Iosevka NFM",
+        -- shell = "/usr/bin/fish",
+        cursor_style = "block",
+        cursor_blink = false,
+    },
+}
+```
+
+- **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Changing `folder_roots` or `theme` restarts an open folder picker with the new settings. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
+- **New sessions** use the destination’s shell, cursor, scrollback, grid, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
+- **New windows** use the local viewer and initial SDL window dimensions in pixels. Explicit `n2t gui --width` and `--height` options win. App surface dimensions are independent. SSH windows keep their initial local viewer appearance.
+
+On the destination, set `tabs.position` to `"top"` or `"bottom"`. The strip is at least `tabs.height` pixels and always accommodates one text cell. The `desktop` entries select installed plugin IDs that provide the corresponding roles. The picker also handles Overview.
 
 ### Wayland apps and favorites
 
@@ -60,7 +94,9 @@ build/n2t wl --width 1280 --height 720 -- chromium --ozone-platform=wayland
 
 The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1` in software mode. For X11-only apps, use `n2t x11` or set `backend = "x11"` in a favorite.
 
-The bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. A focused writable viewer can exchange UTF-8 text with the session clipboard. Stopping the session terminates the child process group.
+The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. A focused writable viewer can exchange UTF-8 text with the session clipboard. Stopping the session terminates the child process group.
+
+`n2t-x11` switches RandR modes as you resize the tab, up to the [Xvfb virtual screen limit](../plugins/x11/README.md) (normally 4096 × 4096). If VLC shows solid green video, try software decoding for that launch with `n2t-x11 -- vlc --avcodec-hw=none`.
 
 To add favorites, merge these fields into the table returned by `~/.config/n2t/cli.lua` on the destination. Use an argument list for a simple shortcut or a full table for a custom label, environment, persistence and initial size.
 
@@ -84,7 +120,11 @@ return {
 }
 ```
 
-Wayland and X11 apps default to `background_fps = 2` when unfocused. Set a favorite’s limit to an integer from 1 to 60 fps, use `0` to pause frames while the app keeps running, or use `false` to disable throttling for music or streaming apps. For a single launch, pass `--background-fps N` or `--no-throttle` before the command.
+With `N2T_CAP_VISIBILITY`, the server sends `VISIBILITY_EVENT` separately from `FOCUS_EVENT`. Wayland and X11 apps run at full rate while visible and focused. An unfocused app still shown anywhere, even just in Overview, uses `background_fps` (default 2 fps).
+
+When the last view disappears, the bridges pause capture while the app keeps running. Once hidden, they perform no steady-state DMA-BUF readbacks or X11 captures. Wayland also reports `suspended` to `xdg_toplevel` clients at version 6 or later. Reattaching triggers an immediate full refresh. Older servers still signal focus changes.
+
+The global `background_fps` applies to Wayland, X11 and Web. A favorite’s `apps.<id>.background_fps` overrides it. Set either limit to an integer from 1 to 60 fps, use `0` to pause frames while the app keeps running, or use `false` to disable throttling, including the hidden pause. For a single launch, pass `--background-fps N` or `--no-throttle` before the command.
 
 ```sh
 build/n2t x11 --background-fps 0 -- xeyes
@@ -97,13 +137,19 @@ Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All
 
 The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
 
+### Plugin isolation
+
+On Linux, `n2t-image`, `n2t-pdf`, the server-facing `n2t-picker`, `n2t-tabs` and `n2t-commands` restrict themselves with the Landlock LSM after opening startup resources. They use the kernel’s Landlock ABI to restrict filesystem access, TCP bind and connect (ABI 4+), abstract Unix sockets (6+), pathname Unix sockets (9+) and UDP bind, connect and send (10+). Existing connections remain usable. Unsupported systems skip Landlock.
+
+Image and PDF prompts allow file reads until you select a file. PDF can retain read access to that file for live reload.
+
 ### Private installations
 
 For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
 
 For a relocated desktop, run `make programs`. Copy the core files, sibling `n2t-*` programs, staged `plugins/` directory and `ghostty-vt/lib/libghostty-vt.so*` together, preserving relative symlinks. Export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
 
-The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL uses the destination’s `n2t-picker`. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
+The external examples require Python 3. To try the [counter](../examples/external-app/README.md), [picker](../examples/external-picker/README.md) and [viewer](../examples/external-viewer/README.md), install their executables in `${XDG_DATA_HOME:-$HOME/.local/share}/n2t/plugins/` and check for `counter`, `alt-picker` and `alt-viewer` in the listing. Installing `alt-picker` demonstrates discovery. Standard SDL uses the destination’s `default-picker` unless you set `desktop.picker`. Installing `alt-viewer` alongside `sdl` makes automatic viewer selection ambiguous, so pass `--viewer sdl` or set `viewer = "sdl"` in `~/.config/n2t/cli.lua`.
 
 ### Tabs and picker
 
@@ -121,8 +167,8 @@ By default, **Leader** means **Ctrl+Space**. Press and release it, then press a 
 | o | Open graphical Overview in this window |
 | c, Shift+c | Open a terminal tab or a separate terminal window |
 | f | Open Folders and choose a terminal directory |
-| n, p, 1–9 | Select the next, previous, or numbered tab |
-| Shift+p | Toggle persistence for the active app |
+| Tab, Shift+Tab, 1–9 | Select the next, previous, or numbered tab |
+| p | Toggle persistence for the active app |
 | x | Ask to stop the active app in the current window |
 | Shift+d | Detach only the active tab and keep it running |
 | d | Detach the window and pin its writable apps |
@@ -141,15 +187,19 @@ return {
 
 Unspecified commands keep their defaults. Use `false` or `""` to disable a binding. The shortcut examples in this guide assume defaults.
 
-Standard SDL still lacks dynamic desktop window titles and a visible **Leader+?** overlay. Use the table above for default shortcuts.
+The SDL desktop window title follows the active session on tab switches and renames. It shows `<session>` locally and `<session> @ <host>` over SSH, including the username if supplied.
 
-A **◆** beside a tab name means the session is persistent. The same diamond appears in green on Overview cards. Press the prefix then **Shift+p** to toggle it.
+**Check the top edge before typing.** Writable local Unix sessions use the full window. For remote, unknown, or read-only connections, the local viewer reserves a 4 px line above the desktop and draws it after the remote content. The color comes from the viewer’s connection settings. A red segment on the right means read-only. Colors can repeat across hosts. Tabs and Overview use `N2T_DESKTOP_ORIGIN` for the host badge and show `[RO]` for read-only views. Those badges and the window title can come from the remote host.
+
+Standard SDL still lacks a visible **Leader+?** overlay. Use the table above for default shortcuts.
+
+A **◆** beside a tab name means the session is persistent. The same diamond appears in green on Overview cards. Press the prefix then **p** to toggle it.
 
 Press **Leader+x** to request confirmation on the destination desktop. Press **y** to stop the active app for all viewers or Esc to cancel.
 
 Server-hosted `n2t-commands` and `n2t-picker` accept a stop confirmation only after the viewer sends `FRAME_ACK` for the prompt on its private desktop UI.
 
-A read-only viewer ignores **Shift+p**, **x**, **Shift+d** and **d** after the prefix. Use the window’s normal close control to leave.
+A read-only viewer ignores **p**, **x**, **Shift+d** and **d** after the prefix. Use the window’s normal close control to leave.
 
 Press **Ctrl+Space**, release both keys, then press **Space** to open **All** alongside the current app. Esc returns to that app. Choosing a result closes the picker and opens or focuses the selected app. A failed launch leaves the picker open.
 
@@ -181,13 +231,17 @@ Moving a tab into **This window** attaches it. Moving it out keeps the session r
 
 The focused preview stays centered as you move, even at the first or last tab or group. The edges show roughly a third of each neighboring preview, with adjacent tabs on the left and right and adjacent groups above and below. An edge stays empty if there’s no neighbor in that direction. The session total stays in the corner. Search shows matches out of that total.
 
-The overview shows up to nine live read-only previews. Previews use the viewer’s terminal fonts and scale each scene into its card without sending input or resizing the app. This works locally and over SSH. A card remains selectable if its preview is unavailable.
+The overview shows up to nine live read-only previews. Previews use the viewer’s terminal fonts and scale each scene into its card without sending input or resizing the app. This works locally and over SSH. A card remains selectable if its preview is unavailable. On slow connections, the server estimates drain time from frame acknowledgments and skips intermediate preview updates. Typing and other viewers need not wait for a slow card.
+
+An external Overview with a `preview_only` grant can list and watch sessions and request preview views only. A desktop-bound Overview shares the desktop’s session scope. Revoking access discards queued frames and unsent shared-memory snapshots.
 
 Press / or Ctrl+F to search. While editing, ←/→ move the caret and ↑/↓ change groups without leaving search. F5 reloads sessions. Ctrl+Shift+P toggles persistence (◆), and Ctrl+Delete asks before stopping the focused session. Read-only viewers can search, navigate and open sessions in read-only mode.
 
 ### Independent desktops
 
 Viewers attached to the same app share its content. Each viewer controls its own tab order, focus, Overview, searches, help and confirmations. Switching tabs leaves other viewers where they are. Restoring a group or reconnecting preserves independent navigation. Any future follow mode would require separate opt-in and presenter consent.
+
+When viewers use different font or cell sizes, the running app keeps its grid. The viewer fits the shared canvas proportionally with nearest-neighbor scaling and maps pointer and scroll positions back to surface coordinates. Start a new session to use a new grid.
 
 ### Persistence and SSH
 
@@ -221,7 +275,9 @@ Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect
 
 The picker and its viewers reuse a private SSH connection for that exact `user@host`. OpenSSH checks your configured host keys. New approvals last only for this run, even if OpenSSH reports that it permanently added a key. On exit, the command closes the connection and removes its temporary files. If the connection drops and batch authentication fails, run `n2t connect` again.
 
-The current native viewer and overview previews automatically request lossless Zstd compression for large draw lists over SSH. Both the server and the receiving viewer or preview must support `DRAW_ZSTD`. A server or receiver from the frozen private beta keeps the connection on raw draw lists. A beta terminal can still supply draws for compression by a current server. Small lists and direct Unix connections stay raw. This works independently of OpenSSH compression.
+The current native viewer and overview previews automatically request lossless Zstd compression for large draw lists over SSH. Both the server and the receiving viewer or preview must support `DRAW_ZSTD`. A server or receiver from an older build keeps the connection on raw draw lists. A beta terminal can still supply draws for compression by a current server. Small lists and direct Unix connections stay raw. This works independently of OpenSSH compression.
+
+To opt into prefix compression on the local GUI, run `N2T_ZSTD_PREFIX=1 build/n2t --host dev attach work`. With `ZSTD_PREFIX` negotiated, level-1 Zstd can reuse the last decoded draw list only after acknowledgment on the same surface and attachment. Resize, reconnect or an uncertain base triggers a complete, independently decodable list. The server also uses standalone delivery whenever it is as small or smaller.
 
 If you customize `UserKnownHostsFile`, use paths without spaces. For multiple files, use absolute paths. OpenSSH's `ssh -G` output drops quotes, so `connect` rejects ambiguous paths that could cause it to read a different trust file.
 
@@ -262,7 +318,7 @@ Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter,
 
 Selecting a folder reuses a managed terminal launched there without changing its pin state, even if the shell has since changed directory. New folder terminals use the usual `term` settings. By default they are temporary locally and persistent over SSH.
 
-**To keep shell jobs running in a temporary local folder terminal**, pin it (prefix then **Shift+p**) or detach (prefix then **d**) before closing the last viewer.
+**To keep shell jobs running in a temporary local folder terminal**, pin it (prefix then **p**) or detach (prefix then **d**) before closing the last viewer.
 
 New folder terminals keep the folder name, including dots. Collisions and numeric names get a suffix such as `-2`. Symlinks to the same directory share a terminal.
 
@@ -276,7 +332,7 @@ Use h/j/k/l like ←/↓/↑/→. Press / to fuzzy-search filenames in the expan
 
 The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. Both already match n2t defaults. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
 
-The managed tab strip appears at the bottom of the window. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
+The managed tab strip appears at the bottom of the window by default. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
 
 The profile does not import pane splitting, pane navigation, status formatting, vi copy mode, shell clipboard commands, fzf options or the script’s Neovim directory sync. If you run tmux inside n2t, use a different outer prefix such as `n2t --prefix C-b term` so Ctrl+Space reaches tmux.
 
@@ -288,11 +344,21 @@ Change `base00` through `base0f` to update related colors together, including th
 
 ### Terminal settings
 
-The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The local viewer defaults to a 16 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
+The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The local viewer defaults to a 29 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
 
-[This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for the same family’s `-Bold` file alongside it and otherwise uses synthetic bold. The sample rounds 22 pt at 96 DPI to 29 pixels. If you change the font or size, adjust `cell_w` and `cell_h` to match its pixel dimensions.
+[This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for the same family’s `-Bold` file alongside it and otherwise uses synthetic bold. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
+
+Set `term.shell` to an executable path. An explicit `--shell` wins. With neither set, the terminal uses `$SHELL`, then `/bin/sh`. Set `term.cursor_style` to `"block"`, `"bar"` or `"underline"` and `term.cursor_blink` to `true` or `false`. Programs can change the cursor while running.
 
 New terminals use the configured grid, scrollback limit (zero disables history) and selection colors (foreground/background). Explicit terminal or Neovim cell flags override the grid for that app. The viewer controls the font and hides the pointer while typing when `hide_mouse` is enabled. New windows read the current profile. Removing a font or pointer setting restores its default in new windows. Running apps keep their cell dimensions on reattach. After a grid change, start new sessions to match the new window.
+
+Press **Ctrl+Shift+V** in a focused, writable terminal to paste once. The viewer rejects empty, malformed or NUL-containing UTF-8 and text too large for one input message. Changing focus, target surface, modal dialog or viewer cancels a pending paste. Key repeat cannot paste again. IME composition stays separate and the terminal honors bracketed paste mode.
+
+### Interactive updates
+
+`n2t-term` honors DEC Private Mode 2026 synchronized output. An app can bracket a redraw with `ESC[?2026h` and `ESC[?2026l`. A 32 ms safety timeout releases pending output if the reset is late. The terminal tries to flush each committed frame immediately without blocking.
+
+SDL merges adjacent undecorated blank cells with the same opaque background into one fill. After input, the native viewer waits up to 1 ms for socket readiness only when no frame is ready to present. The Wayland bridge can send the next damaged foreground frame after input ahead of its usual schedule.
 
 ### Building text controls
 
@@ -306,12 +372,26 @@ and [installation check](../tests/test_m7_3_install.sh) before packaging.
 Pause edits and generators, then inspect all selected paths for omissions and
 private files. Globs can include ignored and untracked files.
 
-- **Source ZIP.** With Info-ZIP installed, `make package` creates or replaces
-  `n2t-source.zip` in Make's working directory (after any `-C` option).
-  Use `make package BUILD_DIR=build/candidate` to write the ZIP under
-  `build/candidate/`. Both commands preserve the frozen beta in `build/`.
-  Check with `unzip -tq` and `unzip -Z1`. The ZIP omits
-  Ghostty and the paper. Follow the [standalone libghostty-vt setup](../CONTRIBUTING.md#build-and-test).
+- **Executable source ZIP (`n2t`) and plain source ZIP (`n2t-source.zip`).**
+  With Info-ZIP installed, `make package` creates or replaces `n2t`,
+  `n2t.sha256`, `n2t-source.zip`, and `n2t-source.zip.sha256` in Make's working
+  directory (after any `-C` option). Use `make package BUILD_DIR=build/candidate`
+  to write all four files under `build/candidate/`. GitHub Releases publishes
+  these four files automatically on `v*` tags via
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+  - `n2t` is a POSIX `#!/bin/sh` + ZIP polyglot adjusted with `zip -A` so
+    `./n2t` runs it and `unzip n2t` extracts `n2t-source/` cleanly without
+    warnings. On first run it checks all required tools (`unzip`, `make`,
+    `cc`, `c++`, `pkg-config`, plus `zig` and `git` unless `GHOSTTY` already
+    provides `libghostty-vt`) and `pkg-config` packages before extracting
+    anything, then fetches the pinned Ghostty revision (or honors
+    `GHOSTTY=/path/to/ghostty-vt`), builds into
+    `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/<sha256>/`, and `exec`s the cached
+    binary on subsequent runs.
+  - `n2t-source.zip` is the plain archive without the launcher stub. Check
+    either archive with `unzip -tq` and `unzip -Z1`. Both omit Ghostty and the
+    paper. For manual builds from `n2t-source.zip`, follow the
+    [standalone libghostty-vt setup](../CONTRIBUTING.md#clone-and-build).
 - **Full tarball.** Use the clean pinned Ghostty checkout. Run `make docs`
   and copy the verified `build/docs/n2t-paper.pdf` to `docs/paper/` and
   `build/docs/n2t-protocol.pdf` to `docs/rfc/`. Run `make dist` with GNU tar and gzip. It writes
@@ -353,7 +433,6 @@ The [wire schema](../protocol/n2t.json) generates C, Lua and Zig bindings. `make
 | `make smoke-ssh-loss` | OpenSSH recovery after 100% loopback loss. Needs Linux user, mount and network namespaces, subordinate UID/GID mappings (`unshare --map-auto`), `setpriv`, iproute2 and netem |
 | `make smoke-network-loss` | TCP replay with 0% and 1% loopback loss |
 | `make smoke-hyprland` | Headless Hyprland |
-| `make test-tsnet` | Go tests for the Tailscale sidecar |
 | `make smoke-web` | Sandboxed CEF with a loopback page |
 | `make benchmarks test-bench-native` | [Native workloads](../tools/bench/README.md) and archived results |
 

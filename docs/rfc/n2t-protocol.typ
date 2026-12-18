@@ -35,9 +35,10 @@ revise this RFC and update the checks in `protocol/tests/check.sh`.
 The #link("../../docs/product.md")[desktop service] builds on the
 version 1.0 surface, input, in-session composition and retained delivery
 operations. Version 1.1 adds optional destination-scoped catalog, lease,
-session and continuation operations. Version 1.2 adds per-viewer desktops
-and source-specific input. Use only negotiated operations within the
-connection’s grant. Plugin installation, shortcut registration and the
+session and continuation operations. Version 1.2 adds per-viewer desktops,
+source-specific input, optional draw prefixes and local SHM replay.
+Use only negotiated operations within the connection’s grant.
+Plugin installation, shortcut registration and the
 bundled SDL viewer’s private tab coordination remain outside this wire
 specification. Future extensions require separate specification and
 interoperability tests.
@@ -97,14 +98,16 @@ its last field.
  0x0002   COMPRESSED_ZSTD    RASTER_TILE pixels or DRAW_LIST replay
  0x0004   HAS_FD             Unix descriptor after SHM_ATTACH
  0x0008   END_OF_FRAME       Marks FRAME_COMMIT
+ 0x0010   ZSTD_PREFIX        Base sequence for Zstd DRAW_LIST
 ```
 
 Set only flags applicable to the opcode. Set HAS_FD on SHM_ATTACH
 and END_OF_FRAME on FRAME_COMMIT. The server and native SDK
 reject a missing END_OF_FRAME on a commit or its presence
-on any other opcode. The compression flags are
+on any other opcode. COMPRESSED_LZ4 and COMPRESSED_ZSTD are
 mutually exclusive and each requires its matching capability.
-With neither set, pixels are raw. LZ4 uses a raw block @LZ4
+ZSTD_PREFIX MUST appear only with COMPRESSED_ZSTD on DRAW_LIST.
+With neither codec set, pixels are raw. LZ4 uses a raw block @LZ4
 and Zstd uses a single ordinary frame @RFC8878.
 
 == Errors
@@ -218,8 +221,9 @@ uses a Boolean read_only field.
 Owners send drawing, raster, shared-memory submissions and
 commits. The server sends raster, drawing and commits to
 viewers, and SHM_RELEASE to the submitting owner. Viewers
-send FRAME_ACK to the server. Ordinary surface owners do not
-receive FRAME_ACK. For an authorized private desktop UI stream,
+send FRAME_ACK to the server. With SHM_REPLAY the server can also
+send SHM_ATTACH and SHM_DAMAGE and the viewer sends SHM_RELEASE.
+Ordinary surface owners do not receive FRAME_ACK. For an authorized private desktop UI stream,
 the server forwards a validated viewer FRAME_ACK to the owning
 producer, replacing the output-local stream ID with the producer’s
 surface ID. The producer may use the acknowledged sequence to gate
@@ -246,6 +250,8 @@ stop confirmation. An ACK does not certify physical display.
     mime:string
  0x0309  CLIPBOARD_DATA  surface
     mime:string data:bytes
+ 0x030a  VISIBILITY_EVENT  surface
+    visible:u8
 ```
 
 Viewer input targets a surface attachment. The server routes
@@ -257,8 +263,21 @@ a bare usage and a usage with keyboard page 7 in the upper
 16 bits (Enter is 0x28 or 0x00070028). It does not strip
 other pages. TEXT_INPUT carries committed text separately.
 
-The server
-handles CLIPBOARD_SET and CLIPBOARD_GET locally and returns
+With N2T_CAP_VISIBILITY negotiated, the server sends VISIBILITY_EVENT
+to the surface owner on creation and whenever visibility changes.
+Set visible to one if any live view presents the surface, including
+a preview, and zero otherwise. Defer an initial zero for a managed
+root until its first commit. FOCUS_EVENT remains independent and
+focus starts false. Peers without VISIBILITY retain focus reporting.
+
+By default the Wayland and X11 bridges run at full rate with
+visible and focused both set. Visible but unfocused surfaces use
+bg_fps (default 2). Hidden surfaces pause with no steady-state
+DMA-BUF readbacks or X11 captures. Wayland signals suspended to
+xdg_toplevel version 6 or later. Returning to visible triggers an
+immediate full refresh. Disabling throttling bypasses the pause.
+
+The server handles CLIPBOARD_SET and CLIPBOARD_GET locally and returns
 CLIPBOARD_DATA for an authorized read matching the stored MIME.
 
 == Composition
@@ -477,7 +496,8 @@ and EOF means LOST. Remote full leases last 45 monotonic seconds.
 Renew immediately before input and every ten seconds thereafter.
 A rebound channel fences the former one. A preview receives
 committed content without input, focus, clipboard, resize, history
-or lifetime effects. Only writers and spectators count as viewers.
+or lifetime effects. Only writers and spectators count
+as viewers for session lifetime.
 
 MANAGE gates rename, persistence and stop with separate grants.
 Labels are printable, nonblank, at most 1800 UTF-8 octets and
@@ -515,6 +535,15 @@ fences its predecessor and gives the replacement a complete state
 snapshot. Existing leases, focus and placements survive replacement.
 Output loss ends the binding and applies the ordinary LOST or timed
 renewal rules. A new output starts empty.
+
+An external Overview observer uses a separate preview_only grant.
+Limit management capabilities to SESSION_LIST, SESSION_WATCH
+and SESSION_VIEW. Allow only PREVIEW mode for managed views. The observer has no DESKTOP_LAYOUT authority.
+For desktop-bound observers and managers, desktop_view_id MUST
+identify the live output and session_id MUST match its grant
+exactly, including zero for account-wide scope. On revocation of
+the observer or its output, discard queued preview frames and
+pending SHM snapshots. Send no further preview bytes or descriptors.
 
 The host can also delegate one private room to a UI producer.
 SESSION_CREATE assigns that producer its own session and launch
@@ -733,10 +762,13 @@ CAPABILITIES.
 0x40000  DESKTOP_OUTPUT  requires DRAW_LIST, RASTER_TILE, COMPOSE
 0x80000  DESKTOP_LAYOUT
 0x100000 INPUT_CONTEXT
+0x200000 ZSTD_PREFIX     requires DRAW_LIST, ZSTD, DRAW_ZSTD
+0x400000 SHM_REPLAY      requires SHM, excludes REMOTE_REPLAY
+0x800000 VISIBILITY      PLUGIN only
 ```
 
 At minor zero both peers MUST omit the seven management bits.
-Below minor two omit the three desktop bits. INPUT_CONTEXT
+Below minor two omit the three desktop bits and VISIBILITY. INPUT_CONTEXT
 requires a PLUGIN and at least 14 payload octets. DESKTOP_OUTPUT
 requires an admitted VIEWER or SPECTATOR. DESKTOP_LAYOUT requires
 a bound PLUGIN. For minor one and later, intersect the offer with the implementation and
@@ -747,9 +779,9 @@ managed list if only watch is missing.
 
 The server negotiates REMOTE_REPLAY only for VIEWER and
 SPECTATOR roles. This optional hint indicates that the path
-may extend beyond the server's local connection. It has no
-effect without negotiated ZSTD, conveys no peer identity and
-does not change SHM eligibility.
+may extend beyond the server's local connection. With ZSTD
+it enables remote compression policy. It excludes SHM_REPLAY
+and conveys no peer identity.
 
 Each endpoint sends one CAPABILITIES after HELLO_ACK with the
 same negotiated mask and its receive limit. The arrows in
@@ -886,6 +918,15 @@ so the intermediate size change clears stale pixels. The server caps each
 output buffer at 128 MiB and closes the connection if it cannot
 queue more data.
 
+The reference server allows one outstanding frame per preview.
+It estimates drain time per viewer from the last ACK interval per
+acknowledged frame times the number still in flight. If this
+estimate or time without ACK progress exceeds 500 ms with frames
+outstanding, defer eligible previews for at most another 500 ms.
+New commits coalesce into the latest state without extending the
+deadline. Credit and queue limits still apply. This delay does
+not gate input, writer or spectator frames, or other viewers.
+
 == Delivery of Committed Layers
 
 On attachment the server sends every retained layer, including the
@@ -918,11 +959,12 @@ cover only if cheaper than the overall bounds. Rectangles can
 include unchanged pixels. An empty cover sends no raster tiles.
 FRAME_COMMIT still consumes one credit even if no layers arrive.
 
-Both cases use ordinary RASTER_TILE messages at absolute
-surface coordinates. There is no delta flag or base field.
+The server sends the selected rectangles via negotiated SHM_REPLAY
+or inline RASTER_TILE messages at absolute surface coordinates.
+Neither raster encoding carries a delta flag or base field.
 Viewers MUST retain pixels outside the delivered rectangles.
-The server splits each region into tightly packed RGBA8 tiles
-with stride four times tile width. The raw payload, including
+For inline delivery the server splits each region into tightly
+packed RGBA8 tiles with stride four times tile width. The raw payload, including
 26 octets of tile metadata, fits the smaller of the peer limit
 and 1 MiB. One pixel requires at least 30 octets. The server
 can split a retained draw list only at command boundaries where
@@ -944,7 +986,7 @@ On a server transport without the LOCAL flag,
 including plain TCP, encrypted TCP and WebSocket over TCP, no
 hint is needed. On a Unix socket the server also requires
 negotiated REMOTE_REPLAY. Without it, replay stays raw even
-when an SSH bridge or tailnet relay forwards the stream.
+when an SSH bridge forwards the stream.
 
 Only the pixels field changes encoding. The server sets
 COMPRESSED_ZSTD only for a single frame no larger than seven
@@ -978,8 +1020,9 @@ The modifiers and style fields are bitmasks.
  cell_style     BOLD=1  ITALIC=2  UNDERLINE=4  STRIKETHROUGH=8
 ```
 
-SHARE_POLICY.read_only, CURSOR_PRESENCE.visible and
-FOCUS_EVENT.focused use Boolean values. ACTIVE_CLIENT prefers
+SHARE_POLICY.read_only, CURSOR_PRESENCE.visible,
+FOCUS_EVENT.focused and VISIBILITY_EVENT.visible use Boolean
+values. ACTIVE_CLIENT prefers
 an eligible active viewer's reported viewport. MIN uses the
 componentwise minimum of eligible viewports. FIXED_SCALED
 keeps the fixed session dimensions for viewer-side scaling.
@@ -992,28 +1035,39 @@ ZSTD and DRAW_ZSTD. The path MUST be nonlocal or have negotiated
 REMOTE_REPLAY. Neither ZSTD alone nor a relay hint authorizes
 this encoding. Producers MUST always send raw lists.
 
-The flagged payload starts with a little-endian u32 giving
-the entire original payload size, followed by exactly one
-ordinary Zstd level 1 frame. Compress the original four-octet
+The payload starts with a little-endian u32 giving the entire
+original payload size. With ZSTD_PREFIX set, a little-endian u64
+base FRAME_COMMIT sequence follows. Exactly one level 1 Zstd
+frame follows these fields. Compress the original four-octet
 commands length together with the command bytes. Exclude the
-n2t header. Both the original and the transmitted payload
-(including the size prefix) MUST fit the negotiated limit.
-Reject an unauthorized encoding, a malformed or trailing frame,
-a decoded size mismatch or an inconsistent commands length.
+n2t header. Both original and transmitted payloads MUST fit the
+negotiated limit.
 
-The server tries compression from 4,096 original octets and
-sends it only if the transmitted payload is at most seven
-eighths of the original. It falls back to raw on failure or
-insufficient savings and may leave split lists raw. Receivers
-MUST still accept raw lists. The native SDK restores the
-original payload and header length and clears COMPRESSED_ZSTD
-before delivery.
+The modifier requires N2T_CAP_ZSTD_PREFIX. Use the last decoded
+DRAW_LIST payload on this connection as the raw Zstd dictionary
+prefix, including its commands length. It MUST be an unsplit draw
+on the same surface and attachment, acknowledged at exactly the
+specified sequence with no outstanding commits. An intervening
+draw on another stream invalidates that base. Send a standalone
+list on configure or resize, reconnect, attachment change, snapshot
+or any uncertainty about the base.
 
-The reference server tries once per immediate broadcast of
-an eligible list. It can reuse the result across receivers
+Compress only unsplit lists of at least 512 original octets.
+The transmitted payload including all size and sequence fields
+MUST be at most seven eighths of the original. A prefix encoding
+MUST also beat standalone delivery (raw or ordinary Zstd). On
+failure or insufficient savings fall back to standalone delivery.
+Receivers MUST accept raw lists and reject an unauthorized encoding,
+missing or mismatched base, malformed or trailing frame, decoded
+size mismatch or inconsistent commands length. The native SDK
+restores the original payload and length and clears both encoding
+flags before delivery.
+
+The server tries each encoding at most once per immediate
+broadcast of an eligible list. It can reuse the result across receivers
 after checking each connection's capabilities, path, credit
-and original payload limit. A failed attempt leaves the list
-raw for that broadcast. Deferred delivery and later attachments
+and original payload limit. Prefix reuse also requires
+the same eligible base. Deferred delivery and later attachments
 make independent decisions from the retained raw list.
 
 DRAW_LIST.commands concatenates commands. Each draw_header
@@ -1063,10 +1117,15 @@ shown in @bindings.
  Plain TCP     TCP connect         Frames on the byte stream
  Encrypted TCP TCP, crypto hello   AEAD records carrying bytes
  WebSocket     HTTP Upgrade        One frame per binary message
- Tailnet relay Tailnet TCP         Frames relayed to Unix
 ``` ] <bindings>
 
 == Unix Socket and Shared Memory
+
+The reference server, SDK, GUI, bridge and CLI use
+n2t_default_socket_path(). Lua mirrors its selection. Append
+n2t.sock to nonempty XDG_RUNTIME_DIR or, if absent or empty on
+macOS, to nonempty TMPDIR. Otherwise use `/tmp/n2t-<uid>.sock`.
+Reject paths that cannot fit sun_path including the trailing NUL.
 
 The server binds the filesystem socket with a restrictive
 umask. Under S1, the server admits a Unix peer only if its UID
@@ -1112,8 +1171,8 @@ server closes and retires each used buffer at commit and sends
 SHM_RELEASE to the producer, independently of viewer ACKs. A
 geometry change that discards pending damage also releases
 the affected buffers. Destruction or disconnect closes any
-remaining descriptors. The server never forwards descriptors
-to viewers. It delivers retained raster data as RASTER_TILE.
+remaining descriptors. The server never forwards producer
+descriptors to viewers.
 
 A resize can cross a producer frame already in transit. Until
 the next successful commit the server remembers up to 64 prior
@@ -1123,7 +1182,29 @@ extent. Damage still requires valid buffer bounds and sequence.
 The server retains only metadata for recently retired buffers.
 Producers SHOULD repaint at the new size on RESIZE_EVENT.
 
-== SSH and Tailnet Forwarding
+=== Server-to-viewer replay
+
+N2T_CAP_SHM_REPLAY permits server snapshots only with SHM
+on a direct same-UID Unix connection to a VIEWER or SPECTATOR
+without REMOTE_REPLAY. The server creates a separate immutable
+sealed `memfd` for the surface with tightly packed RGBA8 rows
+at offset zero. Only the indicated rectangles contain valid updates.
+
+Immediately after SHM_ATTACH and its descriptor marker, send one
+or more SHM_DAMAGE messages for that buffer and then FRAME_COMMIT.
+Use the same target throughout and the commit sequence in every
+damage message. The viewer MUST send SHM_RELEASE when finished
+reading the buffer. FRAME_ACK controls delivery credit independently
+and does not release storage.
+
+The reference server requires at least 256 KiB of selected pixel
+data. It charges the full buffer extent against limits of two
+outstanding buffers and 64 MiB total per viewer and 256 MiB
+server-wide. Smaller updates, unavailable resources and ineligible
+connections use inline tiles. Viewers MUST accept either path
+when SHM_REPLAY is negotiated.
+
+== SSH Forwarding
 
 The native SDK runs OpenSSH with `-T` and `BatchMode=yes`,
 using the remote command `n2t-bridge` by default. Frames
@@ -1131,20 +1212,18 @@ travel on stdin and stdout of the exec channel. Diagnostics
 use stderr. Host key verification and login policy follow the
 SSH installation and its configuration. The bridge opens a
 Unix connection to the server and forwards bytes in both
-directions. See @RFC4254 and @Relays.
-
-The optional `n2t-tsnet` process accepts tailnet TCP and opens
-one local Unix connection per client. Tailnet admission is
-external to n2t. Across either relay the server sees the
-relay's Unix peer credentials. The relays carry no remote
-identity metadata or file descriptors. Peers on these
-bindings MUST omit SHM even though the server-facing socket
-can pass descriptors.
+directions. Across the bridge the server sees the bridge's
+Unix peer credentials. The bridge carries no remote identity
+metadata or file descriptors. Peers on this binding MUST omit
+SHM and SHM_REPLAY even though the local socket can pass
+descriptors. See @RFC4254 and @Relays.
 
 The native GUI offers REMOTE_REPLAY and DRAW_ZSTD with ZSTD
 and DRAW_LIST for SSH, TCP, WS and WSS connections. The picker
 does the same for SSH previews. Both omit the two optional bits
-on direct Unix connections. Neither relay modifies negotiation.
+on direct Unix connections. The GUI offers ZSTD_PREFIX on
+remote paths only with `N2T_ZSTD_PREFIX=1`. The bridge does not
+modify negotiation.
 
 == Direct TCP
 
@@ -1154,7 +1233,7 @@ by server configuration and the client API. Neither endpoint
 detects or falls back to the other mode. The server uses plain
 TCP when encryption is unconfigured. Plain TCP supplies no
 transport authentication, confidentiality or integrity. Both
-modes omit SHM.
+modes omit SHM and SHM_REPLAY.
 
 The encrypted listener requires both a static key file and a
 32-octet pre-shared key (PSK), configured with `--crypto-key`
@@ -1246,7 +1325,7 @@ frames separately @RFC6455. They reject text, a short message
 or extra n2t data within a message. During reassembly each
 data fragment's declared length must fit the remaining budget
 of 12 octets plus the applicable payload limit, less data
-already accumulated. WebSocket endpoints omit SHM
+already accumulated. WebSocket endpoints omit SHM, SHM_REPLAY
 and HAS_FD. The upgrade has an 8 KiB HTTP header limit
 and selects no extension or subprotocol.
 
@@ -1265,7 +1344,7 @@ Origin alone is insufficient to identify a user.
 = Implementation Evidence (Informative)
 
 #link("../../ROADMAP.md")[M7.1] remains open for physical desktop, hardware latency and live
-tailnet/WAN validation. Private SDL coordination remains outside
+WAN validation. Private SDL coordination remains outside
 the normative protocol.
 
 The #link("../../tests/test_m7_3_install.sh")[Linux installation test]
@@ -1283,8 +1362,8 @@ Discovery alone grants no session authority.
 = Security Considerations
 
 Compressed lengths can reveal patterns when attacker-controlled
-and sensitive content share a draw list. Each list uses a fresh
-frame. Encryption can still expose variation in traffic sizes.
+and sensitive content share a draw list. With ZSTD_PREFIX this dependence
+extends to the previous list. Encryption can still expose sizes.
 Viewers can omit DRAW_ZSTD to avoid this compression channel.
 
 Treat admission to the direct surface listener as admission to a shared
@@ -1294,7 +1373,7 @@ checks membership, attachment and ownership for operations.
 It permits global session discovery and joining by session
 ID. SHARE_POLICY requires membership and either the creator
 connection or the ADMIN role. In that domain there is no per-session identity
-ACL, and the TCP handshake, SSH account and tailnet identity
+ACL, and the TCP handshake and SSH account
 do not establish distinct n2t authorization profiles.
 
 Management requires a separately verified account, component
@@ -1316,6 +1395,16 @@ and grants clipboard read to writable viewers. Read-only
 members can still use session pub/sub. Connection and surface
 IDs identify live objects only. Reconnects allocate new IDs
 and require reattachment.
+
+The native viewer authorizes one paste per Ctrl+Shift+V press.
+Validate nonempty, NUL-free UTF-8 before forwarding the press
+and one TEXT_INPUT. Reserve 4 octets of the payload limit for
+the length or 26 total inside DESKTOP_INPUT. Reject oversized
+text without splitting it. Cancel on focus, surface, modal or
+viewer changes. With INPUT_CONTEXT the terminal matches viewer
+and epoch. Neither repeats nor CLIPBOARD_DATA authorize paste.
+TEXT_EDITING preedit remains separate. Apply the terminal’s
+bracketed paste mode only to the authorized paste.
 
 The server bounds connections, sessions, surfaces, payloads,
 viewer output and pending handshakes. Defaults are 256
@@ -1375,5 +1464,4 @@ or the time spent processing valid inputs.
 #reference("TCPCode")[Encrypted TCP handshake and record code,
   `libn2t/n2t_crypto.c` and `libn2t/n2t_crypto.h`.]
 
-#reference("Relays")[SSH stdio bridge, `tools/n2t_bridge.c`,
-  and tailnet adapter, `contrib/n2t-tsnet/`.]
+#reference("Relays")[SSH stdio bridge, `tools/n2t_bridge.c`.]

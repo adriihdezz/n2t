@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""A standalone n2t surface producer using only Python's standard library."""
+
+import json
+import os
+import sys
+
+if sys.argv[1:] == ["--n2t-describe"] or os.getenv("N2T_DESCRIBE") == "1":
+    print(json.dumps({
+        "schema_version": 1,
+        "id": "counter",
+        "name": "Counter",
+        "description": "Count up or down with the keyboard or mouse.",
+        "version": "1.0.0",
+        "roles": ["app"],
+        "protocol_version": "1.1",
+        "min_protocol": "1.0",
+        "capabilities": {"required": ["DRAW_LIST"], "optional": []},
+        "arguments": [
+            {"name": "label", "type": "string", "positional": True,
+             "required": True, "prompt": "Label"},
+            {"name": "start", "type": "integer", "option": True,
+             "required": False, "default": 0},
+        ],
+        "default_persistent": False,
+    }))
+    sys.exit(0)
+
+import argparse
+import re
+import socket
+import struct
+from struct import pack, unpack
+from urllib.parse import urlsplit
+
+HELLO, HELLO_ACK, PING, PONG, ERROR, CAPABILITIES = range(1, 7)
+SESSION_ATTACH = 0x104
+SURFACE_CREATE, SURFACE_DESTROY, SURFACE_CONFIGURE, SURFACE_TITLE = range(0x110, 0x114)
+DRAW_LIST, FRAME_COMMIT = 0x201, 0x204
+KEY_EVENT, POINTER_EVENT, RESIZE_EVENT = 0x301, 0x303, 0x305
+PLUGIN, CAP_DRAW_LIST, END_OF_FRAME = 1, 8, 8
+
+
+def blob(data):
+    return pack("<I", len(data)) + data
+
+
+def draw(width, height, label, count):
+    commands = bytearray()
+
+    def rect(x, y, w, h, color):
+        commands.extend(pack("<HIiiIII", 1, 20, x, y, w, h, color))
+
+    def text(x, y, size, color, value):
+        body = pack("<ffIfI", x, y, 0, size, color) + blob(value.encode())
+        commands.extend(pack("<HI", 5, len(body)) + body)
+
+    unit = max(1, min(width // 32, height // 16))
+    split, top = width // 2, height * 3 // 4
+    white, mint = 0xF5F7FFFF, 0x77E3C0FF
+    rect(0, 0, width, height, 0x101827FF)
+    text(unit, unit, unit, mint, label)
+    value = str(count)
+    text(unit, height // 4, min(4 * unit, width / len(value)), white, value)
+    text(unit, top - 2 * unit, unit, white, "Space to add    q to quit")
+    rect(0, top, split, height - top, 0x26354CFF)
+    rect(split, top, width - split, height - top, mint)
+    text(unit, top + unit, unit, white, "-  Subtract")
+    text(split + unit, top + unit, unit, 0x101827FF, "+  Add")
+    return blob(commands)
+
+
+def run(reader, writer, session, label, count):
+    limit = 16777216
+
+    def send(op, target, data, flags=0):
+        if len(data) > limit:
+            raise ValueError("message exceeds server payload limit")
+        writer.write(pack("<IHHI", len(data), op, flags, target) + data)
+        writer.flush()
+
+    def receive():
+        while True:
+            header = reader.read(12)
+            if len(header) != 12:
+                raise ValueError("connection closed")
+            length, op, flags, target = unpack("<IHHI", header)
+            if length > 16777216:
+                raise ValueError("oversized message")
+            data = reader.read(length)
+            if len(data) != length:
+                raise ValueError("truncated message")
+            if op == ERROR:
+                code, failed = unpack("<iH", data[:6])
+                raise ValueError(f"server error {code} on opcode {failed:#x}")
+            if op == PING:
+                unpack("<Q", data)
+                send(PONG, 0, data)
+            else:
+                return op, target, data
+
+    send(HELLO, 0, pack("<4sHHQB", b"N2T0", 1, 1, CAP_DRAW_LIST, PLUGIN) + blob(b"counter"))
+    op, target, data = receive()
+    magic, major, minor, caps, role, client = unpack("<4sHHQBI", data)
+    if (op != HELLO_ACK or target or magic != b"N2T0" or major != 1 or minor > 1
+            or caps != CAP_DRAW_LIST or role != PLUGIN or not client):
+        raise ValueError("expected n2t 1.x HELLO_ACK for PLUGIN with DRAW_LIST")
+
+    send(CAPABILITIES, 0, pack("<QI", caps, limit))
+    op, target, data = receive()
+    peer_caps, maximum = unpack("<QI", data)
+    if op != CAPABILITIES or target or peer_caps != caps or maximum < 10:
+        raise ValueError("invalid server capabilities")
+    limit = min(limit, maximum)
+    send(SESSION_ATTACH, session, b"\0")
+    send(SURFACE_CREATE, session, pack("<IIIf", 0, 512, 288, 1))
+    op, target, data = receive()
+    surface, width, height, scale = unpack("<IIIf", data)
+    if op != SURFACE_CREATE or target != session or not surface:
+        raise ValueError("expected a new surface in the requested session")
+    send(SURFACE_TITLE, surface, blob(label.encode()))
+
+    sequence = 0
+    while True:
+        sequence += 1
+        send(DRAW_LIST, surface, draw(width, height, label, count))
+        send(FRAME_COMMIT, surface, pack("<Q", sequence), END_OF_FRAME)
+        while True:
+            op, target, data = receive()
+            if target != surface:
+                continue
+            if op == SURFACE_DESTROY:
+                return
+            if op == RESIZE_EVENT:
+                width, height, scale = unpack("<IIf", data)
+                send(SURFACE_CONFIGURE, surface, data)
+                break
+            if op == POINTER_EVENT:
+                x, y, button, action, mods = unpack("<ffHBH", data)
+                if action == 1 and button == 1 and height * 3 // 4 <= y < height and 0 <= x < width:
+                    count += 1 if x >= width // 2 else -1
+                    break
+            if op == KEY_EVENT:
+                key, mods, action = unpack("<IHB", data)
+                if action not in (1, 2) or mods & ~1:
+                    continue
+                # USB HID usages. Ignore accompanying TEXT_INPUT to count each press once.
+                if key == 0x14:  # Q
+                    send(SURFACE_DESTROY, surface, b"")
+                    return
+                if key in (0x2C, 0x2E, 0x57):  # Space, =/+, keypad +
+                    count += 1
+                    break
+                if key in (0x2D, 0x56):  # -, keypad -
+                    count -= 1
+                    break
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False, epilog="Use --n2t-describe alone to print the discovery descriptor.")
+    endpoint = parser.add_mutually_exclusive_group()
+    endpoint.add_argument("--connect", default="unix://", help="unix://[PATH], tcp://HOST:PORT or stdio://")
+    endpoint.add_argument("--socket", help="Unix socket path")
+    parser.add_argument("--session", required=True, help="assigned session ID")
+    parser.add_argument("--start", action="append", metavar="N", help="initial integer (default 0)")
+    parser.add_argument("label")
+    args = parser.parse_args()
+    if args.socket == "":
+        parser.error("--socket requires a nonempty path")
+    if not args.label or not args.label.isprintable():
+        parser.error("label must be nonempty printable text")
+    if not re.fullmatch("[0-9]{1,10}", args.session) or not 1 <= int(args.session) < 2**32:
+        parser.error("--session must be a positive 32-bit ID")
+    start = args.start or ["0"]
+    if (len(start) != 1 or not re.fullmatch("[+-]?[0-9]+", start[0])
+            or not -2**63 <= int(start[0]) < 2**63):
+        parser.error("supply --start once with a signed 64-bit decimal integer")
+    launch = int(args.session), args.label, int(start[0])
+    if args.connect == "stdio://":
+        return run(sys.stdin.buffer, sys.stdout.buffer, *launch)
+    if args.connect.startswith("unix://"):
+        runtime = os.getenv("XDG_RUNTIME_DIR")
+        default = os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(args.socket or args.connect[7:] or default)
+    elif args.connect.startswith("tcp://"):
+        uri = urlsplit(args.connect)
+        if not uri.hostname or not uri.port or uri.username is not None or uri.path or uri.query or uri.fragment:
+            parser.error("expected tcp://HOST:PORT")
+        sock = socket.create_connection((uri.hostname, uri.port))
+    else:
+        parser.error("expected unix://[PATH], tcp://HOST:PORT or stdio://")
+    with sock, sock.makefile("rb") as reader, sock.makefile("wb") as writer:
+        run(reader, writer, *launch)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, struct.error) as error:
+        sys.exit(f"n2t-counter: {error}")

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "pdf",
+  "name": "PDF reader",
+  "description": "Open a PDF or enter a path.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["RASTER_TILE"], "optional": ["DRAW_LIST", "SHM", "LZ4", "ZSTD"]},
+  "arguments": [
+    {"name": "file", "type": "file", "required": false, "positional": true, "prompt": "PDF file", "option": true},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true},
+    {"name": "compress", "type": "string", "required": false, "option": true},
+    {"name": "no-watch", "type": "boolean", "required": false, "option": true}
+  ],
+  "default_persistent": false
+}

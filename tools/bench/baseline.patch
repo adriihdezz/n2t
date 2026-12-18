@@ -1,0 +1,3086 @@
+--- a/libn2t/n2t_client.c
++++ b/libn2t/n2t_client.c
+@@ -1,7 +1,6 @@
+ #include "n2t_client.h"
+ #include "n2t_compress.h"
+-#include "n2t_frame_internal.h"
+-#include "n2t_io_internal.h"
++#include "n2t_frame.h"
+ #include "n2t_ws.h"
+ 
+ #include <errno.h>
+@@ -11,18 +10,13 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/random.h>
+-#include <sys/socket.h>
+ #include <sys/un.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #define FRAME_MAX (N2T_HEADER_SIZE + N2T_MAX_PAYLOAD_LEN)
+ #define QUEUE_MAX (2 * FRAME_MAX + 65536u)
+-#define STEP_WRITE_BYTES 16384u
+-#define STEP_IDLE_WRITE_BYTES 131072u
+-#define STEP_SHORT_READS 8u
+-#define WRITE_RETRY_READS 8u
+ #define SETUP_MS 10000
+-#define PRESENCE_MIN_BYTES 21
+ 
+ struct descriptor {
+     struct descriptor *next;
+@@ -35,15 +29,30 @@
+     n2t_client_info info;
+     n2t_frame_reader rx;
+     n2t_frame_writer tx;
+-    n2t_buf wire, fragments, draw;
++    n2t_buf wire, fragments;
+     bool ws, fragmented, encrypted, local;
+     n2t_crypto crypto;
+     uint64_t sent;
+     struct descriptor *first, *last;
+     int received;
+-    int write_error;
+ };
+ 
++static int64_t now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int64_t deadline(int ms) { return ms < 0 ? -1 : now_ms() + ms; }
++
++static int remaining(int64_t end)
++{
++    if (end < 0) return -1;
++    int64_t left = end - now_ms();
++    return left > 0 ? (int)left : 0;
++}
++
+ int n2t_client_fd(const n2t_client *c) { return c ? n2t_transport_get_fd(c->transport) : -EINVAL; }
+ 
+ int n2t_client_write_fd(const n2t_client *c)
+@@ -58,23 +67,15 @@
+     return c && c->info.client_id ? &c->info : NULL;
+ }
+ 
+-enum { INPUT_ONLY = 1, OUTPUT_EVENT };
+-
+ static int wait_io(n2t_client *c, bool read_ready, bool write_ready, int64_t end)
+ {
+     struct pollfd fds[] = {{read_ready ? n2t_client_fd(c) : -1, POLLIN, 0},
+                            {write_ready ? n2t_client_write_fd(c) : -1, POLLOUT, 0}};
+-    for (;;) {
+-        /* Time spent in a signal handler counts toward the same deadline. */
+-        int ms = remaining(end);
+-        if (!ms) return 0;
+-        int rc = poll(fds, 2, ms);
+-        if (rc > 0) break;
+-        if (!rc) return 0;
+-        if (errno != EINTR) return -errno;
+-    }
+-    /* Errors and hangups also need a write to surface the cause. */
+-    return fds[1].revents ? OUTPUT_EVENT : INPUT_ONLY;
++    int rc;
++    do {
++        rc = poll(fds, 2, remaining(end));
++    } while (rc < 0 && errno == EINTR && remaining(end));
++    return rc < 0 ? -errno : rc;
+ }
+ 
+ static void drop_descriptor(n2t_client *c)
+@@ -98,7 +99,6 @@
+     n2t_frame_writer_free(&c->tx);
+     n2t_buf_free(&c->wire);
+     n2t_buf_free(&c->fragments);
+-    n2t_buf_free(&c->draw);
+     free(c);
+ }
+ 
+@@ -121,17 +121,15 @@
+     n2t_frame_writer_init(&c->tx, QUEUE_MAX);
+     n2t_buf_init(&c->wire, QUEUE_MAX);
+     n2t_buf_init(&c->fragments, FRAME_MAX);
+-    c->transport = t;
+-    int rc = n2t_transport_finish_connect(t);
+-    if (!rc) return c;
+     int64_t end = deadline(SETUP_MS);
+-    while (rc == -EAGAIN) {
++    c->transport = t;
++    int rc;
++    while ((rc = n2t_transport_finish_connect(t)) == -EAGAIN) {
+         rc = wait_io(c, false, true, end);
+         if (rc <= 0) {
+             if (!rc) rc = -ETIMEDOUT;
+             break;
+         }
+-        rc = n2t_transport_finish_connect(t);
+     }
+     if (rc < 0) {
+         c->transport = NULL;
+@@ -183,24 +181,8 @@
+     return 0;
+ }
+ 
+-/* Peek in chunks so that any WebSocket frames following the upgrade
+- * remain in the socket and visible to external pollers. */
+-static ssize_t read_upgrade(n2t_client *c, uint8_t *reply, size_t pos, size_t size,
+-                            bool *complete)
+-{
+-    ssize_t n = recv(n2t_client_fd(c), reply + pos, size - pos, MSG_PEEK);
+-    if (n <= 0) return n ? -errno : 0;
+-    size_t end = pos + (size_t)n;
+-    for (size_t scan = pos < 3 ? 0 : pos - 3; scan + 4 <= end; ++scan) {
+-        if (memcmp(reply + scan, "\r\n\r\n", 4)) continue;
+-        size_t len = scan + 4 - pos;
+-        n = n2t_transport_read(c->transport, reply + pos, len);
+-        *complete = n == (ssize_t)len;
+-        return n;
+-    }
+-    return n2t_transport_read(c->transport, reply + pos, (size_t)n);
+-}
+-
++/* Read exactly through the setup response, leaving any subsequent data
++ * in the socket for the normal frame reader. */
+ static int exchange(n2t_client *c, const void *request, size_t len, uint8_t *reply, size_t size,
+                     const char *ws_key)
+ {
+@@ -211,21 +193,17 @@
+     size_t pos = 0;
+     while (pos < size) {
+         if (!remaining(end)) return -ETIMEDOUT;
+-        bool complete = false;
+-        ssize_t n = ws_key ? read_upgrade(c, reply, pos, size, &complete)
+-                           : n2t_transport_read(c->transport, reply + pos, size - pos);
+-        if (n == -EINTR) continue;
+-        if (n == -EAGAIN) {
+-            rc = wait_io(c, true, false, end);
+-            if (rc <= 0) return rc ? rc : -ETIMEDOUT;
+-            continue;
+-        }
++        rc = wait_io(c, true, false, end);
++        if (rc <= 0) return rc ? rc : -ETIMEDOUT;
++        ssize_t n = n2t_transport_read(c->transport, reply + pos, ws_key ? 1 : size - pos);
++        if (n == -EAGAIN) continue;
+         if (n <= 0) return n ? (int)n : -ECONNRESET;
+         pos += (size_t)n;
+-        if (complete) {
++        if (ws_key && pos >= 4 && !memcmp(reply + pos - 4, "\r\n\r\n", 4)) {
+             size_t used;
+             return n2t_ws_verify_server_accept((char *)reply, pos, ws_key, &used) == N2T_WS_OK
+-                       ? 0 : -EPROTO;
++                       ? 0
++                       : -EPROTO;
+         }
+     }
+     return ws_key ? -EMSGSIZE : 0;
+@@ -235,7 +213,7 @@
+ {
+     if (!host || !*host || !port || (keys && (!keys->local || !keys->pin)))
+         return failure(NULL, -EINVAL);
+-    n2t_client *c = adopt(n2t_transport_tcp_dial(host, port, SETUP_MS));
++    n2t_client *c = adopt(n2t_transport_tcp_connect(host, port));
+     if (!c || !keys) return c;
+     uint8_t hello[N2T_CRYPTO_HELLO_SIZE], reply[sizeof hello];
+     if (n2t_crypto_handshake_init(&c->crypto, N2T_CRYPTO_CLIENT, keys->local, keys->pin,
+@@ -356,36 +334,33 @@
+     return rc;
+ }
+ 
+-/* Finish at most one descriptor-bearing frame per turn. The marker must
+- * follow its bytes in a separate sendmsg, even when later frames are queued. */
+-static int write_some(n2t_client *c, size_t limit)
++/* Stop exactly at each descriptor marker, even if later frames are queued. */
++static int write_some(n2t_client *c)
+ {
+     n2t_buf *out = &c->tx.buf;
+-    size_t len = out->len < limit ? out->len : limit;
++    size_t len = out->len;
+     if (c->first) {
+         uint64_t before = c->first->position - c->sent;
++        if (!before) {
++            int rc = n2t_transport_send_fd(c->transport, c->first->fd);
++            if (rc > 0) drop_descriptor(c);
++            return rc ? rc : -EPIPE;
++        }
+         if (before < len) len = (size_t)before;
+     }
+-    if (len) {
+-        ssize_t n = n2t_transport_write(c->transport, n2t_buf_peek(out), len);
+-        if (n <= 0) return n ? (int)n : -EPIPE;
+-        c->sent += (size_t)n;
+-        n2t_buf_consume(out, (size_t)n);
+-    }
+-    if (!c->first || c->first->position != c->sent) return 1;
+-    /* On EAGAIN the next turn retries only the marker. */
+-    int rc = n2t_transport_send_fd(c->transport, c->first->fd);
+-    if (rc > 0) drop_descriptor(c);
+-    return rc ? rc : -EPIPE;
++    ssize_t n = n2t_transport_write(c->transport, n2t_buf_peek(out), len);
++    if (n <= 0) return n ? (int)n : -EPIPE;
++    c->sent += (size_t)n;
++    n2t_buf_consume(out, (size_t)n);
++    return 1;
+ }
+ 
+ int n2t_client_flush(n2t_client *c, int timeout_ms)
+ {
+     if (!c) return -EINVAL;
+-    if (c->write_error) return c->write_error;
+     int64_t end = deadline(timeout_ms);
+     while (n2t_client_want_write(c)) {
+-        int rc = write_some(c, SIZE_MAX);
++        int rc = write_some(c);
+         if (rc == -EAGAIN) {
+             if (!remaining(end)) return -EAGAIN;
+             rc = wait_io(c, false, true, end);
+@@ -401,9 +376,12 @@
+ {
+     size_t limit = N2T_HEADER_SIZE + c->info.max_payload_len;
+     n2t_ws_frame frame;
+-    int rc = n2t_ws_decode_frame_limited(false, data, len, limit - c->fragments.len, &frame, used);
+-    if (rc == N2T_WS_MORE) return 0;
+-    if (rc == N2T_WS_TOO_LARGE) return -EMSGSIZE;
++    int rc = n2t_ws_decode_frame(false, data, len, &frame, used);
++    if (rc == N2T_WS_MORE) {
++        if (!(data[0] & 8) && len > limit - c->fragments.len + N2T_WS_MAX_HEADER)
++            return -EMSGSIZE;
++        return 0;
++    }
+     if (rc != N2T_WS_OK) return -EPROTO;
+     switch (frame.opcode) {
+     case N2T_WS_CLOSE:
+@@ -422,6 +400,7 @@
+     default:
+         return -EPROTO;
+     }
++    if (frame.len > limit - c->fragments.len) return -EMSGSIZE;
+     if (c->fragmented || !frame.fin) {
+         rc = n2t_buf_write(&c->fragments, frame.payload, frame.len);
+         if (rc < 0) return rc;
+@@ -455,15 +434,10 @@
+         if (size < 16 || size > N2T_CRYPTO_MAX_CHUNK + 16) return -EPROTO;
+         used = size + 4;
+         if (buf->len < used) return 0;
+-        n2t_buf *rx = &c->rx.buf;
+-        size_t cap = used - N2T_CRYPTO_OVERHEAD;
+-        int rc = n2t_buf_reserve(rx, cap);
+-        if (rc < 0) return rc;
+-        /* Even empty records need a non-null authentication destination. */
+-        uint8_t empty, *plain = cap ? rx->data + rx->off + rx->len : &empty;
++        uint8_t plain[N2T_CRYPTO_MAX_CHUNK];
+         size_t n;
+-        if (n2t_crypto_open(&c->crypto, p, used, plain, cap, &n)) return -EACCES;
+-        rc = n2t_frame_reader_commit(&c->rx, n);
++        if (n2t_crypto_open(&c->crypto, p, used, plain, sizeof plain, &n)) return -EACCES;
++        int rc = n2t_frame_reader_feed(&c->rx, plain, n);
+         if (rc < 0) return rc;
+     }
+     n2t_buf_consume(buf, used);
+@@ -481,17 +455,7 @@
+     n2t_header h;
+     int rc = n2t_decode_header(&h, n2t_buf_peek(b), b->len);
+     if (rc < 0) return rc;
+-    if (!!(h.flags & N2T_FLAG_END_OF_FRAME) != (h.opcode == N2T_OP_FRAME_COMMIT))
+-        return -EPROTO;
+     if (h.payload_len > c->info.max_payload_len) return -EMSGSIZE;
+-    if (h.opcode == N2T_OP_DRAW_LIST && (h.flags & N2T_FLAG_COMPRESSED_ZSTD)) {
+-        const uint64_t required = N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD | N2T_CAP_DRAW_ZSTD;
+-        if ((c->info.caps & required) != required ||
+-            (c->info.role != N2T_CLIENT_ROLE_VIEWER && c->info.role != N2T_CLIENT_ROLE_SPECTATOR) ||
+-            (!(c->info.caps & N2T_CAP_REMOTE_REPLAY) &&
+-             (n2t_transport_capabilities(c->transport) & N2T_TRANSPORT_CAP_LOCAL)))
+-            return -EPROTO;
+-    }
+     if (b->len < N2T_HEADER_SIZE + h.payload_len) {
+         *need = N2T_HEADER_SIZE + h.payload_len - b->len;
+         return 0;
+@@ -518,98 +482,37 @@
+ 
+ static int read_some(n2t_client *c, size_t need)
+ {
+-    if (!need) return n2t_transport_recv_fd(c->transport, &c->received);
++    if (!need) {
++        int rc = n2t_transport_recv_fd(c->transport, &c->received);
++        return rc ? rc : -ECONNRESET;
++    }
+     uint8_t buf[32768];
+     size_t cap = c->local && need < sizeof buf ? need : sizeof buf;
+-    /* Never grow or compact on an idle probe. Allow less read-ahead
+-     * when the entire remaining body fits, keeping at least 4 KiB
+-     * per request on streams that can read across frame boundaries. */
+-    bool wrapped = c->ws || c->encrypted;
+-    n2t_buf *b = wrapped ? &c->wire : &c->rx.buf;
+-    size_t tail = b->off + b->len;
+-    size_t space = b->cap - tail;
+-    if (!wrapped && need >= 4096 && need <= space && space < cap) cap = space;
+-    bool direct = cap <= space;
+-    ssize_t n = n2t_transport_read(c->transport, direct ? b->data + tail : buf, cap);
+-    if (n <= 0) return (int)n;
+-    if (direct && wrapped) {
+-        b->len += (size_t)n;
+-        return (int)n;
+-    }
+-    int rc;
+-    if (direct) rc = n2t_frame_reader_commit(&c->rx, (size_t)n);
+-    else if (wrapped) rc = n2t_buf_write(b, buf, (size_t)n);
+-    else rc = n2t_frame_reader_feed(&c->rx, buf, (size_t)n);
+-    return rc < 0 ? rc : (int)n;
++    ssize_t n = n2t_transport_read(c->transport, buf, cap);
++    if (n <= 0) return n ? (int)n : -ECONNRESET;
++    int rc = c->ws || c->encrypted ? n2t_buf_write(&c->wire, buf, (size_t)n)
++                                   : n2t_frame_reader_feed(&c->rx, buf, (size_t)n);
++    return rc < 0 ? rc : 1;
+ }
+ 
+ int n2t_client_step(n2t_client *c, int timeout_ms)
+ {
+     if (!c) return -EINVAL;
+-    if (c->write_error) return c->write_error;
+     int64_t end = deadline(timeout_ms);
+-    size_t need;
+-    int frame = buffered(c, &need);
+-    if (frame < 0) return frame;
+-    unsigned retry_reads = 0, short_reads = 0;
+     for (;;) {
+-        bool idle = false;
+-        if (!frame) {
+-            if (timeout_ms > 0 && !remaining(end)) return c->write_error;
+-            int rc = read_some(c, need);
+-            if (rc <= 0 && c->write_error) return c->write_error;
+-            if (!rc) {
+-                /* EOF may be a half-close. Give queued replies one
+-                 * nonblocking turn without masking the read result. */
+-                if (n2t_client_want_write(c)) (void)write_some(c, SIZE_MAX);
+-                return -ECONNRESET;
+-            }
+-            if (rc == -EAGAIN) {
+-                idle = true;
+-            } else {
+-                if (rc < 0) return rc;
+-                frame = buffered(c, &need);
+-                if (frame < 0) return frame;
+-                /* A local header and its body require separate reads.
+-                 * Group short reads before a bulk write, but yield on
+-                 * the eighth read, a full frame or the first EAGAIN. */
+-                if (!frame && !retry_reads && c->tx.buf.len > STEP_WRITE_BYTES &&
+-                    rc < 4096 && ++short_reads < STEP_SHORT_READS)
+-                    continue;
+-            }
+-        }
+-        short_reads = 0;
+-
+-        /* Give output a turn even for buffered frames. Bound the copy
+-         * while receiving and allow bulk writes when input would block. */
+-        /* After EAGAIN, skip repeated writes during partial input. Probe
+-         * periodically if continuous reads keep us out of poll, and give
+-         * every completed frame a final opportunity to advance output. */
+-        if (retry_reads && !idle) --retry_reads;
+-        if ((!retry_reads || frame) && !c->write_error && n2t_client_want_write(c)) {
+-            /* Input can arrive just after EAGAIN. Recheck between
+-             * bulk chunks even when the peer keeps draining output. */
+-            int rc = write_some(c, idle ? STEP_IDLE_WRITE_BYTES : STEP_WRITE_BYTES);
+-            /* A peer can reply and close even between EAGAIN and this
+-             * write. Recheck input without polling. A saved error stops
+-             * further writes and ends the step at the first empty read. */
+-            if (rc == -EPIPE || rc == -ECONNRESET) {
+-                c->write_error = rc;
+-                idle = false;
+-            } else if (rc == -EAGAIN)
+-                retry_reads = WRITE_RETRY_READS;
+-            else if (rc < 0)
+-                return rc;
+-            if (rc > 0) idle = false;
+-        }
+-        if (frame) return frame;
+-        if (idle) {
++        int rc = n2t_client_flush(c, 0);
++        if (rc < 0 && rc != -EAGAIN) return rc;
++        size_t need;
++        rc = buffered(c, &need);
++        if (rc) return rc;
++        if (timeout_ms > 0 && !remaining(end)) return 0;
++        rc = read_some(c, need);
++        if (rc == -EAGAIN) {
+             if (!remaining(end)) return 0;
+-            bool pending = n2t_client_want_write(c);
+-            int rc = wait_io(c, true, pending, end);
+-            if (rc <= 0) return rc;
+-            retry_reads = pending && rc == INPUT_ONLY ? WRITE_RETRY_READS : 0;
++            rc = wait_io(c, true, n2t_client_want_write(c), end);
++            if (!rc) return 0;
+         }
++        if (rc < 0) return rc;
+     }
+ }
+ 
+@@ -622,26 +525,11 @@
+     int rc = buffered(c, &need);
+     if (rc <= 0) return rc;
+     rc = n2t_frame_reader_pop(&c->rx, h, payload, len);
+-    if (rc != 1) return rc;
+-    if (h->opcode == N2T_OP_DRAW_LIST && (h->flags & N2T_FLAG_COMPRESSED_ZSTD)) {
+-        const uint8_t *p = *payload;
+-        if (*len <= 4) return -EPROTO;
+-        uint32_t raw = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+-        if (raw < 4) return -EPROTO;
+-        int result = n2t_buf_reserve(&c->draw, raw);
+-        if (result < 0) return result;
+-        result = n2t_decompress_zstd(c->draw.data, raw, p + 4, *len - 4);
+-        if (result == -ENOMEM) return result;
+-        n2t_draw_list list;
+-        if (result != (int)raw || n2t_decode_draw_list(&list, c->draw.data, raw) != result)
+-            return -EPROTO;
+-        *payload = c->draw.data;
+-        *len = h->payload_len = raw;
+-        h->flags &= ~N2T_FLAG_COMPRESSED_ZSTD;
++    if (rc == 1) {
++        *fd = c->received;
++        c->received = -1;
+     }
+-    *fd = c->received;
+-    c->received = -1;
+-    return 1;
++    return rc;
+ }
+ 
+ /* Generated encoders return -ENOBUFS before touching short buffers.
+@@ -663,64 +551,6 @@
+         return result;                                                                             \
+     } while (0)
+ 
+-/* These four targeted messages contain length-prefixed slices. After the
+- * encoder validates the slices and reports ENOBUFS, encoding empty slices
+- * gives the exact fixed cost without duplicating the wire layout here.
+- * Only raster accepts flags, already checked by send_raster_tile. */
+-static int begin_bulk(n2t_client *c, uint16_t op, uint16_t flags, uint32_t id, size_t len,
+-                      uint8_t **frame)
+-{
+-    if (!c) return -EINVAL;
+-    if (len > c->info.max_payload_len) return -EMSGSIZE;
+-    if (!id) return -EINVAL;
+-    n2t_header h = {(uint32_t)len, op, flags, id};
+-    uint8_t header[N2T_HEADER_SIZE];
+-    int rc = n2t_encode_header(header, sizeof header, &h);
+-    if (rc < 0) return rc;
+-    size_t size = sizeof header + len;
+-    if (c->ws || c->encrypted) {
+-        *frame = malloc(size);
+-        if (!*frame) return -ENOMEM;
+-    } else {
+-        n2t_buf *out = &c->tx.buf;
+-        rc = n2t_buf_reserve(out, size);
+-        if (rc < 0) return rc;
+-        *frame = out->data + out->off + out->len;
+-    }
+-    memcpy(*frame, header, sizeof header);
+-    return 0;
+-}
+-
+-/* Publish only a complete encoding. Wrapped transports need separate
+- * plaintext while masking or sealing into the output queue. */
+-static int end_bulk(n2t_client *c, uint8_t *frame, size_t len, int count)
+-{
+-    int rc = count < 0 ? count : (size_t)count == len ? 0 : -EPROTO;
+-    size_t size = N2T_HEADER_SIZE + len;
+-    if (!c->ws && !c->encrypted) {
+-        if (!rc) c->tx.buf.len += size;
+-        return rc;
+-    }
+-    if (!rc)
+-        rc = c->ws ? queue_ws(c, N2T_WS_BINARY, frame, size) : queue_encrypted(c, frame, size);
+-    free(frame);
+-    return rc;
+-}
+-
+-#define SEND_BULK(type, op, id, flags, msg, variable)                                              \
+-    do {                                                                                           \
+-        uint8_t small[128], *frame;                                                                \
+-        int count = n2t_encode_##type(small, sizeof small, (msg));                                 \
+-        if (count != -ENOBUFS) return queue(c, N2T_OP_##op, flags, id, small, count);              \
+-        int fixed = n2t_encode_##type(small, sizeof small, &(n2t_##type){0});                      \
+-        if (fixed < 0) return fixed;                                                               \
+-        size_t size = (size_t)fixed + (variable);                                                  \
+-        int rc = begin_bulk(c, N2T_OP_##op, flags, id, size, &frame);                              \
+-        if (rc < 0) return rc;                                                                     \
+-        count = n2t_encode_##type(frame + N2T_HEADER_SIZE, size, (msg));                           \
+-        return end_bulk(c, frame, size, count);                                                    \
+-    } while (0)
+-
+ static n2t_string string(const char *s)
+ {
+     /* A missing argument yields an invalid slice for the generated encoder. */
+@@ -775,15 +605,13 @@
+     if (rc < 0) return rc;
+     n2t_capabilities peer;
+     if (n2t_decode_capabilities(&peer, data, len) != (int)len || peer.caps != ack.caps ||
+-        peer.max_payload_len < 10 ||
+-        ((ack.caps & N2T_CAP_POINTER_SOURCE) && peer.max_payload_len < PRESENCE_MIN_BYTES))
++        peer.max_payload_len < 10)
+         return -EPROTO;
+     c->info.client_id = ack.client_id;
+     c->info.caps = ack.caps;
+     c->info.role = ack.role;
+     if (peer.max_payload_len < c->info.max_payload_len)
+         c->info.max_payload_len = peer.max_payload_len;
+-    n2t_buf_init(&c->draw, c->info.max_payload_len);
+     return 0;
+ }
+ 
+@@ -842,7 +670,7 @@
+ 
+ static int raster(n2t_client *c, uint32_t id, const n2t_raster_tile *tile, uint16_t flags)
+ {
+-    SEND_BULK(raster_tile, RASTER_TILE, id, flags, tile, tile->pixels.len);
++    SEND(raster_tile, RASTER_TILE, id, flags, tile);
+ }
+ 
+ int n2t_client_send_raster_tile(n2t_client *c, uint32_t id, const n2t_raster_tile *tile,
+@@ -940,7 +768,7 @@
+ int n2t_client_send_text(n2t_client *c, uint32_t id, const char *text)
+ {
+     n2t_text_input m = {string(text)};
+-    SEND_BULK(text_input, TEXT_INPUT, id, 0, &m, m.text.len);
++    SEND(text_input, TEXT_INPUT, id, 0, &m);
+ }
+ 
+ int n2t_client_send_pointer(n2t_client *c, uint32_t id, const n2t_pointer_event *pointer)
+@@ -968,7 +796,7 @@
+ int n2t_client_clipboard_set(n2t_client *c, uint32_t id, const char *mime, n2t_bytes data)
+ {
+     n2t_clipboard_set m = {string(mime), data};
+-    SEND_BULK(clipboard_set, CLIPBOARD_SET, id, 0, &m, m.mime.len + data.len);
++    SEND(clipboard_set, CLIPBOARD_SET, id, 0, &m);
+ }
+ 
+ int n2t_client_clipboard_get(n2t_client *c, uint32_t id, const char *mime)
+@@ -1015,5 +843,5 @@
+ int n2t_client_event_publish(n2t_client *c, uint32_t id, const char *topic, n2t_bytes payload)
+ {
+     n2t_event_publish m = {string(topic), payload};
+-    SEND_BULK(event_publish, EVENT_PUBLISH, id, 0, &m, m.topic.len + payload.len);
++    SEND(event_publish, EVENT_PUBLISH, id, 0, &m);
+ }
+--- a/libn2t/n2t_client.h
++++ b/libn2t/n2t_client.h
+@@ -43,10 +43,7 @@
+ /* Negative errno on failure. Timeouts in milliseconds, negative = infinite.
+  * flush returns 0 when drained, -EAGAIN on timeout. step services both
+  * directions until a frame is available (1) or timeout (0). Drain frames
+- * with poll_frame after step. If a peer closes during a write, step can
+- * deliver a final readable frame before the next step or flush reports
+- * the write error. poll_frame returns 1 or 0 without doing I/O. Negotiated
+- * Zstd DRAW_LIST frames are returned with original lengths and flags. Payload
++ * with poll_frame after step. It returns 1 or 0 without doing I/O. Payload
+  * borrows storage until next step/poll/destroy. Caller owns any returned fd
+  * (-1 if absent). For external polling, watch write_fd only while want_write.
+  * Destroy discards unsent data. */
+@@ -76,9 +73,7 @@
+  * when the codec wasn't negotiated or wouldn't reduce the payload. */
+ int n2t_client_send_raster_tile(n2t_client *c, uint32_t surface, const n2t_raster_tile *tile,
+                                 uint16_t compression_flags);
+-/* Each queued attachment holds a duplicate fd until its marker is sent
+- * or the client is destroyed. Bound outstanding attachments when output
+- * stalls. Keep the underlying storage intact through release. */
++/* Client duplicates fd. Keep the underlying storage intact through release. */
+ int n2t_client_send_shm_attach(n2t_client *c, uint32_t surface, const n2t_shm_attach *attach,
+                                int fd);
+ int n2t_client_send_shm_damage(n2t_client *c, uint32_t surface, const n2t_shm_damage *damage);
+--- a/libn2t/n2t_draw.c
++++ b/libn2t/n2t_draw.c
+@@ -26,20 +26,13 @@
+ 
+ static int check_cells(n2t_bytes cells)
+ {
+-    /* The first 14 wire bytes are unrestricted. Only the length-prefixed
+-     * grapheme needs validation, so avoid materializing each n2t_cell. */
+-    enum { CELL_HEADER = 18 };
+-    if (cells.len && !cells.data) return -EINVAL;
+     while (cells.len) {
+-        if (cells.len < CELL_HEADER) return -ENOBUFS;
+-        const uint8_t *p = cells.data + CELL_HEADER - 4;
+-        uint32_t len = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+-        if (len > N2T_MAX_PAYLOAD_LEN - CELL_HEADER) return -EMSGSIZE;
+-        if (len > cells.len - CELL_HEADER) return -ENOBUFS;
+-        const char *text = (const char *)cells.data + CELL_HEADER;
+-        if (check_text((n2t_string){text, len}) < 0) return -EINVAL;
+-        cells.data += CELL_HEADER + len;
+-        cells.len -= CELL_HEADER + len;
++        n2t_cell cell;
++        int n = n2t_decode_cell(&cell, cells.data, cells.len);
++        if (n < 0) return n;
++        if (!n || check_text(cell.grapheme) < 0) return -EINVAL;
++        cells.data += n;
++        cells.len -= n;
+     }
+     return 0;
+ }
+--- a/libn2t/n2t_frame.c
++++ b/libn2t/n2t_frame.c
+@@ -1,4 +1,4 @@
+-#include "n2t_frame_internal.h"
++#include "n2t_frame.h"
+ 
+ #include <errno.h>
+ #include <string.h>
+@@ -10,9 +10,7 @@
+     unsigned compression = h->flags & codecs;
+     if (strcmp(n2t_opcode_name(h->opcode), "UNKNOWN") == 0) return -EINVAL;
+     if (h->flags & ~allowed) return -EINVAL;
+-    if (compression == codecs) return -EINVAL;
+-    if (compression && h->opcode != N2T_OP_RASTER_TILE &&
+-        !(h->opcode == N2T_OP_DRAW_LIST && compression == N2T_FLAG_COMPRESSED_ZSTD))
++    if (compression && (compression == codecs || h->opcode != N2T_OP_RASTER_TILE))
+         return -EINVAL;
+     if (((h->flags & N2T_FLAG_HAS_FD) != 0) != (h->opcode == N2T_OP_SHM_ATTACH))
+         return -EINVAL;
+@@ -33,30 +31,30 @@
+ 
+ int n2t_frame_reader_feed(n2t_frame_reader *r, const void *data, size_t len)
+ {
+-    if (!r || (!data && len)) return -EINVAL;
++    if (!r) return -EINVAL;
+     n2t_buf *b = &r->buf;
+-    int rc = n2t_buf_reserve(b, len);
++    size_t old_len = b->len;
++    int rc = n2t_buf_write(b, data, len);
+     if (rc < 0) return rc;
+-    if (len) memcpy(b->data + b->off + b->len, data, len);
+-    return n2t_frame_reader_commit(r, len);
+-}
+ 
+-int n2t_frame_reader_commit(n2t_frame_reader *r, size_t len)
+-{
+-    n2t_buf *b = &r->buf;
+-    size_t end = b->len + len;
+     /* Skip bodies, including the missing tail of an incomplete frame. */
+     size_t pos = r->next_header;
+-    while (pos <= end && end - pos >= N2T_HEADER_SIZE) {
++    while (pos <= b->len && b->len - pos >= N2T_HEADER_SIZE) {
+         n2t_header h;
+-        int rc = n2t_decode_header(&h, b->data + b->off + pos, N2T_HEADER_SIZE);
++        rc = n2t_decode_header(&h, n2t_buf_peek(b) + pos, N2T_HEADER_SIZE);
+         if (rc >= 0) rc = validate_header(&h);
+-        if (rc < 0) return rc;
++        if (rc < 0) break;
+         size_t frame_len = N2T_HEADER_SIZE + h.payload_len;
+-        if (frame_len > b->limit || frame_len > SIZE_MAX - pos) return -EMSGSIZE;
++        if (frame_len > b->limit || frame_len > SIZE_MAX - pos) {
++            rc = -EMSGSIZE;
++            break;
++        }
+         pos += frame_len;
+     }
+-    b->len = end;
++    if (rc < 0) {
++        b->len = old_len;
++        return rc;
++    }
+     r->next_header = pos;
+     return 0;
+ }
+--- a/libn2t/n2t_frame_internal.h
++++ /dev/null
+@@ -1,10 +0,0 @@
+-#ifndef N2T_FRAME_INTERNAL_H
+-#define N2T_FRAME_INTERNAL_H
+-
+-#include "n2t_frame.h"
+-
+-/* Validate len bytes just written to the reserved reader tail. Publish
+- * the whole range on success, leaving the unread range intact on error. */
+-int n2t_frame_reader_commit(n2t_frame_reader *r, size_t len);
+-
+-#endif
+--- a/libn2t/n2t_io_internal.h
++++ /dev/null
+@@ -1,26 +0,0 @@
+-#ifndef N2T_IO_INTERNAL_H
+-#define N2T_IO_INTERNAL_H
+-
+-#include "n2t_transport.h"
+-#include <time.h>
+-
+-static inline int64_t now_ms(void)
+-{
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+-}
+-
+-static inline int64_t deadline(int ms) { return ms < 0 ? -1 : now_ms() + ms; }
+-
+-static inline int remaining(int64_t end)
+-{
+-    if (end < 0) return -1;
+-    int64_t left = end - now_ms();
+-    return left > 0 ? (int)left : 0;
+-}
+-
+-/* Synchronous SDK setup. No descriptor escapes until connect succeeds. */
+-n2t_transport *n2t_transport_tcp_dial(const char *host, uint16_t port, int timeout_ms);
+-
+-#endif
+--- a/libn2t/n2t_ring.c
++++ b/libn2t/n2t_ring.c
+@@ -46,18 +46,6 @@
+         if (!p) return -ENOMEM;
+         b->data = p;
+         b->cap = cap;
+-    } else if (b->cap < b->limit && b->len > b->cap - b->cap / 8) {
+-        /* Short writes near capacity can otherwise move the entire backlog
+-         * on every refill. Buy some tail space if the limit permits. This
+-         * growth is optional, since compaction alone satisfies the request. */
+-        size_t extra_cap = b->cap / 4;
+-        if (extra_cap > b->limit - b->cap) extra_cap = b->limit - b->cap;
+-        uint8_t *p = realloc(b->data, b->cap + extra_cap);
+-        if (p) {
+-            b->data = p;
+-            b->cap += extra_cap;
+-            if (need <= b->cap - b->off) return 0;
+-        }
+     }
+     n2t_buf_compact(b);
+     return 0;
+--- a/libn2t/n2t_transport.c
++++ b/libn2t/n2t_transport.c
+@@ -1,6 +1,5 @@
+ #define _GNU_SOURCE
+ #include "n2t_transport.h"
+-#include "n2t_io_internal.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -97,45 +96,22 @@
+ 
+ static int reap_child(n2t_transport *t)
+ {
+-    int64_t end = 0;
+-    int pidfd = t->pidfd;
+-    int options = WNOHANG;
+-    for (;;) {
++    pid_t pid = t->child;
++    /* Give ssh a short grace period, then bound the wait for cooperation. */
++    for (int i = 0; ; ++i) {
+         pid_t rc;
+         do {
+-            rc = waitpid(t->child, NULL, options);
++            rc = waitpid(pid, NULL, i >= 20 ? 0 : WNOHANG);
+         } while (rc < 0 && errno == EINTR);
+-        if (rc == t->child || (rc < 0 && errno == ECHILD))
++        if (rc == pid || (rc < 0 && errno == ECHILD))
+             return 0;
+         if (rc < 0)
+             return -errno;
+-
+-        if (!end) {
+-            if (signal_child(t, SIGTERM) < 0 && errno != ESRCH)
+-                return -errno;
+-            /* Preserve the former 19 x 5 ms grace period across signals. */
+-            end = deadline(95);
+-        }
+-        int ms = remaining(end);
+-        if (!ms) {
+-            if (signal_child(t, SIGKILL) < 0 && errno != ESRCH)
++        if (i == 0 || i == 19) {
++            if (signal_child(t, i == 0 ? SIGTERM : SIGKILL) < 0 && errno != ESRCH)
+                 return -errno;
+-            options = 0; /* Reap without a final sleep. */
+-            continue;
+         }
+-        if (pidfd >= 0) {
+-            struct pollfd p = { .fd = pidfd, .events = POLLIN };
+-            int ready;
+-            do {
+-                ready = poll(&p, 1, ms);
+-            } while (ready < 0 && errno == EINTR && (ms = remaining(end)));
+-            if (ready < 0 || (ready && !(p.revents & (POLLIN | POLLHUP))))
+-                pidfd = -1; /* Fall back to sleeps but keep the signaling handle. */
+-            continue;
+-        }
+-        if (ms > 5)
+-            ms = 5;
+-        nanosleep(&(struct timespec){ .tv_nsec = ms * 1000000L }, NULL);
++        nanosleep(&(struct timespec){ .tv_nsec = 5000000 }, NULL);
+     }
+ }
+ 
+@@ -323,12 +299,12 @@
+     .caps = N2T_TRANSPORT_CAP_STREAM | N2T_TRANSPORT_CAP_ENCRYPTED
+ };
+ 
+-static n2t_transport *wrap(int rfd, int wfd, const struct transport_ops *ops, int configured)
++static n2t_transport *wrap(int rfd, int wfd, const struct transport_ops *ops)
+ {
+     n2t_transport *t = malloc(sizeof *t);
+     if (!t)
+         return NULL;
+-    if (!configured && (configure_fd(rfd) < 0 || (wfd != rfd && configure_fd(wfd) < 0))) {
++    if (configure_fd(rfd) < 0 || (wfd != rfd && configure_fd(wfd) < 0)) {
+         free(t);
+         return NULL;
+     }
+@@ -420,73 +396,47 @@
+ 
+ #if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+ #define STREAM_TYPE (SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC)
+-#define STREAM_CONFIGURED 1
+ #else
+ #define STREAM_TYPE SOCK_STREAM
+-#define STREAM_CONFIGURED 0
+ #endif
+ 
+-static int prepare_unix(int fd)
++n2t_transport *n2t_transport_unix_from_fd(int fd)
+ {
+     struct sockaddr_storage addr;
+     socklen_t len = sizeof addr;
+     if (getsockname(fd, (struct sockaddr *)&addr, &len) < 0)
+-        return -1;
++        return NULL;
+     int type;
+     len = sizeof type;
+     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+-        return -1;
++        return NULL;
+     if (addr.ss_family != AF_UNIX || type != SOCK_STREAM) {
+         errno = EPROTOTYPE;
+-        return -1;
++        return NULL;
+     }
+ #ifdef SO_PASSPIDFD
+     int off = 0;
+     if (setsockopt(fd, SOL_SOCKET, SO_PASSPIDFD, &off, sizeof off) < 0 &&
+         errno != ENOPROTOOPT && errno != EINVAL)
+-        return -1;
+-#endif
+-    return 0;
+-}
+-
+-enum socket_origin { IMPORTED, ACCEPTED, CONNECTED, PAIRED };
+-
+-static n2t_transport *wrap_socket(int fd, int tcp, enum socket_origin origin)
+-{
+-    /* Only our socket() and socketpair() guarantee Unix stream type and
+-     * default ancillary options. A listener can have custom options. */
+-    if (tcp) {
+-        int one = 1;
+-        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) < 0)
+-            return NULL;
+-    } else if ((origin == IMPORTED || origin == ACCEPTED) && prepare_unix(fd) < 0) {
+         return NULL;
+-    }
+-
+-    /* open_socket configures before connect, even without atomic flags. */
+-    int configured = origin == CONNECTED || (origin == PAIRED && STREAM_CONFIGURED);
+-#ifdef __linux__
+-    if (origin == ACCEPTED) /* accept4 */
+-        configured = 1;
+ #endif
+-    return wrap(fd, fd, tcp ? &tcp_ops : &unix_ops, configured);
+-}
+-
+-n2t_transport *n2t_transport_unix_from_fd(int fd)
+-{
+-    return wrap_socket(fd, 0, IMPORTED);
++    return wrap(fd, fd, &unix_ops);
+ }
+ 
+ n2t_transport *n2t_transport_tcp_from_fd(int fd)
+ {
+-    return wrap_socket(fd, 1, IMPORTED);
++    int one = 1;
++    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) < 0)
++        return NULL;
++    return wrap(fd, fd, &tcp_ops);
+ }
+ 
+-static n2t_transport *adopt_socket(int fd, int tcp, enum socket_origin origin)
++static n2t_transport *adopt_socket(int fd, int tcp)
+ {
+     if (fd < 0)
+         return NULL;
+-    n2t_transport *t = wrap_socket(fd, tcp, origin);
++    n2t_transport *t = tcp ? n2t_transport_tcp_from_fd(fd)
++                           : n2t_transport_unix_from_fd(fd);
+     if (!t)
+         close_error(fd);
+     return t;
+@@ -500,10 +450,10 @@
+     int pair[2];
+     if (socketpair(AF_UNIX, STREAM_TYPE, 0, pair) < 0)
+         return -errno;
+-    n2t_transport *first = adopt_socket(pair[0], 0, PAIRED);
++    n2t_transport *first = adopt_socket(pair[0], 0);
+     if (!first)
+         return close_error(pair[1]);
+-    *b = adopt_socket(pair[1], 0, PAIRED);
++    *b = adopt_socket(pair[1], 0);
+     if (!*b) {
+         int rc = -errno;
+         n2t_transport_destroy(first);
+@@ -525,7 +475,7 @@
+     } while (fd < 0 && errno == EINTR);
+     if (fd < 0 && errno == EWOULDBLOCK)
+         errno = EAGAIN;
+-    return adopt_socket(fd, tcp, ACCEPTED);
++    return adopt_socket(fd, tcp);
+ }
+ 
+ n2t_transport *n2t_transport_unix_accept(int listener)
+@@ -545,7 +495,7 @@
+     int fd = socket(addr->sa_family, STREAM_TYPE, 0);
+     if (fd < 0)
+         return -errno;
+-    if (!STREAM_CONFIGURED && configure_fd(fd) < 0)
++    if (configure_fd(fd) < 0)
+         return close_error(fd);
+     if (pending) {
+         *pending = 0;
+@@ -568,17 +518,6 @@
+     return fd;
+ }
+ 
+-static int connect_result(int fd, int *pending)
+-{
+-    int error;
+-    socklen_t len = sizeof error;
+-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
+-        return -errno;
+-    /* SO_ERROR is cleared by getsockopt. Preserve failures for later I/O. */
+-    *pending = -error;
+-    return *pending;
+-}
+-
+ int n2t_transport_finish_connect(n2t_transport *t)
+ {
+     if (!t)
+@@ -593,8 +532,14 @@
+         rc = poll(&p, 1, 0);
+     } while (rc < 0 && errno == EINTR);
+     if (rc <= 0)
+-        return rc ? io_error() : -EAGAIN;
+-    return connect_result(t->wfd, &t->pending);
++        return rc < 0 ? io_error() : -EAGAIN;
++    int error;
++    socklen_t len = sizeof error;
++    if (getsockopt(t->wfd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
++        return -errno;
++    /* SO_ERROR is cleared by getsockopt. Preserve failures for later I/O. */
++    t->pending = -error;
++    return t->pending;
+ }
+ 
+ static int unix_socket(const char *path, int backlog, int *pending)
+@@ -620,7 +565,7 @@
+         errno = -fd;
+         return NULL;
+     }
+-    n2t_transport *t = adopt_socket(fd, tcp, CONNECTED);
++    n2t_transport *t = adopt_socket(fd, tcp);
+     if (t)
+         t->pending = pending;
+     return t;
+@@ -633,108 +578,7 @@
+     return connected_socket(fd, 0, pending);
+ }
+ 
+-static const struct addrinfo *next_family(const struct addrinfo *ai, int family)
+-{
+-    while (ai && family && ai->ai_addr->sa_family != family)
+-        ai = ai->ai_next;
+-    return ai;
+-}
+-
+-/* Follow resolver order until a pending address stalls. Then allow two
+- * attempts, preferring different families while both have candidates. */
+-static int dial_addresses(const struct addrinfo *list, int64_t end)
+-{
+-    enum { STAGGER_MS = 250, ATTEMPT_MS = 2000 };
+-    struct pollfd fds[2] = {{-1, POLLOUT, 0}, {-1, POLLOUT, 0}};
+-    const struct addrinfo *next[2] = {list, NULL};
+-    int family[2] = {0, 0};
+-    int owner[2] = {0, 1};
+-    int64_t started[2] = {0, 0};
+-    int slots = 1, result = -EADDRNOTAVAIL;
+-    /* Cache the first alternate across refusals in the same family. */
+-    int preferred = 0;
+-    for (;;) {
+-        for (int i = 0; i < slots; ++i) {
+-            while (fds[i].fd < 0) {
+-                /* Once the lists are split, an exhausted family can lend
+-                 * its slot to the next address of the remaining family. */
+-                int source = slots == 2 && !next[i] ? 1 - i : i;
+-                const struct addrinfo *ai = next[source];
+-                if (!ai) break;
+-                if (!remaining(end)) goto timeout;
+-                next[source] = next_family(ai->ai_next, family[source]);
+-                if (slots == 1 && preferred != ai->ai_addr->sa_family) {
+-                    preferred = ai->ai_addr->sa_family;
+-                    family[1] = preferred == AF_INET ? AF_INET6 : AF_INET;
+-                    next[1] = next_family(next[0], family[1]);
+-                }
+-                int pending;
+-                result = open_socket(ai->ai_addr, ai->ai_addrlen, 0, &pending);
+-                if (result < 0) continue;
+-                if (!pending) goto done;
+-                fds[i].fd = result;
+-                owner[i] = source;
+-                if (next[source]) started[i] = now_ms();
+-            }
+-        }
+-        if (fds[0].fd < 0 && fds[1].fd < 0) break;
+-        /* Retire the oldest stalled attempt only if its family has a
+-         * replacement. The last address keeps the full setup budget. */
+-        int64_t wake = end;
+-        int retry = -1;
+-        for (int i = 0; i < slots; ++i) {
+-            if (fds[i].fd < 0 || !next[owner[i]]) continue;
+-            int64_t at = started[i] + (slots == 1 ? STAGGER_MS : ATTEMPT_MS);
+-            /* Avoid abandoning a socket for a very short final try. */
+-            if (slots == 2 && end >= 0 && end - at < STAGGER_MS) continue;
+-            if (wake < 0 || at < wake) {
+-                wake = at;
+-                retry = i;
+-            }
+-        }
+-        int rc = poll(fds, fds[1].fd < 0 ? 1 : 2, remaining(wake));
+-        if (rc < 0) {
+-            if (errno == EINTR && remaining(end)) continue;
+-            result = errno == EINTR ? -ETIMEDOUT : io_error();
+-            break;
+-        }
+-        if (!rc) {
+-            if (retry < 0) goto timeout;
+-            if (slots == 1) {
+-                family[0] = preferred;
+-                next[0] = next_family(next[0], family[0]);
+-                slots = 2;
+-            } else {
+-                close(fds[retry].fd);
+-                fds[retry].fd = -1;
+-            }
+-            continue;
+-        }
+-        for (int i = 0; i < slots; ++i) {
+-            if (fds[i].fd < 0 || !fds[i].revents) continue;
+-            int pending = 1;
+-            result = connect_result(fds[i].fd, &pending);
+-            if (pending > 0) goto done; /* SO_ERROR query failed. */
+-            if (!result) {
+-                result = fds[i].fd;
+-                goto done;
+-            }
+-            close(fds[i].fd);
+-            fds[i].fd = -1;
+-        }
+-    }
+-    goto done;
+-timeout:
+-    result = -ETIMEDOUT;
+-done:
+-    for (int i = 0; i < slots; ++i)
+-        if (fds[i].fd >= 0 && fds[i].fd != result)
+-            close(fds[i].fd);
+-    return result;
+-}
+-
+-static int tcp_socket(const char *host, uint16_t port, int backlog, int *pending,
+-                      int timeout_ms)
++static int tcp_socket(const char *host, uint16_t port, int backlog, int *pending)
+ {
+     if (pending && (!host || !*host))
+         return -EINVAL;
+@@ -752,16 +596,11 @@
+         return -ENOMEM;
+     if (rc)
+         return -EHOSTUNREACH;
+-    /* Only the synchronous SDK can switch sockets after EINPROGRESS.
+-     * The asynchronous API has already promised a stable poll fd. */
+     int fd = -EADDRNOTAVAIL;
+-    if (timeout_ms) {
+-        fd = dial_addresses(list, deadline(timeout_ms));
+-    } else {
+-        for (struct addrinfo *ai = list; ai; ai = ai->ai_next) {
+-            fd = open_socket(ai->ai_addr, ai->ai_addrlen, backlog, pending);
+-            if (fd >= 0) break;
+-        }
++    for (struct addrinfo *ai = list; ai; ai = ai->ai_next) {
++        fd = open_socket(ai->ai_addr, ai->ai_addrlen, backlog, pending);
++        if (fd >= 0)
++            break;
+     }
+     freeaddrinfo(list);
+     return fd;
+@@ -769,26 +608,19 @@
+ 
+ int n2t_transport_tcp_listen(const char *host, uint16_t port, int backlog)
+ {
+-    return tcp_socket(host, port, backlog, NULL, 0);
++    return tcp_socket(host, port, backlog, NULL);
+ }
+ 
+ n2t_transport *n2t_transport_tcp_connect(const char *host, uint16_t port)
+ {
+     int pending = 0;
+-    int fd = tcp_socket(host, port, 0, &pending, 0);
+-    return connected_socket(fd, 1, pending);
+-}
+-
+-n2t_transport *n2t_transport_tcp_dial(const char *host, uint16_t port, int timeout_ms)
+-{
+-    int pending = 0;
+-    int fd = tcp_socket(host, port, 0, &pending, timeout_ms);
++    int fd = tcp_socket(host, port, 0, &pending);
+     return connected_socket(fd, 1, pending);
+ }
+ 
+ n2t_transport *n2t_transport_stdio_open(int rfd, int wfd)
+ {
+-    return wrap(rfd, wfd, &stdio_ops, 0);
++    return wrap(rfd, wfd, &stdio_ops);
+ }
+ 
+ /* Keep both ends above stderr so dup2 works even with closed stdio slots.
+@@ -827,26 +659,14 @@
+         errno = EINVAL;
+         return NULL;
+     }
+-    char *argv[12] = { "ssh", "-T", "-o", "BatchMode=yes" };
+-    int n = 4;
+-    char *path = getenv("N2T_SSH_CONTROL_PATH");
+-    const char *target = getenv("N2T_SSH_CONTROL_HOST");
+-    if (path && *path && target && !strcmp(host, target)) {
+-        argv[n++] = "-S";
+-        argv[n++] = path;
+-        /* A lost master can cause OpenSSH to start a fresh connection. */
+-        argv[n++] = "-oStrictHostKeyChecking=yes";
+-        argv[n++] = "-oUpdateHostKeys=no";
+-    }
+-    argv[n++] = "--";
+-    argv[n++] = (char *)host;
+-    argv[n++] = (char *)remote_cmd;
++    char *const argv[] = { "ssh", "-T", "-o", "BatchMode=yes", "--",
++                           (char *)host, (char *)remote_cmd, NULL };
+     int in[2], out[2];
+     if (make_pipe(in) < 0)
+         return NULL;
+     if (make_pipe(out) < 0)
+         goto fail_in;
+-    n2t_transport *t = wrap(out[0], in[1], &ssh_ops, 0);
++    n2t_transport *t = wrap(out[0], in[1], &ssh_ops);
+     if (!t)
+         goto fail_out;
+ 
+--- a/libn2t/n2t_ws.c
++++ b/libn2t/n2t_ws.c
+@@ -353,8 +353,8 @@
+     return 0;
+ }
+ 
+-int n2t_ws_decode_frame_limited(bool from_client, uint8_t *in, size_t len, size_t remaining,
+-                                n2t_ws_frame *frame, size_t *consumed) {
++int n2t_ws_decode_frame(bool from_client, uint8_t *in, size_t len, n2t_ws_frame *frame,
++                        size_t *consumed) {
+     if (!in || !frame || !consumed)
+         return -1;
+     if (len < 2)
+@@ -377,8 +377,6 @@
+         if (n < 126 || (ext == 8 && n <= 65535) || n > N2T_WS_MAX_PAYLOAD)
+             return -1;
+     }
+-    if (!(op & 8) && n > remaining)
+-        return N2T_WS_TOO_LARGE;
+     size_t header = 2 + ext + (from_client ? 4 : 0);
+     if (len < header + n)
+         return N2T_WS_MORE;
+@@ -394,8 +392,3 @@
+     *consumed = header + (size_t)n;
+     return 0;
+ }
+-
+-int n2t_ws_decode_frame(bool from_client, uint8_t *in, size_t len, n2t_ws_frame *frame,
+-                        size_t *consumed) {
+-    return n2t_ws_decode_frame_limited(from_client, in, len, N2T_WS_MAX_PAYLOAD, frame, consumed);
+-}
+--- a/libn2t/n2t_ws.h
++++ b/libn2t/n2t_ws.h
+@@ -8,13 +8,7 @@
+ /* Includes the 12-byte n2t wire header. */
+ #define N2T_WS_MAX_PAYLOAD (16u * 1024u * 1024u + 12u)
+ #define N2T_WS_MAX_HEADER 14u
+-enum {
+-    N2T_WS_OK = 0,
+-    N2T_WS_MORE = 1,
+-    N2T_WS_INVALID = -1,
+-    N2T_WS_UNSUPPORTED = -2,
+-    N2T_WS_TOO_LARGE = -3
+-};
++enum { N2T_WS_OK = 0, N2T_WS_MORE = 1, N2T_WS_INVALID = -1, N2T_WS_UNSUPPORTED = -2 };
+ enum {
+     N2T_WS_CONTINUATION = 0,
+     N2T_WS_BINARY = 2,
+@@ -50,8 +44,4 @@
+                         uint8_t *out, size_t cap, size_t *written);
+ int n2t_ws_decode_frame(bool from_client, uint8_t *in, size_t len, n2t_ws_frame *frame,
+                         size_t *consumed);
+-/* Reject an oversized data frame as soon as its length is available.
+- * The remaining message budget excludes interleaved control frames. */
+-int n2t_ws_decode_frame_limited(bool from_client, uint8_t *in, size_t len, size_t remaining,
+-                                n2t_ws_frame *frame, size_t *consumed);
+ #endif
+--- a/protocol/n2t_proto.h
++++ b/protocol/n2t_proto.h
+@@ -41,8 +41,6 @@
+     N2T_CAP_SHARING = 64,
+     N2T_CAP_PUBSUB = 128,
+     N2T_CAP_POINTER_SOURCE = 256,
+-    N2T_CAP_REMOTE_REPLAY = 512,
+-    N2T_CAP_DRAW_ZSTD = 1024,
+ };
+ 
+ enum n2t_pixel_format {
+--- a/server/n2t_pixels.h
++++ /dev/null
+@@ -1,54 +0,0 @@
+-#ifndef N2T_PIXELS_H
+-#define N2T_PIXELS_H
+-
+-#include <stddef.h>
+-#include <stdint.h>
+-#include <stdlib.h>
+-
+-struct n2t_surface;
+-
+-/* Take ownership of a surface-sized allocation with h full RGBA8 or
+- * BGRA8 rows written at y. Requires valid bounds and no pending raster. */
+-void n2t_pixels_stage_rows(struct n2t_surface *s, uint8_t *pixels, uint16_t format,
+-                           uint32_t y, uint32_t h);
+-
+-/* The single-threaded scene owns one reference. Only committed pixels
+- * can be shared with replays. Keep the scene's packed RGBA pointer. */
+-typedef struct n2t_pixels {
+-    size_t refs;
+-    size_t blocked_refs; /* Scratch count during a raster pressure scan. */
+-    uint8_t rgba[];
+-} n2t_pixels;
+-
+-static inline uint8_t *n2t_pixels_alloc(size_t bytes)
+-{
+-    if (bytes > SIZE_MAX - sizeof(n2t_pixels))
+-        return NULL;
+-    n2t_pixels *p = calloc(1, sizeof *p + bytes);
+-    if (!p)
+-        return NULL;
+-    p->refs = 1;
+-    return p->rgba;
+-}
+-
+-static inline n2t_pixels *n2t_pixels_owner(uint8_t *rgba)
+-{
+-    return (n2t_pixels *)(rgba - offsetof(n2t_pixels, rgba));
+-}
+-
+-static inline uint8_t *n2t_pixels_retain(uint8_t *rgba)
+-{
+-    ++n2t_pixels_owner(rgba)->refs;
+-    return rgba;
+-}
+-
+-static inline void n2t_pixels_release(uint8_t *rgba)
+-{
+-    if (rgba) {
+-        n2t_pixels *p = n2t_pixels_owner(rgba);
+-        if (!--p->refs)
+-            free(p);
+-    }
+-}
+-
+-#endif
+--- a/server/n2t_scene.c
++++ b/server/n2t_scene.c
+@@ -1,6 +1,5 @@
+ #define _FILE_OFFSET_BITS 64
+ #include "n2t_scene.h"
+-#include "n2t_pixels.h"
+ 
+ #include <errno.h>
+ #include <limits.h>
+@@ -56,7 +55,7 @@
+ static void discard_updates(n2t_surface *s)
+ {
+     free(s->pending.draw_payload);
+-    n2t_pixels_release(s->pending.rgba);
++    free(s->pending.rgba);
+     s->pending = (n2t_scene_frame){0};
+     finish_damage(s);
+ }
+@@ -89,11 +88,8 @@
+             }
+         }
+         discard_updates(s);
+-        n2t_pixels_release(s->committed.rgba);
++        free(s->committed.rgba);
+         s->committed.rgba = NULL;
+-        s->committed.raster_damage = (n2t_scene_rect){0};
+-        s->committed.regions.count = 0;
+-        s->raster_base_seq = 0;
+         s->width = m->width;
+         s->height = m->height;
+     }
+@@ -150,105 +146,16 @@
+     return false;
+ }
+ 
+-/* A valid surface fits four bytes per pixel, so signed differences of
+- * two rectangle areas fit even when the rectangles overlap. */
+-static int64_t area(n2t_scene_rect r)
+-{
+-    return (int64_t)r.w * r.h;
+-}
+-
+-static void record_damage(n2t_scene_frame *frame, uint32_t x, uint32_t y,
+-                          uint32_t w, uint32_t h)
+-{
+-    n2t_scene_rect write = {x, y, w, h};
+-    frame->raster_damage = frame->raster_damage.w
+-        ? n2t_scene_bounds(frame->raster_damage, write) : write;
+-    n2t_scene_regions *regions = &frame->regions;
+-    n2t_scene_rect *r = regions->rects;
+-    int64_t growth = INT64_MAX;
+-    unsigned best = 0;
+-    for (unsigned i = 0; i < regions->count; ++i) {
+-        n2t_scene_rect box = n2t_scene_bounds(r[i], write);
+-        int64_t extra = area(box) - area(r[i]) - area(write);
+-        if (extra <= 0) {
+-            r[i] = box;
+-            return;
+-        }
+-        if (extra < growth) {
+-            growth = extra;
+-            best = i;
+-        }
+-    }
+-    if (regions->count < N2T_SCENE_MAX_REGIONS) {
+-        r[regions->count++] = write;
+-        return;
+-    }
+-
+-    /* A distant write may be cheaper to keep separate. Only at capacity,
+-     * also consider freeing a slot by merging two earlier regions. */
+-    unsigned other = regions->count;
+-    for (unsigned i = 0; i < regions->count; ++i) {
+-        for (unsigned j = i + 1; j < regions->count; ++j) {
+-            int64_t extra = area(n2t_scene_bounds(r[i], r[j])) - area(r[i]) - area(r[j]);
+-            if (extra < growth) {
+-                growth = extra;
+-                best = i;
+-                other = j;
+-            }
+-        }
+-    }
+-    if (other == regions->count) {
+-        r[best] = n2t_scene_bounds(r[best], write);
+-    } else {
+-        r[best] = n2t_scene_bounds(r[best], r[other]);
+-        memmove(r + other, r + other + 1, (regions->count - other - 1) * sizeof *r);
+-        r[regions->count - 1] = write;
+-    }
+-}
+-
+-/* Seed only the rows outside a full-width write. Fresh allocations
+- * already have transparent pixels when there is no previous image. */
+-static void preserve_rows(n2t_surface *s, uint8_t *pixels, uint32_t y, uint32_t h)
+-{
+-    if (!s->committed.rgba)
+-        return;
+-    size_t stride = (size_t)s->width * 4;
+-    if (y)
+-        memcpy(pixels, s->committed.rgba, stride * y);
+-    if (y + h < s->height) {
+-        size_t end = stride * (y + h);
+-        memcpy(pixels + end, s->committed.rgba + end, stride * s->height - end);
+-    }
+-}
+-
+-void n2t_pixels_stage_rows(n2t_surface *s, uint8_t *pixels, uint16_t format,
+-                           uint32_t y, uint32_t h)
+-{
+-    if (format == N2T_PIXEL_FORMAT_BGRA8) {
+-        size_t stride = (size_t)s->width * 4;
+-        for (size_t i = stride * y; i < stride * (y + h); i += 4) {
+-            uint8_t blue = pixels[i];
+-            pixels[i] = pixels[i + 2];
+-            pixels[i + 2] = blue;
+-        }
+-    }
+-    preserve_rows(s, pixels, y, h);
+-    s->pending.rgba = pixels;
+-    record_damage(&s->pending, 0, y, s->width, h);
+-}
+-
+-/* Only a partial first write needs pixels from the previous frame. */
++/* Copy the previous frame only on the first write to its raster layer. */
+ static int paint(n2t_surface *s, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  uint16_t format, uint32_t stride, const uint8_t *src)
+ {
+     if (!s->pending.rgba) {
+         size_t size = (size_t)s->width * s->height * 4;
+-        s->pending.rgba = n2t_pixels_alloc(size);
++        s->pending.rgba = calloc(1, size);
+         if (!s->pending.rgba)
+             return -ENOMEM;
+-        if (w == s->width)
+-            preserve_rows(s, s->pending.rgba, y, h);
+-        else if (s->committed.rgba)
++        if (s->committed.rgba)
+             memcpy(s->pending.rgba, s->committed.rgba, size);
+     }
+     unsigned step = pixel_size(format);
+@@ -267,7 +174,6 @@
+             dst[3] = step == 4 ? p[3] : 255;
+         }
+     }
+-    record_damage(&s->pending, x, y, w, h);
+     return 0;
+ }
+ 
+@@ -353,46 +259,24 @@
+ 
+ /* pread avoids SIGBUS on a truncated backing file. Read the whole dirty
+  * rectangle before touching staging so an I/O failure leaves it intact. */
+-static int copy_damage(n2t_surface *s, n2t_scene_buffer *b, const n2t_shm_damage *m,
+-                       size_t *pressure_bytes)
++static int copy_damage(n2t_surface *s, n2t_scene_buffer *b, const n2t_shm_damage *m)
+ {
+     const n2t_shm_attach *a = &b->info;
+     unsigned step = pixel_size(a->format);
+     uint32_t row_bytes = m->w * step;
+-    /* Full-width four-channel rows can go straight into staging. Keep it
+-     * private until every row has arrived, including for padded buffers. */
+-    bool direct = !s->pending.rgba && step == 4 && m->w == s->width;
+-    size_t bytes = (size_t)row_bytes * m->h;
+-    size_t staging = s->pending.rgba ? 0 : (size_t)s->width * s->height * 4;
+-    size_t needed = staging + (direct ? 0 : bytes);
+-    uint8_t *base = direct ? n2t_pixels_alloc(staging) : malloc(bytes);
+-    if (!base) {
+-        if (pressure_bytes)
+-            *pressure_bytes = needed;
++    uint8_t *pixels = malloc((size_t)row_bytes * m->h);
++    if (!pixels)
+         return -ENOMEM;
+-    }
+-    uint8_t *pixels = direct ? base + (size_t)m->y * row_bytes : base;
+     uint64_t offset = a->offset + (uint64_t)m->y * a->stride + (uint64_t)m->x * step;
+     int rc = 0;
+     if (row_bytes == a->stride)
+-        rc = read_damage(b->fd, pixels, bytes, offset);
++        rc = read_damage(b->fd, pixels, (size_t)row_bytes * m->h, offset);
+     else
+         for (uint32_t i = 0; i < m->h && !rc; ++i)
+             rc = read_damage(b->fd, pixels + (size_t)i * row_bytes, row_bytes,
+                              offset + (uint64_t)i * a->stride);
+-    if (direct) {
+-        if (rc) {
+-            n2t_pixels_release(base);
+-            return rc;
+-        }
+-        n2t_pixels_stage_rows(s, base, a->format, m->y, m->h);
+-        return 0;
+-    }
+-    if (!rc) {
++    if (!rc)
+         rc = paint(s, m->x, m->y, m->w, m->h, a->format, row_bytes, pixels);
+-        if (rc == -ENOMEM && pressure_bytes)
+-            *pressure_bytes = needed;
+-    }
+     free(pixels);
+     return rc;
+ }
+@@ -408,31 +292,27 @@
+     return st.st_size >= 0 && end <= (uint64_t)st.st_size ? 0 : -EIO;
+ }
+ 
+-int n2t_scene_stage_damage(n2t_surface *s, const n2t_shm_damage *m, bool stale,
+-                           size_t *pressure_bytes)
++int n2t_scene_shm_damage(n2t_surface *s, const n2t_shm_damage *m)
+ {
+     if (!s || !m || m->sequence <= s->committed_seq ||
+         (s->has_pending_damage && s->pending_damage_seq != m->sequence))
+         return -EINVAL;
+-    bool current = !stale && fits(s->width, s->height, m->x, m->y, m->w, m->h);
+-    if (!stale && !current && !fits_before_resize(s, s->resize_count, m->x, m->y, m->w, m->h))
++    bool current = fits(s->width, s->height, m->x, m->y, m->w, m->h);
++    if (!current && !fits_before_resize(s, s->resize_count, m->x, m->y, m->w, m->h))
+         return -EINVAL;
+     n2t_scene_buffer *b = find_buffer(s, m->buffer_id);
+     if (!b || b->release_pending) {
+-        /* A deferred, validated submission can outlive the resize history. */
+-        if (!stale) {
+-            const n2t_scene_retired_buffer *retired = find_retired(s, m->buffer_id);
+-            if (!retired || retired->sequence != m->sequence)
+-                return -ENOENT;
+-            if (!fits(retired->width, retired->height, m->x, m->y, m->w, m->h) ||
+-                !fits_before_resize(s, retired->resize, m->x, m->y, m->w, m->h))
+-                return -EINVAL;
+-        }
++        const n2t_scene_retired_buffer *retired = find_retired(s, m->buffer_id);
++        if (!retired || retired->sequence != m->sequence)
++            return -ENOENT;
++        if (!fits(retired->width, retired->height, m->x, m->y, m->w, m->h) ||
++            !fits_before_resize(s, retired->resize, m->x, m->y, m->w, m->h))
++            return -EINVAL;
+         /* Resize already retired this attachment. Only its metadata survives. */
+     } else {
+         if (!fits(b->info.width, b->info.height, m->x, m->y, m->w, m->h))
+             return -EINVAL;
+-        int rc = current ? copy_damage(s, b, m, pressure_bytes) : check_damage_storage(b, m);
++        int rc = current ? copy_damage(s, b, m) : check_damage_storage(b, m);
+         if (rc)
+             return rc;
+         b->in_use = true;
+@@ -442,11 +322,6 @@
+     return 0;
+ }
+ 
+-int n2t_scene_shm_damage(n2t_surface *s, const n2t_shm_damage *m)
+-{
+-    return n2t_scene_stage_damage(s, m, false, NULL);
+-}
+-
+ bool n2t_scene_take_release(n2t_surface *s, n2t_shm_release *out)
+ {
+     if (!s || !out)
+@@ -474,11 +349,8 @@
+         s->committed.draw_payload = s->pending.draw_payload;
+         s->committed.draw_len = s->pending.draw_len;
+     }
+-    s->raster_base_seq = s->pending.rgba && s->committed.rgba ? s->committed_seq : 0;
+-    s->committed.raster_damage = s->pending.raster_damage;
+-    s->committed.regions = s->pending.regions;
+     if (s->pending.rgba) {
+-        n2t_pixels_release(s->committed.rgba);
++        free(s->committed.rgba);
+         s->committed.rgba = s->pending.rgba;
+     }
+     s->pending = (n2t_scene_frame){0};
+@@ -519,7 +391,7 @@
+         free(b);
+     }
+     free(s->committed.draw_payload);
+-    n2t_pixels_release(s->committed.rgba);
++    free(s->committed.rgba);
+     free(s->title);
+     *s = (n2t_surface){0};
+ }
+--- a/server/n2t_scene.h
++++ b/server/n2t_scene.h
+@@ -4,32 +4,10 @@
+ #include <stdbool.h>
+ #include "n2t_proto.h"
+ 
+-typedef struct n2t_scene_rect {
+-    uint32_t x, y, w, h;
+-} n2t_scene_rect;
+-
+-/* Both nonempty rectangles lie within the same surface. */
+-static inline n2t_scene_rect n2t_scene_bounds(n2t_scene_rect a, n2t_scene_rect b)
+-{
+-    uint32_t x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y;
+-    uint32_t right = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w;
+-    uint32_t bottom = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
+-    return (n2t_scene_rect){x, y, right - x, bottom - y};
+-}
+-
+-enum { N2T_SCENE_MAX_REGIONS = 8 };
+-
+-typedef struct n2t_scene_regions {
+-    unsigned count;
+-    n2t_scene_rect rects[N2T_SCENE_MAX_REGIONS];
+-} n2t_scene_regions;
+-
+ typedef struct n2t_scene_frame {
+     uint8_t *draw_payload; /* Complete DRAW_LIST payload including byte count. */
+     uint32_t draw_len;
+     uint8_t *rgba; /* Tightly packed, width * height * 4 bytes if present. */
+-    n2t_scene_rect raster_damage; /* Bounds of writes in this frame, empty if none. */
+-    n2t_scene_regions regions; /* Alternative cover for sparse raster writes. */
+ } n2t_scene_frame;
+ 
+ typedef struct n2t_scene_buffer {
+@@ -57,7 +35,6 @@
+     uint32_t width, height;
+     float scale;
+     uint64_t committed_seq;
+-    uint64_t raster_base_seq; /* Prior commit usable with committed.raster_damage, or zero. */
+     uint32_t flags;
+     n2t_scene_frame committed, pending;
+     n2t_scene_buffer *buffers;
+@@ -90,9 +67,6 @@
+  * After commit/discard, drain take_release (true per retired buffer). */
+ int n2t_scene_shm_attach(n2t_surface *, const n2t_shm_attach *, int fd);
+ int n2t_scene_shm_damage(n2t_surface *, const n2t_shm_damage *);
+-/* A stale retry already passed validation and still needs buffer retirement. */
+-int n2t_scene_stage_damage(n2t_surface *, const n2t_shm_damage *, bool stale,
+-                           size_t *pressure_bytes);
+ bool n2t_scene_take_release(n2t_surface *, n2t_shm_release *);
+ /* Commits strictly increase from zero and must match any pending SHM damage. */
+ int n2t_scene_commit(n2t_surface *, uint64_t sequence);
+--- a/server/n2t_server.c
++++ b/server/n2t_server.c
+@@ -4,7 +4,6 @@
+ #include "n2t_crypto.h"
+ #include "n2t_draw.h"
+ #include "n2t_frame.h"
+-#include "n2t_pixels.h"
+ #include "n2t_pubsub.h"
+ #include "n2t_session.h"
+ #include "n2t_sharing.h"
+@@ -28,39 +27,31 @@
+  * control messages and retained draw lists already being encoded. */
+ enum {
+     HIGH_WATER = 1024 * 1024,
+-    RASTER_TILE_OVERHEAD = 26,
+-    RASTER_PRESSURE_GRACE_MS = 250,
+-    RASTER_PRESSURE_MAX_MS = 1000,
+     OUTPUT_LIMIT = 128 * 1024 * 1024,
+     MAX_PIXELS = 4096 * 4096,
+     WINDOW = 64,
+     HANDSHAKE_MS = 30000,
+     MAX_BUFFERS = 64,
+     IO_CHUNK = 65536,
+-    INPUT_RECORD_LIMIT = 4096,
+-    READS_PER_TURN = 64,
+-    /* Match the maximum raw bytes read in a turn, even for compressed tiles. */
+-    RASTER_PER_TURN = READS_PER_TURN * IO_CHUNK,
+-    /* Match raw key events, which take separate header and payload reads. */
+-    WRAPPED_BUDGET = READS_PER_TURN / 2,
+     PRESENCE_MIN_BYTES = 21
+ };
+ typedef struct client client;
+ typedef struct room room;
++typedef struct retained_pixels {
++    size_t refs;
++    uint8_t rgba[];
++} retained_pixels;
++
+ typedef struct view {
+     n2t_surface *surface;
+     n2t_attachment *attachment;
+     uint64_t sent[WINDOW];
+     unsigned count;
+-    uint64_t replay_seq, resume_after;
+-    uint32_t offset;
+-    n2t_scene_extent replay_size;
+-    n2t_surface_configure deferred_resize;
+-    n2t_scene_regions replay;
+-    unsigned region, cropped_mask;
++    uint64_t replay_seq;
++    uint32_t offset, replay_width, replay_height;
+     uint32_t pointer_surface; /* Opted-in destination of input sent through this view. */
+-    uint8_t *replay_rgba;
+-    bool acked, dirty, initial, geometry_pending;
++    retained_pixels *saved;
++    bool acked, dirty, geometry_pending;
+     struct view *next;
+ } view;
+ 
+@@ -74,7 +65,6 @@
+     n2t_server *server;
+     n2t_session *session;
+     uint32_t creator;
+-    bool cancelled;
+     n2t_pubsub broker;
+     n2t_sharing_state sharing;
+     room *next;
+@@ -85,16 +75,7 @@
+     n2t_transport *transport;
+     n2t_client_transport_kind kind;
+     n2t_crypto crypto;
+-    n2t_buf input, output, plain;
+-    bool deferred, can_refill;
+-    uint64_t written;
+-    uint64_t raster_bytes;
+-    size_t pressure_bytes;
+-    uint64_t pressure_epoch;
+-    int64_t pressure_until, pressure_deadline, write_blocked_since;
+-    n2t_header pressure_header;
+-    const uint8_t *pressure_body;
+-    bool pressure_resized;
++    n2t_buf input, output;
+     n2t_frame_reader reader;
+     n2t_frame_writer writer;
+     bool upgraded, fragmented, closing, dead, waiting_fd;
+@@ -123,7 +104,6 @@
+     n2t_session_store store;
+     room *rooms;
+     client *clients;
+-    uint64_t replay_releases;
+     uint32_t num_sessions, list_bytes;
+     uint32_t num_clients, num_surfaces, last_id;
+ };
+@@ -215,62 +195,33 @@
+ 
+ static void report(client *c, uint16_t op, int rc, bool fatal);
+ 
+-static void wrap_writer(client *c)
+-{
+-    n2t_buf *b = &c->writer.buf;
+-    if (b->len && !c->dead && wrap(c, n2t_buf_peek(b), b->len))
+-        c->dead = true;
+-    n2t_buf_clear(b);
+-}
+-
+-/* Keep whole small frames together only on encrypted streams. Flush
+- * before reserving space since wrapping resets the writer. */
+-static bool prepare_batch(client *c, size_t frame, size_t limit)
+-{
+-    if (c->kind != N2T_CONN_CRYPTO)
+-        return false;
+-    if (c->writer.buf.len && c->writer.buf.len + frame > limit)
+-        wrap_writer(c);
+-    return frame <= limit;
+-}
+-
+-static void send_payload_flags(client *c, uint16_t op, uint16_t flags, uint32_t target,
+-                               const void *data, int len, size_t batch_limit)
++static void send_payload(client *c, uint16_t op, uint32_t target, const void *data, int len)
+ {
+     if (!c || c->dead || c->closing)
+         return;
++    unsigned flags = op == N2T_OP_FRAME_COMMIT ? N2T_FLAG_END_OF_FRAME : 0;
+     if (len == -EMSGSIZE || len > (int)c->limit) {
+         report(c, op, -EMSGSIZE, true);
+         return;
+     }
+-    bool batch = len >= 0 && prepare_batch(c, N2T_HEADER_SIZE + (size_t)len, batch_limit);
+-    if (c->dead || len < 0 || n2t_frame_writer_append(&c->writer, op, flags, target, data, len)) {
++    if (len < 0 || n2t_frame_writer_append(&c->writer, op, flags, target, data, len)) {
+         c->dead = true;
+         return;
+     }
+-    if (c->kind != N2T_CONN_RAW && !batch)
+-        wrap_writer(c);
+-}
+-
+-/* Only called while dispatching viewer input, before this turn's flush. */
+-static void send_input(client *c, uint16_t op, uint32_t target, const void *data, int len)
+-{
+-    send_payload_flags(c, op, 0, target, data, len, INPUT_RECORD_LIMIT);
+-}
+-
+-static void send_payload(client *c, uint16_t op, uint32_t target, const void *data, int len)
+-{
+-    uint16_t flags = op == N2T_OP_FRAME_COMMIT ? N2T_FLAG_END_OF_FRAME : 0;
+-    send_payload_flags(c, op, flags, target, data, len, 0);
++    if (c->kind != N2T_CONN_RAW) {
++        n2t_buf *b = &c->writer.buf;
++        if (wrap(c, n2t_buf_peek(b), b->len))
++            c->dead = true;
++        n2t_buf_clear(b);
++    }
+ }
+ 
+ /* Generated codecs take disjoint storage. Fixed-size messages fit on stack. */
+-#define SEND(peer, op, id, type, msg) SEND_WITH(send_payload, peer, op, id, type, msg)
+-#define SEND_WITH(fn, peer, op, id, type, msg)                                                     \
++#define SEND(peer, op, id, type, msg)                                                              \
+     do {                                                                                           \
+         uint8_t bytes_[64];                                                                        \
+         int size_ = n2t_encode_##type(bytes_, sizeof bytes_, msg);                                 \
+-        fn(peer, N2T_OP_##op, id, bytes_, size_);                                                  \
++        send_payload(peer, N2T_OP_##op, id, bytes_, size_);                                        \
+     } while (0)
+ #define SEND_VAR(peer, op, id, type, msg, capacity)                                                \
+     do {                                                                                           \
+@@ -362,206 +313,43 @@
+     SEND_VAR(c, SURFACE_TITLE, f->surface_id, surface_title, &m, 4 + m.title.len);
+ }
+ 
+-static void clear_replay(client *c, view *v)
++static void clear_replay(view *v)
+ {
+-    if (v->replay_rgba && n2t_pixels_owner(v->replay_rgba)->refs == 1)
+-        ++c->server->replay_releases;
+-    n2t_pixels_release(v->replay_rgba);
+-    v->replay_rgba = NULL;
++    if (v->saved && !--v->saved->refs)
++        free(v->saved);
++    v->saved = NULL;
+     v->replay_seq = 0;
+-    v->resume_after = 0;
+     v->offset = 0;
+ }
+ 
+-static void queue_commit(client *c, view *v, uint64_t seq)
+-{
+-    n2t_frame_commit m = {seq};
+-    SEND(c, FRAME_COMMIT, v->surface->surface_id, frame_commit, &m);
+-    if (!c->dead && !c->closing)
+-        v->sent[v->count++] = seq;
+-}
+-
+-static uint32_t tile_pixels(const client *c)
++/* Borrow the scene until the producer replaces it. Paused viewers of
++ * the same frame then share a single immutable copy. */
++static int preserve_replays(n2t_server *s, n2t_surface *f)
+ {
+-    uint32_t limit = c->limit < HIGH_WATER ? c->limit : HIGH_WATER;
+-    return limit >= RASTER_TILE_OVERHEAD ? (limit - RASTER_TILE_OVERHEAD) / 4 : 0;
+-}
+-
+-/* Match replay_pixels splitting, including the header for every partial row. */
+-static uint64_t raster_bytes(n2t_scene_rect r, uint32_t pixels)
+-{
+-    uint64_t tiles;
+-    if (r.w > pixels)
+-        tiles = (uint64_t)r.h * (1 + (r.w - 1) / pixels);
+-    else
+-        tiles = 1 + (r.h - 1) / (pixels / r.w);
+-    return (uint64_t)r.w * r.h * 4 + tiles * (N2T_HEADER_SIZE + RASTER_TILE_OVERHEAD);
+-}
+-
+-/* Producers such as the browser round small invalidations to whole tiles.
+- * Bound comparison work to 256 KiB per region and leave tiny writes alone. */
+-static n2t_scene_rect changed_bounds(const n2t_surface *f, const uint8_t *base,
+-                                     n2t_scene_rect r)
+-{
+-    if (r.w * r.h < 1024 || r.w * r.h > 65536)
+-        return r;
+-    size_t stride = (size_t)f->width * 4;
+-    size_t offset = r.y * stride + r.x * 4;
+-    const uint8_t *now = f->committed.rgba;
+-    while (r.h && !memcmp(base + offset, now + offset, r.w * 4)) {
+-        offset += stride;
+-        ++r.y;
+-        --r.h;
+-    }
+-    if (!r.h)
+-        return (n2t_scene_rect){0};
+-    while (r.h > 1) {
+-        size_t last = offset + (r.h - 1) * stride;
+-        if (memcmp(base + last, now + last, r.w * 4))
+-            break;
+-        --r.h;
+-    }
+-    uint32_t left = r.w, right = 0;
+-    for (uint32_t y = 0; y < r.h && (left || right < r.w); ++y, offset += stride) {
+-        const uint8_t *a = base + offset, *b = now + offset;
+-        if (!memcmp(a, b, r.w * 4))
+-            continue;
+-        uint32_t x = 0;
+-        while (x < left && !memcmp(a + x * 4, b + x * 4, 4))
+-            ++x;
+-        left = x;
+-        x = r.w;
+-        while (x > right && !memcmp(a + (x - 1) * 4, b + (x - 1) * 4, 4))
+-            --x;
+-        right = x;
+-    }
+-    return (n2t_scene_rect){r.x + left, r.y, right - left, r.h};
+-}
+-
+-typedef struct {
+-    uint8_t *data;
+-    int len;
+-    bool attempted;
+-} packed_draw;
+-
+-/* Shared only during synchronous fan-out. Paused viewers copy their plan. */
+-typedef struct {
+-    uint8_t *base;
+-    n2t_scene_regions changed;
+-    packed_draw draw;
+-} replay_delta;
+-
+-static void select_damage(client *c, view *v, replay_delta *delta)
+-{
+-    const n2t_scene_frame *frame = &v->surface->committed;
+-    uint32_t pixels = tile_pixels(c);
+-    if (!pixels)
+-        return;
+-    if (delta->base) {
+-        for (unsigned i = 0; i < frame->regions.count; ++i)
+-            delta->changed.rects[i] = changed_bounds(v->surface, delta->base,
+-                                                     frame->regions.rects[i]);
+-        delta->changed.count = frame->regions.count;
+-        n2t_pixels_release(delta->base);
+-        delta->base = NULL;
+-    }
+-    /* A gap may cost less than another tile header. Fold nearby writes
+-     * only when this viewer's actual tile splitting permits it. */
+-    n2t_scene_regions plan = {0};
+-    unsigned cropped = 0;
+-    uint64_t bytes = 0;
+-    for (unsigned i = 0; i < delta->changed.count; ++i) {
+-        n2t_scene_rect next = delta->changed.rects[i];
+-        if (!next.w)
++    retained_pixels *saved = NULL;
++    for (client *c = s->clients; c; c = c->next) {
++        view *v = find_view(c, f);
++        if (!v || !v->replay_seq || v->saved)
+             continue;
+-        uint64_t cost = raster_bytes(next, pixels);
+-        unsigned j = 0;
+-        for (; j < plan.count; ++j) {
+-            n2t_scene_rect box = n2t_scene_bounds(plan.rects[j], next);
+-            uint64_t previous = raster_bytes(plan.rects[j], pixels);
+-            uint64_t merged = raster_bytes(box, pixels);
+-            if (merged <= previous + cost) {
+-                plan.rects[j] = box;
+-                bytes = bytes - previous + merged;
+-                break;
+-            }
++        if (!saved) {
++            size_t bytes = (size_t)f->width * f->height * 4;
++            saved = malloc(sizeof *saved + bytes);
++            if (!saved)
++                return -ENOMEM;
++            saved->refs = 0;
++            memcpy(saved->rgba, f->committed.rgba, bytes);
+         }
+-        if (j == plan.count) {
+-            plan.rects[plan.count++] = next;
+-            bytes += cost;
+-        }
+-        /* Preserve the chance to compress a crop that falls below
+-         * the usual 4 KiB threshold, only for this output region. */
+-        n2t_scene_rect original = frame->regions.rects[i];
+-        if (pixels >= 1024 && next.w * next.h < 1024 && original.w * original.h >= 1024)
+-            cropped |= 1u << j;
+-    }
+-    /* The producer may commit while this viewer's output is paused. */
+-    if (bytes < raster_bytes(frame->raster_damage, pixels)) {
+-        v->replay = plan;
+-        v->cropped_mask = cropped;
++        ++saved->refs;
++        v->saved = saved;
+     }
++    return 0;
+ }
+ 
+-static size_t replay_queued(client *c)
+-{
+-    size_t pending = c->kind == N2T_CONN_CRYPTO ? c->writer.buf.len : 0;
+-    return outbox(c)->len + (pending ? pending + N2T_CRYPTO_OVERHEAD : 0);
+-}
+-
+-/* The tile source lives outside the writer. Encode both parts into the
+- * reserved tail and publish them together, avoiding a tile-sized copy. */
+-static void append_replay_tile(client *c, uint32_t id, uint16_t flags, const n2t_raster_tile *tile)
++static void queue_commit(client *c, view *v, uint64_t seq)
+ {
+-    uint32_t len = RASTER_TILE_OVERHEAD + tile->pixels.len;
+-    size_t frame = N2T_HEADER_SIZE + len;
+-    bool batch = prepare_batch(c, frame, N2T_CRYPTO_MAX_CHUNK);
+-    n2t_buf *b = &c->writer.buf;
+-    if (c->dead || len > c->limit || n2t_buf_reserve(b, frame)) {
+-        c->dead = true;
+-        return;
+-    }
+-    uint8_t *dst = b->data + b->off + b->len;
+-    n2t_header header = {len, N2T_OP_RASTER_TILE, flags, id};
+-    if (n2t_encode_header(dst, N2T_HEADER_SIZE, &header) != N2T_HEADER_SIZE ||
+-        n2t_encode_raster_tile(dst + N2T_HEADER_SIZE, len, tile) != (int)len) {
+-        c->dead = true;
+-        return;
+-    }
+-    b->len += frame;
+-    if (c->kind != N2T_CONN_RAW && !batch)
+-        wrap_writer(c);
+-}
+-
+-static bool remote_zstd(client *c)
+-{
+-    return (c->caps & N2T_CAP_ZSTD) &&
+-           ((c->caps & N2T_CAP_REMOTE_REPLAY) ||
+-            !(n2t_transport_capabilities(c->transport) & N2T_TRANSPORT_CAP_LOCAL));
+-}
+-
+-/* tile_pixels already bounds the raw payload. Limit optional Zstd scratch
+- * to the largest result worth sending, saving at least 1/8 of pixel bytes. */
+-static size_t send_replay_tile(client *c, view *v, n2t_raster_tile tile)
+-{
+-    uint32_t raw = tile.pixels.len;
+-    uint16_t flags = 0;
+-    uint8_t *compressed = NULL;
+-    uint32_t minimum = (v->cropped_mask & (1u << v->region)) ? 64 : 4096;
+-    if (raw >= minimum && remote_zstd(c)) {
+-        size_t cap = raw * 7 / 8;
+-        compressed = malloc(cap);
+-        if (compressed) {
+-            int n = n2t_compress_zstd(compressed, cap, tile.pixels.data, raw);
+-            if (n > 0 && (size_t)n <= cap) {
+-                tile.pixels = (n2t_bytes){compressed, (uint32_t)n};
+-                flags = N2T_FLAG_COMPRESSED_ZSTD;
+-            }
+-        }
+-    }
+-    append_replay_tile(c, v->surface->surface_id, flags, &tile);
+-    free(compressed);
+-    return raw - tile.pixels.len;
++    n2t_frame_commit m = {seq};
++    SEND(c, FRAME_COMMIT, v->surface->surface_id, frame_commit, &m);
++    v->sent[v->count++] = seq;
+ }
+ 
+ /* A replay reserves one credit, but becomes ACKable only at commit.
+@@ -569,117 +357,43 @@
+ static void replay_pixels(client *c, view *v)
+ {
+     n2t_surface *f = v->surface;
+-    uint32_t pixels = tile_pixels(c);
+-    if (!pixels) {
++    if (c->limit < 30) {
+         report(c, N2T_OP_RASTER_TILE, -EMSGSIZE, true);
+         return;
+     }
+-    const uint8_t *rgba = v->replay_rgba;
+-    uint32_t stride = v->replay_size.width * 4;
+-    uint8_t *packed = NULL;
+-    /* Preserve the raw work budget even for highly compressible images. */
+-    size_t saved = 0;
+-    while (!c->dead && !c->closing && replay_queued(c) + saved < HIGH_WATER) {
+-        n2t_scene_rect rect = v->replay.rects[v->region];
+-        uint32_t y = v->offset / rect.w, x = v->offset % rect.w;
+-        if (y == rect.h) {
+-            if (++v->region < v->replay.count) {
+-                v->offset = 0;
+-                free(packed);
+-                packed = NULL;
+-                continue;
+-            }
+-            if (c->kind == N2T_CONN_CRYPTO)
+-                wrap_writer(c);
++    const uint8_t *rgba = v->saved ? v->saved->rgba : f->committed.rgba;
++    uint32_t width = v->replay_width, height = v->replay_height;
++    uint32_t limit = c->limit < HIGH_WATER ? c->limit : HIGH_WATER;
++    uint32_t pixels = (limit - 26) / 4;
++    while (!c->dead && !c->closing && outbox(c)->len < HIGH_WATER) {
++        uint32_t y = v->offset / width, x = v->offset % width;
++        if (y == height) {
+             queue_commit(c, v, v->replay_seq);
+-            clear_replay(c, v);
++            clear_replay(v);
+             if (v->geometry_pending) {
+-                /* Returning to the replay size would hide the resize that
+-                 * cleared the scene raster. Let the viewer clear it too. */
+-                if (v->deferred_resize.width && f->width == v->replay_size.width &&
+-                    f->height == v->replay_size.height)
+-                    SEND(c, SURFACE_CONFIGURE, f->surface_id, surface_configure,
+-                         &v->deferred_resize);
+                 send_geometry(c, f);
+-                v->deferred_resize = (n2t_surface_configure){0};
+                 v->geometry_pending = false;
+             }
+-            break;
++            return;
+         }
+-        uint32_t w = pixels < rect.w - x ? pixels : rect.w - x;
+-        uint32_t h = w == rect.w ? pixels / w : 1;
+-        if (h > rect.h - y)
+-            h = rect.h - y;
+-        const uint8_t *src = rgba + (size_t)(rect.y + y) * stride + (rect.x + x) * 4;
+-        uint32_t row_bytes = w * 4;
+-        if (h > 1 && row_bytes != stride) {
+-            /* These tiles have a fixed row width and only the last can
+-             * have fewer rows, so reuse storage within this rectangle. */
+-            if (!packed)
+-                packed = malloc((size_t)row_bytes * h);
+-            if (!packed) {
+-                c->dead = true;
+-                break;
+-            }
+-            for (uint32_t row = 0; row < h; ++row)
+-                memcpy(packed + (size_t)row * row_bytes, src + (size_t)row * stride, row_bytes);
+-            src = packed;
+-        }
+-        n2t_raster_tile tile = {rect.x + x, rect.y + y, w, h, N2T_PIXEL_FORMAT_RGBA8,
+-                                row_bytes, {src, row_bytes * h}};
+-        saved += send_replay_tile(c, v, tile);
++        uint32_t w = pixels < width - x ? pixels : width - x;
++        uint32_t h = w == width ? pixels / w : 1;
++        if (h > height - y)
++            h = height - y;
++        n2t_raster_tile tile = {x, y, w, h, N2T_PIXEL_FORMAT_RGBA8, w * 4,
++                                {rgba + 4 * v->offset, 4 * w * h}};
++        SEND_VAR(c, RASTER_TILE, f->surface_id, raster_tile, &tile, 26 + tile.pixels.len);
+         v->offset += w * h;
+     }
+-    /* No pending plaintext across a yield, even for a partial record. */
+-    if (c->kind == N2T_CONN_CRYPTO)
+-        wrap_writer(c);
+-    /* A short write already limits raw refills through HIGH_WATER. When
+-     * compression saved most of the budget, wait for this batch's last
+-     * byte. Later control traffic must not move that boundary. */
+-    if (v->replay_seq && saved >= HIGH_WATER / 2)
+-        v->resume_after = c->written + outbox(c)->len;
+-    free(packed);
+-}
+-
+-static void pack_draw(packed_draw *draw, const n2t_scene_frame *frame)
+-{
+-    draw->attempted = true;
+-    uint32_t raw = frame->draw_len;
+-    size_t cap = raw * 7 / 8;
+-    uint8_t *packed = malloc(cap);
+-    if (!packed)
+-        return;
+-    int n = n2t_compress_zstd(packed + 4, cap - 4, frame->draw_payload, raw);
+-    if (n <= 0) {
+-        free(packed);
+-        return;
+-    }
+-    for (unsigned i = 0; i < 4; ++i)
+-        packed[i] = (uint8_t)(raw >> (8 * i));
+-    draw->data = packed;
+-    draw->len = n + 4;
+ }
+ 
+ /* A retained list may concatenate many individually legal DRAW_LISTs.
+  * Split it only at balanced command boundaries for smaller peer limits. */
+-static void replay_draw(client *c, n2t_surface *f, replay_delta *delta)
++static void replay_draw(client *c, n2t_surface *f)
+ {
+     n2t_scene_frame *frame = &f->committed;
+     if (frame->draw_len <= c->limit) {
+-        packed_draw local = {0};
+-        packed_draw *draw = &local;
+-        if (frame->draw_len >= 4096 && (c->caps & N2T_CAP_DRAW_ZSTD) && remote_zstd(c)) {
+-            if (delta)
+-                draw = &delta->draw;
+-            if (!draw->attempted)
+-                pack_draw(draw, frame);
+-        }
+-        if (draw->data)
+-            send_payload_flags(c, N2T_OP_DRAW_LIST, N2T_FLAG_COMPRESSED_ZSTD, f->surface_id,
+-                               draw->data, draw->len, 0);
+-        else
+-            send_payload(c, N2T_OP_DRAW_LIST, f->surface_id, frame->draw_payload, frame->draw_len);
+-        free(local.data);
++        send_payload(c, N2T_OP_DRAW_LIST, f->surface_id, frame->draw_payload, frame->draw_len);
+         return;
+     }
+     n2t_draw_iter it;
+@@ -708,7 +422,7 @@
+ 
+ enum { UPDATE_DRAW = 1, UPDATE_RASTER = 2, SNAPSHOT = 4 };
+ 
+-static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
++static void deliver(client *c, view *v, unsigned updates)
+ {
+     n2t_surface *f = v->surface;
+     if (c->dead || c->closing)
+@@ -719,42 +433,20 @@
+         return;
+     }
+     bool snapshot = v->dirty || (updates & SNAPSHOT);
+-    /* A resize clears raster_base_seq, even if the original size returns. */
+-    bool has_base = !v->initial && !v->count && v->acked && f->raster_base_seq &&
+-                    v->attachment->last_acked_seq == f->raster_base_seq;
+     v->dirty = false;
+     if (snapshot) {
+-        if (!v->initial)
+-            send_geometry(c, f);
+-        v->initial = false;
++        send_geometry(c, f);
+         send_title(c, f);
+     }
+     if (!f->committed_seq)
+         return;
+     if (f->committed.draw_payload && (snapshot || (updates & UPDATE_DRAW)))
+-        replay_draw(c, f, delta);
++        replay_draw(c, f);
+     if (f->committed.rgba && (snapshot || (updates & UPDATE_RASTER))) {
+-        /* A commit or resize may retire the scene image between tiles. */
+-        v->replay_rgba = n2t_pixels_retain(f->committed.rgba);
+         v->replay_seq = f->committed_seq;
+-        v->replay_size = (n2t_scene_extent){f->width, f->height};
+-        v->region = 0;
+-        v->cropped_mask = 0;
+-        v->replay.count = 1;
+-        v->replay.rects[0] = (n2t_scene_rect){0, 0, f->width, f->height};
+-        n2t_scene_rect damage = f->committed.raster_damage;
+-        if (has_base && damage.w && damage.h && damage.x < f->width && damage.y < f->height &&
+-            damage.w <= f->width - damage.x && damage.h <= f->height - damage.y) {
+-            v->replay.rects[0] = damage;
+-            if (!snapshot && delta)
+-                select_damage(c, v, delta);
+-        }
+-        if (v->replay.count)
+-            replay_pixels(c, v);
+-        else {
+-            queue_commit(c, v, v->replay_seq);
+-            clear_replay(c, v);
+-        }
++        v->replay_width = f->width;
++        v->replay_height = f->height;
++        replay_pixels(c, v);
+     } else
+         queue_commit(c, v, f->committed_seq);
+ }
+@@ -773,7 +465,7 @@
+     }
+     int rc = n2t_attachment_ack(v->attachment, m);
+     if (!rc && v->dirty)
+-        deliver(c, v, SNAPSHOT, NULL);
++        deliver(c, v, SNAPSHOT);
+     return rc;
+ }
+ 
+@@ -797,16 +489,13 @@
+     v->attachment = n2t_session_attachment(r->session, c->id, f->surface_id);
+     v->attachment->read_only |= r->session->default_read_only;
+     v->surface = f;
+-    /* Preserve traversal order for deferred frames and titles. */
++    /* Preserve scene traversal order when a large initial snapshot
++     * defers the remaining children to later poll iterations. */
+     view **tail = &c->views;
+     while (*tail)
+         tail = &(*tail)->next;
+     *tail = v;
+-    /* A viewer selecting this subtree needs its configure before any
+-     * descendant placements, even when an ancestor fills the queue. */
+-    send_geometry(c, f);
+-    v->initial = true;
+-    deliver(c, v, SNAPSHOT, NULL);
++    deliver(c, v, SNAPSHOT);
+     return 0;
+ }
+ 
+@@ -848,12 +537,10 @@
+ {
+     n2t_session *s = r->session;
+     n2t_attachment *a = n2t_session_attachment(s, c->id, 0);
+-    bool joining = !a;
+-    if (joining) {
++    if (!a) {
+         int rc = n2t_session_attach_client(s, c->id, c->role, ro);
+         if (rc)
+             return rc;
+-        r->cancelled = false;
+         a = n2t_session_attachment(s, c->id, 0);
+     }
+     if (!viewer(c))
+@@ -863,13 +550,6 @@
+     int rc = update_permissions(r, c, a->read_only);
+     if (rc)
+         return rc;
+-    /* A viewer can send focus and resize on its first configure. Replay
+-     * non-default room policy first, even if the room is still empty. */
+-    if (joining && (c->caps & N2T_CAP_SHARING) &&
+-        (s->default_read_only || s->resize_policy != N2T_RESIZE_POLICY_ACTIVE_CLIENT)) {
+-        n2t_share_policy policy = {s->default_read_only, s->resize_policy};
+-        SEND(c, SHARE_POLICY, s->session_id, share_policy, &policy);
+-    }
+     size_t n = n2t_session_surface_ids(s, NULL, 0);
+     if (!n)
+         return 0;
+@@ -877,14 +557,9 @@
+     if (!ids)
+         return -ENOMEM;
+     n2t_session_surface_ids(s, ids, n);
+-    /* The default viewer selects the first configure. Embedding the
+-     * original root can promote a tree created after other top-levels. */
+-    n2t_surface *root = n2t_session_find_surface(s, s->root_surface_id);
+-    if (root)
+-        rc = attach_tree(r, c, root);
+     while (n && !rc) {
+         n2t_surface *f = n2t_session_find_surface(s, ids[--n]);
+-        if (f != root && !f->parent)
++        if (!f->parent)
+             rc = attach_tree(r, c, f);
+     }
+     free(ids);
+@@ -902,21 +577,17 @@
+ {
+     if ((uint64_t)m->width * m->height > MAX_PIXELS)
+         return -EMSGSIZE;
+-    bool resized = m->width != f->width || m->height != f->height;
+-    int rc = n2t_scene_configure(f, m);
++    int rc = preserve_replays(r->server, f);
++    if (!rc)
++        rc = n2t_scene_configure(f, m);
+     if (rc)
+         return rc;
+     release_buffers(r, f);
+     for (client *c = r->server->clients; c; c = c->next) {
+-        if (resized && c->id == f->owner_client_id && c->pressure_until &&
+-            c->pressure_header.target_id == f->surface_id)
+-            c->pressure_resized = true;
+         view *v = find_view(c, f);
+-        if (v && v->replay_seq) {
++        if (v && v->replay_seq)
+             v->geometry_pending = true;
+-            if (m->width != v->replay_size.width || m->height != v->replay_size.height)
+-                v->deferred_resize = *m;
+-        } else if (v)
++        else if (v)
+             send_geometry(c, f);
+     }
+     return 0;
+@@ -965,7 +636,7 @@
+         n2t_session_detach_client(r->session, c->id, id);
+         if (!destroying)
+             resize(r, v->surface, 0, false);
+-        clear_replay(c, v);
++        clear_replay(v);
+         free(v);
+     }
+     if (!f) {
+@@ -1022,11 +693,6 @@
+         c->role = m.role;
+         uint64_t supported = N2T_CAP_LZ4 | N2T_CAP_ZSTD | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
+                              N2T_CAP_COMPOSE | N2T_CAP_SHARING | N2T_CAP_PUBSUB;
+-        if (viewer(c)) {
+-            supported |= N2T_CAP_REMOTE_REPLAY;
+-            if ((m.caps & N2T_CAP_DRAW_LIST) && (m.caps & N2T_CAP_ZSTD))
+-                supported |= N2T_CAP_DRAW_ZSTD;
+-        }
+         if (s->cfg.max_payload_len >= PRESENCE_MIN_BYTES)
+             supported |= N2T_CAP_POINTER_SOURCE;
+         if (c->kind == N2T_CONN_RAW &&
+@@ -1187,10 +853,6 @@
+     case N2T_OP_SESSION_DETACH:
+         if (len)
+             return -EPROTO;
+-        /* The manager explicitly detaches its launch spectator only on failure. */
+-        if (c->id == r->creator && c->role == N2T_CLIENT_ROLE_SPECTATOR &&
+-            !strcmp(c->name.data, "n2t-manager"))
+-            r->cancelled = true;
+         detach(r, c, NULL, false);
+         return 0;
+     case N2T_OP_SURFACE_CREATE: {
+@@ -1249,87 +911,25 @@
+     }
+ }
+ 
+-/* A popped reader can still back the update. Only reclaim drained output. */
+-static bool trim_drained_output(n2t_server *s)
+-{
+-    bool released = false;
+-    for (client *p = s->clients; p; p = p->next) {
+-        n2t_buf *buffers[] = {&p->writer.buf, &p->output};
+-        for (size_t i = 0; i < 2; ++i) {
+-            n2t_buf *b = buffers[i];
+-            if (b->len || b->cap <= 2 * HIGH_WATER)
+-                continue;
+-            size_t limit = b->limit;
+-            n2t_buf_free(b);
+-            n2t_buf_init(b, limit);
+-            released = true;
+-        }
+-    }
+-    return released;
+-}
+-
+-static int stage_tile(client *c, n2t_surface *f, n2t_raster_tile *m)
+-{
+-    int rc = n2t_scene_raster_tile(f, m);
+-    return rc == -ENOMEM && trim_drained_output(c->server) ? n2t_scene_raster_tile(f, m) : rc;
+-}
+-
+ static int raster(client *c, n2t_surface *f, uint16_t flags, n2t_raster_tile *m)
+ {
+     uint64_t bytes = (uint64_t)m->stride * m->h;
+     if (!bytes || bytes > c->limit)
+         return -EMSGSIZE;
+-    size_t staging = f->pending.rgba ? 0 : (size_t)f->width * f->height * 4;
+-    if (!flags) {
+-        int rc = stage_tile(c, f, m);
+-        if (rc == -ENOMEM)
+-            c->pressure_bytes = staging;
+-        return rc;
+-    }
++    if (!flags)
++        return n2t_scene_raster_tile(f, m);
+     if ((flags & c->caps) != flags)
+         return -EPROTO;
+-    /* Decode full-width rows into private staging. Leave padded rows,
+-     * narrower tiles and resize races to the scene. */
+-    bool direct = !f->pending.rgba && !m->x && m->y >= 0 &&
+-                  m->h <= f->height && (uint32_t)m->y <= f->height - m->h &&
+-                  m->w == f->width && m->stride == f->width * 4 &&
+-                  (m->format == N2T_PIXEL_FORMAT_RGBA8 || m->format == N2T_PIXEL_FORMAT_BGRA8);
+-    uint8_t *base = direct ? n2t_pixels_alloc(staging) : malloc(bytes);
+-    if (!base) {
+-        c->pressure_bytes = staging + (direct ? 0 : (size_t)bytes);
++    uint8_t *raw = malloc(bytes);
++    if (!raw)
+         return -ENOMEM;
+-    }
+-    uint8_t *raw = direct ? base + (size_t)m->y * m->stride : base;
+     int n = n2t_raster_decompress(flags, raw, bytes, m->pixels.data, m->pixels.len);
+-    if (direct) {
+-        if (n != (int)bytes) {
+-            n2t_pixels_release(base);
+-            return -EPROTO;
+-        }
+-        n2t_pixels_stage_rows(f, base, m->format, m->y, m->h);
+-        return 0;
+-    }
+-    n2t_raster_tile decoded = *m;
+-    decoded.pixels = (n2t_bytes){raw, bytes};
+-    int rc = n == (int)bytes ? stage_tile(c, f, &decoded) : -EPROTO;
++    m->pixels = (n2t_bytes){raw, bytes};
++    int rc = n == (int)bytes ? n2t_scene_raster_tile(f, m) : -EPROTO;
+     free(raw);
+-    if (rc == -ENOMEM)
+-        c->pressure_bytes = staging + (size_t)bytes;
+     return rc;
+ }
+ 
+-/* A first partial write also seeds staging from the committed image.
+- * Charge at least the RGBA area touched, including any larger decoded
+- * source with padded rows. Yield only between complete messages. */
+-static void charge_raster(client *c, const n2t_surface *f, uint32_t w, uint32_t h, uint32_t stride)
+-{
+-    uint64_t bytes = (uint64_t)stride * h;
+-    uint64_t area = !f->pending.rgba && f->committed.rgba
+-                        ? (uint64_t)f->width * f->height * 4
+-                        : (uint64_t)w * h * 4;
+-    c->raster_bytes += bytes > area ? bytes : area;
+-}
+-
+ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8_t *p, size_t len)
+ {
+     if (f->owner_client_id != c->id)
+@@ -1357,8 +957,6 @@
+         return 0;
+     }
+     case N2T_OP_DRAW_LIST: {
+-        if (h.flags)
+-            return -EPROTO;
+         DECODE(draw_list);
+         n2t_draw_iter it;
+         n2t_draw_command cmd;
+@@ -1373,15 +971,7 @@
+     }
+     case N2T_OP_RASTER_TILE: {
+         DECODE(raster_tile);
+-        if (c->pressure_resized)
+-            return 0;
+-        charge_raster(c, f, m.w, m.h, m.stride);
+-        int rc = raster(c, f, h.flags, &m);
+-        if (rc == -ENOMEM && h.flags && trim_drained_output(c->server))
+-            rc = raster(c, f, h.flags, &m);
+-        if (rc != -ENOMEM)
+-            c->pressure_bytes = 0;
+-        return rc;
++        return raster(c, f, h.flags, &m);
+     }
+     case N2T_OP_SHM_ATTACH: {
+         DECODE(shm_attach);
+@@ -1397,34 +987,23 @@
+     }
+     case N2T_OP_SHM_DAMAGE: {
+         DECODE(shm_damage);
+-        charge_raster(c, f, m.w, m.h, 0);
+-        int rc = n2t_scene_stage_damage(f, &m, c->pressure_resized, &c->pressure_bytes);
+-        if (c->pressure_bytes && trim_drained_output(c->server)) {
+-            c->pressure_bytes = 0;
+-            rc = n2t_scene_stage_damage(f, &m, false, &c->pressure_bytes);
+-        }
+-        return rc;
++        return n2t_scene_shm_damage(f, &m);
+     }
+     case N2T_OP_FRAME_COMMIT: {
+         DECODE(frame_commit);
+         unsigned updates =
+             (f->pending.draw_payload ? UPDATE_DRAW : 0) | (f->pending.rgba ? UPDATE_RASTER : 0);
+-        replay_delta delta = {0};
+-        if (f->pending.rgba && f->committed.rgba)
+-            delta.base = n2t_pixels_retain(f->committed.rgba);
+-        int rc = n2t_scene_commit(f, m.sequence);
+-        if (rc) {
+-            n2t_pixels_release(delta.base);
++        int rc = f->pending.rgba ? preserve_replays(c->server, f) : 0;
++        if (!rc)
++            rc = n2t_scene_commit(f, m.sequence);
++        if (rc)
+             return rc;
+-        }
+         release_buffers(r, f);
+         for (client *v = c->server->clients; v; v = v->next) {
+             view *slot = find_view(v, f);
+             if (slot)
+-                deliver(v, slot, updates, &delta);
++                deliver(v, slot, updates);
+         }
+-        free(delta.draw.data);
+-        n2t_pixels_release(delta.base);
+         return 0;
+     }
+     case N2T_OP_COMPOSE_EMBED: {
+@@ -1567,10 +1146,9 @@
+             n2t_cursor_presence source = {
+                 .client_id = c->id, .x = m.x, .y = m.y, .color = color, .visible = visible
+             };
+-            SEND_WITH(send_input, owner, CURSOR_PRESENCE, f->surface_id, cursor_presence,
+-                      &source);
++            SEND(owner, CURSOR_PRESENCE, f->surface_id, cursor_presence, &source);
+         }
+-        SEND_WITH(send_input, owner, POINTER_EVENT, f->surface_id, pointer_event, &m);
++        SEND(owner, POINTER_EVENT, f->surface_id, pointer_event, &m);
+         return 0;
+     }
+     case N2T_OP_SCROLL_EVENT: {
+@@ -1591,21 +1169,10 @@
+     }
+     if (!allowed || !n2t_sharing_can_send_input(sh, f->surface_id, c->id))
+         return -EACCES;
+-    send_input(lookup(c->server, f->owner_client_id), op, f->surface_id, p, len);
++    send_payload(lookup(c->server, f->owner_client_id), op, f->surface_id, p, len);
+     return 0;
+ }
+ 
+-static void destroy_room(room **link);
+-
+-static bool reclaim_cancelled(room **link)
+-{
+-    room *r = *link;
+-    if (!r->cancelled || r->session->attachments || r->surfaces)
+-        return false;
+-    destroy_room(link);
+-    return true;
+-}
+-
+ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
+ {
+     uint16_t op = h.opcode;
+@@ -1626,15 +1193,11 @@
+     bool session = op == N2T_OP_SESSION_ATTACH || op == N2T_OP_SESSION_DETACH ||
+                    op == N2T_OP_SURFACE_CREATE || op == N2T_OP_SHARE_POLICY ||
+                    op >= N2T_OP_EVENT_SUBSCRIBE;
+-    for (room **link = &c->server->rooms; *link; link = &(*link)->next) {
+-        room *r = *link;
++    for (room *r = c->server->rooms; r; r = r->next) {
+         if (session) {
+-            if (r->session->session_id != h.target_id)
+-                continue;
+-            int rc = session_request(r, c, op, p, len);
+-            if (!rc && op == N2T_OP_SESSION_DETACH)
+-                reclaim_cancelled(link);
+-            return rc;
++            if (r->session->session_id == h.target_id)
++                return session_request(r, c, op, p, len);
++            continue;
+         }
+         n2t_surface *f = n2t_session_find_surface(r->session, h.target_id);
+         if (!f)
+@@ -1670,126 +1233,7 @@
+     return c->reader.buf.len >= 6 ? p[4] | p[5] << 8 : 0;
+ }
+ 
+-/* Pick one reclaimable allocation. All references to it must belong to
+- * stalled viewers, and dropping it must actually release the pixel bytes. */
+-static view *pressure_image(client *owner, int64_t now, bool *waiting)
+-{
+-    view *best = NULL;
+-    size_t best_bytes = 0;
+-    for (client *c = owner->server->clients; c; c = c->next) {
+-        if (!viewer(c))
+-            continue;
+-        for (view *v = c->views; v; v = v->next) {
+-            uint8_t *rgba = v->replay_rgba;
+-            if (!rgba || rgba == v->surface->committed.rgba)
+-                continue;
+-            *waiting = true;
+-            if (!c->dead && (!c->write_blocked_since ||
+-                             now - c->write_blocked_since < RASTER_PRESSURE_GRACE_MS))
+-                continue;
+-            n2t_pixels *pixels = n2t_pixels_owner(rgba);
+-            if (++pixels->blocked_refs != pixels->refs)
+-                continue;
+-            size_t bytes = (size_t)v->replay_size.width * v->replay_size.height * 4;
+-            /* Prefer the smallest image that could fund the allocation.
+-             * Otherwise reclaim the largest and retry before touching another. */
+-            if (!best || (best_bytes < owner->pressure_bytes
+-                              ? bytes > best_bytes
+-                              : bytes >= owner->pressure_bytes && bytes < best_bytes)) {
+-                best = v;
+-                best_bytes = bytes;
+-            }
+-        }
+-    }
+-    for (client *c = owner->server->clients; c; c = c->next)
+-        for (view *v = c->views; v; v = v->next)
+-            if (v->replay_rgba)
+-                n2t_pixels_owner(v->replay_rgba)->blocked_refs = 0;
+-    return best;
+-}
+-
+-static void frame_result(client *c, uint16_t op, int rc)
+-{
+-    if (rc) {
+-        bool fatal = rc != -EACCES && rc != -ENOENT && rc != -EEXIST && rc != -ENOSPC && rc != -EBUSY;
+-        report(c, op, rc, fatal || op == N2T_OP_SHM_ATTACH);
+-    }
+-}
+-
+-static void finish_raster(client *c, int rc)
+-{
+-    c->pressure_until = 0;
+-    c->pressure_body = NULL;
+-    c->pressure_resized = false;
+-    frame_result(c, c->pressure_header.opcode, rc);
+-}
+-
+-static void resume_raster(client *c)
+-{
+-    n2t_header h = c->pressure_header;
+-    c->pressure_epoch = c->server->replay_releases;
+-    c->pressure_bytes = 0;
+-    int rc = dispatch(c, h, c->pressure_body, h.payload_len);
+-    if (!c->pressure_bytes)
+-        finish_raster(c, rc);
+-}
+-
+-static void service_raster_pressure(n2t_server *s, int64_t now)
+-{
+-    client *due = NULL;
+-    for (client *c = s->clients; c; c = c->next) {
+-        if (c->dead || c->closing || !c->pressure_until)
+-            continue;
+-        if (c->pressure_resized || c->pressure_epoch != s->replay_releases) {
+-            resume_raster(c);
+-            if (!c->pressure_until)
+-                continue;
+-        }
+-        if (now >= c->pressure_deadline) {
+-            finish_raster(c, -ENOMEM);
+-        } else if (now >= c->pressure_until &&
+-                   (!due || c->pressure_deadline < due->pressure_deadline)) {
+-            due = c;
+-        }
+-    }
+-    if (!due)
+-        return;
+-
+-    /* One timed selection per turn. Releasing its image wakes all producers. */
+-    bool waiting = false;
+-    view *image = pressure_image(due, now, &waiting);
+-    if (image || !waiting) {
+-        resume_raster(due);
+-        if (!due->pressure_until)
+-            return;
+-    }
+-    if (image) {
+-        uint8_t *rgba = image->replay_rgba;
+-        for (client *c = s->clients; c; c = c->next)
+-            for (view *v = c->views; v; v = v->next)
+-                if (v->replay_rgba == rgba) {
+-                    c->dead = true;
+-                    break;
+-                }
+-    } else {
+-        for (client *c = s->clients; c; c = c->next) {
+-            if (c->dead || c->closing || !c->pressure_until || now < c->pressure_until)
+-                continue;
+-            if (waiting) {
+-                c->pressure_until = now + RASTER_PRESSURE_GRACE_MS;
+-            } else {
+-                if (c != due)
+-                    resume_raster(c);
+-                if (c->pressure_until)
+-                    finish_raster(c, -ENOMEM);
+-            }
+-        }
+-    }
+-}
+-
+-/* Only encrypted records can contain multiple messages per call. Return
+- * the unprocessed suffix when a packed record spans several turns. */
+-static size_t frames(client *c, const uint8_t *p, size_t len, bool fin, unsigned *left)
++static void frames(client *c, const uint8_t *p, size_t len, bool fin)
+ {
+     bool ws = c->kind == N2T_CONN_WS;
+     do {
+@@ -1805,7 +1249,7 @@
+         int rc = n2t_frame_reader_feed(&c->reader, p, n);
+         if (rc || c->reader.next_header > c->limit + N2T_HEADER_SIZE) {
+             report(c, op, rc ? rc : -EMSGSIZE, true);
+-            return 0;
++            return;
+         }
+         p += n;
+         len -= n;
+@@ -1816,46 +1260,33 @@
+         }
+         if (ws && len) {
+             report(c, op, -EPROTO, true);
+-            return 0;
++            return;
+         }
+         if (ws && !fin)
+-            return 0;
++            return;
+         n2t_header h;
+         const uint8_t *body;
+         size_t size;
+         if (n2t_frame_reader_pop(&c->reader, &h, &body, &size) != 1 ||
+             !!(h.flags & N2T_FLAG_END_OF_FRAME) != (h.opcode == N2T_OP_FRAME_COMMIT)) {
+             report(c, op, -EPROTO, true);
+-            return 0;
++            return;
+         }
+-        c->pressure_bytes = 0;
+         rc = dispatch(c, h, body, size);
+-        if (c->pressure_bytes) {
+-            int64_t now = now_ms();
+-            /* Keep the popped payload borrowed until we can retry it. */
+-            c->pressure_header = h;
+-            c->pressure_body = body;
+-            c->pressure_epoch = c->server->replay_releases;
+-            c->pressure_until = now + RASTER_PRESSURE_GRACE_MS;
+-            c->pressure_deadline = now + RASTER_PRESSURE_MAX_MS;
+-            *left = 0;
+-            return len;
+-        }
+-        frame_result(c, op, rc);
+-        if (c->raster_bytes >= RASTER_PER_TURN)
+-            *left = 0;
+-        else if (c->kind == N2T_CONN_CRYPTO)
+-            --*left;
+-        if (!*left)
+-            return len;
++        if (rc) {
++            bool fatal =
++                rc != -EACCES && rc != -ENOENT && rc != -EEXIST && rc != -ENOSPC && rc != -EBUSY;
++            if (op == N2T_OP_SHM_ATTACH)
++                fatal = true;
++            report(c, op, rc, fatal);
++        }
+     } while (len && !c->dead && !c->closing);
+-    return 0;
+ }
+ 
+-static int websocket(client *c, unsigned *left)
++static int websocket(client *c)
+ {
+     n2t_buf *b = &c->input;
+-    while (*left && b->len && !c->closing && !c->dead) {
++    while (b->len && !c->closing && !c->dead) {
+         uint8_t *p = b->data + b->off;
+         size_t used;
+         if (!c->upgraded) {
+@@ -1870,17 +1301,15 @@
+             c->upgraded = true;
+         } else {
+             n2t_ws_frame f;
+-            size_t remaining = c->limit + N2T_HEADER_SIZE - c->reader.buf.len;
+-            int rc = n2t_ws_decode_frame_limited(true, p, b->len, remaining, &f, &used);
+-            if (rc == N2T_WS_MORE)
+-                return 0;
+-            if (rc == N2T_WS_TOO_LARGE) {
+-                report(c, pending_op(c), -EMSGSIZE, true);
++            int rc = n2t_ws_decode_frame(true, p, b->len, &f, &used);
++            if (rc == N2T_WS_MORE) {
++                if (!(p[0] & 8) &&
++                    b->len + c->reader.buf.len > c->limit + N2T_HEADER_SIZE + N2T_WS_MAX_HEADER)
++                    report(c, pending_op(c), -EMSGSIZE, true);
+                 return 0;
+             }
+             if (rc)
+                 return -EPROTO;
+-            --*left; /* Count control frames and fragments too. */
+             switch (f.opcode) {
+             case N2T_WS_PING:
+                 if (ws_send(c, N2T_WS_PONG, f.payload, f.len))
+@@ -1897,7 +1326,7 @@
+                 if (f.opcode != (c->fragmented ? N2T_WS_CONTINUATION : N2T_WS_BINARY))
+                     return -EPROTO;
+                 c->fragmented = !f.fin;
+-                frames(c, f.payload, f.len, f.fin, left);
++                frames(c, f.payload, f.len, f.fin);
+                 break;
+             }
+         }
+@@ -1906,7 +1335,7 @@
+     return 0;
+ }
+ 
+-static int encrypted(client *c, unsigned *left)
++static int encrypted(client *c)
+ {
+     n2t_buf *b = &c->input;
+     if (!c->upgraded) {
+@@ -1919,42 +1348,23 @@
+         n2t_buf_consume(b, sizeof reply);
+         c->upgraded = true;
+     }
+-    /* Keep authenticated bytes separate from subsequent wire records.
+-     * A paused record must never advance the receive nonce twice. */
+-    n2t_buf *plain = &c->plain;
+-    while (*left && !c->closing && !c->dead) {
+-        if (!plain->len) {
+-            if (b->len < 4)
+-                break;
+-            const uint8_t *p = n2t_buf_peek(b);
+-            uint32_t size = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+-            if (size < 16 || size > N2T_CRYPTO_MAX_CHUNK + 16)
+-                return -EPROTO;
+-            if (b->len < size + 4)
+-                break;
+-            /* Even an empty first record needs a non-null decryption destination. */
+-            if (n2t_buf_reserve(plain, size == 16 ? 1 : size - 16) ||
+-                n2t_crypto_open(&c->crypto, p, size + 4, plain->data, plain->cap, &plain->len))
+-                return -EPROTO;
+-            n2t_buf_consume(b, size + 4);
+-        }
+-        unsigned before = *left;
+-        size_t remaining = frames(c, plain->data + plain->off, plain->len, true, left);
+-        n2t_buf_consume(plain, plain->len - remaining);
+-        if (*left == before)
+-            --*left; /* Even an empty record or a partial message costs work. */
++    while (b->len >= 4 && !c->closing && !c->dead) {
++        const uint8_t *p = n2t_buf_peek(b);
++        uint32_t size = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
++        if (size < 16 || size > N2T_CRYPTO_MAX_CHUNK + 16)
++            return -EPROTO;
++        if (b->len < size + 4)
++            break;
++        uint8_t plain[N2T_CRYPTO_MAX_CHUNK];
++        size_t n;
++        if (n2t_crypto_open(&c->crypto, p, size + 4, plain, sizeof plain, &n))
++            return -EPROTO;
++        frames(c, plain, n, true);
++        n2t_buf_consume(b, size + 4);
+     }
+     return 0;
+ }
+ 
+-static void unwrap(client *c, unsigned *left)
+-{
+-    int rc = c->kind == N2T_CONN_WS ? websocket(c, left) : encrypted(c, left);
+-    if (rc)
+-        c->dead = true;
+-    c->deferred = !*left && (c->input.len || c->plain.len);
+-}
+-
+ static int receive_fd(client *c)
+ {
+     int fd;
+@@ -1999,11 +1409,7 @@
+ static void read_client(client *c)
+ {
+     uint8_t buf[IO_CHUNK];
+-    unsigned left = WRAPPED_BUDGET;
+-    c->raster_bytes = 0;
+-    if (c->deferred)
+-        unwrap(c, &left);
+-    for (unsigned i = 0; i < READS_PER_TURN && left && !c->dead && !c->closing; ++i) {
++    for (unsigned i = 0; i < 64 && !c->dead && !c->closing; ++i) {
+         if (c->waiting_fd) {
+             if (receive_fd(c) == -EAGAIN)
+                 break;
+@@ -2025,79 +1431,49 @@
+             break;
+         }
+         if (c->kind == N2T_CONN_RAW)
+-            frames(c, buf, n, true, &left);
+-        else if (n2t_buf_write(&c->input, buf, n))
++            frames(c, buf, n, true);
++        else if (n2t_buf_write(&c->input, buf, n) ||
++                 (c->kind == N2T_CONN_WS ? websocket(c) : encrypted(c)))
+             c->dead = true;
+-        else
+-            unwrap(c, &left);
+     }
+ }
+ 
+-static bool flush(client *c, bool writable)
++static void flush(client *c)
+ {
+-    if (c->kind == N2T_CONN_CRYPTO)
+-        wrap_writer(c);
+     n2t_buf *b = outbox(c);
+     if (b->len && !c->dead) {
+-        if (!writable)
+-            return false;
+         ssize_t n = n2t_transport_write(c->transport, n2t_buf_peek(b), b->len);
+-        if (n > 0) {
++        if (n > 0)
+             n2t_buf_consume(b, n);
+-            c->written += n;
+-        } else if (n == -EAGAIN || n == -EINTR)
+-            return false;
+-        else
++        else if (n != -EAGAIN && n != -EINTR)
+             c->dead = true;
+     }
+     if (!b->len && c->closing)
+         c->dead = true;
+-    return !c->dead && !c->closing && b->len < HIGH_WATER;
+-}
+-
+-static void refill(client *c)
+-{
+-    for (view *v = c->views; v && outbox(c)->len < HIGH_WATER; v = v->next) {
+-        if (v->replay_seq && c->written >= v->resume_after)
+-            replay_pixels(c, v);
+-        if (!v->replay_seq && v->dirty)
+-            deliver(c, v, SNAPSHOT, NULL);
+-    }
+-}
+-
+-static void destroy_room(room **link)
+-{
+-    room *r = *link;
+-    *link = r->next;
+-    --r->server->num_sessions;
+-    r->server->list_bytes -= 12 + (r->session->name ? strlen(r->session->name) : 0);
+-    n2t_session_destroy(&r->server->store, r->session->session_id);
+-    n2t_pubsub_free(&r->broker);
+-    n2t_sharing_free(&r->sharing);
+-    free(r);
++    if (!c->dead && !c->closing && b->len < HIGH_WATER)
++        for (view *v = c->views; v && b->len < HIGH_WATER; v = v->next) {
++            if (v->replay_seq)
++                replay_pixels(c, v);
++            if (!v->replay_seq && v->dirty)
++                deliver(c, v, SNAPSHOT);
++        }
+ }
+ 
+ static void free_client(client *c)
+ {
+-    room **link = &c->server->rooms;
+-    while (*link) {
+-        room *r = *link;
++    for (room *r = c->server->rooms; r; r = r->next) {
+         detach(r, c, NULL, false);
+         for (owned *o = r->surfaces, *next; o; o = next) {
+             next = o->next;
+             if (o->surface->owner_client_id == c->id)
+                 destroy_surface(r, o->surface);
+         }
+-        /* The producer's disconnect may arrive after the manager's. */
+-        if (!reclaim_cancelled(link))
+-            link = &r->next;
+     }
+     n2t_transport_destroy(c->transport);
+     n2t_crypto_destroy(&c->crypto);
+     n2t_frame_reader_free(&c->reader);
+     n2t_frame_writer_free(&c->writer);
+     n2t_buf_free(&c->input);
+-    n2t_buf_free(&c->plain);
+     n2t_buf_free(&c->output);
+     free((void *)c->name.data);
+     free(c);
+@@ -2128,7 +1504,6 @@
+     n2t_frame_writer_init(&c->writer, OUTPUT_LIMIT);
+     n2t_buf_init(&c->input, N2T_WS_MAX_PAYLOAD + N2T_WS_MAX_HEADER + IO_CHUNK);
+     n2t_buf_init(&c->output, OUTPUT_LIMIT);
+-    n2t_buf_init(&c->plain, N2T_CRYPTO_MAX_CHUNK);
+     c->next = s->clients;
+     s->clients = c;
+     ++s->num_clients;
+@@ -2253,8 +1628,14 @@
+         s->clients = c->next;
+         free_client(c);
+     }
+-    while (s->rooms)
+-        destroy_room(&s->rooms);
++    while (s->rooms) {
++        room *r = s->rooms;
++        s->rooms = r->next;
++        n2t_pubsub_free(&r->broker);
++        n2t_sharing_free(&r->sharing);
++        free(r);
++    }
++    n2t_session_store_destroy(&s->store);
+     n2t_server_config_free(&s->cfg);
+     for (int i = 0; i < 2; ++i)
+         if (s->wake[i] >= 0)
+@@ -2429,16 +1810,8 @@
+         /* Slot zero belongs to the wake pipe and denotes an inactive direction. */
+         c->read_slot = c->write_slot = 0;
+         if (rd >= 0) {
+-            /* A previous turn may have drained the descriptor before yielding. */
+-            if (c->deferred && !c->pressure_until)
+-                timeout_ms = 0;
+-            short events = c->pressure_until ? 0 : POLLIN;
+-#ifdef POLLRDHUP
+-            if (c->pressure_until)
+-                events = POLLRDHUP;
+-#endif
+             c->read_slot = k;
+-            fds[k++] = (struct pollfd){rd, events, 0};
++            fds[k++] = (struct pollfd){rd, POLLIN, 0};
+         }
+         if (wr >= 0) {
+             if (wr == rd) {
+@@ -2456,15 +1829,6 @@
+             if (timeout_ms < 0 || left < timeout_ms)
+                 timeout_ms = left > 0 ? (int)left : 0;
+         }
+-        if (c->pressure_until && (c->pressure_resized || c->pressure_epoch != s->replay_releases)) {
+-            timeout_ms = 0;
+-        } else if (c->pressure_until) {
+-            int64_t left = c->pressure_until - now;
+-            if (c->pressure_deadline - now < left)
+-                left = c->pressure_deadline - now;
+-            if (timeout_ms < 0 || left < timeout_ms)
+-                timeout_ms = left > 0 ? (int)left : 0;
+-        }
+         if (c->dead || (c->closing && wr < 0))
+             timeout_ms = 0;
+     }
+@@ -2489,37 +1853,15 @@
+                 c->dead = true;
+             continue;
+         }
+-        if (c->read_slot) {
+-            short closed = POLLERR | POLLNVAL | POLLHUP;
+-            short events = fds[c->read_slot].revents;
+-            if (c->pressure_until) {
+-#ifdef POLLRDHUP
+-                closed |= POLLRDHUP;
+-#endif
+-                if (events & closed)
+-                    c->dead = true;
+-            } else if (c->deferred || (events & (POLLIN | closed))) {
+-                read_client(c);
+-            }
+-        }
++        if (c->read_slot && (fds[c->read_slot].revents & (POLLIN | POLLERR | POLLNVAL | POLLHUP)))
++            read_client(c);
+         if (c->write_slot && (fds[c->write_slot].revents & (POLLERR | POLLNVAL | POLLHUP)))
+             c->dead = true;
+     }
+-    /* A previously empty queue had no POLLOUT interest. Try its first
+-     * write immediately, but wait for readiness on existing backlogs. */
+-    for (client *c = s->clients; c; c = c->next) {
+-        uint64_t written = c->written;
+-        c->can_refill = flush(c, !c->write_slot || (fds[c->write_slot].revents & POLLOUT));
+-        if (written != c->written || !outbox(c)->len)
+-            c->write_blocked_since = 0;
+-        else if (!c->write_blocked_since)
+-            c->write_blocked_since = now;
+-    }
+-    /* Forward input to every ready plugin before encoding more tiles. */
++    /* A read may have queued output for any other peer. All descriptors
++     * are nonblocking, so try one write even for previously empty queues. */
+     for (client *c = s->clients; c; c = c->next)
+-        if (c->can_refill)
+-            refill(c);
+-    service_raster_pressure(s, now);
++        flush(c);
+     client **it = &s->clients;
+     while (*it) {
+         client *c = *it;
+--- a/server/n2t_session.c
++++ b/server/n2t_session.c
+@@ -83,9 +83,6 @@
+             for (n2t_attachment *a = s->attachments; a; a = a->next)
+                 if (!a->surface_id)
+                     ++info.clients;
+-            /* A detached producer can still own surfaces. Zero signals a reusable room. */
+-            if (!info.clients && s->surfaces)
+-                info.clients = 1;
+             out[count] = info;
+         }
+         ++count;

@@ -1,0 +1,110 @@
+pub const WireError = error{ ShortBuffer, TooLarge, Invalid };
+
+fn check(value: anytype) WireError!void {
+    const T = @TypeOf(value);
+    if (T == Header) {
+        if (value.payload_len > MAX_PAYLOAD_LEN) return error.TooLarge;
+        if (value.flags & 3 == 3) return error.Invalid;
+    }
+    if (T == DrawHeader and value.body_len > MAX_PAYLOAD_LEN - DRAW_HEADER_SIZE)
+        return error.TooLarge;
+    if ((T == Hello or T == HelloAck) and value.magic != MAGIC_U32)
+        return error.Invalid;
+}
+
+fn put(out: []u8, value: anytype) WireError!usize {
+    const T = @TypeOf(value);
+    if (T == []const u8) {
+        if (value.len > MAX_PAYLOAD_LEN) return error.TooLarge;
+        if (out.len < 4 + value.len) return error.ShortBuffer;
+        _ = try put(out, @as(u32, @intCast(value.len)));
+        @memcpy(out[4..][0..value.len], value);
+        return 4 + value.len;
+    }
+    if (T == f32) return put(out, @as(u32, @bitCast(value)));
+    if (out.len < @sizeOf(T)) return error.ShortBuffer;
+    std.mem.writeInt(T, out[0..@sizeOf(T)], value, .little);
+    return @sizeOf(T);
+}
+
+fn take(comptime T: type, input: *[]const u8) WireError!T {
+    if (T == []const u8) {
+        const size = try take(u32, input);
+        if (size > MAX_PAYLOAD_LEN) return error.TooLarge;
+        if (size > input.len) return error.ShortBuffer;
+        defer input.* = input.*[size..];
+        return input.*[0..size];
+    }
+    if (T == f32) return @bitCast(try take(u32, input));
+    if (input.len < @sizeOf(T)) return error.ShortBuffer;
+    defer input.* = input.*[@sizeOf(T)..];
+    return std.mem.readInt(T, input.*[0..@sizeOf(T)], .little);
+}
+
+/// Encode one payload or record. Draw commands include the draw header.
+pub fn encode(out: []u8, value: anytype) WireError!usize {
+    const T = @TypeOf(value);
+    try check(value);
+    var pos: usize = if (@hasDecl(T, "draw_opcode")) DRAW_HEADER_SIZE else 0;
+    if (pos > out.len) return error.ShortBuffer;
+    inline for (@typeInfo(T).@"struct".field_names) |key| {
+        pos += try put(out[pos..], @field(value, key));
+        if (pos > MAX_PAYLOAD_LEN) return error.TooLarge;
+    }
+    if (@hasDecl(T, "draw_opcode")) {
+        _ = try encode(out, DrawHeader{ .opcode = @intFromEnum(T.draw_opcode), .body_len = @intCast(pos - DRAW_HEADER_SIZE) });
+    }
+    return pos;
+}
+
+/// Consume one record on success. Strings and bytes borrow the input.
+pub fn decodeOne(comptime T: type, input: *[]const u8) WireError!T {
+    var rest = input.*;
+    const draw = @hasDecl(T, "draw_opcode");
+    var end: usize = 0;
+    if (draw) {
+        const h = try decodeOne(DrawHeader, &rest);
+        if (h.opcode != @intFromEnum(T.draw_opcode)) return error.Invalid;
+        if (h.body_len > rest.len) return error.ShortBuffer;
+        rest = rest[0..h.body_len];
+        end = DRAW_HEADER_SIZE + h.body_len;
+    }
+    var result: T = undefined;
+    inline for (@typeInfo(T).@"struct".field_names) |key| {
+        @field(result, key) = try take(@TypeOf(@field(result, key)), &rest);
+    }
+    if (draw and rest.len != 0) return error.Invalid;
+    if (!draw) end = input.len - rest.len;
+    if (end > MAX_PAYLOAD_LEN) return error.TooLarge;
+    try check(result);
+    input.* = input.*[end..];
+    return result;
+}
+
+pub fn decode(comptime T: type, input: []const u8) WireError!T {
+    var rest = input;
+    const value = try decodeOne(T, &rest);
+    if (rest.len != 0) return error.Invalid;
+    return value;
+}
+
+fn roundTrip(value: anytype) !void {
+    var buf: [256]u8 = undefined;
+    const len = try encode(&buf, value);
+    const decoded = try decode(@TypeOf(value), buf[0..len]);
+    try std.testing.expectEqualDeep(value, decoded);
+}
+
+test "little-endian header and draw framing" {
+    var buf: [HEADER_SIZE]u8 = undefined;
+    const header = Header{ .payload_len = 4, .opcode = 0x101, .flags = 0, .target_id = 9 };
+    try std.testing.expectEqual(HEADER_SIZE, try encode(&buf, header));
+    try std.testing.expectEqualSlices(u8, &.{ 4, 0, 0, 0, 1, 1, 0, 0, 9, 0, 0, 0 }, &buf);
+    try std.testing.expectError(error.ShortBuffer, decode(Header, buf[0..11]));
+    const len = try encode(&buf, DrawClear{ .color = 0x12345678 });
+    try std.testing.expectEqualSlices(u8, &.{ 9, 0, 4, 0, 0, 0, 0x78, 0x56, 0x34, 0x12 }, buf[0..len]);
+    buf[2] = 5;
+    try std.testing.expectError(error.Invalid, decode(DrawClear, &buf));
+}
+
+test "wire round trips" {

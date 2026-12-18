@@ -1,0 +1,370 @@
+#include "term_input.h"
+#include "n2t_grid.h"
+#include "n2t_paste.h"
+#include "n2t_io_internal.h"
+#include "term_output.h"
+#include "flag.h"
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct {
+    n2t_client *client;
+    uint32_t session, surface;
+    n2t_term *term;
+    n2t_term_frame frame;
+    bool done, title_pending;
+} app;
+
+static int receive(app *a, int timeout, n2t_header *h, const uint8_t **p, size_t *n)
+{
+    n2t_client *c = a->client;
+    int rc = n2t_client_step(c, timeout);
+    if (rc <= 0) return rc;
+    int fd;
+    rc = n2t_client_poll_frame(c, h, p, n, &fd);
+    if (fd >= 0) close(fd);
+    if (rc != 1 || fd >= 0) return -EPROTO;
+    if (h->opcode == N2T_OP_ERROR) {
+        n2t_error e;
+        if (n2t_decode_error(&e, *p, *n) != (int)*n) return -EPROTO;
+        /* A later copy may have a different focused viewer. */
+        if (a->term && !h->target_id && e.failed_opcode == N2T_OP_CLIPBOARD_SET &&
+            e.code == -EACCES)
+            return 1;
+        fprintf(stderr, "n2t-term: %.*s\n", (int)e.message.len, e.message.data);
+        return -EPROTO;
+    }
+    return 1;
+}
+
+static int expect(app *a, uint16_t op, const uint8_t **p, size_t *n)
+{
+    n2t_header h;
+    do {
+        int rc = receive(a, 10000, &h, p, n);
+        if (rc <= 0) return rc ? rc : -ETIMEDOUT;
+    } while (h.opcode != op);
+    return 0;
+}
+
+static bool parse_number(const char *s, uint32_t *out)
+{
+    if (!s || !*s || strspn(s, "0123456789") != strlen(s)) return false;
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || *end || v > UINT32_MAX) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static uint32_t number(const char *s)
+{
+    uint32_t value;
+    return parse_number(s, &value) ? value : 0;
+}
+
+static int setup(app *a, const char *name, uint32_t w, uint32_t h)
+{
+    n2t_client *c = a->client;
+    int rc = n2t_client_handshake(c, N2T_CLIENT_ROLE_PLUGIN,
+                                  N2T_CAP_DRAW_LIST | N2T_CAP_PUBSUB | N2T_CAP_INPUT_CONTEXT |
+                                      N2T_CAP_SHARING,
+                                  "n2t-term");
+    if (rc) return rc;
+    const uint8_t *p;
+    size_t n;
+    a->session = number(name);
+    if (name && !a->session) {
+        rc = n2t_client_session_list(c);
+        if (!rc) rc = expect(a, N2T_OP_SESSION_LIST_REPLY, &p, &n);
+        if (rc) return rc;
+        n2t_session_list_reply list;
+        if (n2t_decode_session_list_reply(&list, p, n) != (int)n) return -EPROTO;
+        n2t_bytes data = list.sessions;
+        while (data.len) {
+            n2t_session_info info;
+            int k = n2t_decode_session_info(&info, data.data, data.len);
+            if (k <= 0) return -EPROTO;
+            if (info.name.len == strlen(name) && !memcmp(info.name.data, name, info.name.len)) {
+                a->session = info.session_id;
+                break;
+            }
+            data.data += k;
+            data.len -= k;
+        }
+    }
+    if (a->session) {
+        rc = n2t_client_session_attach(c, a->session, false);
+    } else {
+        rc = n2t_client_session_create(c, name ? name : "n2t-term");
+        if (!rc) rc = expect(a, N2T_OP_SESSION_CREATE, &p, &n);
+        if (rc) return rc;
+        n2t_session_create s;
+        if (n2t_decode_session_create(&s, p, n) != (int)n || !s.session_id) return -EPROTO;
+        a->session = s.session_id;
+    }
+    if (!rc) rc = n2t_client_surface_create(c, a->session, w, h, 1);
+    if (!rc) rc = expect(a, N2T_OP_SURFACE_CREATE, &p, &n);
+    if (rc) return rc;
+    n2t_surface_create surface;
+    if (n2t_decode_surface_create(&surface, p, n) != (int)n || !surface.surface_id)
+        return -EPROTO;
+    a->surface = surface.surface_id;
+#ifndef __linux__
+    return n2t_client_surface_title(c, a->surface, "n2t-term");
+#else
+    return 0;
+#endif
+}
+
+#define DECODE(type, var) \
+    n2t_##type var; \
+    if (n2t_decode_##type(&var, p, n) != (int)n) return -EPROTO
+
+static int clipboard_set(app *a, n2t_bytes data)
+{
+    static const char mime[] = "text/plain;charset=utf-8";
+    if (!(n2t_client_get_info(a->client)->caps & N2T_CAP_SHARING) ||
+        (uint64_t)data.len + 8 + sizeof mime - 1 > n2t_client_get_info(a->client)->max_payload_len ||
+        !n2t_paste_valid((const char *)data.data, data.len)) return 0;
+    return n2t_client_clipboard_set(a->client, a->surface, mime, data);
+}
+
+static int dispatch(app *a, uint16_t op, const uint8_t *p, size_t n)
+{
+    n2t_term *t = a->term;
+    int rc = 0;
+    switch (op) {
+    case N2T_OP_INPUT_SOURCE:
+    case N2T_OP_KEY_EVENT:
+    case N2T_OP_TEXT_EDITING:
+    case N2T_OP_TEXT_INPUT:
+        rc = n2t_term_dispatch_keyboard(t, op, p, n);
+        break;
+    case N2T_OP_POINTER_EVENT: {
+        DECODE(pointer_event, e);
+        rc = n2t_term_dispatch_pointer(t, &e, &a->frame.dirty);
+        break;
+    }
+    case N2T_OP_SCROLL_EVENT: {
+        DECODE(scroll_event, e);
+        return n2t_term_dispatch_scroll(t, &e, &a->frame.dirty);
+    }
+    case N2T_OP_RESIZE_EVENT: {
+        DECODE(resize_event, e);
+        a->frame.dirty = true;
+        return n2t_term_handle_resize(t, e.width, e.height);
+    }
+    case N2T_OP_SURFACE_CONFIGURE: {
+        DECODE(surface_configure, e);
+        a->frame.dirty = true;
+        return n2t_term_handle_resize(t, e.width, e.height);
+    }
+    case N2T_OP_FOCUS_EVENT: {
+        DECODE(focus_event, e);
+        return n2t_term_dispatch_focus(t, e.focused, &a->frame.dirty);
+    }
+    case N2T_OP_CLIPBOARD_DATA:
+        /* This producer never issues CLIPBOARD_GET. */
+        return 0;
+    case N2T_OP_SURFACE_DETACH:
+    case N2T_OP_SURFACE_ATTACH:
+        n2t_term_cancel_input(t);
+        a->frame.force = true;
+        break;
+    case N2T_OP_SURFACE_DESTROY:
+        a->done = true;
+        break;
+    }
+    if (rc) return rc;
+    n2t_bytes selection = n2t_term_take_selection(t);
+    return selection.len ? clipboard_set(a, selection) : 0;
+}
+
+static int output(app *a)
+{
+    bool dirty, title, cwd;
+    n2t_bytes clip;
+    int rc = n2t_term_poll_pty(a->term, &dirty, &title, &cwd, &clip);
+    if (rc < 0) return rc;
+    a->done = rc == 1;
+    a->frame.dirty |= dirty;
+#ifndef __linux__
+    a->title_pending |= title;
+#endif
+    rc = clip.data ? clipboard_set(a, clip) : 0;
+    free((void *)clip.data);
+    if (!rc && cwd && (n2t_client_get_info(a->client)->caps & N2T_CAP_PUBSUB)) {
+        const char *path = n2t_term_cwd(a->term);
+        n2t_bytes data = {(const uint8_t *)path, (uint32_t)strlen(path)};
+        rc = n2t_client_event_publish(a->client, a->session, "cwd.changed", data);
+    }
+    return rc;
+}
+
+static int run(app *a)
+{
+    n2t_client *c = a->client;
+    a->frame.force = true;
+    const char *path = getenv("N2T_LIVE_CONFIG");
+    struct stat last = {0};
+    int64_t next_check = path ? 0 : -1;
+#ifdef __linux__
+    char program[33] = "";
+    next_check = 0;
+#endif
+    for (;;) {
+        int rc;
+        unsigned received = 0;
+        while (!a->done && received < N2T_TERM_INPUT_BATCH &&
+               !n2t_term_input_paused(a->term)) {
+            n2t_header h;
+            const uint8_t *p;
+            size_t n;
+            rc = receive(a, 0, &h, &p, &n);
+            if (rc < 0) return rc;
+            if (!rc) break;
+            received++;
+            if (h.target_id == a->surface && (rc = dispatch(a, h.opcode, p, n))) return rc;
+        }
+        /* When the PTY falls behind, leave incoming frames in the client
+         * or transport. Keep sending output without stepping the reader. */
+        bool paused = n2t_term_input_paused(a->term);
+        if (paused && !a->done && n2t_client_want_write(c)) {
+            rc = n2t_client_flush(c, 0);
+            if (rc && rc != -EAGAIN) return rc;
+        }
+        bool retry = !paused && received == N2T_TERM_INPUT_BATCH;
+        int64_t now = now_ms();
+        if (next_check >= 0 && now >= next_check) {
+            n2t_live_config cfg;
+            if (n2t_live_read(path, &last, &cfg)) {
+                n2t_theme theme = n2t_theme_parse(cfg.theme);
+                n2t_term_set_theme(a->term, &theme, cfg.selection);
+                a->frame.force = true;
+            }
+#ifdef __linux__
+            char name[sizeof program];
+            if (n2t_term_fg_program(a->term, name, sizeof name) && strcmp(name, program)) {
+                strcpy(program, name);
+                a->title_pending = true;
+            }
+#endif
+            next_check = now + 250;
+        }
+#ifdef __linux__
+        const char *title = program;
+#else
+        const char *title = n2t_term_title(a->term);
+#endif
+        rc = n2t_term_queue_title(c, a->surface, title, &a->title_pending, a->done);
+        if (rc) return rc;
+        if (a->done && n2t_client_want_write(c) && (rc = n2t_client_flush(c, 10000)))
+            return rc;
+        rc = n2t_term_submit_frame(c, a->surface, a->term, &a->frame, now, retry, a->done);
+        if (rc) return rc;
+        if (a->done) return n2t_client_flush(c, 10000);
+        struct pollfd fds[] = {
+            {n2t_client_fd(c), paused ? 0 : POLLIN, 0},
+            {n2t_client_want_write(c) ? n2t_client_write_fd(c) : -1, POLLOUT, 0},
+            {n2t_term_fd(a->term), POLLIN | (n2t_term_want_write(a->term) ? POLLOUT : 0), 0},
+            {n2t_term_exit_fd(a->term), POLLIN, 0},
+        };
+        /* Service ready PTYs even during continuous input. A full batch
+         * can leave more messages in the client without fd readiness. */
+        int64_t wake = next_check;
+        int64_t blink = a->frame.blink_deadline;
+        if (!a->frame.dirty && blink && (wake < 0 || blink < wake)) wake = blink;
+        int64_t sync_deadline = a->frame.sync_deadline;
+        if (sync_deadline > now && (wake < 0 || sync_deadline < wake)) wake = sync_deadline;
+        rc = poll(fds, sizeof fds / sizeof *fds, retry ? 0 : remaining(wake));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return -errno;
+        if (paused && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
+            return -ECONNRESET;
+        /* A background job can keep the slave open after the shell exits.
+         * Drain final output even if only the process descriptor woke us. */
+        bool exited = fds[3].revents & (POLLIN | POLLHUP);
+        if ((fds[2].revents || exited) && (rc = output(a))) return rc;
+        if (exited) a->done = true;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *uri, *session, *cwd, *shell, *width, *height, *cw, *ch, *lines;
+    const char *selection = NULL;
+    flag_program(.help = "Run a persistent n2t terminal.");
+    flag_add(&uri, "--connect", .nargs = 1, .defaults = "unix://", .help = "Server URI");
+    flag_add(&session, "--session", .nargs = 1, .help = "Session name or existing ID");
+    flag_add(&cwd, "--cwd", .nargs = 1, .help = "Initial working directory");
+    flag_add(&shell, "--shell", .nargs = 1, .help = "Shell executable");
+    flag_add(&width, "--width", .nargs = 1, .defaults = "800", .help = "Width in pixels");
+    flag_add(&height, "--height", .nargs = 1, .defaults = "480", .help = "Height in pixels");
+    flag_add(&cw, "--cell-w", .nargs = 1, .help = "Cell width in pixels");
+    flag_add(&ch, "--cell-h", .nargs = 1, .help = "Cell height in pixels");
+    flag_add(&lines, "--scrollback", .nargs = 1, .defaults = "10000", .help = "Scrollback lines");
+    flag_add(&selection, "--selection", .nargs = 1, .help = "Selection foreground/background RRGGBB/RRGGBB");
+    if (flag_parse(&argc, &argv)) return 1;
+    if (!selection) selection = getenv("N2T_TERM_SELECTION");
+    uint32_t selection_fg, selection_bg;
+    if (!n2t_term_parse_selection(selection, &selection_fg, &selection_bg)) {
+        fprintf(stderr, "n2t-term: --selection must be RRGGBB/RRGGBB\n");
+        flag_free();
+        return 1;
+    }
+    uint32_t scrollback;
+    if (!parse_number(lines, &scrollback)) {
+        fprintf(stderr, "n2t-term: --scrollback must be a decimal integer from 0 to 4294967295\n");
+        flag_free();
+        return 1;
+    }
+    n2t_grid grid = n2t_grid_env();
+    uint32_t w = number(width), h = number(height);
+    uint32_t x = cw ? number(cw) : (uint32_t)grid.cw;
+    uint32_t y = ch ? number(ch) : (uint32_t)grid.ch;
+    if (argc != 1 || !x || !y || x > UINT16_MAX || y > UINT16_MAX || w < x || h < y ||
+        w/x > UINT16_MAX || h/y > UINT16_MAX || (session && !*session)) {
+        flag_show_help(STDERR_FILENO);
+        flag_free();
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    app a = {.client = n2t_client_connect_uri(uri, NULL)};
+    int rc = a.client ? setup(&a, session, w, h) : -errno;
+    const char *report = getenv("N2T_TERM_SURFACE_FD");
+    if (!rc && report) {
+        uint32_t fd = number(report);
+        if (fd <= STDERR_FILENO || fd > INT_MAX)
+            rc = -EINVAL;
+        else {
+            if (send(fd, &a.surface, sizeof a.surface, 0) < 0) rc = -errno;
+            close(fd);
+        }
+        unsetenv("N2T_TERM_SURFACE_FD");
+    }
+    if (!rc) {
+        n2t_term_opts opts = {.cwd = cwd, .shell = shell, .cols = w/x, .rows = h/y,
+                              .cell_w = x, .cell_h = y, .scrollback = scrollback, .surface_id = a.surface};
+        opts.selection_fg = selection_fg;
+        opts.selection_bg = selection_bg;
+        a.term = n2t_term_create(&opts);
+        rc = a.term ? n2t_term_handle_resize(a.term, w, h) : -errno;
+    }
+    if (!rc) rc = n2t_draw_builder_init(&a.frame.draw);
+    if (!rc) rc = run(&a);
+    if (rc) fprintf(stderr, "n2t-term: %s\n", strerror(-rc));
+    n2t_draw_builder_free(&a.frame.draw);
+    n2t_term_destroy(a.term);
+    n2t_client_destroy(a.client);
+    flag_free();
+    return rc != 0;
+}

@@ -1,0 +1,1014 @@
+#include "vt_selection.h"
+#include "vt_render.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ghostty/vt.h>
+
+typedef struct {
+    GhosttyTrackedGridRef origin;
+    GhosttyTerminalScreen screen;
+    bool live;
+} copy_view;
+
+struct n2t_vt {
+    GhosttyTerminal term;
+    copy_view copy, pending_restore;
+    GhosttyRenderState state;
+    GhosttyRenderStateRowIterator rows;
+    GhosttyRenderStateRowCells cells;
+    GhosttyKeyEncoder keyboard;
+    GhosttyKeyEvent key;
+    GhosttyMouseEncoder mouse;
+    GhosttyMouseEvent pointer;
+    uint16_t width, height;
+    bool stale, sync_released, blink_hidden;
+    char *title, *cwd;
+    uint8_t *clipboard;
+    size_t clipboard_len;
+    n2t_vt_reply_cb reply;
+    void *reply_ctx;
+    n2t_buf text, delta;
+    GhosttyRenderStateCursor last_cursor;
+    uint32_t last_fg, last_bg, last_cursor_color;
+};
+
+static int status(GhosttyResult r)
+{
+    switch (r) {
+    case GHOSTTY_SUCCESS: return 0;
+    case GHOSTTY_OUT_OF_MEMORY: return -ENOMEM;
+    case GHOSTTY_OUT_OF_SPACE: return -ENOBUFS;
+    case GHOSTTY_INVALID_VALUE: return -EINVAL;
+    default: return -EIO;
+    }
+}
+
+#define CHECK(call) do { int err_ = status(call); if (err_) return err_; } while (0)
+
+static GhosttyColorRgb rgb(uint32_t c)
+{
+    return (GhosttyColorRgb){c >> 24, (c >> 16) & 255, (c >> 8) & 255};
+}
+
+static uint32_t rgba(GhosttyColorRgb c)
+{
+    return (uint32_t)c.r << 24 | (uint32_t)c.g << 16 | (uint32_t)c.b << 8 | 255;
+}
+
+static void write_pty(GhosttyTerminal term, void *ctx, const uint8_t *bytes, size_t len)
+{
+    (void)term;
+    n2t_vt *vt = ctx;
+    if (vt->reply) vt->reply(vt->reply_ctx, bytes, len);
+}
+
+static bool attributes(GhosttyTerminal term, void *ctx, GhosttyDeviceAttributes *attrs)
+{
+    (void)term;
+    (void)ctx;
+    *attrs = (GhosttyDeviceAttributes){
+        .primary = {.conformance_level = 62, .features = {22}, .num_features = 1},
+        .secondary = {.device_type = 1},
+    };
+    return true;
+}
+
+static char *copy_string(GhosttyString s)
+{
+    char *p = malloc(s.len + 1);
+    if (p) {
+        if (s.len) memcpy(p, s.ptr, s.len);
+        p[s.len] = 0;
+    }
+    return p;
+}
+
+static void clipboard_write(GhosttyTerminal term, void *ctx, const GhosttyClipboardWrite *write)
+{
+    (void)term;
+    n2t_vt *vt = ctx;
+    GhosttyClipboardWriteReply reply = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
+    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
+    if (write->contents_len <= 1) {
+        GhosttyClipboardContent c = {0};
+        if (write->contents_len) c = write->contents[0];
+        if (!c.mime.len || (c.mime.len >= 5 && !memcmp(c.mime.ptr, "text/", 5))) {
+            uint8_t *copy = (uint8_t *)copy_string(c.data);
+            if (copy) {
+                free(vt->clipboard);
+                vt->clipboard = copy;
+                vt->clipboard_len = c.data.len;
+                reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+            } else reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;
+        }
+    }
+    write->reply(write, &reply);
+}
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void decode_path(char *uri)
+{
+    if (strncmp(uri, "file://", 7)) return;
+    char *src = strchr(uri + 7, '/'), *dst = uri;
+    while (src && *src && *src != '?' && *src != '#') {
+        if (*src == '%' && src[1] && src[2]) {
+            int a = hex_digit(src[1]), b = hex_digit(src[2]);
+            if (a >= 0 && b >= 0) {
+                if (!a && !b) { *uri = 0; return; }
+                *dst++ = (char)(16 * a + b);
+                src += 3;
+                continue;
+            }
+        }
+        *dst++ = *src++;
+    }
+    *dst = 0;
+}
+
+static void metadata(GhosttyTerminal term, GhosttyTerminalData key, char **dest)
+{
+    GhosttyString s = {0};
+    free(*dest);
+    *dest = NULL;
+    if (!ghostty_terminal_get(term, key, &s) && s.len) *dest = copy_string(s);
+}
+
+static void render_hold(GhosttyTerminal term, void *ctx, bool held)
+{
+    (void)term;
+    n2t_vt *vt = ctx;
+    /* A complete synchronized update can fit in one PTY read. */
+    vt->sync_released = !held;
+}
+
+static void title_changed(GhosttyTerminal term, void *ctx)
+{
+    n2t_vt *vt = ctx;
+    metadata(term, GHOSTTY_TERMINAL_DATA_TITLE, &vt->title);
+}
+
+static void pwd_changed(GhosttyTerminal term, void *ctx)
+{
+    n2t_vt *vt = ctx;
+    metadata(term, GHOSTTY_TERMINAL_DATA_PWD, &vt->cwd);
+    if (vt->cwd) decode_path(vt->cwd);
+}
+
+/* Ghostty takes callback addresses through const void *. Copy the ABI
+ * representation without a non-ISO function-to-object pointer cast. */
+#define CALLBACK(option, type, fn) do {                                     \
+    type callback_ = fn;                                                     \
+    const void *value_;                                                      \
+    _Static_assert(sizeof(callback_) == sizeof(value_), "callback ABI");     \
+    memcpy(&value_, &callback_, sizeof(value_));                             \
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_##option, value_)); \
+} while (0)
+
+static int configure(n2t_vt *vt, size_t lines, const uint32_t *palette, const n2t_theme *theme)
+{
+    static const uint8_t ansi[] = {3, 8, 11, 10, 13, 14, 12, 6};
+    GhosttyColorRgb colors[256], front = rgb(theme->fg), back = rgb(theme->bg),
+                    cursor = rgb(theme->cursor);
+    const char *style = getenv("N2T_TERM_CURSOR_STYLE");
+    const char *blink = getenv("N2T_TERM_CURSOR_BLINK");
+    GhosttyCursorStyle shape = GHOSTTY_CURSOR_STYLE_BLOCK;
+    if (style && !strcmp(style, "bar")) shape = GHOSTTY_CURSOR_STYLE_BAR;
+    if (style && !strcmp(style, "underline")) shape = GHOSTTY_CURSOR_STYLE_UNDERLINE;
+    bool blinking = blink && (!strcmp(blink, "1") || !strcmp(blink, "true"));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &shape));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blinking));
+    ghostty_color_palette_default(colors);
+    for (int i = 0; i < 16; ++i)
+        colors[i] = rgb(palette ? palette[i] : theme->base[ansi[i % 8]]);
+    size_t bytes = lines ? SIZE_MAX : 0;
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &front));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &back));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &cursor));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, colors));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_USERDATA, vt));
+    CALLBACK(RENDER_HOLD, GhosttyTerminalRenderHoldFn, render_hold);
+    CALLBACK(WRITE_PTY, GhosttyTerminalWritePtyFn, write_pty);
+    CALLBACK(DEVICE_ATTRIBUTES, GhosttyTerminalDeviceAttributesFn, attributes);
+    CALLBACK(CLIPBOARD_WRITE, GhosttyTerminalClipboardWriteFn, clipboard_write);
+    CALLBACK(TITLE_CHANGED, GhosttyTerminalTitleChangedFn, title_changed);
+    CALLBACK(PWD_CHANGED, GhosttyTerminalPwdChangedFn, pwd_changed);
+    return 0;
+}
+
+n2t_vt *n2t_vt_create(uint16_t cols, uint16_t rows, uint32_t max_scrollback,
+                      const uint32_t palette16[16], const n2t_theme *theme)
+{
+    if (!cols || !rows || !theme) return NULL;
+    n2t_vt *vt = calloc(1, sizeof *vt);
+    if (!vt) return NULL;
+    vt->width = cols;
+    vt->height = rows;
+    vt->stale = true;
+    if (n2t_buf_init(&vt->text, N2T_MAX_PAYLOAD_LEN) ||
+        n2t_buf_init(&vt->delta, N2T_MAX_PAYLOAD_LEN) ||
+        ghostty_terminal_new(NULL, &vt->term, cols, rows) ||
+        ghostty_render_state_new(NULL, &vt->state) ||
+        ghostty_render_state_row_iterator_new(NULL, &vt->rows) ||
+        ghostty_render_state_row_cells_new(NULL, &vt->cells) ||
+        ghostty_key_encoder_new(NULL, &vt->keyboard) ||
+        ghostty_key_event_new(NULL, &vt->key) ||
+        ghostty_mouse_encoder_new(NULL, &vt->mouse) ||
+        ghostty_mouse_event_new(NULL, &vt->pointer) ||
+        configure(vt, max_scrollback, palette16, theme)) {
+        n2t_vt_destroy(vt);
+        return NULL;
+    }
+    return vt;
+}
+
+void n2t_vt_destroy(n2t_vt *vt)
+{
+    if (!vt) return;
+    ghostty_mouse_event_free(vt->pointer);
+    ghostty_mouse_encoder_free(vt->mouse);
+    ghostty_key_event_free(vt->key);
+    ghostty_key_encoder_free(vt->keyboard);
+    ghostty_render_state_row_cells_free(vt->cells);
+    ghostty_render_state_row_iterator_free(vt->rows);
+    ghostty_render_state_free(vt->state);
+    ghostty_tracked_grid_ref_free(vt->copy.origin);
+    ghostty_tracked_grid_ref_free(vt->pending_restore.origin);
+    ghostty_terminal_free(vt->term);
+    n2t_buf_free(&vt->text);
+    n2t_buf_free(&vt->delta);
+    free(vt->title);
+    free(vt->cwd);
+    free(vt->clipboard);
+    free(vt);
+}
+
+void n2t_vt_set_reply_cb(n2t_vt *vt, n2t_vt_reply_cb cb, void *ctx)
+{
+    vt->reply = cb;
+    vt->reply_ctx = ctx;
+}
+
+static bool mode_enabled(const n2t_vt *vt, GhosttyMode mode)
+{
+    GhosttyTerminalModeConfig config = {.mode = mode};
+    return !ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_MODE, &config) && config.value;
+}
+
+bool n2t_vt_focus_reporting(const n2t_vt *vt)
+{
+    return mode_enabled(vt, GHOSTTY_MODE_FOCUS_EVENT);
+}
+
+bool n2t_vt_sync_output(const n2t_vt *vt)
+{
+    return mode_enabled(vt, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT);
+}
+
+bool n2t_vt_take_sync_release(n2t_vt *vt)
+{
+    bool released = vt->sync_released;
+    vt->sync_released = false;
+    return released;
+}
+
+bool n2t_vt_bracketed_paste(const n2t_vt *vt)
+{
+    return mode_enabled(vt, GHOSTTY_MODE_BRACKETED_PASTE);
+}
+
+int n2t_vt_resize(n2t_vt *vt, uint16_t cols, uint16_t rows)
+{
+    if (!vt || !cols || !rows) return -EINVAL;
+    CHECK(ghostty_terminal_resize(vt->term, cols, rows, 1, 1));
+    vt->width = cols;
+    vt->height = rows;
+    vt->stale = true;
+    return 0;
+}
+
+int n2t_vt_scroll_viewport(n2t_vt *vt, int delta_lines)
+{
+    if (!vt) return -EINVAL;
+    GhosttyTerminalScrollViewport scroll = {
+        .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, .value.delta = delta_lines,
+    };
+    CHECK(ghostty_terminal_scroll_viewport(vt->term, scroll));
+    vt->stale = true;
+    return 0;
+}
+
+int n2t_vt_viewport_offset(n2t_vt *vt, uint64_t *offset)
+{
+    GhosttyTerminalScrollbar bar;
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
+    *offset = bar.offset;
+    return 0;
+}
+
+int n2t_vt_copy_begin(n2t_vt *vt)
+{
+    GhosttyPoint top = {.tag = GHOSTTY_POINT_TAG_VIEWPORT};
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &vt->copy.screen));
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &vt->copy.live));
+    CHECK(ghostty_terminal_grid_ref_track(vt->term, top, &vt->copy.origin));
+    return 0;
+}
+
+static bool copy_screen_active(n2t_vt *vt, copy_view view)
+{
+    GhosttyTerminalScreen screen;
+    return !ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) &&
+           screen == view.screen;
+}
+
+static bool copy_origin_row(copy_view view, uint64_t *row)
+{
+    GhosttyPointCoordinate origin;
+    if (ghostty_tracked_grid_ref_point(view.origin, GHOSTTY_POINT_TAG_SCREEN, &origin))
+        return false;
+    *row = origin.y;
+    return true;
+}
+
+static bool scroll_to_row(n2t_vt *vt, uint64_t row)
+{
+    GhosttyTerminalScrollViewport scroll = {.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+                                            .value.row = row};
+    if (ghostty_terminal_scroll_viewport(vt->term, scroll)) return false;
+    vt->stale = true;
+    return true;
+}
+
+/* The mux moves up from its entry viewport. New PTY lines may move
+ * the live viewport, and pruning can renumber every retained row. */
+bool n2t_vt_copy_hold(n2t_vt *vt, int scroll, int first)
+{
+    uint64_t origin, offset;
+    if (!copy_screen_active(vt, vt->copy) || !copy_origin_row(vt->copy, &origin) ||
+        n2t_vt_viewport_offset(vt, &offset)) return false;
+    int64_t top = (int64_t)origin - scroll;
+    if (top < 0 || top + first < 0) return false;
+    if ((uint64_t)top == offset) return true;
+    return scroll_to_row(vt, top) && !n2t_vt_viewport_offset(vt, &offset) &&
+           offset == (uint64_t)top;
+}
+
+static bool restore_view(n2t_vt *vt, copy_view view)
+{
+    bool moved = false;
+    if (view.live) {
+        bool live = false;
+        ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &live);
+        if (!live) {
+            GhosttyTerminalScrollViewport bottom = {.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM};
+            moved = !ghostty_terminal_scroll_viewport(vt->term, bottom);
+            vt->stale |= moved;
+        }
+    } else {
+        /* Fall back to the oldest retained row on eviction. */
+        uint64_t offset, row = 0;
+        copy_origin_row(view, &row);
+        if (n2t_vt_viewport_offset(vt, &offset) || offset != row) moved = scroll_to_row(vt, row);
+    }
+    ghostty_tracked_grid_ref_free(view.origin);
+    return moved;
+}
+
+bool n2t_vt_copy_end(n2t_vt *vt)
+{
+    copy_view view = vt->copy;
+    vt->copy = (copy_view){0};
+    /* Only the primary screen has history. A full-screen application
+     * can hide it before we have a chance to undo local scrolling. */
+    if (view.screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) {
+        ghostty_tracked_grid_ref_free(view.origin);
+        return false;
+    }
+    if (copy_screen_active(vt, view)) return restore_view(vt, view);
+    vt->pending_restore = view;
+    return false;
+}
+
+int n2t_vt_feed(n2t_vt *vt, const uint8_t *bytes, size_t len)
+{
+    if (!vt || (!bytes && len)) return -EINVAL;
+    if (len) {
+        ghostty_terminal_vt_write(vt->term, bytes, len);
+        vt->stale = true;
+        if (vt->pending_restore.origin && copy_screen_active(vt, vt->pending_restore)) {
+            restore_view(vt, vt->pending_restore);
+            vt->pending_restore = (copy_view){0};
+        }
+    }
+    return 0;
+}
+
+static int format_selection(GhosttyFormatter fmt, GhosttySelection *selection, n2t_buf *out)
+{
+    bool unwrap = true;
+    CHECK(ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_SELECTION, selection));
+    CHECK(ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap));
+    size_t len;
+    GhosttyResult r = ghostty_formatter_format_buf(fmt, out->data, out->cap, &len);
+    if (r == GHOSTTY_OUT_OF_SPACE) {
+        int rc = n2t_buf_reserve(out, len);
+        if (rc) return rc;
+        r = ghostty_formatter_format_buf(fmt, out->data, out->cap, &len);
+    }
+    CHECK(r);
+    out->len = len;
+    return 0;
+}
+
+/* Plain formatting drops trailing blank rows. If the selection ends
+ * in one, recover any missing hard breaks before its selected padding. */
+static int finish_selection(n2t_vt *vt, GhosttyPoint a, GhosttyPoint b, n2t_buf *out)
+{
+    GhosttyPointCoordinate start = a.value.coordinate, end = b.value.coordinate;
+    int left = start.y == end.y ? start.x : 0;
+    size_t spaces = 0, breaks = 0;
+    GhosttyGridRef ref;
+    for (int x = end.x; x >= left; --x) {
+        b.value.coordinate.x = x;
+        GhosttyCell cell;
+        GhosttyCellWide wide;
+        uint32_t cp;
+        CHECK(ghostty_terminal_grid_ref(vt->term, b, &ref));
+        CHECK(ghostty_grid_ref_cell(&ref, &cell));
+        CHECK(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CODEPOINT, &cp));
+        if (cp && cp != ' ') break;
+        CHECK(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide));
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) break;
+        ++spaces;
+    }
+    if (spaces == (size_t)end.x + 1 && start.y < end.y) {
+        for (; a.value.coordinate.y < end.y; ++a.value.coordinate.y) {
+            GhosttyRow row;
+            bool wrap;
+            CHECK(ghostty_terminal_grid_ref(vt->term, a, &ref));
+            CHECK(ghostty_grid_ref_row(&ref, &row));
+            CHECK(ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrap));
+            if (!wrap) ++breaks;
+        }
+        for (size_t i = 0; breaks && i < out->len; ++i)
+            if (out->data[i] == '\n') --breaks;
+    }
+    if (!spaces && !breaks) return 0;
+    int rc = n2t_buf_reserve(out, breaks + spaces);
+    if (rc) return rc;
+    memset(out->data + out->len, '\n', breaks);
+    memset(out->data + out->len + breaks, ' ', spaces);
+    out->len += breaks + spaces;
+    return 0;
+}
+
+int n2t_vt_copy_range(n2t_vt *vt, int x0, int y0, int x1, int y1, n2t_buf *out)
+{
+    n2t_buf_clear(out);
+    GhosttyTerminalScrollbar bar;
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
+    int64_t first = (int64_t)bar.offset + y0, last = (int64_t)bar.offset + y1;
+    /* History can disappear during a selection (e.g. a screen switch). */
+    if (first < 0 || last < first || (uint64_t)last >= bar.total ||
+        x0 < 0 || x0 >= vt->width || x1 < 0 || x1 >= vt->width) return 0;
+    GhosttyPoint a = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {x0, first}};
+    GhosttyPoint b = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {x1, last}};
+    GhosttySelection selection = {0};
+    CHECK(ghostty_terminal_grid_ref(vt->term, a, &selection.start));
+    CHECK(ghostty_terminal_grid_ref(vt->term, b, &selection.end));
+    GhosttyFormatter fmt;
+    CHECK(ghostty_formatter_terminal_new(NULL, &fmt, vt->term));
+    int rc = format_selection(fmt, &selection, out);
+    ghostty_formatter_free(fmt);
+    return rc ? rc : finish_selection(vt, a, b, out);
+}
+
+const char *n2t_vt_title(const n2t_vt *vt) { return vt->title ? vt->title : ""; }
+const char *n2t_vt_cwd(const n2t_vt *vt) { return vt->cwd ? vt->cwd : ""; }
+
+uint8_t *n2t_vt_take_osc52_clipboard(n2t_vt *vt, size_t *len)
+{
+    uint8_t *data = vt->clipboard;
+    if (len) *len = vt->clipboard_len;
+    vt->clipboard = NULL;
+    vt->clipboard_len = 0;
+    return data;
+}
+
+/* USB HID keyboard page, with a US fallback for events without layout text. */
+static GhosttyKey lookup_key(uint32_t id, uint32_t *base)
+{
+    /* Accept both SDL's bare usage and a full HID keyboard page usage.
+     * Leave other pages outside the keyboard lookup range. */
+    if ((id >> 16) == 7) id &= 0xffff;
+    static const GhosttyKey keys[] = {
+        [0x28] = GHOSTTY_KEY_ENTER, GHOSTTY_KEY_ESCAPE, GHOSTTY_KEY_BACKSPACE,
+        GHOSTTY_KEY_TAB, GHOSTTY_KEY_SPACE, GHOSTTY_KEY_MINUS, GHOSTTY_KEY_EQUAL,
+        GHOSTTY_KEY_BRACKET_LEFT, GHOSTTY_KEY_BRACKET_RIGHT, GHOSTTY_KEY_BACKSLASH,
+        GHOSTTY_KEY_BACKSLASH, GHOSTTY_KEY_SEMICOLON, GHOSTTY_KEY_QUOTE,
+        GHOSTTY_KEY_BACKQUOTE, GHOSTTY_KEY_COMMA, GHOSTTY_KEY_PERIOD,
+        GHOSTTY_KEY_SLASH, GHOSTTY_KEY_CAPS_LOCK,
+        [0x46] = GHOSTTY_KEY_PRINT_SCREEN, GHOSTTY_KEY_SCROLL_LOCK, GHOSTTY_KEY_PAUSE,
+        GHOSTTY_KEY_INSERT, GHOSTTY_KEY_HOME, GHOSTTY_KEY_PAGE_UP, GHOSTTY_KEY_DELETE,
+        GHOSTTY_KEY_END, GHOSTTY_KEY_PAGE_DOWN, GHOSTTY_KEY_ARROW_RIGHT,
+        GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_DOWN, GHOSTTY_KEY_ARROW_UP,
+        GHOSTTY_KEY_NUM_LOCK, GHOSTTY_KEY_NUMPAD_DIVIDE, GHOSTTY_KEY_NUMPAD_MULTIPLY,
+        GHOSTTY_KEY_NUMPAD_SUBTRACT, GHOSTTY_KEY_NUMPAD_ADD, GHOSTTY_KEY_NUMPAD_ENTER,
+        [0x62] = GHOSTTY_KEY_NUMPAD_0, GHOSTTY_KEY_NUMPAD_DECIMAL,
+        GHOSTTY_KEY_INTL_BACKSLASH, GHOSTTY_KEY_CONTEXT_MENU,
+        [0x67] = GHOSTTY_KEY_NUMPAD_EQUAL,
+        [0xe0] = GHOSTTY_KEY_CONTROL_LEFT, GHOSTTY_KEY_SHIFT_LEFT,
+        GHOSTTY_KEY_ALT_LEFT, GHOSTTY_KEY_META_LEFT, GHOSTTY_KEY_CONTROL_RIGHT,
+        GHOSTTY_KEY_SHIFT_RIGHT, GHOSTTY_KEY_ALT_RIGHT, GHOSTTY_KEY_META_RIGHT,
+    };
+    if (id >= 4 && id <= 0x1d) {
+        *base = 'a' + id - 4;
+        return GHOSTTY_KEY_A + id - 4;
+    }
+    if (id >= 0x1e && id <= 0x27) {
+        *base = "1234567890"[id - 0x1e];
+        return GHOSTTY_KEY_DIGIT_0 + (*base - '0');
+    }
+    if (id >= 0x2c && id <= 0x38) *base = " -=[]\\#;'`,./"[id - 0x2c];
+    if (id >= 0x3a && id <= 0x45) return GHOSTTY_KEY_F1 + id - 0x3a;
+    if (id >= 0x59 && id <= 0x61) return GHOSTTY_KEY_NUMPAD_1 + id - 0x59;
+    if (id >= 0x68 && id <= 0x73) return GHOSTTY_KEY_F13 + id - 0x68;
+    return id < sizeof keys / sizeof keys[0] ? keys[id] : GHOSTTY_KEY_UNIDENTIFIED;
+}
+
+static GhosttyMods mods(uint32_t flags)
+{
+    return ((flags & N2T_MODIFIER_SHIFT) ? GHOSTTY_MODS_SHIFT : 0) |
+           ((flags & N2T_MODIFIER_CTRL) ? GHOSTTY_MODS_CTRL : 0) |
+           ((flags & N2T_MODIFIER_ALT) ? GHOSTTY_MODS_ALT : 0) |
+           ((flags & N2T_MODIFIER_SUPER) ? GHOSTTY_MODS_SUPER : 0);
+}
+
+int n2t_vt_encode_key(n2t_vt *vt, uint32_t hid_usage, uint32_t modifiers, uint8_t action,
+                      const char *utf8, size_t utf8_len, uint8_t *out, size_t cap, size_t *out_len)
+{
+    static const GhosttyKeyAction actions[] = {
+        GHOSTTY_KEY_ACTION_RELEASE, GHOSTTY_KEY_ACTION_PRESS, GHOSTTY_KEY_ACTION_REPEAT
+    };
+    if (!vt || (!utf8 && utf8_len) || (!out && cap) || !out_len ||
+        action > N2T_KEY_ACTION_REPEAT) return -EINVAL;
+    *out_len = 0;
+    uint32_t base = 0;
+    GhosttyKey key = lookup_key(hid_usage, &base);
+    /* SDL sends printable text separately, possibly after several dead keys.
+     * Without text, Kitty would encode the US fallback as an extra press or
+     * repeat. Keep shortcuts and negotiated release reports in the encoder. */
+    if (base && !utf8_len && action != N2T_KEY_ACTION_RELEASE &&
+        !(modifiers & (N2T_MODIFIER_CTRL | N2T_MODIFIER_ALT | N2T_MODIFIER_SUPER)))
+        return 0;
+    if (utf8_len == 1 && ((uint8_t)*utf8 < 32 || *utf8 == 127)) utf8_len = 0;
+    GhosttyString text = {(const uint8_t *)utf8, utf8_len};
+    CHECK(ghostty_key_encoder_set_from_terminal(vt->keyboard, vt->term));
+    CHECK(ghostty_key_event_set_action(vt->key, actions[action]));
+    CHECK(ghostty_key_event_set_key(vt->key, key));
+    CHECK(ghostty_key_event_set_mods(vt->key, mods(modifiers)));
+    CHECK(ghostty_key_event_set_unshifted_codepoint(vt->key, base));
+    CHECK(ghostty_key_event_set_utf8(vt->key, text));
+    int rc = status(ghostty_key_encoder_encode(vt->keyboard, vt->key, out, cap, out_len));
+    /* A reused event must not keep borrowing the caller's text. */
+    CHECK(ghostty_key_event_set_utf8(vt->key, (GhosttyString){0}));
+    return rc;
+}
+
+int n2t_vt_encode_mouse(n2t_vt *vt, uint16_t col, uint16_t row, uint32_t button, uint8_t action,
+                        uint32_t modifiers, uint8_t *out, size_t cap, size_t *out_len)
+{
+    static const GhosttyMouseAction actions[] = {
+        GHOSTTY_MOUSE_ACTION_MOTION, GHOSTTY_MOUSE_ACTION_PRESS, GHOSTTY_MOUSE_ACTION_RELEASE
+    };
+    static const GhosttyMouseButton buttons[] = {
+        GHOSTTY_MOUSE_BUTTON_UNKNOWN, GHOSTTY_MOUSE_BUTTON_LEFT, GHOSTTY_MOUSE_BUTTON_MIDDLE,
+        GHOSTTY_MOUSE_BUTTON_RIGHT, GHOSTTY_MOUSE_BUTTON_FOUR, GHOSTTY_MOUSE_BUTTON_FIVE,
+    };
+    if (!vt || !out_len || (!out && cap) || action > N2T_POINTER_ACTION_RELEASE ||
+        button >= sizeof buttons / sizeof buttons[0] || (!button && action != N2T_POINTER_ACTION_MOVE) ||
+        col >= vt->width || row >= vt->height) return -EINVAL;
+    *out_len = 0;
+    GhosttyMouseEncoderSize size = GHOSTTY_INIT_SIZED(GhosttyMouseEncoderSize);
+    size.screen_width = vt->width;
+    size.screen_height = vt->height;
+    size.cell_width = size.cell_height = 1;
+    bool pressed = button && action != N2T_POINTER_ACTION_RELEASE;
+    CHECK(ghostty_mouse_encoder_set_from_terminal(vt->mouse, vt->term));
+    CHECK(ghostty_mouse_encoder_set(vt->mouse, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size));
+    CHECK(ghostty_mouse_encoder_set(vt->mouse, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &pressed));
+    CHECK(ghostty_mouse_event_set_action(vt->pointer, actions[action]));
+    CHECK(ghostty_mouse_event_set_mods(vt->pointer, mods(modifiers)));
+    CHECK(ghostty_mouse_event_set_position(vt->pointer, (GhosttyMousePosition){col, row}));
+    CHECK(button ? ghostty_mouse_event_set_button(vt->pointer, buttons[button])
+                 : ghostty_mouse_event_clear_button(vt->pointer));
+    return status(ghostty_mouse_encoder_encode(vt->mouse, vt->pointer, out, cap, out_len));
+}
+
+static int refresh(n2t_vt *vt)
+{
+    if (vt->stale) {
+        CHECK(ghostty_render_state_update(vt->state, vt->term));
+        vt->stale = false;
+    }
+    return 0;
+}
+
+static int cursor_state(n2t_vt *vt, GhosttyRenderStateCursor *cursor)
+{
+    int rc = refresh(vt);
+    if (rc) return rc;
+    *cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
+    CHECK(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_CURSOR, cursor));
+    cursor->visible &= cursor->viewport_has_value;
+    return 0;
+}
+
+int n2t_vt_cursor(const n2t_vt *vt, uint16_t *col, uint16_t *row, bool *visible, uint8_t *shape)
+{
+    if (!vt) return -EINVAL;
+    GhosttyRenderStateCursor c;
+    /* Only the render cache changes during a query. */
+    int rc = cursor_state((n2t_vt *)vt, &c);
+    if (rc) return rc;
+    if (col) *col = c.viewport_x;
+    if (row) *row = c.viewport_y;
+    if (visible) *visible = c.visible;
+    if (shape) *shape = (uint8_t)c.visual_style;
+    return 0;
+}
+
+#define CELL(field, dest) ghostty_render_state_row_cells_get(vt->cells, \
+                            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_##field, dest)
+
+static int grapheme(n2t_vt *vt, n2t_string *s)
+{
+    GhosttyBuffer buf = {vt->text.data, vt->text.cap, 0};
+    GhosttyResult r = CELL(GRAPHEMES_UTF8, &buf);
+    if (r == GHOSTTY_OUT_OF_SPACE) {
+        int rc = n2t_buf_reserve(&vt->text, buf.len);
+        if (rc) return rc;
+        buf.ptr = vt->text.data;
+        buf.cap = vt->text.cap;
+        r = CELL(GRAPHEMES_UTF8, &buf);
+    }
+    CHECK(r);
+    *s = (n2t_string){(const char *)buf.ptr, (uint32_t)buf.len};
+    return 0;
+}
+
+typedef struct { uint32_t first, limit, fg, bg; } highlight;
+
+static uint32_t cursor_color(const GhosttyRenderStateColors *colors)
+{
+    return rgba(colors->cursor_has_value ? colors->cursor : colors->foreground);
+}
+
+static int brightness(uint32_t color)
+{
+    return (299 * (color >> 24) + 587 * ((color >> 16) & 255) + 114 * ((color >> 8) & 255)) / 1000;
+}
+
+/* Prefer the terminal background for reverse video. Dark OSC 12 colors
+ * can be close to that background, so fall back to black or white. */
+static uint32_t block_text(uint32_t fill, uint32_t bg)
+{
+    int light = brightness(fill);
+    if (abs(light - brightness(bg)) >= 100) return bg;
+    return light >= 128 ? 0x000000ff : 0xffffffff;
+}
+
+static bool blank(n2t_string text)
+{
+    return !text.len || (text.len == 1 && text.data[0] == ' ');
+}
+
+static int read_cell(n2t_vt *vt, const GhosttyRenderStateColors *colors, n2t_cell *cell,
+                     const highlight *selected, bool *block)
+{
+    GhosttyColorRgb fg, bg;
+    GhosttyStyle style;
+    CHECK(CELL(STYLE, &style));
+    GhosttyResult r = CELL(FG_COLOR, &fg);
+    if (r == GHOSTTY_NO_VALUE) fg = colors->foreground;
+    else CHECK(r);
+    r = CELL(BG_COLOR, &bg);
+    if (r == GHOSTTY_NO_VALUE) bg = colors->background;
+    else CHECK(r);
+    bool inverse = style.flags & GHOSTTY_STYLE_FLAG_INVERSE;
+    cell->fg = rgba(inverse ? bg : fg);
+    cell->bg = rgba(inverse ? fg : bg);
+    if (selected) {
+        cell->fg = selected->fg;
+        cell->bg = selected->bg;
+    }
+    int rc = grapheme(vt, &cell->grapheme);
+    if (rc) return rc;
+    /* Plain blanks can use the clipped rectangle. Paint an occupied
+     * block in the grid so the opaque fill cannot cover the glyph. */
+    if (block && (!blank(cell->grapheme) || style.flags)) {
+        cell->bg = cursor_color(colors);
+        cell->fg = block_text(cell->bg, rgba(colors->background));
+        *block = true;
+    }
+    if (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) cell->fg = cell->bg;
+    if (style.flags & GHOSTTY_STYLE_FLAG_BOLD) cell->style |= N2T_CELL_STYLE_BOLD;
+    if (style.flags & GHOSTTY_STYLE_FLAG_ITALIC) cell->style |= N2T_CELL_STYLE_ITALIC;
+    if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) cell->style |= N2T_CELL_STYLE_STRIKETHROUGH;
+    if (GHOSTTY_STYLE_UNDERLINE(style)) cell->style |= N2T_CELL_STYLE_UNDERLINE;
+    return 0;
+}
+
+static int begin_rows(n2t_vt *vt)
+{
+    int rc = refresh(vt);
+    if (rc) return rc;
+    return status(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                                            &vt->rows));
+}
+
+int n2t_vt_read_line(n2t_vt *vt, uint16_t row, char *out, size_t cap, size_t *out_len)
+{
+    if (!vt || !out_len || (!out && cap) || row >= vt->height) return -EINVAL;
+    int rc = begin_rows(vt);
+    if (rc) return rc;
+    for (unsigned y = 0; y <= row; ++y)
+        if (!ghostty_render_state_row_iterator_next(vt->rows)) return -EIO;
+    CHECK(ghostty_render_state_row_get(vt->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &vt->cells));
+    size_t pos = 0, end = 0;
+    while (ghostty_render_state_row_cells_next(vt->cells)) {
+        n2t_string s;
+        rc = grapheme(vt, &s);
+        if (rc) return rc;
+        if (!s.len) {
+            GhosttyCell raw;
+            GhosttyCellWide wide;
+            CHECK(CELL(RAW, &raw));
+            CHECK(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide));
+            if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
+            s = (n2t_string){" ", 1};
+        }
+        if (s.len > SIZE_MAX - pos) return -EOVERFLOW;
+        if (pos + s.len < cap) memcpy(out + pos, s.data, s.len);
+        pos += s.len;
+        if (s.len != 1 || *s.data != ' ') end = pos;
+    }
+    *out_len = end;
+    if (end >= cap) return -ENOBUFS;
+    out[end] = 0;
+    return 0;
+}
+
+static int render_colors(n2t_vt *vt, GhosttyRenderStateColors *colors)
+{
+    int rc = refresh(vt);
+    if (rc) return rc;
+    *colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
+    return status(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_COLORS, colors));
+}
+
+int n2t_vt_background(n2t_vt *vt, uint32_t *background)
+{
+    GhosttyRenderStateColors colors;
+    int rc = render_colors(vt, &colors);
+    if (rc) return rc;
+    *background = rgba(colors.background);
+    return *background != vt->last_bg;
+}
+
+static bool defaults_changed(const n2t_vt *vt, const GhosttyRenderStateColors *colors)
+{
+    return rgba(colors->foreground) != vt->last_fg || rgba(colors->background) != vt->last_bg;
+}
+
+static int clean_cells(n2t_vt *vt, const GhosttyRenderStateColors *colors)
+{
+    CHECK(ghostty_render_state_clean(vt->state));
+    vt->last_fg = rgba(colors->foreground);
+    vt->last_bg = rgba(colors->background);
+    return 0;
+}
+
+typedef struct {
+    const GhosttyRenderStateCursor *restore, *block;
+    bool painted;
+} cursor_update;
+
+/* Cursor motion can leave both the old and new rows clean. Restore the
+ * previous cell and visit the new block even on a cursor-only update. */
+static int walk(n2t_vt *vt, bool full, n2t_vt_cell_cb cb, void *ctx,
+                const GhosttyRenderStateColors *colors, const highlight *sel, cursor_update *cursor)
+{
+    const GhosttyRenderStateCursor *restore = cursor ? cursor->restore : NULL;
+    const GhosttyRenderStateCursor *block = cursor ? cursor->block : NULL;
+    int rc = begin_rows(vt);
+    if (rc) return rc;
+    GhosttyRenderStateDirty dirty;
+    CHECK(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty));
+    full |= dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || defaults_changed(vt, colors);
+    if (!full && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !restore && !block) return 0;
+    for (uint16_t y = 0; y < vt->height; ++y) {
+        if (!ghostty_render_state_row_iterator_next(vt->rows)) return -EIO;
+        bool repaint = full;
+        if (!full)
+            CHECK(ghostty_render_state_row_get(vt->rows, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                                                &repaint));
+        bool old = restore && restore->viewport_y == y && restore->viewport_x < vt->width;
+        bool current = block && block->viewport_y == y && block->viewport_x < vt->width;
+        if (!repaint && !old && !current) continue;
+        CHECK(ghostty_render_state_row_get(vt->rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                            &vt->cells));
+        uint16_t positions[2];
+        unsigned count = 0;
+        if (!repaint) {
+            if (old) positions[count++] = restore->viewport_x;
+            if (current && (!old || restore->viewport_x != block->viewport_x))
+                positions[count++] = block->viewport_x;
+        }
+        for (unsigned i = 0; i < (repaint ? vt->width : count); ++i) {
+            uint16_t x = repaint ? i : positions[i];
+            CHECK(ghostty_render_state_row_cells_select(vt->cells, x));
+            n2t_cell cell = {.col = x, .row = y};
+            uint32_t pos = (uint32_t)y * vt->width + x;
+            const highlight *selected = sel && pos >= sel->first && pos < sel->limit ? sel : NULL;
+            rc = read_cell(vt, colors, &cell, selected,
+                           current && x == block->viewport_x ? &cursor->painted : NULL);
+            if (rc) return rc;
+            rc = cb(ctx, &cell);
+            if (rc) return rc;
+        }
+    }
+    return 0;
+}
+
+int n2t_vt_snapshot_cells(n2t_vt *vt, bool full_redraw, n2t_vt_cell_cb cb, void *ctx)
+{
+    if (!vt || !cb) return -EINVAL;
+    GhosttyRenderStateColors colors;
+    int rc = render_colors(vt, &colors);
+    if (!rc) rc = walk(vt, full_redraw, cb, ctx, &colors, NULL, NULL);
+    if (rc) return rc;
+    return clean_cells(vt, &colors);
+}
+
+typedef struct {
+    n2t_buf *buf;
+    uint32_t clear_color;
+} cell_writer;
+
+static int append_cell(void *ctx, const n2t_cell *cell)
+{
+    cell_writer *writer = ctx;
+    /* A clear also covers a plain ASCII space. Keep decorated spaces and
+     * whole grapheme clusters. Zero never matches an opaque VT background,
+     * so incremental updates still erase old glyphs explicitly. */
+    if (cell->bg == writer->clear_color && !cell->style && blank(cell->grapheme)) return 0;
+    n2t_buf *buf = writer->buf;
+    int rc = n2t_buf_reserve(buf, 18u + cell->grapheme.len);
+    if (rc) return rc;
+    int n = n2t_encode_cell(buf->data + buf->len, buf->cap - buf->len, cell);
+    if (n < 0) return n;
+    buf->len += (size_t)n;
+    return 0;
+}
+
+static bool cursor_moved(GhosttyRenderStateCursor cursor, const GhosttyRenderStateCursor *last)
+{
+    return cursor.visible != last->visible || cursor.viewport_x != last->viewport_x ||
+           cursor.viewport_y != last->viewport_y || cursor.visual_style != last->visual_style;
+}
+
+int n2t_vt_update_blink(n2t_vt *vt, int64_t now, int64_t *deadline)
+{
+    GhosttyRenderStateCursor cursor;
+    int rc = cursor_state(vt, &cursor);
+    if (rc) return rc;
+    if (!cursor.visible || !cursor.blinking) {
+        vt->blink_hidden = false;
+        *deadline = 0;
+    } else if (!*deadline || now >= *deadline) {
+        vt->blink_hidden = *deadline && !vt->blink_hidden;
+        *deadline = now + 500;
+    }
+    return 0;
+}
+
+int n2t_vt_draw_changed(n2t_vt *vt)
+{
+    GhosttyRenderStateCursor cursor;
+    int rc = cursor_state(vt, &cursor);
+    if (rc) return rc;
+    cursor.visible &= !vt->blink_hidden;
+    if ((cursor.visible || vt->last_cursor.visible) && cursor_moved(cursor, &vt->last_cursor))
+        return 1;
+    GhosttyRenderStateDirty dirty;
+    CHECK(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty));
+    if (dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE) return 1;
+    /* Ghostty can update default and cursor colors without dirtying rows. */
+    GhosttyRenderStateColors colors;
+    rc = render_colors(vt, &colors);
+    if (rc) return rc;
+    return defaults_changed(vt, &colors) ||
+           (cursor.visible && cursor_color(&colors) != vt->last_cursor_color);
+}
+
+static int draw_cursor(n2t_draw_builder *b, GhosttyRenderStateCursor c, const GhosttyRenderStateColors *colors,
+                       uint32_t cw, uint32_t ch, uint32_t sw, uint32_t sh)
+{
+    uint32_t x = c.viewport_x * cw, y = c.viewport_y * ch;
+    uint32_t color = cursor_color(colors);
+    if (c.visual_style == GHOSTTY_CURSOR_STYLE_BAR) cw = cw > 1 ? 2 : 1;
+    else if (c.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE) {
+        uint32_t h = ch > 1 ? 2 : 1;
+        y += ch - h;
+        ch = h;
+    }
+    if (x >= sw || y >= sh) return 0;
+    if (x > INT32_MAX || y > INT32_MAX) return -EOVERFLOW;
+    n2t_draw_fill_rect rect = {
+        .x = (int32_t)x, .y = (int32_t)y, .color = color,
+        .w = cw > sw - x ? sw - x : cw, .h = ch > sh - y ? sh - y : ch,
+    };
+    return n2t_draw_builder_fill_rect(b, &rect);
+}
+
+static int build_draw_list(n2t_vt *vt, n2t_draw_builder *builder, bool full_redraw,
+                           uint32_t cell_w, uint32_t cell_h, uint32_t surface_w, uint32_t surface_h,
+                           uint32_t clear_color, const highlight *sel)
+{
+    if (!vt || !builder || !cell_w || !cell_h || cell_w > UINT16_MAX || cell_h > UINT16_MAX)
+        return -EINVAL;
+    GhosttyRenderStateCursor cursor;
+    GhosttyRenderStateColors colors;
+    int rc = cursor_state(vt, &cursor);
+    if (rc) return rc;
+    cursor.visible &= !vt->blink_hidden;
+    const GhosttyRenderStateCursor *last = &vt->last_cursor;
+    rc = render_colors(vt, &colors);
+    if (rc) return rc;
+    /* A default color can affect any row. A cursor color change only
+     * needs the usual restore and overlay, even with no dirty rows. */
+    if (!full_redraw && !defaults_changed(vt, &colors) && !cursor_moved(cursor, last) &&
+        (!cursor.visible || cursor_color(&colors) == vt->last_cursor_color)) {
+        GhosttyRenderStateDirty dirty;
+        CHECK(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty));
+        if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE) return 0;
+    }
+    n2t_buf_clear(&vt->delta);
+    cell_writer writer = {&vt->delta, clear_color};
+    cursor_update update = {
+        .restore = last->visible ? last : NULL,
+        .block = cursor.visible && cursor.visual_style == GHOSTTY_CURSOR_STYLE_BLOCK ? &cursor : NULL,
+    };
+    rc = walk(vt, full_redraw, append_cell, &writer, &colors, sel, &update);
+    if (rc) return rc;
+    size_t before = builder->buf.len;
+    if (vt->delta.len) {
+        n2t_draw_cell_grid_delta grid = {
+            .cell_w = cell_w, .cell_h = cell_h,
+            .cells = {vt->delta.data, (uint32_t)vt->delta.len},
+        };
+        rc = n2t_draw_builder_cell_grid_delta(builder, &grid);
+    }
+    if (!rc && cursor.visible && !update.painted)
+        rc = draw_cursor(builder, cursor, &colors, cell_w, cell_h, surface_w, surface_h);
+    if (!rc) rc = clean_cells(vt, &colors);
+    if (rc) builder->buf.len = before;
+    else {
+        vt->last_cursor = cursor;
+        vt->last_cursor_color = cursor_color(&colors);
+    }
+    return rc;
+}
+
+int n2t_vt_build_draw_list(n2t_vt *vt, n2t_draw_builder *builder, bool full_redraw,
+                           uint32_t cell_w, uint32_t cell_h, uint32_t surface_w, uint32_t surface_h)
+{
+    return build_draw_list(vt, builder, full_redraw, cell_w, cell_h, surface_w, surface_h, 0, NULL);
+}
+
+int n2t_vt_build_frame(n2t_vt *vt, n2t_draw_builder *builder, uint32_t clear_color,
+                       uint32_t cell_w, uint32_t cell_h, uint32_t surface_w, uint32_t surface_h)
+{
+    return build_draw_list(vt, builder, true, cell_w, cell_h, surface_w, surface_h, clear_color, NULL);
+}
+
+int n2t_vt_build_selected_frame(n2t_vt *vt, n2t_draw_builder *builder, uint32_t clear_color,
+                                uint32_t cell_w, uint32_t cell_h, uint32_t surface_w,
+                                uint32_t surface_h, uint32_t first, uint32_t last,
+                                uint32_t fg, uint32_t bg)
+{
+    return build_draw_list(vt, builder, true, cell_w, cell_h, surface_w, surface_h,
+                           clear_color, &(highlight){first, last + 1, fg, bg});
+}

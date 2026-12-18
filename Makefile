@@ -1,0 +1,473 @@
+SYSTEM := $(shell uname -s)
+ifeq ($(SYSTEM),Darwin)
+SHLIB_EXT := dylib
+VT_RPATH := -Wl,-rpath,@loader_path/ghostty-vt/lib -Wl,-rpath,@loader_path/../ghostty-vt/lib
+else
+SHLIB_EXT := so
+VT_RPATH := -Wl,-rpath,'$$ORIGIN/ghostty-vt/lib:$$ORIGIN/../ghostty-vt/lib'
+PTY_LIBS := -lutil
+endif
+
+CC ?= cc
+PKG_CONFIG ?= pkg-config
+CFLAGS ?= -O2 -g
+
+# Override LUA_PKG to select a specific Lua installation.
+ifndef LUA_PKG
+LUA_PKG := $(shell for pkg in lua lua5.4 lua5.3 luajit; do \
+	$(PKG_CONFIG) --exists $$pkg 2>/dev/null && { echo $$pkg; break; }; done)
+endif
+LUA_CFLAGS := $(if $(LUA_PKG),$(shell $(PKG_CONFIG) --cflags $(LUA_PKG)))
+LUA_LIBS := $(if $(LUA_PKG),$(shell $(PKG_CONFIG) --libs $(LUA_PKG)))
+
+# conf.h uses the Lua 5.1 name for raw table length.
+ifneq ($(shell $(PKG_CONFIG) --atleast-version=5.2 $(LUA_PKG) 2>/dev/null && echo yes),)
+LUA_CFLAGS += -Dlua_objlen=lua_rawlen
+endif
+
+N2T_PACKAGES := liblz4 libzstd libsodium
+N2T_LIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(N2T_PACKAGES) 2>/dev/null) -pthread
+N2T_LIB_LIBS := $(shell $(PKG_CONFIG) --libs $(N2T_PACKAGES) 2>/dev/null) -pthread
+
+WARNINGS := -Wall -Wextra -Wpedantic
+INCLUDES := -Iserver -Iprotocol -Ilibn2t -isystem thirdparty $(LUA_CFLAGS)
+SANITIZERS := -fsanitize=address,undefined -fno-omit-frame-pointer
+
+BUILD_DIR := build
+OBJ_DIR := $(BUILD_DIR)/obj
+CONFIG := $(BUILD_DIR)/config.stamp
+TEST_DIR := tests/bin
+
+# Mirror source paths so separate programs and plugins can reuse the object rule.
+objects = $(patsubst %.c,$(OBJ_DIR)/%.o,$(1))
+N2T_LIB := $(BUILD_DIR)/libn2t.a
+CORE_LIB := $(BUILD_DIR)/libn2t-core.a
+CORE_OBJS := $(call objects,protocol/n2t_proto.c $(wildcard libn2t/*.c))
+ifndef N2T_SERVER_ONLY
+CORE_OBJS += $(call objects,thirdparty/utf8proc/utf8proc.c)
+WIDGET_OBJ := $(call objects,plugins/imgui/n2t_ui.c)
+endif
+N2T_OBJS := $(CORE_OBJS) $(WIDGET_OBJ)
+SERVER_OBJS := $(call objects,$(wildcard server/*.c))
+GUI_OBJS := $(call objects,$(wildcard gui/*.c gui/wasm/*.c))
+PICKER_OBJS := $(call objects,$(filter-out %/main.c,$(wildcard plugins/picker/*.c)))
+PLUGIN_OBJS := $(call objects,$(wildcard plugins/*.c plugins/*/*.c examples/*/*.c))
+CEF_INCLUDE ?= /usr/include/cef
+CEF_LIB ?= /usr/lib/cef
+CEF_API_VERSION ?= 15800
+HAVE_CEF := $(and $(wildcard $(CEF_INCLUDE)/include/capi/cef_app_capi.h),$(wildcard $(CEF_LIB)/libcef.so))
+TEST_SRCS := $(wildcard tests/test_*.c) tests/replay_zstd.c
+ifeq ($(HAVE_CEF),)
+TEST_SRCS := $(filter-out tests/test_web.c,$(TEST_SRCS))
+endif
+WL_PKGS := wayland-server wayland-protocols xkbcommon pixman-1
+ifeq ($(SYSTEM),Linux)
+HAVE_WL := $(shell $(PKG_CONFIG) --exists $(WL_PKGS) && echo yes)
+else
+TEST_SRCS := $(filter-out tests/test_x11.c,$(TEST_SRCS))
+endif
+ifeq ($(and $(HAVE_WL),$(shell $(PKG_CONFIG) --exists wayland-client && echo yes)),)
+TEST_SRCS := $(filter-out tests/test_wl.c,$(TEST_SRCS))
+endif
+TEST_OBJS := $(call objects,$(TEST_SRCS))
+$(GUI_OBJS) $(PLUGIN_OBJS) $(TEST_OBJS): private DEP_CFLAGS += -Igui -Iplugins/term -Iplugins/imgui
+TESTS := $(patsubst tests/%.c,$(TEST_DIR)/%,$(TEST_SRCS))
+
+.PHONY: all test asan clean gen docs cloc check-deps check-program-deps check-lua FORCE
+all: $(TESTS) programs
+
+# Leave sandbox skips disabled unless the caller opts in.
+ifdef N2T_ALLOW_SANDBOX_SKIP
+export N2T_ALLOW_SANDBOX_SKIP
+endif
+
+$(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
+test: all
+	@set -e; for t in $(TESTS); do echo "Running $$t"; \
+		case "$$t" in \
+			*/test_term) "$$t" "$(BUILD_DIR)/n2t-term" ;; \
+			*/test_tabs_plugin) "$$t" "$(BUILD_DIR)/n2t-tabs" "$(BUILD_DIR)/n2t-picker" ;; \
+			*) "$$t" ;; \
+		esac; done
+
+# Keep instrumented binaries separate from regular builds.
+asan:
+	$(MAKE) test BUILD_DIR=build/asan TEST_DIR=build/asan CFLAGS="$(CFLAGS) -O1 $(SANITIZERS)"
+
+check-lua:
+	@command -v $(PKG_CONFIG) >/dev/null 2>&1 || { \
+		echo "Missing required tool: $(PKG_CONFIG)" >&2; exit 1; }
+	@$(PKG_CONFIG) --exists $(LUA_PKG) 2>/dev/null || { \
+		echo "Missing required pkg-config package: lua (or lua5.4 / lua5.3 / luajit; or set LUA_PKG)" >&2; exit 1; }
+
+check-deps: check-lua
+	@missing=""; \
+	for p in $(N2T_PACKAGES); do \
+		$(PKG_CONFIG) --exists "$$p" 2>/dev/null || missing="$$missing $$p"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "Missing required pkg-config packages:$$missing" >&2; exit 1; \
+	fi
+
+PROGRAM_PKGS := $(N2T_PACKAGES) jsoncpp sdl3 sdl3-ttf libpng poppler-glib cairo
+check-program-deps: check-deps
+	@missing_tools=""; missing_pkgs=""; \
+	for t in $(CC) $(CXX); do \
+		command -v "$$t" >/dev/null 2>&1 || missing_tools="$$missing_tools $$t"; \
+	done; \
+	if [ ! -f "$(VT_LIB)" ] && ! command -v zig >/dev/null 2>&1; then \
+		missing_tools="$$missing_tools zig"; \
+	fi; \
+	for p in $(PROGRAM_PKGS); do \
+		$(PKG_CONFIG) --exists "$$p" 2>/dev/null || missing_pkgs="$$missing_pkgs $$p"; \
+	done; \
+	if [ -n "$$missing_tools$$missing_pkgs" ]; then \
+		[ -n "$$missing_tools" ] && echo "Missing required tools:$$missing_tools" >&2; \
+		[ -n "$$missing_pkgs" ] && echo "Missing required pkg-config packages:$$missing_pkgs" >&2; \
+		echo "See README.md for install commands (or build headless with: make core)." >&2; \
+		exit 1; \
+	fi
+
+# Preserve the timestamp when the effective build configuration is unchanged.
+CONFIG_VARS := CC AR CPPFLAGS INCLUDES CFLAGS LUA_PKG LDFLAGS LDLIBS LUA_LIBS \
+	N2T_LIB_CFLAGS N2T_LIB_LIBS CORE_OBJS
+FORCE:
+
+$(CONFIG): FORCE | check-deps
+	@mkdir -p $(@D)
+	@printf '%s\n' $(foreach v,$(CONFIG_VARS),'$(v)=$(subst ','"'"',$($(v)))') > $@.tmp
+	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
+
+$(OBJ_DIR)/%.o: %.c Makefile $(CONFIG)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DEP_CFLAGS) $(INCLUDES) $(N2T_LIB_CFLAGS) -std=gnu11 $(WARNINGS) $(CFLAGS) \
+		-MD -MP -MF $(@:.o=.d) -c $< -o $@
+
+# Recreate the archive so removed sources cannot leave stale members.
+$(N2T_LIB): $(N2T_OBJS)
+$(CORE_LIB): $(CORE_OBJS)
+$(CORE_LIB) $(N2T_LIB):
+	$(RM) $@
+	$(AR) rcs $@ $^
+
+# Static archives follow the objects that reference them.
+SERVER_CORE := $(filter-out %/main.o,$(SERVER_OBJS))
+GUI_CORE := $(filter-out %/main.o,$(GUI_OBJS))
+GHOSTTY := $(abspath $(BUILD_DIR)/ghostty-vt)
+VT_LIB := $(GHOSTTY)/lib/libghostty-vt.$(SHLIB_EXT)
+$(VT_LIB):
+	cd thirdparty/ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix $(GHOSTTY)
+
+$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: $(VT_LIB)
+$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: private DEP_CFLAGS += -I$(GHOSTTY)/include
+$(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test_image.o: private DEP_CFLAGS += -DN2T_HAVE_LIBPNG $(shell $(PKG_CONFIG) --cflags libpng)
+$(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
+
+FONTCONFIG_LIBS = $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null)
+SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 sdl3-ttf) $(FONTCONFIG_LIBS)
+FONTCONFIG_STAMP := $(BUILD_DIR)/fontconfig.stamp
+$(FONTCONFIG_STAMP): FORCE
+	@mkdir -p $(@D)
+	@echo '$(FONTCONFIG_LIBS)' > $@.tmp
+	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
+RENDER_OBJS := $(OBJ_DIR)/gui/n2t_gui_render.o $(OBJ_DIR)/tests/test_gui.o
+$(RENDER_OBJS): $(FONTCONFIG_STAMP)
+$(RENDER_OBJS): private DEP_CFLAGS += $(if $(FONTCONFIG_LIBS),-DN2T_HAVE_FONTCONFIG $(shell $(PKG_CONFIG) --cflags fontconfig))
+VT_LIBS := -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib -lghostty-vt $(PTY_LIBS)
+$(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing replay_zstd): $(SERVER_CORE)
+ifeq ($(SYSTEM),Linux)
+$(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt
+$(TEST_DIR)/test_server_pressure: $(filter-out $(OBJ_DIR)/server/n2t_server.o,$(SERVER_CORE))
+$(TEST_DIR)/test_server_pressure: private DEP_LIBS += -Wl,--wrap=calloc
+else
+# Inject allocation failures only in the pressure test's server and scene code.
+$(TEST_DIR)/test_server_pressure: $(filter-out %/n2t_server.o %/n2t_scene.o,$(SERVER_CORE)) $(OBJ_DIR)/tests/pressure_scene.o
+$(OBJ_DIR)/tests/pressure_scene.o: server/n2t_scene.c Makefile $(CONFIG)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(N2T_LIB_CFLAGS) -std=gnu11 $(WARNINGS) $(CFLAGS) \
+		-Dcalloc=pressure_calloc -MD -MP -c $< -o $@
+-include $(OBJ_DIR)/tests/pressure_scene.d
+endif
+$(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += -DN2T_GUI_PATH=\"$(abspath $(BUILD_DIR)/n2t-gui)\"
+$(TEST_DIR)/test_gui: $(GUI_CORE) | $(BUILD_DIR)/n2t-gui
+$(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-gui: private DEP_LIBS += $(SDL_LIBS)
+$(TEST_DIR)/test_vt_backend: $(OBJ_DIR)/plugins/term/vt_backend.o
+$(TEST_DIR)/test_vt_backend: private DEP_LIBS += $(VT_LIBS)
+$(BUILD_DIR)/n2t-server: $(SERVER_OBJS)
+$(BUILD_DIR)/n2t-gui: $(GUI_OBJS)
+$(BUILD_DIR)/n2t-bridge: $(OBJ_DIR)/tools/n2t_bridge.o
+$(BUILD_DIR)/n2t-demo: $(OBJ_DIR)/examples/demo/demo_c.o
+PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server gui bridge demo layout)
+$(BUILD_DIR)/n2t-layout: $(call objects,$(wildcard examples/layout/*.c))
+$(TEST_DIR)/test_layout: $(OBJ_DIR)/examples/layout/layout_tree.o
+
+# Plugin tests share implementation objects with the corresponding executable.
+define plugin
+$(TEST_DIR)/test_$(1): $(call objects,$(filter-out %/main.c,$(wildcard plugins/$(1)/*.c)))
+$(BUILD_DIR)/n2t-$(1): $(call objects,$(wildcard plugins/$(1)/*.c))
+$(TEST_DIR)/test_$(1) $(BUILD_DIR)/n2t-$(1): private DEP_LIBS += $(2)
+PROGRAMS += $(BUILD_DIR)/n2t-$(1)
+endef
+$(foreach name,commands nvim board,$(eval $(call plugin,$(name))))
+.PHONY: test_commands n2t-commands
+test_commands: $(TEST_DIR)/test_commands
+	$<
+n2t-commands: $(BUILD_DIR)/n2t-commands
+$(BUILD_DIR)/n2t-commands: $(WIDGET_OBJ)
+$(TEST_DIR)/test_commands: | $(BUILD_DIR)/n2t-commands
+$(OBJ_DIR)/tests/test_commands.o: private DEP_CFLAGS += -DCOMMANDS_BIN='"$(BUILD_DIR)/n2t-commands"'
+
+$(OBJ_DIR)/plugins/commands/main.o: $(OBJ_DIR)/plugins/commands/manifest.h
+$(OBJ_DIR)/plugins/commands/main.o: private DEP_CFLAGS += -I$(@D)
+$(OBJ_DIR)/plugins/commands/manifest.h: plugins/commands/commands.n2t.json
+	@mkdir -p $(@D)
+	od -An -v -tu1 $< | awk '{for(i=1;i<=NF;i++) print $$i ","}' > $@
+
+$(BUILD_DIR)/n2t-tabs $(TEST_DIR)/test_tabs_plugin: $(WIDGET_OBJ)
+$(BUILD_DIR)/n2t-tabs: $(call objects,$(wildcard plugins/tabs/*.c))
+PROGRAMS += $(BUILD_DIR)/n2t-tabs
+$(TEST_DIR)/test_tabs_plugin: $(OBJ_DIR)/plugins/tabs/tabs_core.o $(SERVER_CORE) | $(BUILD_DIR)/n2t-tabs $(BUILD_DIR)/n2t-picker
+.PHONY: n2t-tabs test_tabs_plugin
+test_tabs_plugin: $(TEST_DIR)/test_tabs_plugin
+	$< "$(BUILD_DIR)/n2t-tabs" "$(BUILD_DIR)/n2t-picker"
+
+$(eval $(call plugin,image))
+$(eval $(call plugin,files))
+$(TEST_DIR)/test_image $(TEST_DIR)/test_files $(BUILD_DIR)/n2t-image $(BUILD_DIR)/n2t-files: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs libpng)
+$(TEST_DIR)/test_files $(BUILD_DIR)/n2t-files: $(OBJ_DIR)/plugins/picker/picker_core.o $(OBJ_DIR)/plugins/image/image_core.o
+$(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/probe-x11.so: tests/capture_probe.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEP_CFLAGS) -std=gnu11 -shared -fPIC $< -o $@ -ldl
+
+ifdef HAVE_WL
+WL_DIR := $(OBJ_DIR)/plugins/wl
+WL_STABLE := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)/stable
+WL_XML := $(WL_STABLE)/xdg-shell/xdg-shell.xml
+PROGRAMS += $(BUILD_DIR)/n2t-wl
+$(BUILD_DIR)/n2t-wl: $(WL_DIR)/main.o
+WL_DMABUF_PKGS := egl glesv2 gbm libdrm
+WL_DMABUF_XML := $(wildcard $(WL_STABLE)/linux-dmabuf/linux-dmabuf-v1.xml)
+HAVE_WL_DMABUF := $(if $(WL_DMABUF_XML),$(shell $(PKG_CONFIG) --exists $(WL_DMABUF_PKGS) && echo yes))
+CONFIG_VARS += HAVE_WL_DMABUF
+ifdef HAVE_WL_DMABUF
+$(WL_DIR)/linux-dmabuf-v1-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.c $(WL_DIR)/linux-dmabuf-v1-client.h: $(WL_DMABUF_XML)
+$(WL_DIR)/wl_dmabuf.o: $(WL_DIR)/linux-dmabuf-v1-protocol.h
+$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/linux-dmabuf-v1-client.h
+$(BUILD_DIR)/probe-wl.so $(WL_DIR)/main.o $(WL_DIR)/wl_dmabuf.o $(OBJ_DIR)/tests/test_wl.o: private DEP_CFLAGS += -DN2T_WL_HAVE_DMABUF $(shell $(PKG_CONFIG) --cflags $(WL_DMABUF_PKGS))
+$(BUILD_DIR)/n2t-wl: $(WL_DIR)/wl_dmabuf.o
+$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/linux-dmabuf-v1-protocol.o
+$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_DMABUF_PKGS))
+endif
+$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/xdg-shell-protocol.c: $(WL_XML)
+$(WL_DIR)/viewporter-protocol.h $(WL_DIR)/viewporter-protocol.c: $(WL_STABLE)/viewporter/viewporter.xml
+$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.h:
+	@mkdir -p $(@D)
+	wayland-scanner server-header $< $@
+$(WL_DIR)/xdg-shell-client.h: $(WL_XML)
+$(WL_DIR)/xdg-shell-client.h $(WL_DIR)/linux-dmabuf-v1-client.h:
+	@mkdir -p $(@D)
+	wayland-scanner client-header $< $@
+$(WL_DIR)/xdg-shell-protocol.c $(WL_DIR)/viewporter-protocol.c $(WL_DIR)/linux-dmabuf-v1-protocol.c:
+	@mkdir -p $(@D)
+	wayland-scanner private-code $< $@
+$(WL_DIR)/%-protocol.o: $(WL_DIR)/%-protocol.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags wayland-server) -std=c11 -c $< -o $@
+$(BUILD_DIR)/n2t-wl: $(WL_DIR)/viewporter-protocol.o
+$(WL_DIR)/main.o: $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h
+$(WL_DIR)/main.o $(WL_DIR)/wl_dmabuf.o: private DEP_CFLAGS += -I$(WL_DIR) $(shell $(PKG_CONFIG) --cflags $(WL_PKGS))
+$(BUILD_DIR)/n2t-wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_PKGS))
+$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/xdg-shell-protocol.o
+$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/xdg-shell-client.h
+$(OBJ_DIR)/tests/test_wl.o: private DEP_CFLAGS += -I$(WL_DIR) -DBIN_DIR='"$(BUILD_DIR)"' $(shell $(PKG_CONFIG) --cflags wayland-client)
+$(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs wayland-client)
+$(BUILD_DIR)/probe-wl.so: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-server)
+$(TEST_DIR)/test_wl: | $(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/n2t-wl $(BUILD_DIR)/n2t-server
+endif
+
+PDF_PKGS := poppler-glib cairo
+$(OBJ_DIR)/plugins/pdf/%.o $(OBJ_DIR)/tests/test_pdf.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags $(PDF_PKGS))
+$(eval $(call plugin,pdf))
+.PHONY: check-pdf
+check-pdf:
+	@$(PKG_CONFIG) --print-errors --exists $(PDF_PKGS)
+$(call objects,$(wildcard plugins/pdf/*.c) tests/test_pdf.c): | check-pdf
+$(TEST_DIR)/test_pdf $(BUILD_DIR)/n2t-pdf: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(PDF_PKGS))
+ifneq ($(HAVE_CEF),)
+$(eval $(call plugin,web))
+$(OBJ_DIR)/plugins/web/main.o $(OBJ_DIR)/tests/test_web.o: private DEP_CFLAGS += -isystem $(CEF_INCLUDE) -DCEF_API_VERSION=$(CEF_API_VERSION) -DWEB_CEF_DIR='"$(CEF_LIB)"'
+$(TEST_DIR)/test_web $(BUILD_DIR)/n2t-web: private DEP_LIBS += -L$(CEF_LIB) -Wl,-rpath,$(CEF_LIB) -lcef
+endif
+$(BUILD_DIR)/n2t-picker $(TEST_DIR)/test_picker: $(WIDGET_OBJ)
+$(BUILD_DIR)/n2t-picker: $(OBJ_DIR)/plugins/tabs/tabs_core.o
+$(TEST_DIR)/test_picker: $(OBJ_DIR)/plugins/picker/picker_core.o
+$(BUILD_DIR)/n2t-picker: $(PICKER_OBJS) $(OBJ_DIR)/plugins/picker/main.o $(OBJ_DIR)/gui/n2t_gui_render.o
+$(BUILD_DIR)/n2t-picker: private DEP_LIBS += $(SDL_LIBS)
+PROGRAMS += $(BUILD_DIR)/n2t-picker
+$(eval $(call plugin,term))
+$(TEST_DIR)/test_term: private DEP_LIBS += $(VT_LIBS)
+# The CLI stages the same binary one directory below the standalone program.
+$(BUILD_DIR)/n2t-term: private DEP_LIBS += -L$(GHOSTTY)/lib $(VT_RPATH) -lghostty-vt $(PTY_LIBS)
+
+PLUGIN_STAGE := $(BUILD_DIR)/plugins
+PLUGIN_MANIFESTS := $(wildcard plugins/*/*.n2t.json gui/*.n2t.json)
+STAGED_MANIFESTS = $(addprefix $(PLUGIN_STAGE)/,$(notdir $(PLUGIN_MANIFESTS)))
+STAGED_BINS = $(patsubst $(PLUGIN_STAGE)/%.n2t.json,$(PLUGIN_STAGE)/n2t-%,$(STAGED_MANIFESTS))
+STAGED_PLUGINS = $(STAGED_BINS) $(STAGED_MANIFESTS)
+ALL_STAGED := $(STAGED_PLUGINS)
+
+# The benchmark snapshot contains only the server and SDK sources.
+ifndef N2T_SERVER_ONLY
+-include plugins/connect/connect.mk
+ifeq ($(SYSTEM),Linux)
+-include plugins/x11/x11.mk
+else
+PLUGIN_MANIFESTS := $(filter-out plugins/x11/%,$(PLUGIN_MANIFESTS))
+endif
+programs: plugins/connect/connect.mk $(BUILD_DIR)/n2t-connect
+# Stage only executable/manifest pairs, separate from helpers and mixed build outputs.
+ifeq ($(HAVE_CEF),)
+PLUGIN_MANIFESTS := $(filter-out plugins/web/%,$(PLUGIN_MANIFESTS))
+endif
+ifndef HAVE_WL
+PLUGIN_MANIFESTS := $(filter-out plugins/wl/%,$(PLUGIN_MANIFESTS))
+endif
+OBSOLETE_PLUGINS := $(filter-out $(STAGED_PLUGINS),$(ALL_STAGED))
+$(PLUGIN_STAGE)/n2t-sdl: $(BUILD_DIR)/n2t-gui
+$(PLUGIN_STAGE)/n2t-default-picker: $(BUILD_DIR)/n2t-picker
+$(filter-out $(PLUGIN_STAGE)/n2t-sdl $(PLUGIN_STAGE)/n2t-default-picker,$(STAGED_BINS)): $(PLUGIN_STAGE)/%: $(BUILD_DIR)/%
+$(foreach manifest,$(PLUGIN_MANIFESTS),$(eval $(PLUGIN_STAGE)/$(notdir $(manifest)): $(manifest)))
+$(STAGED_PLUGINS):
+	@mkdir -p $(@D)
+	install -m $(if $(filter %.json,$@),644,755) $< $@
+programs: $(STAGED_PLUGINS)
+ifneq ($(OBSOLETE_PLUGINS),)
+	$(RM) $(OBSOLETE_PLUGINS)
+endif
+n2t-tabs: $(PLUGIN_STAGE)/n2t-tabs $(PLUGIN_STAGE)/tabs.n2t.json
+include tools/cli/native/cli.mk
+include tools/bench/native/bench.mk
+include tests/native/smoke.mk
+include tests/native/connect.mk
+
+$(smoke_headless) $(smoke_desktop) smoke-connect smoke-hyprland smoke-viewer-close test-cli-native: $(STAGED_PLUGINS) $(BUILD_DIR)/n2t-connect
+test: test-cli-native
+endif
+
+.PHONY: core programs
+CORE_PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server bridge)
+core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
+programs: | check-program-deps
+programs: $(PROGRAMS) $(BUILD_DIR)/n2t
+$(TESTS): $(TEST_DIR)/%: $(OBJ_DIR)/tests/%.o
+$(CORE_PROGRAMS): $(CORE_LIB)
+$(TESTS) $(filter-out $(CORE_PROGRAMS),$(PROGRAMS)): $(N2T_LIB)
+$(TESTS) $(PROGRAMS):
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(filter %.o %.a,$^) -o $@ $(LDLIBS) $(DEP_LIBS) $(N2T_LIB_LIBS) $(LUA_LIBS) -lm
+
+OBJS := $(OBJ_DIR)/tools/n2t_bridge.o $(TEST_OBJS) $(N2T_OBJS) $(SERVER_OBJS) $(GUI_OBJS) $(filter-out $(N2T_OBJS),$(PLUGIN_OBJS))
+-include $(wildcard $(OBJS:.o=.d))
+
+# Use only the Emscripten sysroot for the browser link.
+.PHONY: wasm
+wasm:
+	@set -eu; : "$${WASM_PREFIX:?Set WASM_PREFIX to the wasm32 dependency prefix}" "$${FONT:?Set FONT to a monospace TTF}"; \
+	unset PKG_CONFIG_PATH; \
+	export PKG_CONFIG_LIBDIR="$$WASM_PREFIX/lib/pkgconfig:$$WASM_PREFIX/share/pkgconfig"; \
+	deps="sdl3-ttf sdl3 liblz4 libzstd"; \
+	$(PKG_CONFIG) --print-errors --exists $$deps; \
+	mkdir -p "$(BUILD_DIR)/wasm"; \
+	emcc -std=gnu11 -O3 -Igui -Iplugins/imgui -Ithirdparty -Ilibn2t -Iprotocol $$($(PKG_CONFIG) --cflags $$deps) \
+		gui/main.c gui/n2t_gui_input.c gui/n2t_gui_render.c gui/wasm/n2t_wasm_ws.c \
+		libn2t/n2t_frame.c libn2t/n2t_ring.c libn2t/n2t_draw.c libn2t/n2t_compress.c \
+		libn2t/n2t_shm.c protocol/n2t_proto.c thirdparty/utf8proc/utf8proc.c \
+		$$($(PKG_CONFIG) --static --libs $$deps) -lwebsocket.js -lm \
+		-sALLOW_MEMORY_GROWTH=1 -sMAX_WEBGL_VERSION=2 -sEXIT_RUNTIME=1 \
+		--preload-file "$$FONT@/mono.ttf" -o "$(BUILD_DIR)/wasm/n2t-gui.js"
+	cp gui/wasm/index.html "$(BUILD_DIR)/wasm/"
+	cp thirdparty/utf8proc/LICENSE.md "$(BUILD_DIR)/wasm/utf8proc-LICENSE.md"
+
+cloc:
+	printf '%s\n' "$(abspath $(BUILD_DIR))" "$(abspath $(TEST_DIR))" | \
+	cloc --exclude-list-file=/dev/stdin --autoconf --exclude-ext=md,patch \
+		--exclude-dir=bin,build,deps,vendor,thirdparty,node_modules,.cache,.zig-cache,zig-out,zig-pkg \
+		Makefile contrib gui libn2t plugins protocol/n2t.json server tests tools
+
+gen:
+ifdef GEN_ARGS
+	tools/n2t-gen $(GEN_ARGS)
+else
+	@set -e; for lang in c lua zig; do \
+		tools/n2t-gen --lang "$$lang" protocol/n2t.json --out protocol/; \
+	done
+endif
+
+DOC_SOURCES := $(wildcard docs/paper/n2t-paper.typ docs/rfc/n2t-protocol.typ)
+docs:
+	@set -e; for src in $(DOC_SOURCES); do \
+		mkdir -p $(BUILD_DIR)/docs; \
+		typst compile --root . "$$src" "$(BUILD_DIR)/docs/$$(basename "$$src" .typ).pdf"; \
+	done
+
+DOC_COMMIT_FILES := README.md ROADMAP.md CONTRIBUTING.md \
+	docs/product.md docs/guide.md docs/expected-behavior.md docs/research.md \
+	docs/paper/n2t-paper.typ docs/paper/n2t-paper.pdf \
+	docs/rfc/n2t-protocol.typ docs/rfc/n2t-protocol.pdf \
+	gui/wasm/README.md plugins/web/README.md thirdparty/README.md \
+	tools/bench/README.md \
+	site .github/workflows/pages.yml .github/workflows/close-prs.yml .github/workflows/release.yml
+
+.PHONY: commit
+commit:
+	git add -- $(DOC_COMMIT_FILES)
+	git commit --only -e -- $(DOC_COMMIT_FILES)
+
+.PHONY: test-gen smoke smoke-web smoke-viewer-close
+test-gen:
+	sh tests/test_gen.sh
+	lua tests/test_bindings.lua
+	zig test protocol/n2t_proto.zig
+
+$(TEST_DIR)/smoke_host: $(OBJ_DIR)/tests/smoke_host.o
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS) $(LUA_LIBS) -lm
+
+-include $(OBJ_DIR)/tests/smoke_host.d
+
+smoke_setup = set -e; dir=$$(mktemp -d /tmp/n2t-smoke.XXXXXXXX); trap 'rm -rf -- "$$dir"' EXIT
+
+smoke: programs docs $(TEST_DIR)/smoke_host
+	@$(smoke_setup); \
+	"$(TEST_DIR)/smoke_host" tests/smoke_plugins.lua "$(abspath $(BUILD_DIR))" "$$dir"
+
+smoke-web: $(BUILD_DIR)/n2t-web $(BUILD_DIR)/n2t-server $(TEST_DIR)/smoke_host
+	@$(smoke_setup); status=0; \
+	CHROME_DEVEL_SANDBOX="$(CEF_LIB)/chrome-sandbox" xvfb-run $(smoke_display) \
+		"$(TEST_DIR)/smoke_host" tests/smoke_web.lua "$(abspath $(BUILD_DIR))" "$$dir" 2>"$$dir/stderr" || status=$$?; \
+	awk '/stack smashing detected/ {bad=1} {print} END {if (bad) exit 1}' "$$dir/stderr" >&2; \
+	exit "$$status"
+
+smoke-viewer-close: $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server gui board files)
+	bash tests/test_viewer_close.sh "$(BUILD_DIR)"
+
+# Frozen releases live under build/dist. Only remove generated outputs.
+clean:
+	$(RM) -r $(OBJ_DIR) $(CONFIG) $(FONTCONFIG_STAMP) $(CORE_LIB) $(N2T_LIB) $(ALL_STAGED) $(PROGRAMS) $(BUILD_DIR)/n2t-web $(TESTS) \
+		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t_config.lua wasm) \
+		$(addprefix $(TEST_DIR)/,bench native smoke_host test_cli_native)
+
+.PHONY: test-clean
+test-clean:
+	@set -e; paths=$$($(MAKE) --no-print-directory -s clean RM=echo); \
+	case " $$paths " in *" $(BUILD_DIR)/obj "*) ;; *) exit 1 ;; esac; \
+	for path in $$paths; do case "$$path" in \
+		"$(BUILD_DIR)"|build|build/dist*|"$(BUILD_DIR)"/dist*) exit 1 ;; \
+	esac; done
+
+.PHONY: package dist
+PACKAGE_DIR := $(if $(filter file,$(origin BUILD_DIR)),.,$(BUILD_DIR))
+package:
+	bash tools/dist.sh package "$(PACKAGE_DIR)"
+
+dist:
+	bash tools/dist.sh

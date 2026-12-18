@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "wl",
+  "name": "Wayland app",
+  "description": "Run any Wayland application in a tab.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["RASTER_TILE"], "optional": ["DRAW_LIST", "SHM", "LZ4", "ZSTD"]},
+  "arguments": [
+    {"name": "command", "type": "string", "required": true, "positional": true, "repeatable": true, "prompt": "Command"},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true},
+    {"name": "compress", "type": "string", "required": false, "option": true},
+    {"name": "no-shm", "type": "boolean", "required": false, "option": true},
+    {"name": "background-fps", "type": "integer", "required": false, "option": true},
+    {"name": "no-throttle", "type": "boolean", "required": false, "option": true}
+  ],
+  "default_persistent": true
+}

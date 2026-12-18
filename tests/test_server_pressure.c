@@ -1,0 +1,1027 @@
+#ifndef __linux__
+#include <stdlib.h>
+void *pressure_calloc(size_t, size_t);
+#define calloc pressure_calloc
+#endif
+#define clock_gettime pressure_clock_gettime
+#define n2t_transport_write pressure_transport_write
+#define n2t_transport_send_fd pressure_send_fd
+#include "../server/n2t_server.c"
+#undef n2t_transport_send_fd
+#undef n2t_transport_write
+#undef clock_gettime
+#undef calloc
+
+#define CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
+    exit(EXIT_FAILURE); \
+} } while (0)
+
+static unsigned attempts, failures;
+static size_t write_limit = SIZE_MAX;
+
+enum { STALLED = 4, SIDE = 1024, ROW_BYTES = SIDE * 4, IMAGE_BYTES = SIDE * ROW_BYTES };
+
+typedef struct {
+    n2t_transport *transport;
+    int input;
+    uint32_t id, rows;
+    uint64_t committed, acked;
+    uint8_t version;
+    bool paused;
+} pressure_peer;
+
+static n2t_frame_reader received;
+static pressure_peer producer, healthy, stalled[STALLED];
+static n2t_surface *budget_surface;
+static n2t_server *budget_server;
+static unsigned denied;
+static int64_t test_ms = 1000;
+
+int pressure_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    CHECK(clock == CLOCK_MONOTONIC);
+    *ts = (struct timespec){test_ms / 1000, (test_ms % 1000) * 1000000};
+    return 0;
+}
+
+static bool image_budget_full(void)
+{
+    const uint8_t *images[STALLED + 2] = {budget_surface->committed.rgba};
+    size_t count = !!images[0];
+    for (client *c = budget_server->clients; c; c = c->next) {
+        view *v = find_view(c, budget_surface);
+        if (!v || !v->replay_rgba)
+            continue;
+        size_t i = 0;
+        while (i < count && images[i] != v->replay_rgba)
+            ++i;
+        if (i == count)
+            images[count++] = v->replay_rgba;
+    }
+    return count >= STALLED + 1;
+}
+
+#ifdef __linux__
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size)
+#else
+#define __real_calloc calloc
+void *pressure_calloc(size_t n, size_t size)
+#endif
+{
+    if (n * size == sizeof(n2t_pixels) + 4 && ++attempts <= failures)
+        return NULL;
+    /* Allow five 4 MiB images, reserving the remainder of 30 MiB for
+     * other process memory. Count shared references only once. */
+    if (budget_surface && n * size == sizeof(n2t_pixels) + IMAGE_BYTES && image_budget_full()) {
+        ++denied;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_calloc(n, size);
+}
+
+static void test_drained_buffers(void)
+{
+    n2t_server server = {0};
+    client viewer = {0}, owner = {.server = &server, .next = &viewer, .limit = 4096};
+    server.clients = &owner;
+    n2t_surface surface = {.width = 1, .height = 1};
+    n2t_buf *reader = &owner.reader.buf, *writer = &viewer.writer.buf;
+    n2t_buf *output = &viewer.output, *edge = &owner.output;
+    n2t_buf *buffers[] = {reader, writer, output, edge};
+    size_t limit = 4 * HIGH_WATER;
+    for (size_t i = 0; i < sizeof buffers / sizeof *buffers; ++i) {
+        CHECK(!n2t_buf_init(buffers[i], limit));
+        CHECK(!n2t_buf_reserve(buffers[i], buffers[i] == edge ? limit / 2 : limit));
+    }
+    CHECK(!n2t_buf_write(writer, "senttail", 8));
+    CHECK(!n2t_buf_consume(writer, 4));
+    /* A popped frame still borrows its pixel bytes from an empty reader. */
+    CHECK(!n2t_buf_write(reader, "RGBA", 4));
+    n2t_raster_tile tile = {0, 0, 1, 1, N2T_PIXEL_FORMAT_RGBA8, 4, {reader->data, 4}};
+    CHECK(!n2t_buf_consume(reader, 4));
+    CHECK(!raster(&owner, &surface, 0, &tile));
+    CHECK(attempts == 1 && output->cap == limit);
+    surface.committed = surface.pending;
+    surface.pending = (n2t_scene_frame){0};
+    memcpy(surface.committed.rgba, "prev", 4);
+
+    attempts = 0;
+    failures = 2;
+    CHECK(raster(&owner, &surface, 0, &tile) == -ENOMEM && attempts == 2);
+    CHECK(!surface.pending.rgba && !output->data && output->limit == limit);
+    CHECK(writer->off == 4 && writer->len == 4 && !memcmp(n2t_buf_peek(writer), "tail", 4));
+    attempts = 0;
+    CHECK(raster(&owner, &surface, 0, &tile) == -ENOMEM && attempts == 1);
+    CHECK(!n2t_buf_write(output, "ok", 2));
+    CHECK(!n2t_buf_consume(writer, 4));
+    attempts = 0;
+    failures = 1;
+    CHECK(!raster(&owner, &surface, 0, &tile) && attempts == 2);
+    CHECK(!writer->data && writer->limit == limit && edge->cap == limit / 2);
+    CHECK(reader->data == tile.pixels.data && !memcmp(surface.pending.rgba, "RGBA", 4));
+    CHECK(!memcmp(surface.committed.rgba, "prev", 4));
+    CHECK(!memcmp(n2t_buf_peek(output), "ok", 2));
+    n2t_pixels_release(surface.pending.rgba);
+    n2t_pixels_release(surface.committed.rgba);
+    for (size_t i = 0; i < sizeof buffers / sizeof *buffers; ++i)
+        n2t_buf_free(buffers[i]);
+    puts("PASS raster staging under allocation pressure");
+}
+
+ssize_t pressure_transport_write(n2t_transport *transport, const void *buf, size_t len)
+{
+    pressure_peer *p = transport == producer.transport ? &producer :
+                       transport == healthy.transport ? &healthy : NULL;
+    for (size_t i = 0; !p && i < STALLED; ++i)
+        if (stalled[i].transport == transport)
+            p = &stalled[i];
+    CHECK(p);
+    if (p->paused)
+        return -EAGAIN;
+    if (!budget_surface) {
+        if (len > write_limit) len = write_limit;
+        CHECK(!n2t_frame_reader_feed(&received, buf, len));
+        return (ssize_t)len;
+    }
+    const uint8_t *bytes = buf;
+    for (size_t off = 0; off < len;) {
+        n2t_header h;
+        CHECK(n2t_decode_header(&h, bytes + off, len - off) == N2T_HEADER_SIZE);
+        off += N2T_HEADER_SIZE;
+        CHECK(h.payload_len <= len - off);
+        CHECK(h.opcode != N2T_OP_ERROR && h.opcode != N2T_OP_SURFACE_DESTROY);
+        if (h.opcode == N2T_OP_RASTER_TILE) {
+            n2t_raster_tile tile;
+            CHECK(!h.flags && h.target_id == budget_surface->surface_id);
+            CHECK(n2t_decode_raster_tile(&tile, bytes + off, h.payload_len) == (int)h.payload_len);
+            CHECK(tile.format == N2T_PIXEL_FORMAT_RGBA8 && tile.x == 0 && tile.w == SIDE &&
+                  tile.y == (int32_t)p->rows && tile.h && tile.h <= SIDE - p->rows &&
+                  tile.stride == ROW_BYTES && tile.pixels.len == tile.h * ROW_BYTES);
+            if (!p->rows)
+                p->version = tile.pixels.data[0];
+            for (size_t i = 0; i < tile.pixels.len; ++i)
+                CHECK(tile.pixels.data[i] == p->version);
+            p->rows += tile.h;
+        } else if (h.opcode == N2T_OP_FRAME_COMMIT) {
+            n2t_frame_commit commit;
+            CHECK(h.flags == N2T_FLAG_END_OF_FRAME && h.target_id == budget_surface->surface_id);
+            CHECK(n2t_decode_frame_commit(&commit, bytes + off, h.payload_len) == (int)h.payload_len);
+            CHECK(commit.sequence > p->committed);
+            CHECK(p->rows ? p->rows == SIDE && commit.sequence == p->version
+                          : budget_surface->width == SIDE + 1 && !budget_surface->committed.rgba &&
+                            commit.sequence == STALLED + 2);
+            p->committed = commit.sequence;
+            p->rows = 0;
+        }
+        off += h.payload_len;
+    }
+    return (ssize_t)len;
+}
+
+static void expect_commit(uint32_t stream, uint64_t seq)
+{
+    n2t_header h;
+    const uint8_t *data;
+    size_t len;
+    n2t_frame_commit m;
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1);
+    CHECK(h.opcode == N2T_OP_FRAME_COMMIT && h.target_id == stream);
+    CHECK(n2t_decode_frame_commit(&m, data, len) == (int)len && m.sequence == seq);
+}
+
+int pressure_send_fd(n2t_transport *transport, int fd)
+{
+    static unsigned calls;
+    CHECK(!transport && fd >= 0 && calls < 2);
+    return ++calls == 1 ? -EAGAIN : 1;
+}
+
+static void test_snapshot_queue(void)
+{
+    n2t_server s = {0};
+    client *c = calloc(1, sizeof *c);
+    CHECK(c);
+    c->server = &s;
+    c->desktop = calloc(1, sizeof *c->desktop);
+    CHECK(c->desktop);
+    c->caps = N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
+    c->limit = 4096;
+    CHECK(!n2t_frame_writer_init(&c->writer, OUTPUT_LIMIT));
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    enum { W = 512, H = 256, SIZE = W * H * 4 };
+    view v = {.stream = 7, .replay_size = {W, H},
+              .replay = {.count = 1, .rects = {{128, 0, 256, H}}}};
+    for (unsigned seq = 1; seq <= 3; ++seq) {
+        v.replay_seq = seq;
+        v.replay_rgba = n2t_pixels_alloc(SIZE);
+        CHECK(v.replay_rgba);
+        memset(v.replay_rgba, 42, SIZE);
+        CHECK(replay_shm(c, &v));
+        publication *p = NULL;
+        for (unsigned i = 0; i < SHM_SLOTS; ++i)
+            if (c->snapshots[i].id == seq) p = &c->snapshots[i];
+        CHECK(p && p->fd >= 0);
+        int fd = p->fd;
+        uint8_t sample[2];
+        CHECK(pread(fd, sample, 2, 128 * 4 - 1) == 2 && !sample[0] && sample[1] == 42);
+        if (seq == 1) {
+            prune_preview(c, NULL);
+            CHECK(!s.shm_bytes && !outbox(c)->len);
+        } else if (seq == 2) {
+            CHECK(flush(c, true) && c->desktop->partial && !p->marker);
+            prune_preview(c, NULL);
+            CHECK(!flush(c, true) && !c->dead && p->fd == fd);
+            CHECK(flush(c, true) && !c->desktop->partial && !outbox(c)->len);
+            CHECK(p->fd < 0 && s.shm_bytes == SIZE);
+        } else {
+            CHECK(s.shm_bytes == 2 * SIZE);
+            free_client(c);
+            CHECK(!s.shm_bytes);
+        }
+        CHECK(fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+    }
+    n2t_frame_reader_free(&received);
+    puts("PASS snapshot pruning, blocked marker, sparse damage and pending disconnect");
+}
+
+static void test_draw_limits(void)
+{
+    client owner = {.id = 1};
+    n2t_surface f = {.owner_client_id = 1};
+    n2t_header h = {.opcode = N2T_OP_DRAW_LIST};
+    uint8_t cmd[257 * 28], wire[4 + sizeof cmd];
+    n2t_draw_text_run t = {.size = 257, .text = {"x", 1}};
+    CHECK(n2t_encode_draw_text_run(cmd, sizeof cmd, &t) == 31);
+    CHECK(n2t_encode_draw_list(wire, sizeof wire, &(n2t_draw_list){{cmd, 31}}) == 35);
+    CHECK(produce(NULL, &owner, &f, h, wire, 35) == -EINVAL);
+    for (unsigned depth = 257; depth >= 256; --depth) {
+        unsigned n = 0;
+        for (unsigned i = 0; i < depth; ++i, n += 22)
+            CHECK(n2t_encode_draw_clip_push(cmd + n, 22, &(n2t_draw_clip_push){0, 0, 1, 1}) == 22);
+        for (unsigned i = 0; i < depth; ++i, n += 6)
+            CHECK(n2t_encode_draw_clip_pop(cmd + n, 6, &(n2t_draw_clip_pop){0}) == 6);
+        int len = n2t_encode_draw_list(wire, sizeof wire, &(n2t_draw_list){{cmd, n}});
+        CHECK(len > 0);
+        CHECK(produce(NULL, &owner, &f, h, wire, len) == (depth == 257 ? -E2BIG : 0));
+        CHECK(f.pending.draw_len == (depth == 257 ? 0u : n + 4));
+    }
+    for (unsigned size = 0; size <= 256; size += 256) {
+        t.size = size;
+        CHECK(n2t_encode_draw_text_run(cmd, sizeof cmd, &t) == 31);
+        CHECK(n2t_encode_draw_list(wire, sizeof wire, &(n2t_draw_list){{cmd, 31}}) == 35);
+        CHECK(!produce(NULL, &owner, &f, h, wire, 35));
+    }
+    uint8_t saved[sizeof wire + 2 * 31];
+    size_t pending = f.pending.draw_len;
+    CHECK(pending <= sizeof saved);
+    memcpy(saved, f.pending.draw_payload, pending);
+    uint8_t invalid[4][31];
+    int sizes[] = {
+        n2t_encode_draw_text_run(invalid[0], 31, &(n2t_draw_text_run){.x = NAN, .size = 12}),
+        n2t_encode_draw_text_run(invalid[1], 31, &(n2t_draw_text_run){.y = INFINITY, .size = 12}),
+        n2t_encode_draw_line(invalid[2], 31, &(n2t_draw_line){.width = -1}),
+        n2t_encode_draw_rounded_rect(invalid[3], 31, &(n2t_draw_rounded_rect){.radius = NAN}),
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(sizes[i] > 0);
+        int len = n2t_encode_draw_list(wire, sizeof wire, &(n2t_draw_list){{invalid[i], sizes[i]}});
+        CHECK(len > 0 && produce(NULL, &owner, &f, h, wire, len) == -EINVAL);
+        CHECK(f.pending.draw_len == pending && !memcmp(saved, f.pending.draw_payload, pending));
+    }
+    n2t_scene_destroy(&f);
+    puts("PASS draw limits before scene staging");
+}
+
+static n2t_bytes launch_args(uint8_t buf[128], const char **args)
+{
+    int len = 0;
+    for (; *args; ++args) {
+        int n = n2t_encode_text_item(buf + len, 128 - len, &(n2t_text_item){text(*args)});
+        CHECK(n > 0);
+        len += n;
+    }
+    return (n2t_bytes){buf, len};
+}
+
+static int term_catalog(void *context, bool refresh, n2t_string plugin, uint64_t *generation,
+                        const n2t_catalog_item **items, uint32_t *count)
+{
+    (void)context;
+    (void)refresh;
+    static n2t_catalog_item item;
+    item.plugin_id = plugin;
+    item.state = N2T_CATALOG_STATE_SELECTED;
+    *generation = 1;
+    *items = &item;
+    *count = 1;
+    return 0;
+}
+
+struct term_expectation {
+    const char *dir;
+    const char **args;
+};
+
+static int check_term_spawn(void *context, const n2t_session_launch *m, uint32_t id, int fd,
+                            pid_t *child, int *stderr_fd)
+{
+    (void)id;
+    (void)fd;
+    (void)child;
+    (void)stderr_fd;
+    const struct term_expectation *expected = context;
+    CHECK(m->cwd.len == strlen(expected->dir) && !memcmp(m->cwd.data, expected->dir, m->cwd.len));
+    n2t_bytes args = m->argv;
+    for (const char **p = expected->args; *p; ++p) {
+        n2t_string arg;
+        CHECK(next_arg(&args, &arg));
+        CHECK(arg.len == strlen(*p) && !memcmp(arg.data, *p, arg.len));
+    }
+    CHECK(!args.len);
+    return N2T_MGMT_CODE_INCOMPATIBLE;
+}
+
+static void test_launch_args(void)
+{
+    uint8_t buf[128], picker[128];
+    n2t_session_launch m = {.plugin_id = text("wl"), .cwd = text("/"), .generation = 1,
+                            .mode = N2T_VIEW_MODE_WRITER, .request_id = 1};
+    m.argv = launch_args(buf, (const char *[]){"--background-fps", "7", "--", "/bin/xterm", NULL});
+    for (int i = 0; i < 2; ++i) {
+        n2t_string base = launch_base(m);
+        CHECK(base.len == 5 && !memcmp(base.data, "xterm", 5));
+        m.plugin_id = text("x11");
+    }
+
+    m.plugin_id = text("term");
+    m.name = text("tmp");
+    m.argv = launch_args(picker, (const char *[]){"--cwd", "/tmp", NULL});
+    char dir[PATH_MAX];
+    n2t_bytes override;
+    process app = {.published = true, .launch = m, .term_dir = dir};
+    n2t_session session = {.session_id = 1, .name = "existing"};
+    room r = {.session = &session, .app = &app};
+    n2t_server server = {.rooms = &r};
+    r.server = &server;
+    admission auth = {.grant = {.folder_picker = true, .control_only = true, .view_id = 1}};
+    client c = {.server = &server, .id = 1, .auth = &auth, .limit = 4096,
+                .caps = N2T_CAP_SESSION_LAUNCH | N2T_CAP_SESSION_VIEW};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    app.launch.argv = launch_args(buf, (const char *[]){"--cwd", "/", NULL});
+    CHECK(term_directory(&app.launch, dir, &override));
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT && !r.leases);
+    app.launch.argv = launch_args(buf, (const char *[]){"--scrollback", "42", "--cwd=tmp/.",
+                                                       "--shell", "/bin/sh", NULL});
+    CHECK(term_directory(&app.launch, dir, &override));
+    CHECK(!launch(&c, m, NULL) && r.leases && r.leases->client_id == c.id && !c.dead);
+    free(r.leases);
+    r.leases = NULL;
+    app.launch.argv = launch_args(buf, (const char *[]){"/tmp", NULL});
+    CHECK(term_directory(&app.launch, dir, &override));
+    m.argv = launch_args(picker, (const char *[]){"--", "/tmp", NULL});
+    CHECK(!launch(&c, m, NULL) && r.leases);
+    free(r.leases);
+    r.leases = NULL;
+
+    char root[] = "/tmp/n2t-pressure-XXXXXX", link[sizeof root + 6];
+    CHECK(mkdtemp(root));
+    snprintf(link, sizeof link, "%s/-link", root);
+    CHECK(!symlink("/tmp", link));
+    app.launch.cwd = text(root);
+    app.launch.argv = launch_args(buf, (const char *[]){"--", "-link", NULL});
+    CHECK(term_directory(&app.launch, dir, &override));
+    n2t_server *srv = n2t_server_create(&(n2t_server_config){
+        .max_clients = 4, .max_surfaces = 1, .max_payload_len = N2T_MAX_PAYLOAD_LEN});
+    CHECK(srv);
+    struct term_expectation expected = {.dir = dir};
+    srv->supervisor = (n2t_supervisor){.context = &expected, .catalog = term_catalog,
+                                       .spawn = check_term_spawn};
+    client requester = {.server = srv, .auth = &auth, .caps = c.caps, .limit = c.limit};
+    const char *options[] = {"--scrollback", "42", "--shell", "/bin/sh", NULL};
+    struct {
+        const char *cwd;
+        const char *args[7];
+        const char **forwarded;
+    } cases[] = {
+        {link, {"--scrollback", "42", "--shell", "/bin/sh"}, options},
+        {root, {"--scrollback", "42", "--cwd", "-link", "--shell", "/bin/sh"}, options},
+        {root, {"--scrollback", "42", "--cwd=-link", "--shell", "/bin/sh"}, options},
+        {root, {"--scrollback", "42", link, "--shell", "/bin/sh"}, options},
+        {root, {"--scrollback", "42", "--shell", "/bin/sh", "--", "-link"}, options},
+        {"/", {"--cwd", "/tmp", "--shell", "/bin/sh", "--"},
+         (const char *[]){"--shell", "/bin/sh", "--", NULL}},
+        {"/", {"--cwd=tmp", "--"}, (const char *[]){"--", NULL}},
+        {"/", {"/tmp", "--scrollback", "42", "--"},
+         (const char *[]){"--scrollback", "42", "--", NULL}},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        n2t_session_launch request = m;
+        request.cwd = text(cases[i].cwd);
+        request.argv = launch_args(buf, cases[i].args);
+        expected.args = cases[i].forwarded;
+        CHECK(launch(&requester, request, NULL) == N2T_MGMT_CODE_INCOMPATIBLE);
+        CHECK(!n2t_server_step(srv, 0));
+    }
+    n2t_server_destroy(srv);
+    CHECK(!unlink(link) && !symlink("/", link));
+    CHECK(!launch(&c, m, NULL) && r.leases);
+    free(r.leases);
+    r.leases = NULL;
+    m.argv = launch_args(picker, (const char *[]){"/", NULL});
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT && !r.leases);
+    CHECK(!unlink(link) && !rmdir(root));
+
+    m.plugin_id = text("wl");
+    m.argv = launch_args(picker, (const char *[]){"--", "xterm", NULL});
+    app.launch = m;
+    app.launch.argv = launch_args(buf, (const char *[]){"--", "other", NULL});
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT && !r.leases);
+    app.launch.argv = launch_args(buf, (const char *[]){"--", "xterm", NULL});
+    app.launch.cwd = text("/tmp");
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT && !r.leases);
+    app.launch.cwd = text("/");
+    CHECK(!launch(&c, m, NULL) && r.leases && !c.dead);
+    free(r.leases);
+    n2t_frame_writer_free(&c.writer);
+}
+
+static void test_desktop_limit(void)
+{
+    n2t_desktop desktop = {.id = 1, .manager = 2};
+    admission auth = {0};
+    client owner = {.id = 2, .role = N2T_CLIENT_ROLE_PLUGIN, .limit = N2T_MAX_PAYLOAD_LEN,
+                    .output_id = 1, .desktop_id = 1};
+    client output = {.id = 1, .desktop = &desktop, .auth = &auth, .next = &owner};
+    room other = {.private_id = 1}, r = {.private_id = 1, .next = &other};
+    n2t_server server = {.clients = &output, .rooms = &r, .cfg.max_surfaces = 1024};
+    owner.server = output.server = r.server = other.server = &server;
+    CHECK(!n2t_frame_writer_init(&owner.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_session_store_create(&server.store, NULL, &r.session));
+    CHECK(!n2t_session_store_create(&server.store, NULL, &other.session));
+    n2t_surface_create m = {0, 1, 1, 1};
+    CHECK(!create_surface(&other, &owner, m));
+    for (unsigned i = 1; i < 512; ++i)
+        CHECK(!create_surface(&r, &owner, m));
+    CHECK(create_surface(&r, &owner, m) == -ENOSPC);
+    CHECK(server.num_surfaces == 512 && n2t_session_surface_ids(r.session, NULL, 0) == 511);
+    n2t_buf_clear(outbox(&owner));
+    desktop_event(&output);
+    CHECK(!output.dead && !owner.dead && outbox(&owner)->len);
+    for (room *it = server.rooms; it; it = it->next)
+        while (it->surfaces) {
+            owned *node = it->surfaces;
+            it->surfaces = node->next;
+            free(node);
+        }
+    n2t_session_store_destroy(&server.store);
+    n2t_frame_writer_free(&owner.writer);
+    puts("PASS desktop source limit across rooms");
+}
+
+static void test_preview_visibility(void)
+{
+    n2t_surface card = {.surface_id = 1, .owner_client_id = 2, .width = 8, .height = 8};
+    owned node = {.surface = &card, .visibility = -1};
+    client owner = {.id = 2, .caps = N2T_CAP_VISIBILITY, .limit = 4096};
+    n2t_desktop desktop = {.id = 1};
+    admission auth = {0};
+    client output = {.desktop = &desktop, .auth = &auth, .next = &owner};
+    n2t_server server = {.clients = &output};
+    n2t_session session = {0};
+    room r = {.private_id = 1, .server = &server, .surfaces = &node, .session = &session};
+    output.server = &server;
+    CHECK(!n2t_frame_writer_init(&owner.writer, OUTPUT_LIMIT));
+    CHECK(!reserve_node(&output, &r, &card, false));
+    finish_nodes(&output, false);
+    CHECK(!outbox(&owner)->len && !output.views);
+
+    desktop.current.layers = 1;
+    desktop.size.width = desktop.size.height = 8;
+    desktop.current.stack[0] = (n2t_desktop_placement){.surface_id = 1, .mode = N2T_VIEW_MODE_PREVIEW,
+        .dst_w = 8, .dst_h = 8, .clip_w = 8, .clip_h = 8};
+    CHECK(!reserve_node(&output, &r, &card, false));
+    finish_nodes(&output, true);
+    update_desktop_visibility(&output);
+    CHECK(node.visibility == 1 && outbox(&owner)->len == N2T_HEADER_SIZE + 1);
+    n2t_buf_clear(outbox(&owner));
+    desktop.current.stack[0].mode = N2T_VIEW_MODE_SPECTATOR;
+    finish_nodes(&output, true);
+    update_desktop_visibility(&output);
+    CHECK(!outbox(&owner)->len);
+    n2t_surface child = {.surface_id = 3, .owner_client_id = 2, .width = 2, .height = 2};
+    owned embedded = {.surface = &child, .visibility = -1};
+    node.next = &embedded;
+    for (int i = 0; i < 3; ++i) {
+        n2t_compose_embed pos = {3, i == 1 ? 8 : 7, 0, 2, 2, 0};
+        CHECK(!n2t_scene_embed(&card, &child, &pos));
+        CHECK(!reserve_node(&output, &r, &child, false));
+        finish_nodes(&output, true);
+        update_desktop_visibility(&output);
+        CHECK(embedded.visibility == (i != 1) && outbox(&owner)->len == N2T_HEADER_SIZE + 1);
+        n2t_buf_clear(outbox(&owner));
+    }
+    desktop.current.layers = 0;
+    for (view *v = output.views; v; v = v->next)
+        v->wanted = false;
+    finish_nodes(&output, true);
+    CHECK(!output.views && !node.visibility && outbox(&owner)->len == 2 * (N2T_HEADER_SIZE + 1));
+    n2t_frame_writer_free(&owner.writer);
+}
+
+static void test_desktop_resize_visibility(void)
+{
+    n2t_desktop desktop = {.id = 1, .size = {12, 8, 1}};
+    admission auth = {0};
+    client owner = {.id = 2, .caps = N2T_CAP_VISIBILITY, .limit = 4096};
+    client output = {.id = 1, .desktop = &desktop, .auth = &auth, .next = &owner, .limit = 4096};
+    room r = {.private_id = 1};
+    n2t_server server = {.clients = &output, .rooms = &r};
+    r.server = output.server = owner.server = &server;
+    CHECK(!n2t_frame_writer_init(&owner.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_frame_writer_init(&output.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_session_store_create(&server.store, NULL, &r.session));
+    owned child = {0}, root = {.next = &child};
+    r.surfaces = &root;
+    CHECK(!n2t_session_add_surface(r.session, 2, &(n2t_surface_create){0, 8, 8, 1}, &root.surface));
+    CHECK(!n2t_session_add_surface(r.session, 2, &(n2t_surface_create){0, 2, 2, 1}, &child.surface));
+    CHECK(!n2t_scene_embed(root.surface, child.surface,
+                           &(n2t_compose_embed){child.surface->surface_id, 8, 0, 2, 2, 0}));
+    layout next = {.count = 1, .stack = {{.id = 1, .session_id = r.session->session_id,
+        .launch_id = {r.uuid, 16}, .surface_id = root.surface->surface_id,
+        .mode = N2T_VIEW_MODE_WRITER, .dst_h = 8, .clip_w = 12, .clip_h = 8}}};
+    next.stack[0].dst_w = 16385;
+    CHECK(install(&output, &next, N2T_OP_DESKTOP_PLACE, 0) == N2T_MGMT_CODE_INVALID_ARGUMENT);
+    next.stack[0].dst_w = 8;
+    next.stack[0].dst_h = 16385;
+    CHECK(install(&output, &next, N2T_OP_DESKTOP_PLACE, 0) == N2T_MGMT_CODE_INVALID_ARGUMENT);
+    next.stack[0].dst_h = 8;
+    CHECK(!desktop.revision && !output.views);
+
+    uint8_t cmd[34];
+    n2t_draw_blit_surface blit = {.source_id = root.surface->surface_id, .w = 2, .h = 2};
+    CHECK(n2t_encode_draw_blit_surface(cmd, sizeof cmd, &blit) == sizeof cmd);
+    CHECK(!n2t_scene_draw_list(child.surface, &(n2t_draw_list){{cmd, sizeof cmd}}));
+    CHECK(!n2t_scene_commit(child.surface, 1));
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    uint32_t previous = 0, previous_root = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        next.stack[0].dst_w = i == 1 ? 12 : 8;
+        CHECK(!install(&output, &next, N2T_OP_DESKTOP_PLACE, 0));
+        CHECK(root.surface->width == next.stack[0].dst_w && child.visibility == (i == 1));
+        CHECK(desktop.revision == i + 1 && !desktop.dirty && !output.dead && !owner.dead);
+        view *slot = find_view(&output, child.surface);
+        CHECK(slot && slot->stream != previous && !slot->remap);
+        previous = slot->stream;
+        uint32_t source = find_view(&output, root.surface)->stream;
+        CHECK(source != previous_root);
+        previous_root = source;
+        n2t_buf *box = outbox(&output);
+        CHECK(!n2t_frame_reader_feed(&received, n2t_buf_peek(box), box->len));
+        n2t_buf_clear(box);
+        n2t_header h;
+        const uint8_t *data;
+        size_t len;
+        CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1 && h.opcode == N2T_OP_DESKTOP_SCENE);
+        CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1 && h.opcode == N2T_OP_DRAW_LIST);
+        CHECK(h.target_id == slot->stream);
+        n2t_draw_iter it;
+        n2t_draw_command draw;
+        CHECK(!n2t_draw_iter_init(&it, data, len) && n2t_draw_iter_next(&it, &draw) == 1);
+        CHECK(draw.header.opcode == N2T_DRAW_BLIT_SURFACE && draw.body.blit_surface.source_id == source);
+        expect_commit(slot->stream, 1);
+    }
+    n2t_frame_reader_free(&received);
+    CHECK(!install(&output, &(layout){0}, 0, 0));
+    n2t_sharing_free(&r.sharing);
+    n2t_session_store_destroy(&server.store);
+    n2t_frame_writer_free(&owner.writer);
+    n2t_frame_writer_free(&output.writer);
+}
+
+static void test_preview_pacing(void)
+{
+    n2t_desktop desktop = {.id = 1, .current = {.layers = 2, .stack = {
+        {.surface_id = 1, .mode = N2T_VIEW_MODE_PREVIEW},
+        {.surface_id = 2, .mode = N2T_VIEW_MODE_SPECTATOR}}}};
+    n2t_session session = {0};
+    room r = {.private_id = 1, .session = &session};
+    n2t_surface card = {.surface_id = 1}, live = {.surface_id = 2};
+    view fg = {.surface = &live, .room = &r, .stream = 2, .attachment = &fg.credit};
+    view preview = {.surface = &card, .room = &r, .stream = 1, .next = &fg,
+                    .attachment = &preview.credit};
+    fg.credit.max_in_flight = preview.credit.max_in_flight = 4;
+    admission auth = {0};
+    client c = {.desktop = &desktop, .auth = &auth, .views = &preview,
+                .kind = N2T_CONN_RAW, .limit = 4096, .transport = producer.transport,
+                .caps = N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD | N2T_CAP_REMOTE_REPLAY};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    live.committed_seq = 1;
+    deliver(&c, &fg, UPDATE_DRAW, NULL);
+    producer.paused = true;
+    CHECK(!flush(&c, true));
+    uint8_t raw[512], cmd[508], decoded[512];
+    char text[478];
+    card.committed.draw_payload = raw;
+    card.committed.draw_len = sizeof raw;
+    for (unsigned i = 1; i <= 32; ++i) {
+        memset(text, 'A' + i, sizeof text);
+        n2t_draw_text_run run = {.size = 12, .text = {text, sizeof text}};
+        CHECK(n2t_encode_draw_text_run(cmd, sizeof cmd, &run) == sizeof cmd);
+        CHECK(n2t_encode_draw_list(raw, sizeof raw, &(n2t_draw_list){{cmd, sizeof cmd}}) == sizeof raw);
+        card.committed_seq = i;
+        deliver(&c, &preview, UPDATE_DRAW, NULL);
+        CHECK(preview.dirty && !preview.count);
+        if (i == 16) {
+            desktop.current.stack[1].mode = N2T_VIEW_MODE_WRITER;
+            live.committed_seq = 2;
+            deliver(&c, &fg, UPDATE_DRAW, NULL);
+        }
+    }
+    SEND(&c, PONG, 0, pong, &(n2t_pong){42});
+    producer.paused = false;
+    CHECK(flush(&c, true));
+    expect_commit(2, 1);
+    expect_commit(2, 2);
+    n2t_header h;
+    const uint8_t *data;
+    size_t len;
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1);
+    CHECK(h.opcode == N2T_OP_PONG && !received.buf.len);
+    refill(&c);
+    CHECK(flush(&c, true));
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1);
+    CHECK(h.opcode == N2T_OP_DRAW_LIST && h.target_id == 1 && h.flags == N2T_FLAG_COMPRESSED_ZSTD);
+    CHECK(len > 4 && len < sizeof raw && !memcmp(data, "\0\2\0\0", 4));
+    CHECK(n2t_decompress_zstd(decoded, sizeof decoded, data + 4, len - 4) == sizeof raw);
+    CHECK(!memcmp(decoded, raw, sizeof raw));
+    expect_commit(1, 32);
+    CHECK(!received.buf.len && !preview.dirty);
+
+    /* A wide ACK window still permits only one unacknowledged preview. */
+    for (unsigned i = 33; i <= 34; ++i) {
+        card.committed_seq = i;
+        deliver(&c, &preview, UPDATE_DRAW, NULL);
+        CHECK(preview.dirty && !outbox(&c)->len);
+    }
+    CHECK(!acknowledge(&c, &preview, &(n2t_frame_ack){32, 4}));
+    refill(&c);
+    CHECK(!preview.dirty && preview.count == 1 && preview.sent[0] == 34);
+    /* Both cards are ready on drain. The second gets its turn first. */
+    CHECK(!acknowledge(&c, &fg, &(n2t_frame_ack){2, 4}));
+    desktop.current.stack[1].mode = N2T_VIEW_MODE_PREVIEW;
+    live.committed_seq = 3;
+    deliver(&c, &fg, UPDATE_DRAW, NULL);
+    card.committed_seq = 35;
+    deliver(&c, &preview, UPDATE_DRAW, NULL);
+    CHECK(flush(&c, true));
+    SEND(&c, PONG, 0, pong, &(n2t_pong){43});
+    CHECK(!acknowledge(&c, &preview, &(n2t_frame_ack){34, 4}));
+    CHECK(fg.dirty && preview.dirty);
+    CHECK(flush(&c, true));
+    refill(&c);
+    CHECK(fg.count == 1 && fg.sent[0] == 3);
+    n2t_frame_reader_free(&received);
+    n2t_frame_writer_free(&c.writer);
+    puts("PASS stalled previews coalesce behind foreground and resume on drain and ACK");
+}
+
+static void expect_scene(view *v, uint64_t seq)
+{
+    n2t_header h;
+    const uint8_t *data;
+    size_t len;
+    n2t_scene_frame *scene = &v->surface->committed;
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1);
+    CHECK(h.opcode == N2T_OP_DRAW_LIST && h.target_id == v->stream && !h.flags);
+    CHECK(len == scene->draw_len && !memcmp(data, scene->draw_payload, len));
+    uint8_t expected[crypto_hash_BYTES], actual[crypto_hash_BYTES];
+    CHECK(!crypto_hash(expected, scene->draw_payload, len) && !crypto_hash(actual, data, len));
+    CHECK(!memcmp(expected, actual, sizeof actual));
+    expect_commit(v->stream, seq);
+    CHECK(!received.buf.len);
+}
+
+static void test_preview_drain(void)
+{
+    n2t_server server = {0};
+    n2t_session session = {0};
+    room r = {.private_id = 1, .session = &session, .server = &server};
+    admission auth = {0};
+    n2t_desktop desktop[2] = {0};
+    client viewers[2] = {0};
+    view fg[2], card[2];
+    n2t_surface live = {.surface_id = 2}, animation = {.surface_id = 1};
+    server.clients = viewers;
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    for (unsigned i = 0; i < 2; ++i) {
+        desktop[i] = (n2t_desktop){.id = 1, .current = {.layers = 2, .stack = {
+            {.surface_id = 1, .mode = N2T_VIEW_MODE_PREVIEW},
+            {.surface_id = 2, .mode = N2T_VIEW_MODE_WRITER}}}};
+        fg[i] = (view){.surface = &live, .room = &r, .stream = 2, .attachment = &fg[i].credit};
+        card[i] = (view){.surface = &animation, .room = &r, .stream = 1,
+                         .attachment = &card[i].credit, .next = &fg[i]};
+        fg[i].credit.max_in_flight = card[i].credit.max_in_flight = 8;
+        viewers[i] = (client){.server = &server, .desktop = &desktop[i], .auth = &auth,
+                              .views = &card[i], .kind = N2T_CONN_RAW, .limit = 4096,
+                              .next = i ? NULL : &viewers[1]};
+        CHECK(!n2t_frame_writer_init(&viewers[i].writer, OUTPUT_LIMIT));
+    }
+
+    client *slow = &viewers[0];
+    uint8_t raw[35], cmd[31];
+    for (unsigned key = 1; key <= 6; ++key) {
+        char ch = 'a' + key;
+        n2t_draw_text_run run = {.size = 12, .text = {&ch, 1}};
+        CHECK(n2t_encode_draw_text_run(cmd, sizeof cmd, &run) == sizeof cmd);
+        CHECK(n2t_encode_draw_list(raw, sizeof raw, &(n2t_draw_list){{cmd, sizeof cmd}}) == sizeof raw);
+        live.committed.draw_payload = animation.committed.draw_payload = raw;
+        live.committed.draw_len = animation.committed.draw_len = sizeof raw;
+        live.committed_seq = animation.committed_seq = key;
+        for (client *c = server.clients; c; c = c->next) {
+            view *typing = find_view(c, &live), *preview = find_view(c, &animation);
+            deliver(c, typing, UPDATE_DRAW, NULL);
+            CHECK(flush(c, true));
+            expect_scene(typing, key);
+            if (c != slow)
+                CHECK(!acknowledge(c, typing, &(n2t_frame_ack){key, 8}));
+            if (key < 3)
+                continue;
+            deliver(c, preview, UPDATE_DRAW, NULL);
+            if (c == slow) {
+                CHECK(!outbox(c)->len && preview->dirty && !preview->count);
+            } else {
+                CHECK(flush(c, true));
+                expect_scene(preview, key);
+                CHECK(!acknowledge(c, preview, &(n2t_frame_ack){key, 8}));
+            }
+        }
+        if (key == 2) {
+            test_ms += 260;
+            CHECK(!acknowledge(slow, &fg[0], &(n2t_frame_ack){1, 8}));
+            CHECK(slow->ack_interval == 270 && slow->in_flight == 1 && !defer_preview(slow, &card[0]));
+        }
+        test_ms += 10;
+    }
+    CHECK(!acknowledge(slow, &fg[0], &(n2t_frame_ack){6, 8}));
+    refill(slow);
+    CHECK(flush(slow, true));
+    expect_scene(&card[0], 6);
+    CHECK(!acknowledge(slow, &card[0], &(n2t_frame_ack){6, 8}));
+
+    /* Missing foreground ACKs cannot hold a writable preview forever. */
+    live.committed_seq = 7;
+    deliver(slow, &fg[0], UPDATE_DRAW, NULL);
+    CHECK(flush(slow, true));
+    expect_scene(&fg[0], 7);
+    test_ms += PREVIEW_INTERVAL_MS + 1;
+    animation.committed_seq = 7;
+    deliver(slow, &card[0], UPDATE_DRAW, NULL);
+    CHECK(card[0].dirty && !outbox(slow)->len);
+    test_ms += PREVIEW_INTERVAL_MS - 1;
+    refill(slow);
+    CHECK(card[0].dirty && !outbox(slow)->len);
+    /* A different card is next in rotation when the deadline expires. */
+    n2t_surface other = animation;
+    other.surface_id = 3;
+    view competing = {.surface = &other, .room = &r, .stream = 3, .attachment = &competing.credit};
+    competing.credit.max_in_flight = 1;
+    fg[0].next = &competing;
+    desktop[0].current.layers = 3;
+    desktop[0].current.stack[2] = (n2t_desktop_placement){.surface_id = 3, .mode = N2T_VIEW_MODE_PREVIEW};
+    deliver(slow, &competing, UPDATE_DRAW, NULL);
+    ++test_ms;
+    refill(slow);
+    CHECK(flush(slow, true));
+    expect_scene(&competing, 7);
+    CHECK(slow->preview_retry == test_ms && card[0].dirty);
+    refill(slow);
+    CHECK(!slow->preview_retry);
+    write_limit = 5;
+    CHECK(flush(slow, true) && slow->desktop->partial);
+    write_limit = SIZE_MAX;
+    animation.committed_seq = 8;
+    deliver(slow, &card[0], UPDATE_DRAW, NULL);
+    CHECK(card[0].dirty && flush(slow, true) && !slow->desktop->partial);
+    expect_scene(&card[0], 7);
+    CHECK(!acknowledge(slow, &competing, &(n2t_frame_ack){7, 8}));
+    CHECK(!acknowledge(slow, &fg[0], &(n2t_frame_ack){7, 8}));
+    CHECK(!acknowledge(slow, &card[0], &(n2t_frame_ack){7, 8}));
+    refill(slow);
+    CHECK(flush(slow, true));
+    expect_scene(&card[0], 8);
+
+    /* Each ACK arrives with a newer frame already waiting on both cards. */
+    desktop[0].current.stack[1].mode = N2T_VIEW_MODE_PREVIEW;
+    view *last = &card[0], *next = &fg[0];
+    for (unsigned seq = 9; seq <= 20; ++seq) {
+        test_ms += PREVIEW_INTERVAL_MS + 1;
+        live.committed_seq = animation.committed_seq = seq;
+        deliver(slow, last, UPDATE_DRAW, NULL);
+        deliver(slow, next, UPDATE_DRAW, NULL);
+        refill(slow);
+        int64_t deadline = slow->preview_retry;
+        CHECK(deadline == test_ms + PREVIEW_INTERVAL_MS);
+        CHECK(!acknowledge(slow, last, &(n2t_frame_ack){seq - 1, 8}));
+        deliver(slow, last, UPDATE_DRAW, NULL);
+        CHECK(slow->preview_retry == deadline && !outbox(slow)->len);
+        refill(slow);
+        CHECK(flush(slow, true));
+        expect_scene(next, seq);
+        view *swap = last;
+        last = next;
+        next = swap;
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        n2t_frame_writer_free(&viewers[i].writer);
+    n2t_frame_reader_free(&received);
+    puts("PASS per-viewer ACK drain deferral, foreground latency and preview hashes");
+}
+
+static client *connected(pressure_peer *p)
+{
+    client *c = lookup(budget_server, p->id);
+    CHECK(c && !c->dead && !c->closing);
+    return c;
+}
+
+static void open_peer(pressure_peer *p, uint32_t id, uint8_t role)
+{
+    int input[2];
+    CHECK(!pipe(input));
+    /* The write hook leaves the pipe writable without adding input bytes. */
+    p->transport = n2t_transport_stdio_open(input[0], input[1]);
+    CHECK(p->transport && !n2t_server_add_client(budget_server, p->transport, N2T_CONN_RAW));
+    p->input = input[1];
+    p->id = id;
+    client *c = budget_server->clients;
+    c->id = id;
+    c->role = role;
+    c->ready = true;
+    c->deadline = 0;
+}
+
+static size_t encode_request(uint8_t *buf, uint16_t op, uint32_t size)
+{
+    uint16_t flags = op == N2T_OP_FRAME_COMMIT ? N2T_FLAG_END_OF_FRAME : 0;
+    n2t_header h = {size, op, flags, budget_surface->surface_id};
+    CHECK(n2t_encode_header(buf, N2T_HEADER_SIZE, &h) == N2T_HEADER_SIZE);
+    return N2T_HEADER_SIZE + size;
+}
+
+static void receive_request(client *c, const uint8_t *buf, size_t size)
+{
+    unsigned left = READS_PER_TURN;
+    c->raster_bytes = 0;
+    CHECK(!frames(c, buf, size, true, &left));
+}
+
+static void queue_commit_request(uint64_t version)
+{
+    uint8_t buf[N2T_HEADER_SIZE + 8];
+    n2t_frame_commit m = {version};
+    CHECK(n2t_encode_frame_commit(buf + N2T_HEADER_SIZE, 8, &m) == 8);
+    size_t size = encode_request(buf, N2T_OP_FRAME_COMMIT, 8);
+    CHECK(write(producer.input, buf, size) == (ssize_t)size);
+}
+
+static void drain_and_ack(pressure_peer *p, unsigned version)
+{
+    for (unsigned i = 0; i < 24 && p->acked < version; ++i) {
+        CHECK(!n2t_server_step(budget_server, 0));
+        if (p->committed == p->acked)
+            continue;
+        uint8_t buf[N2T_HEADER_SIZE + 12];
+        n2t_frame_ack m = {p->committed, 1};
+        CHECK(n2t_encode_frame_ack(buf + N2T_HEADER_SIZE, 12, &m) == 12);
+        receive_request(connected(p), buf, encode_request(buf, N2T_OP_FRAME_ACK, 12));
+        view *v = find_view(connected(p), budget_surface);
+        CHECK(v && v->attachment->last_acked_seq == p->committed);
+        p->acked = p->committed;
+    }
+    CHECK(p->acked == version);
+}
+
+enum stall_outcome { VIEWER_RESUMES, NO_PROGRESS, RESIZE_DURING_GRACE };
+
+static void test_stalled_viewers(enum stall_outcome outcome)
+{
+    producer = healthy = (pressure_peer){0};
+    memset(stalled, 0, sizeof stalled);
+    denied = 0;
+    n2t_server_config cfg = {.max_clients = STALLED + 2, .max_surfaces = 1,
+                             .max_payload_len = N2T_MAX_PAYLOAD_LEN};
+    budget_server = n2t_server_create(&cfg);
+    CHECK(budget_server);
+    bool can_resize = outcome == RESIZE_DURING_GRACE;
+    open_peer(&producer, 1, N2T_CLIENT_ROLE_PLUGIN);
+    open_peer(&healthy, 2, can_resize ? N2T_CLIENT_ROLE_VIEWER : N2T_CLIENT_ROLE_SPECTATOR);
+    uint8_t session_body[12];
+    n2t_session_create session = {0, {"test", 4}};
+    CHECK(n2t_encode_session_create(session_body, sizeof session_body, &session) == sizeof session_body);
+    CHECK(!control(connected(&producer), N2T_OP_SESSION_CREATE, session_body, sizeof session_body));
+    room *r = budget_server->rooms;
+    n2t_surface_create create = {0, SIDE, SIDE, 1};
+    CHECK(!create_surface(r, connected(&producer), create));
+    budget_surface = r->surfaces->surface;
+    uint32_t surface_id = budget_surface->surface_id;
+    CHECK(!join(r, connected(&healthy), !can_resize));
+
+    size_t payload = RASTER_TILE_OVERHEAD + IMAGE_BYTES;
+    uint8_t *buf = malloc(N2T_HEADER_SIZE + payload);
+    uint8_t *pixels = malloc(IMAGE_BYTES);
+    CHECK(buf && pixels);
+    for (unsigned version = 1; version <= STALLED + 2; ++version) {
+        memset(pixels, version, IMAGE_BYTES);
+        n2t_raster_tile tile = {0, 0, SIDE, SIDE, N2T_PIXEL_FORMAT_RGBA8, ROW_BYTES,
+                                {pixels, IMAGE_BYTES}};
+        CHECK(n2t_encode_raster_tile(buf + N2T_HEADER_SIZE, payload, &tile) == (int)payload);
+        client *owner = connected(&producer);
+        receive_request(owner, buf, encode_request(buf, N2T_OP_RASTER_TILE, payload));
+        CHECK(!owner->dead && !owner->closing);
+        queue_commit_request(version);
+        if (version == STALLED + 2) {
+            CHECK(denied && budget_surface->committed_seq == version - 1);
+            int64_t deadline = test_ms + RASTER_PRESSURE_GRACE_MS;
+            test_ms = outcome == NO_PROGRESS ? deadline - 1 : test_ms + 83;
+            CHECK(!n2t_server_step(budget_server, 0));
+            connected(&producer);
+            CHECK(budget_surface->committed_seq == version - 1);
+            for (size_t i = 0; i < STALLED; ++i)
+                CHECK(find_view(connected(&stalled[i]), budget_surface));
+            if (outcome == VIEWER_RESUMES) {
+                stalled[0].paused = false;
+                drain_and_ack(&stalled[0], 1);
+                /* Let a timed retry run after the first viewer freed its image. */
+                test_ms += 1000;
+            } else if (outcome == NO_PROGRESS) {
+                test_ms = deadline;
+            } else {
+                /* Grow so the old tile is still in bounds after resize. */
+                uint8_t request[N2T_HEADER_SIZE + 12];
+                n2t_resize_event resize = {SIDE + 1, SIDE, 1};
+                CHECK(n2t_encode_resize_event(request + N2T_HEADER_SIZE, 12, &resize) == 12);
+                size_t size = encode_request(request, N2T_OP_RESIZE_EVENT, 12);
+                receive_request(connected(&healthy), request, size);
+                CHECK(budget_surface->width == SIDE + 1 && !budget_surface->committed.rgba);
+                test_ms = deadline;
+                CHECK(!n2t_server_step(budget_server, 0));
+                CHECK(!budget_surface->pending.rgba && !budget_surface->committed.rgba);
+            }
+        }
+        drain_and_ack(&healthy, version);
+        if (version <= STALLED) {
+            pressure_peer *p = &stalled[version - 1];
+            open_peer(p, version + 2, N2T_CLIENT_ROLE_SPECTATOR);
+            CHECK(!join(r, connected(p), true));
+            CHECK(!n2t_server_step(budget_server, 0));
+            CHECK(p->version == version && p->rows > 0 && p->rows < SIDE);
+            p->paused = true;
+            CHECK(!n2t_server_step(budget_server, 0));
+        }
+    }
+
+    unsigned evicted = 0;
+    for (size_t i = 0; i < STALLED; ++i) {
+        if (!lookup(budget_server, stalled[i].id)) {
+            ++evicted;
+            continue;
+        }
+        stalled[i].paused = false;
+        drain_and_ack(&stalled[i], STALLED + 2);
+    }
+    CHECK(evicted == (outcome == NO_PROGRESS ? 1u : 0u));
+    connected(&producer);
+    CHECK(n2t_session_find_surface(r->session, surface_id) == budget_surface);
+    free(pixels);
+    free(buf);
+    budget_surface = NULL;
+    n2t_server_destroy(budget_server);
+}
+
+int main(void)
+{
+    test_drained_buffers();
+    int fd = n2t_shm_snapshot_fd(1);
+    if (fd != -ENOTSUP) {
+        CHECK(fd >= 0);
+        close(fd);
+        test_snapshot_queue();
+    }
+    test_draw_limits();
+    test_launch_args();
+    test_desktop_limit();
+    test_preview_visibility();
+    test_desktop_resize_visibility();
+    test_preview_pacing();
+    test_preview_drain();
+    test_stalled_viewers(VIEWER_RESUMES);
+    puts("PASS staggered raster viewers recover from staging pressure");
+    test_stalled_viewers(NO_PROGRESS);
+    puts("PASS permanent staging pressure evicts one stalled viewer");
+    test_stalled_viewers(RESIZE_DURING_GRACE);
+    puts("PASS resize discards a deferred raster tile");
+}

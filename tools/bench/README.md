@@ -150,6 +150,72 @@ For paired grid validation, time a 120 × 40 row-major CELL_GRID_DELTA
 with identical compiler flags. Alternate nine pairs on one CPU and compare
 median process CPU per grid for ASCII, é and mixed text.
 
+## DRAW prefix replay
+
+The optional offline probe uses the existing Ghostty VT prefix and picker
+core. Run from the repository root with an available CPU in place of 2.
+
+```sh
+make -j4 BUILD_DIR=build/codex-personal TEST_DIR=tests/bin-codex-personal GHOSTTY="$PWD/build/ghostty-vt" bench-prefix
+taskset -c 2 build/codex-personal/bench/prefix_replay > build/codex-personal/prefix.json
+```
+
+The terminal starts at 100 × 32 with 31 colored test results. Each action
+echoes one character, scrolls four lines or changes both dimensions by one
+cell, reversing every eight resizes. The picker filters 240 synthetic
+sessions by typing and erasing six application names. Each trace starts
+with a complete initial DRAW and includes a complete DRAW per action.
+Rendering and fixture generation happen before timing.
+
+Each codec gets one warmup and 30 measured passes with rotating order.
+Raw copies the payload in each direction. LZ4 uses default block compression.
+Zstd uses level 1 and reused contexts. Both prefix variants start each
+pass standalone, then reference the previous original and previous decoded
+payload respectively. Only `prefix_ldm` enables long-distance matching.
+Every decode must match the original length and bytes. Resize deliberately
+tests cross-size reuse offline. With a reset on every resize, use the
+standalone baseline for that trace.
+
+JSON reports payload bytes per pass, including the first frame and excluding
+framing. `min_raw_zstd_bytes` sums per-frame minima. Latencies are pooled
+monotonic medians and nearest-rank p95 in microseconds, including prefix
+setup. Process CPU per frame includes both directions, checks and timing.
+Memory covers peak combined Zstd context bytes and the largest referenced
+base per endpoint. It excludes shared working buffers, fixtures, stack and
+allocator overhead. Samples include sizes in frame order, timings in pass
+then frame order and process CPU per pass.
+
+## PDF scroll replay
+
+Build the optional probe with the PDF plugin dependencies (Poppler GLib
+and Cairo). Select an available CPU in place of 2.
+
+```sh
+make -j4 BUILD_DIR=build/codex-bs2 GHOSTTY_PREFIX="$PWD/build/ghostty-vt" GHOSTTY="$PWD/build/ghostty-vt" bench-scroll
+taskset -c 2 build/codex-bs2/bench/scroll_replay > build/codex-bs2/scroll.json
+```
+
+The PDF core renders `docs/paper/n2t-paper.pdf` at 1.5× into a 960 × 768
+RGBA viewport. Each trace starts with a shared base, scrolls down 12 times
+and back up 12 times at 16, 48, 120 or 768 pixels per step. Full and
+CopyRect paths use independent LZ4 blocks or Zstd level 1 frames. The
+dirty baseline compresses each emitted 64 × 64 tile separately with Zstd-1.
+
+CopyRect checks the entire overlap against the previous original frame.
+On a match the receiver moves those rows in place and decodes the exposed
+strip. A mismatch or viewport jump sends a full tile. Every reconstruction
+must match the renderer byte for byte. JSON reports successful copies and
+modeled wire bytes per 24 updates, excluding the initial base. Count 12
+header bytes and 26 metadata bytes per raster tile, plus 16 bytes per
+[RFB CopyRect](https://www.rfc-editor.org/rfc/rfc6143#section-7.7.2).
+Transport framing and common commit messages are excluded.
+
+After one warmup, 30 passes rotate method order. JSON includes raw samples,
+median and nearest-rank p95 wall times and mean process CPU per update in
+microseconds. CPU covers both directions. Timing includes overlap checks
+and framebuffer updates, excluding rendering, dirty tile extraction,
+final equality checks, network and presentation.
+
 ## Terminal echo
 
 Build the optional SDK probe with an existing Ghostty prefix. Stage its

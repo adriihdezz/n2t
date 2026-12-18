@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "nvim",
+  "name": "Neovim",
+  "description": "Edit files in Neovim.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["PUBSUB"]},
+  "arguments": [
+    {"name": "file", "type": "file", "required": false, "positional": true, "prompt": "File", "repeatable": true},
+    {"name": "cwd", "type": "dir", "required": false, "option": true},
+    {"name": "nvim", "type": "string", "required": false, "option": true},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true},
+    {"name": "cell-w", "type": "integer", "required": false, "option": true},
+    {"name": "cell-h", "type": "integer", "required": false, "option": true},
+    {"name": "no-cwd-sync", "type": "boolean", "required": false, "option": true}
+  ],
+  "default_persistent": true
+}

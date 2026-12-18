@@ -3,200 +3,226 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>n2t — Persistent Remote Terminals &amp; Graphical Apps</title>
-  <meta name="description" content="Like tmux, but for both terminals and graphical apps. Persistent sessions for terminals, PDFs, images, and web views over SSH, Tailscale, or a browser. Native C11 and SDL3." />
+  <title>n2t · Persistent Remote Terminals &amp; Graphical Apps</title>
+  <meta name="description" content="Pin terminals and graphical apps on Linux, detach, and reconnect to your workspace over SSH. Share a session with a second viewer." />
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <nav class="nav">
+  <a class="skip-link" href="#top">Skip to content</a>
+  <nav class="nav" aria-label="Main">
     <div class="wrap nav-inner">
-      <a class="brand" href="#top" aria-label="n2t home">
-        <img src="assets/logo.svg" alt="n2t" />
-      </a>
+      <a class="brand" href="#top" aria-label="n2t home"><img src="assets/logo.svg" alt="n2t" /></a>
       <div class="nav-links">
+        <a href="#why">Why n2t</a>
         <a href="#features">Features</a>
-        <a href="#architecture">How it works</a>
-        <a href="#ethos">Philosophy</a>
+        <a href="#use-cases">Use Cases</a>
+        <a href="#architecture">Architecture</a>
         <a href="#quickstart">Docs</a>
-        <a href="https://github.com/hugoocoto/n2t">GitHub</a>
       </div>
-      <a class="nav-cta" href="#quickstart">Build n2t</a>
+      <a class="github" href="https://github.com/hugoocoto/n2t">GitHub</a>
+      <a class="btn btn-primary nav-cta" href="#quickstart">Get Started</a>
     </div>
   </nav>
 
-  <main id="top">
-    <!-- Hero -->
+  <main id="top" tabindex="-1">
     <section class="hero">
       <div class="wrap">
         <div class="hero-top">
           <img class="hero-logo" src="assets/logo.svg" alt="n2t" />
-          <h1>Your remote workspace.<br /><span class="hl">Fast as a local terminal.</span></h1>
-          <p class="hero-lead">
-            Keep Firefox beside your terminal in a persistent tab. Run software-rendered Wayland apps with <code>n2t-wl</code> and reconnect over SSH, Tailscale, or a browser.
-          </p>
+          <h1>One persistent workspace for your terminals <span class="hl">and graphical apps.</span></h1>
+          <p class="hero-lead">Pin your tabs on a Linux host. Close your laptop and pick up where you left off on another machine.</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#quickstart">Get Started</a>
-            <a class="btn" href="https://github.com/hugoocoto/n2t">GitHub</a>
-            <a class="btn" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Read Paper</a>
-            <a class="btn" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Read RFC</a>
+            <a class="btn btn-primary" href="#quickstart">Install &amp; Try n2t</a>
+            <a class="btn" href="https://github.com/hugoocoto/n2t">View on GitHub</a>
           </div>
-          <div class="hero-meta">Pre-alpha &middot; Native C11 &amp; SDL3 &middot; Free Software (GPLv3)</div>
+          <div class="hero-meta">Native C11 &amp; SDL3 &middot; Open Source (GPLv3) &middot; SSH &amp; Web</div>
         </div>
 
-        <!-- Interactive n2t Window Showcase -->
-        <div class="showcase" role="region" aria-label="Interactive n2t interface preview">
+        <div class="showcase" role="region" aria-describedby="preview-help" aria-label="Interactive n2t interface preview">
           <div class="showcase-bar">
             <div class="showcase-title">
               <strong>n2t-gui</strong>
               <span>ssh://prod-box</span>
             </div>
-            <div class="mode-tabs" role="tablist" aria-label="n2t view modes">
-              <button class="mode-btn active" role="tab" aria-selected="true" data-mode="term"><span>1 </span>Terminal</button>
-              <button class="mode-btn" role="tab" aria-selected="false" data-mode="tree"><span>2 &lt;leader&gt;s </span>Tree</button>
-              <button class="mode-btn" role="tab" aria-selected="false" data-mode="overview"><span>3 &lt;leader&gt;o </span>Overview</button>
+            <div class="mode-tabs" role="tablist" aria-label="Preview mode">
+              <button class="mode-btn active" role="tab" id="mode-term" aria-controls="term" aria-selected="true">1 Workspace</button>
+              <button class="mode-btn" role="tab" id="mode-tree" aria-controls="tree" aria-selected="false" tabindex="-1">2 Tree <span>&lt;leader&gt;s</span></button>
+              <button class="mode-btn" role="tab" id="mode-overview" aria-controls="overview" aria-selected="false" tabindex="-1">3 Overview <span>&lt;leader&gt;o</span></button>
             </div>
           </div>
-
           <div class="viewport">
-            <div class="pane active" data-pane="term">
-<pre class="term-lines"><span class="t-dir">~/code/n2t</span> <span class="t-cmd">$ n2t connect prod-box</span>
-<span class="t-dim">connected to prod-box over SSH — 3 running tabs restored</span>
-<span class="t-dir">prod-box:~/sim</span> <span class="t-cmd">$ make -j16 &amp;&amp; ./run-bench --plot out.pdf</span>
-<span class="t-dim">wrote out.pdf (4 pages)</span>
-<span class="t-dir">prod-box:~/sim</span> <span class="t-cmd">$ n2t pdf out.pdf &amp;</span>
-<span class="t-rose">[n2t]</span> opened tab <span class="t-cmd">2: pdf</span> — live reloading on file change
-<span class="t-dir">prod-box:~/sim</span> <span class="t-cmd">$ </span><span class="cursor"></span></pre>
-            </div>
-
-            <div class="pane" data-pane="tree">
-              <div class="tree-header">
-                <span>/ Filter sessions &amp; tabs</span>
-                <span>2 sessions &middot; 4 tabs</span>
-              </div>
-              <div class="tree-group">&#9662; This window (3 tabs)</div>
-              <div class="tree-row selected">
-                <span>&#9679; 1: bash</span>
-                <span class="meta">~/sim</span>
-              </div>
-              <div class="tree-row">
-                <span>&nbsp;&nbsp;2: pdf &mdash; out.pdf</span>
-                <span class="meta">live watch</span>
-              </div>
-              <div class="tree-row">
-                <span>&nbsp;&nbsp;3: nvim</span>
-                <span class="meta">pinned &#9670;</span>
-              </div>
-              <div class="tree-group muted">&#9662; Session 1 (1 tab)</div>
-              <div class="tree-row">
-                <span>&nbsp;&nbsp;1: htop</span>
-                <span class="meta">detached</span>
-              </div>
-              <div class="tree-hint">
-                <span><kbd>j/k</kbd>move</span>
-                <span><kbd>Enter</kbd>switch</span>
-                <span><kbd>J/K</kbd>regroup</span>
-                <span><kbd>x</kbd>stop</span>
-                <span><kbd>p</kbd>pin</span>
-              </div>
-            </div>
-
-            <div class="pane" data-pane="overview">
-              <div class="tree-header">
-                <span>This window &mdash; tab 2 of 3</span>
-                <span>Live card previews</span>
-              </div>
-              <div class="ov-strip">
-                <div class="ov-card peek">
-                  <div class="ov-card-head"><span>1: bash</span><span>term</span></div>
-<pre class="ov-mini">~/sim $ make -j16
-[16/16] Linked sim
-~/sim $ ./run-bench
-p50: 48.5 ms</pre>
-                </div>
-                <div class="ov-card focused">
-                  <div class="ov-card-head"><span>2: pdf &mdash; out.pdf</span><span>ACTIVE</span></div>
-<pre class="ov-mini">  SSH Bandwidth per Update
-  ──────────────────────────
-  full pixels █████████ 1.11 MB
-  draw cmds   ▌         28.7 KB
-  dirty Zstd  ▏          1.0 KB
-
-  Page 2 / 4 &middot; live watch on</pre>
-                </div>
-                <div class="ov-card peek">
-                  <div class="ov-card-head"><span>3: nvim &#9670;</span><span>pinned</span></div>
-<pre class="ov-mini">1899 case COMPOSE:
-1900   embed_surface();
-1901   break;
--- NORMAL --</pre>
+            <div class="pane" role="tabpanel" id="term" aria-labelledby="mode-term" tabindex="0">
+<pre class="term-lines"><span class="t-dir">dev@prod-box</span>:<span class="t-rose">~/bench</span> $ make -j16
+<span class="t-dim">cc -O3 -std=c11 -o bench bench.c</span>
+<span class="t-dir">dev@prod-box</span>:<span class="t-rose">~/bench</span> $ ./bench --ssh --plot out.pdf
+<span class="t-dim">[1000/1000] terminal updates</span>
+Full frame   1.11 MB    Draw   28.7 KB
+<span class="t-dir">✓</span> Wrote out.pdf (15 pages)
+<span class="t-dir">dev@prod-box</span>:<span class="t-rose">~/bench</span> $ n2t pdf out.pdf &amp;
+<span class="t-dim">[1] 29410</span>
+<span class="t-dir">dev@prod-box</span>:<span class="t-rose">~/bench</span> $ n2t wl firefox &amp;
+<span class="t-dim">[2] 29412</span>
+<span class="t-dir">dev@prod-box</span>:<span class="t-rose">~/bench</span> $ <span class="cursor"></span></pre>
+              <div hidden>
+                <div class="app-bar">out.pdf <span>2 / 15</span><span class="t-dir">● Watching</span></div>
+                <div class="paper">
+                  <small>02 / TRANSPORT</small>
+                  <strong>SSH bandwidth per update</strong>
+                  <div>Full frame <b>1.11 MB</b></div>
+                  <div>Draw commands <b>28.7 KB</b></div>
                 </div>
               </div>
-            </div>
+              <div hidden>
+                <div class="app-bar"><span aria-hidden="true">← → ↻</span><span class="address">localhost:8080/metrics</span></div>
+                <div class="dashboard">
+                  <div>prod-box <span class="t-dir">● Live</span></div>
+                  <div class="stats">
+                    <span>CPU<strong>24%</strong></span>
+                    <span>Memory<strong>3.2 GiB</strong></span>
+                    <span>SSH RTT<strong>18 ms</strong></span>
+                  </div>
+                  <small>CPU usage · last 60 s</small>
+                  <svg viewBox="0 0 600 60" preserveAspectRatio="none" aria-hidden="true">
+                    <path d="M0 10H600 M0 30H600 M0 50H600" stroke="var(--border-strong)" />
+                    <path d="M0 44L25 40 42 46 64 22 80 37 110 39 134 32 148 41 182 38 205 8 220 21 240 15 255 33 295 40 325 31 355 37 373 18 390 30 415 26 437 42 470 38 490 40 524 12 545 30 576 33 600 25" stroke="var(--accent)" stroke-width="2" fill="none" vector-effect="non-scaling-stroke" />
+                  </svg>
+                </div>
+                <div class="t-dim">n2t-wl · DMA-BUF 60 fps</div>
+              </div>
+              <div hidden>
+<pre class="term-lines"><span class="t-dim">15</span>  <span class="t-rose">typedef struct</span> {
+<span class="t-dim">16</span>      <span class="t-rose">char</span> label[<span class="t-dir">516</span>];
+<span class="t-dim">17</span>      <span class="t-rose">uint32_t</span> color;
+<span class="t-dim">18</span>      <span class="t-rose">bool</span> read_only;
+<span class="t-dim">19</span>      <span class="t-rose">n2t_origin_kind</span> kind;
+<span class="t-dim">20</span>  } <span class="t-dir">n2t_origin</span>;
+<span class="t-dim">~
+~
+~</span></pre>
+                <div class="app-bar"><b class="t-dir">NORMAL</b> gui/n2t_origin.h <span>C11 · 20:3</span></div>
+              </div>
+<pre class="term-lines" hidden>CPU  [<span class="t-dir">||||||||</span>                 24%]
+Mem  [<span class="t-dir">||||||</span>             3.2G/16G]
 
+  PID USER     CPU%   MEM%  Command
+<span class="t-dir">29412 dev      18.4    3.1  firefox</span>
+29410 dev       1.2    0.4  n2t
+29435 dev       0.5    0.1  htop</pre>
+            </div>
+            <div class="pane" role="tabpanel" id="tree" aria-labelledby="mode-tree" hidden>
+              <div class="tree-header">This window (4 tabs)</div>
+              <button class="tree-row selected" aria-pressed="true">1: bash <span>~/bench</span></button>
+              <button class="tree-row" aria-pressed="false">2: pdf <span>out.pdf</span></button>
+              <button class="tree-row" aria-pressed="false">3: firefox <span>localhost:8080/metrics</span></button>
+              <button class="tree-row" aria-pressed="false">4: nvim <span>gui/n2t_origin.h</span></button>
+              <div class="tree-header">Session 1 (1 tab)</div>
+              <button class="tree-row" aria-pressed="false">1: htop · detached</button>
+            </div>
+            <div class="pane" role="tabpanel" id="overview" aria-labelledby="mode-overview" hidden>
+              <div class="ov-strip"></div>
+            </div>
             <div class="tabstrip">
-              <div class="tabstrip-tabs">
-                <span class="tab-pill active">1: bash</span>
-                <span class="tab-pill">2: pdf</span>
-                <span class="tab-pill">3: nvim &#9670;</span>
-              </div>
-              <span class="tabstrip-status">&lt;leader&gt;s tree &middot; &lt;leader&gt;o overview &middot; &lt;leader&gt;? help</span>
+              <span class="origin">SSH prod-box</span>
+              <button class="tab-pill active" aria-pressed="true">1: bash</button>
+              <button class="tab-pill" aria-pressed="false">2: pdf</button>
+              <button class="tab-pill" aria-pressed="false">3: firefox</button>
+              <button class="tab-pill" aria-pressed="false">4: nvim</button>
+              <span id="session-tab" hidden>Session 1 · 1: htop</span>
             </div>
           </div>
+        </div>
+        <p class="preview-help" id="preview-help">Press 1, 2 or 3 inside the preview to switch views. In Tree or Overview, click again or press Enter to open. In n2t, &lt;leader&gt; is Ctrl+Space.</p>
+    </section>
+
+    <section class="block" id="why">
+      <div class="wrap">
+        <div class="eyebrow">Why n2t</div>
+        <h2 class="sec-title">Remote work shouldn't force a choice between speed and graphics.</h2>
+        <div class="cards">
+          <article>
+            <h3>Without n2t</h3>
+            <ul>
+              <li>Work in a remote shell, then copy a plot back to inspect it.</li>
+              <li>Start a separate desktop session for graphical tools.</li>
+              <li>Reopen windows and find your place when switching machines.</li>
+            </ul>
+          </article>
+          <article class="solution">
+            <h3>With n2t</h3>
+            <ul>
+              <li>Open the plot beside the shell that generated it.</li>
+              <li>Run a browser in another tab on the same host.</li>
+              <li>Detach with &lt;leader&gt;d to pin writable tabs and save their order for your next connection.</li>
+            </ul>
+          </article>
         </div>
       </div>
     </section>
 
-    <!-- Features -->
     <section class="block" id="features">
       <div class="wrap">
-        <h2 class="sec-title">Built for people who live in the terminal — and still need pixels.</h2>
-        <p class="sec-sub">
-          Everything runs inside one persistent server. Close your laptop, switch machines, or share a read-only view with a teammate — your tabs stay right where you left them.
-        </p>
-
-        <div class="feat-grid">
-          <article class="feat">
-            <h3>Native terminal, <span class="accent">zero tearing</span></h3>
-            <p>Powered by <code>libghostty-vt</code> with DEC Mode 2026 synchronized output, truecolor, clipboard support, and automatic tab titles showing the running program.</p>
+        <div class="eyebrow">Features</div>
+        <h2 class="sec-title">What fits in a workspace</h2>
+        <div class="cards">
+          <article>
+            <h3>Tearing-free native terminal</h3>
+            <p>See complete redraws when your editor uses synchronized output. The native terminal uses libghostty-vt and supports truecolor.</p>
           </article>
-
-          <article class="feat">
-            <h3>Run Wayland &amp; X11 apps <span class="accent">in a tab</span></h3>
-            <p>Run Firefox, Chromium, Alacritty, Zathura, VLC, or legacy X11 apps via portable bridges: <code>n2t-wl</code> (hardware DMA-BUF GPU + <code>wl_shm</code>) and <code>n2t-x11</code>.</p>
+          <article>
+            <h3>Wayland, X11, and GPU apps in a tab</h3>
+            <p>Launch Firefox or VLC through optional Linux bridges. The Wayland bridge supports GPU rendering with DMA-BUF on compatible hosts.</p>
           </article>
-
-          <article class="feat">
-            <h3>Switch sessions <span class="accent">two ways</span></h3>
-            <p>Press <code>&lt;leader&gt;s</code> for an instant tmux-style text tree, or <code>&lt;leader&gt;o</code> for a visual overview with live previews of every window and session.</p>
+          <article>
+            <h3>Built-in PDF, image, and web viewers</h3>
+            <p>Inspect files where you generated them. For web pages, enable the optional Chromium Embedded Framework and its sandbox.</p>
           </article>
-
-          <article class="feat">
-            <h3>Works over <span class="accent">SSH, Tailscale &amp; Web</span></h3>
-            <p>Connect with plain OpenSSH (even on strict <code>MaxSessions 1</code> clusters), a Tailscale tailnet, or a browser via WebAssembly. No X11 forwarding required.</p>
+          <article>
+            <h3>Navigate your way: Tree or Overview</h3>
+            <p>Find a tab by name with <code>&lt;leader&gt;s</code> or scan up to nine live previews with <code>&lt;leader&gt;o</code>.</p>
           </article>
-
-          <article class="feat">
-            <h3>Live Lua <span class="accent">hot-reload</span></h3>
-            <p>Set favorite app shortcuts, fonts, colors, and keybindings in <code>cli.lua</code>. Save to update live. Press <code>&lt;leader&gt;Space</code> to launch a favorite or browse optional <code>.desktop</code> entries.</p>
+          <article>
+            <h3>Connect over SSH or a browser</h3>
+            <p>Use your SSH login or connect a WebAssembly viewer to the server over WebSocket.</p>
           </article>
-
-          <article class="feat">
-            <h3>Sandboxed &amp; <span class="accent">multi-viewer safe</span></h3>
-            <p>Every connection negotiates explicit permissions, supports read-only spectators, encrypts TCP with ChaCha20-Poly1305, and restricts apps with Linux Landlock.</p>
+          <article>
+            <h3>Live Lua config and safe multi-viewer sharing</h3>
+            <p>Save favorites in <code>cli.lua</code> to refresh the launcher. Attach a read-only viewer to watch a session without sending input.</p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- Architecture & Measured Numbers -->
-    <section class="block" id="architecture">
+    <section class="block" id="use-cases">
       <div class="wrap">
-        <h2 class="sec-title">Send draw commands, not raw screenshots.</h2>
-        <p class="sec-sub">
-          Terminals and UIs send tiny structured commands instead of full-screen bitmaps. Images and PDFs send only the changed regions compressed with Zstd — or zero-copy shared memory locally.
-        </p>
+        <div class="eyebrow">Use cases</div>
+        <h2 class="sec-title">One host, different ways to work</h2>
+        <div class="cards">
+          <article>
+            <h3>Remote &amp; Cloud Developers</h3>
+            <p>Start a build on your development host, detach, then reattach from home to check the logs and open the app in a browser tab.</p>
+          </article>
+          <article>
+            <h3>Pair Programmers &amp; Live Debugging</h3>
+            <p>Join a teammate’s named terminal with <code>n2t attach work --read-only</code> to follow a breakpoint. Attach as a writer to take a turn.</p>
+          </article>
+          <article>
+            <h3>HPC &amp; Restricted SSH Users</h3>
+            <p>On clusters that allow persistent processes, inspect a simulation’s PDF over SSH without enabling X11 forwarding or copying results off the cluster.</p>
+          </article>
+          <article>
+            <h3>Linux Power Users &amp; Plugin Authors</h3>
+            <p>Add a favorite launcher in Lua or build a custom dashboard with the SDK and open it alongside your editor.</p>
+          </article>
+        </div>
+      </div>
+    </section>
 
+    <section class="block alt" id="architecture">
+      <div class="wrap">
+        <div class="eyebrow">Performance &amp; architecture</div>
+        <h2 class="sec-title">What travels over the wire</h2>
+        <p class="sec-sub">The paper compares terminal draw commands with full frames and changed image regions with full uploads on emulated links.</p>
         <div class="metrics">
           <div class="metric">
             <div class="metric-val">38.6&times;</div>
@@ -206,158 +232,81 @@ p50: 48.5 ms</pre>
           <div class="metric">
             <div class="metric-val">65&times;</div>
             <div class="metric-label">Smaller image updates</div>
-            <div class="metric-detail">1.0 KB dirty Zstd tiles vs 67.6 KB full uploads over SSH</div>
+            <div class="metric-detail">1,041 B changed regions vs 67,581 B full uploads over SSH (Zstd)</div>
           </div>
           <div class="metric">
             <div class="metric-val">2&times;</div>
             <div class="metric-label">Faster WAN response</div>
-            <div class="metric-detail">Median raster latency cut from 97.0 ms to 48.5 ms</div>
+            <div class="metric-detail">Median raster upload latency cut from 97.0 ms to 48.5 ms</div>
           </div>
           <div class="metric">
             <div class="metric-val">12 B</div>
             <div class="metric-label">Binary wire header</div>
-            <div class="metric-detail">One JSON schema generates C, Lua &amp; Zig bindings</div>
+            <div class="metric-detail">Fixed message header in protocol 1.2</div>
           </div>
         </div>
 
-        <div class="arch-flow" role="region" aria-label="How n2t connects apps, server, and viewers">
+        <div class="arch-flow">
           <div class="arch-node">
-            <span class="arch-step">01 / Apps</span>
-            <h3>Keep running in background</h3>
-            <p>Plugins speak the server protocol. The Wayland bridge sends only the regions each app updates.</p>
-            <div class="arch-tags">
-              <span>n2t-term</span>
-              <span>n2t-wl</span>
-              <span>n2t-x11</span>
-              <span>n2t-pdf</span>
-              <span>n2t-image</span>
-              <span>n2t-nvim</span>
-              <span>n2t-board</span>
-            </div>
+            <h3><span>01</span> Apps</h3>
+            <p>Terminals send drawing commands. Image viewers and bridges can send pixel tiles.</p>
           </div>
-
-          <div class="arch-link" aria-hidden="true">
-            <span class="arch-arrow">draw &amp; tiles <span>&rarr;</span></span>
-            <span class="arch-arrow rev"><span>&larr;</span> input</span>
-          </div>
-
+          <span class="arrow" aria-hidden="true">&rarr;</span>
           <div class="arch-node core">
-            <span class="arch-step">02 / n2t-server</span>
-            <h3>Retains state &amp; compresses diffs</h3>
-            <p>Holds every surface in memory, paces slow links, and replays snapshots on reconnect.</p>
-            <div class="arch-tags">
-              <span>12B header</span>
-              <span>Zstd &ge;512B</span>
-              <span>Local SHM</span>
-              <span>Credit flow</span>
-              <span>SSH / Tailscale</span>
-            </div>
+            <h3><span>02</span> n2t-server</h3>
+            <p>The host keeps session state in memory and replays it when a viewer reconnects.</p>
           </div>
-
-          <div class="arch-link" aria-hidden="true">
-            <span class="arch-arrow">diffs &amp; frames <span>&rarr;</span></span>
-            <span class="arch-arrow rev"><span>&larr;</span> keys &amp; ACKs</span>
-          </div>
-
+          <span class="arrow" aria-hidden="true">&rarr;</span>
           <div class="arch-node">
-            <span class="arch-step">03 / Viewers</span>
-            <h3>Attach &amp; detach anytime</h3>
-            <p>Connect from Linux or a browser. Multiple viewers can share or spectate the same tab.</p>
-            <div class="arch-tags">
-              <span>n2t-gui (SDL3)</span>
-              <span>Browser (WASM)</span>
-              <span>Multi-viewer</span>
-              <span>Read-only</span>
-            </div>
+            <h3><span>03</span> Viewers</h3>
+            <p>Native and browser viewers draw the scene locally. Writable viewers send input back.</p>
           </div>
         </div>
-        <p class="arch-note">
-          Every metric above is measured and documented in the <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">technical paper (PDF)</a>.
-        </p>
-      </div>
-    </section>
-
-    <!-- Ethos -->
-    <section class="block" id="ethos">
-      <div class="wrap">
-        <h2 class="sec-title">What n2t deliberately leaves out.</h2>
-        <p class="sec-sub">
-          Small native C11 binaries, an open wire specification, and zero hidden layers between your keyboard and your server.
-        </p>
-
-        <div class="ethos-grid">
-          <div class="ethos-card">
-            <div class="no">NO ELECTRON</div>
-            <h3>Native SDL3 rendering</h3>
-            <p>Your terminal shouldn't ship a 200 MB browser runtime just to draw text and tabs.</p>
-          </div>
-          <div class="ethos-card">
-            <div class="no">NO X11 FORWARDING</div>
-            <h3>Built for real networks</h3>
-            <p>No fragile X11 round-trips over WAN. Sessions survive Wi-Fi drops and work on Wayland, X11, or WASM.</p>
-          </div>
-          <div class="ethos-card">
-            <div class="no">NO ACCOUNTS OR TELEMETRY</div>
-            <h3>Your machines, your keys</h3>
-            <p>Runs over plain Unix sockets, OpenSSH, or your own Tailscale network. Zero cloud dependencies.</p>
-          </div>
-          <div class="ethos-card">
-            <div class="no">FREE SOFTWARE</div>
-            <h3>GPLv3 &amp; open protocol RFC</h3>
-            <p>Full source code, protocol RFC, benchmarks, and bindings in C, Lua, and Zig — all open in one repository.</p>
-          </div>
+        <div class="guarantees">
+          <div><strong>Native C11 &amp; SDL3</strong>C server and SDL3 desktop viewer.</div>
+          <div><strong>Zero X11 Forwarding</strong>The X11 bridge runs on the app host.</div>
+          <div><strong>Security &amp; Privacy</strong>Use your own SSH keys and host access rules.</div>
+          <div><strong>Open Specification</strong>Inspect the wire format and message schema.</div>
+        </div>
+        <div class="proof-bar">
+          <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>
+          <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol 1.2 RFC (PDF)</a>
         </div>
       </div>
     </section>
 
-    <!-- Quickstart & Docs -->
     <section class="block" id="quickstart">
       <div class="wrap">
-        <h2 class="sec-title">Build and run in under a minute.</h2>
-        <p class="sec-sub">
-          Pre-alpha Linux release. Needs a C11/C++17 compiler, SDL3, SDL3_ttf, libzstd, liblz4, libsodium, and Zig.
-        </p>
-
+        <div class="eyebrow">Quickstart &amp; docs</div>
+        <h2 class="sec-title">Start your first session</h2>
+        <p class="sec-sub">Pre-alpha open-source release for developers. Download the single-file executable ZIP (<code>./n2t</code> to run, <code>unzip n2t</code> for source), or clone from GitHub and build with <code>make programs</code>.</p>
         <div class="start-grid">
           <div class="code-wrap">
             <div class="code-head">
               <span>quickstart.sh</span>
-              <button type="button" id="copy-btn">Copy</button>
+              <button type="button" id="copy-btn" aria-live="polite">Copy</button>
             </div>
-<pre class="code-block" id="clone-cmd"><span class="t-dim"># 1. Clone and build</span>
-git clone --recursive https://github.com/hugoocoto/n2t
-cd n2t
-make -j$(nproc) programs
+<pre class="code-block" id="clone-cmd"><span class="t-dim"># Option 1: Single-file executable ZIP (checks deps, builds once, then runs)</span>
+curl -fLO https://github.com/hugoocoto/n2t/releases/latest/download/n2t &amp;&amp;
+chmod +x n2t &amp;&amp; ./n2t term --name work
+<span class="t-dim"># Run `unzip n2t` anytime to extract the full source tree</span>
 
-<span class="t-dim"># 2. Open a persistent terminal or Wayland app</span>
-./build/n2t term
-./build/n2t wl firefox
+<span class="t-dim"># Option 2: Clone and build from Git</span>
+git clone --recursive https://github.com/hugoocoto/n2t &amp;&amp;
+cd n2t &amp;&amp; make -j4 programs &amp;&amp; ./build/n2t term --name work
 
-<span class="t-dim"># 3. Connect to any remote host over SSH</span>
-./build/n2t connect prod-box</pre>
+<span class="t-dim"># Detach with Ctrl+Space, then d · Reconnect with: n2t attach work</span></pre>
           </div>
-
           <div class="doc-list">
-            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md">
-              <div><strong>User &amp; Developer Guide</strong><span>Setup, shortcuts, Lua config, packaging</span></div>
-              <span class="arrow">&rarr;</span>
-            </a>
-            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">
-              <div><strong>Technical Paper (PDF)</strong><span>Architecture, trade-offs, and benchmarks</span></div>
-              <span class="arrow">&rarr;</span>
-            </a>
-            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">
-              <div><strong>Protocol 1.2 RFC (PDF)</strong><span>Wire framing, capabilities, and security</span></div>
-              <span class="arrow">&rarr;</span>
-            </a>
-            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md">
-              <div><strong>Roadmap</strong><span>Upcoming milestones and research work</span></div>
-              <span class="arrow">&rarr;</span>
-            </a>
-            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/CONTRIBUTING.md">
-              <div><strong>Contributing</strong><span>Tests, checks, and how to help</span></div>
-              <span class="arrow">&rarr;</span>
-            </a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/releases/latest">Latest Release (Executable ZIP)</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t#dependencies">Dependencies &amp; README</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md">User &amp; Developer Guide</a>
+            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>
+            <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol 1.2 RFC (PDF)</a>
+            <div class="doc-link">
+              <a href="https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md">Roadmap</a> &amp;
+              <a href="https://github.com/hugoocoto/n2t/blob/main/CONTRIBUTING.md">Contributing</a>
+            </div>
           </div>
         </div>
       </div>
@@ -366,12 +315,16 @@ make -j$(nproc) programs
 
   <footer>
     <div class="wrap foot-inner">
-      <div class="brand" style="display:flex;align-items:center;gap:12px;">
-        <img src="assets/logo.svg" alt="n2t" style="height:22px" />
-        <span>&copy; 2026 Hugo Coto Fl&oacute;rez &middot; GNU GPLv3</span>
+      <div class="brand">
+        <img src="assets/logo.svg" alt="n2t" />
+        <span>&copy; 2026 Hugo Coto Fl&oacute;rez &middot; Free Software (GNU GPLv3)</span>
       </div>
       <div class="foot-links">
         <a href="https://github.com/hugoocoto/n2t">GitHub</a>
+        <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md">Guide</a>
+        <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Paper</a>
+        <a href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">RFC</a>
+        <a href="https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md">Roadmap</a>
         <a href="https://github.com/hugoocoto/n2t/blob/main/LICENSE">License</a>
         <a href="brand.html">Brand Kit</a>
       </div>
@@ -379,37 +332,119 @@ make -j$(nproc) programs
   </footer>
 
   <script>
-    (function () {
-      var tabs = document.querySelectorAll('.mode-btn');
-      var panes = document.querySelectorAll('.pane');
-      function setMode(mode) {
-        tabs.forEach(function (btn) {
-          var on = btn.getAttribute('data-mode') === mode;
-          btn.classList.toggle('active', on);
-          btn.setAttribute('aria-selected', on ? 'true' : 'false');
-        });
-        panes.forEach(function (p) {
-          p.classList.toggle('active', p.getAttribute('data-pane') === mode);
+    const showcase = document.querySelector('.showcase');
+    const modes = [...showcase.querySelectorAll('.mode-btn')];
+
+    const pills = showcase.querySelectorAll('.tab-pill');
+    const screens = [...document.getElementById('term').children];
+    const strip = showcase.querySelector('.ov-strip');
+    pills.forEach((pill, i) => {
+      const card = document.createElement('button');
+      card.className = 'ov-card';
+      const label = document.createElement('strong');
+      label.textContent = pill.textContent;
+      const preview = screens[i].cloneNode(true);
+      preview.hidden = false;
+      preview.setAttribute('aria-hidden', 'true');
+      card.append(label, preview);
+      strip.append(card);
+    });
+
+    let selected = 0;
+    let workspaceTab = 0;
+    function setMode(mode) {
+      if (mode === modes[2]) selectTab(workspaceTab);
+      for (const button of modes) {
+        const active = button === mode;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-selected', active);
+        button.tabIndex = active ? 0 : -1;
+        document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
+      }
+      mode.focus();
+    }
+
+    modes.forEach(button => button.addEventListener('click', () => setMode(button)));
+    showcase.addEventListener('keydown', event => {
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      const index = modes.indexOf(event.target);
+      if (event.key === 'Enter' && !modes[0].classList.contains('active')) {
+        event.preventDefault();
+        for (const [buttons] of groups) {
+          const tab = Array.from(buttons).indexOf(event.target);
+          if (tab >= 0) selectTab(tab);
+        }
+        setMode(modes[0]);
+        return;
+      }
+      let mode = modes[Number(event.key) - 1];
+      if (index >= 0) {
+        if (event.key === 'ArrowRight') mode = modes[(index + 1) % modes.length];
+        if (event.key === 'ArrowLeft') mode = modes[(index + modes.length - 1) % modes.length];
+        if (event.key === 'Home') mode = modes[0];
+        if (event.key === 'End') mode = modes.at(-1);
+      }
+      if (mode) {
+        event.preventDefault();
+        setMode(mode);
+      }
+    });
+
+    const groups = [
+      [pills, 'active'],
+      [showcase.querySelectorAll('.tree-row'), 'selected'],
+      [showcase.querySelectorAll('.ov-card'), 'focused']
+    ];
+    function selectTab(index) {
+      selected = index;
+      const detached = index === pills.length;
+      if (!detached) workspaceTab = index;
+      pills.forEach(pill => pill.hidden = detached);
+      document.getElementById('session-tab').hidden = !detached;
+      for (const [buttons, state] of groups) {
+        buttons.forEach((button, i) => {
+          button.classList.toggle(state, i === index);
+          button.setAttribute('aria-pressed', i === index);
         });
       }
-      tabs.forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          setMode(btn.getAttribute('data-mode'));
-        });
-      });
-      var copyBtn = document.getElementById('copy-btn');
-      var cmd = document.getElementById('clone-cmd');
-      if (copyBtn && cmd) {
-        copyBtn.addEventListener('click', function () {
-          if (navigator.clipboard) {
-            navigator.clipboard.writeText(cmd.textContent.trim()).then(function () {
-              copyBtn.textContent = 'Copied';
-              setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1600);
-            });
-          }
-        });
+      screens.forEach((screen, i) => screen.hidden = i !== index);
+    }
+    for (const [buttons] of groups) {
+      buttons.forEach((button, i) => button.addEventListener('click', () => {
+        if (buttons !== pills && selected === i) setMode(modes[0]);
+        else selectTab(i);
+      }));
+    }
+    selectTab(0);
+
+    const copy = document.getElementById('copy-btn');
+    const commands = document.getElementById('clone-cmd');
+    let reset;
+    copy.addEventListener('click', async () => {
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(commands.textContent);
+        copied = true;
+      } catch {
+        const field = document.createElement('textarea');
+        field.value = commands.textContent;
+        field.readOnly = true;
+        field.className = 'copy-fallback';
+        document.body.append(field);
+        field.select();
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+        field.remove();
+        copy.focus();
+        if (!copied) window.getSelection().selectAllChildren(commands);
       }
-    })();
+      copy.textContent = copied ? 'Copied' : 'Copy manually';
+      clearTimeout(reset);
+      reset = setTimeout(() => copy.textContent = 'Copy', 2000);
+    });
   </script>
 </body>
 </html>

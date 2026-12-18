@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""A standalone n2t 1.0 terminal viewer and frame probe."""
+
+import json
+import os
+import sys
+
+if "--n2t-describe" in sys.argv or os.getenv("N2T_DESCRIBE") == "1":
+    print(json.dumps({
+        "schema_version": 1, "id": "alt-viewer", "roles": ["viewer"],
+        "name": "Terminal viewer", "version": "1.0.0",
+        "description": "View n2t surfaces in a terminal or record frames as JSON lines.",
+        "protocol_version": "1.0", "min_protocol": "1.0",
+        "capabilities": {"required": ["DRAW_LIST", "RASTER_TILE"], "optional": ["SHARING"]},
+        "arguments": [], "commands": [], "required_env": [],
+    }))
+    sys.exit(0)
+
+import argparse
+import codecs
+import math
+import select
+import socket
+import struct
+import termios
+import time
+import tty
+from contextlib import ExitStack
+from io import BytesIO
+from struct import pack, unpack
+from urllib.parse import urlsplit
+
+LIMIT = 1 << 24
+DRAW, RASTER, SHARING = 8, 16, 64
+HELLO, HELLO_ACK, PING, PONG, ERROR, CAPS = range(1, 7)
+LIST, LIST_REPLY, ATTACH = 0x102, 0x103, 0x104
+CREATE, DESTROY, CONFIGURE = 0x110, 0x111, 0x112
+DRAW_LIST, TILE, COMMIT, ACK = 0x201, 0x202, 0x204, 0x205
+KEY, TEXT, POINTER, RESIZE, FOCUS = 0x301, 0x302, 0x303, 0x305, 0x306
+POLICY = 0x403
+
+
+def blob(data):
+    return pack("<I", len(data)) + data
+
+
+class Payload(BytesIO):
+    def take(self, n):
+        data = self.read(n)
+        if len(data) != n:
+            raise ValueError("truncated payload")
+        return data
+
+    def fields(self, fmt):
+        return unpack("<" + fmt, self.take(struct.calcsize("<" + fmt)))
+
+    def string(self):
+        return self.take(*self.fields("I")).decode()
+
+    def records(self):
+        while self.tell() < len(self.getbuffer()):
+            yield self
+
+
+def contents(data):
+    size, = unpack("<I", data[:4])
+    if size != len(data) - 4:
+        raise ValueError("invalid byte count")
+    return data[4:]
+
+
+class Frame:
+    def __init__(self):
+        self.size = 0
+        self.text = []
+        self.cells = []
+        self.tiles = []
+
+    def draw(self, data, screen):
+        for commands in Payload(contents(data)).records():
+            op, size = commands.fields("HI")
+            body = Payload(commands.take(size))
+            if op == 4:
+                x, y, w, h = body.fields("iiHH")
+                for cells in Payload(contents(body.read())).records():
+                    col, row, fg, bg, style = cells.fields("HHIIH")
+                    value = cells.string()
+                    self.cells.append([col, row, value])
+                    if screen:
+                        screen.write(x + col*w, y + row*h, value or " ")
+            elif op == 5:
+                x, y, font, size, color = body.fields("ffIfI")
+                value = body.string()
+                self.text.append(value)
+                if screen:
+                    screen.write(x, y, value)
+            elif screen and op == 9:
+                screen.grid.clear()
+            elif screen and op == 1:
+                x, y, w, h, color = body.fields("iiIII")
+                screen.paint(x, y, w, h, lambda i, j: color.to_bytes(4, "big")[:3])
+
+    def tile(self, data, screen):
+        x, y, w, h, fmt, stride = unpack("<iiIIHI", data[:22])
+        pixels = contents(data[22:])
+        bpp = 3 if fmt == 3 else 4
+        if fmt not in (1, 2, 3) or stride < w*bpp or len(pixels) != stride*h:
+            raise ValueError("invalid raster tile")
+        self.tiles.append([x, y, w, h, fmt, stride])
+
+        def sample(i, j):
+            offset = j*stride + i*bpp
+            rgb = pixels[offset:offset+3]
+            return rgb[::-1] if fmt == 2 else rgb
+
+        if screen:
+            screen.paint(x, y, w, h, sample)
+
+
+class Screen:
+    def __init__(self, terminal, width, height):
+        self.terminal = terminal
+        self.cols, self.rows = os.get_terminal_size(terminal.fileno())
+        self.width, self.height = width, height
+        self.grid = {}
+
+    def write(self, x, y, text):
+        col = math.floor(x*self.cols/self.width)
+        row = math.floor(y*self.rows/self.height)
+        if 0 <= row < self.rows:
+            for i, char in enumerate(text):
+                if 0 <= col+i < self.cols and char.isprintable():
+                    self.grid[col+i, row] = char
+
+    def paint(self, x, y, w, h, sample):
+        for row in range(self.rows):
+            j = row*self.height//self.rows - y
+            if 0 <= j < h:
+                for col in range(self.cols):
+                    i = col*self.width//self.cols - x
+                    if 0 <= i < w:
+                        r, g, b = sample(i, j)
+                        self.grid[col, row] = f"\033[48;2;{r};{g};{b}m \033[0m"
+
+    def show(self):
+        rows = ["".join(self.grid.get((x, y), " ") for x in range(self.cols))
+                for y in range(self.rows)]
+        print("\033[H" + "\r\n".join(rows), end="", file=self.terminal, flush=True)
+
+
+def connect(args, stack):
+    uri = args.connect
+    if args.stdio or uri == "stdio://":
+        return 0, 1
+    if args.fd is not None:
+        return args.fd, args.fd
+    if uri.startswith("tcp://"):
+        addr = urlsplit(uri)
+        if not addr.hostname or not addr.port or addr.username is not None or addr.path or addr.query or addr.fragment:
+            raise ValueError("expected tcp://HOST:PORT")
+        sock = stack.enter_context(socket.create_connection((addr.hostname, addr.port)))
+    else:
+        path = uri[7:] if uri.startswith("unix://") else uri
+        if not path:
+            runtime = os.getenv("XDG_RUNTIME_DIR")
+            path = os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+        if not path.startswith("/"):
+            raise ValueError("expected an absolute Unix socket path")
+        sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+        sock.connect(path)
+    return sock.fileno(), sock.fileno()
+
+
+def run(args, reader, writer, terminal, dump, script, connection):
+    limit = LIMIT
+    role = 3 if args.read_only else 2
+    root = None
+    locked = fixed = False
+    frames = {}
+    screen = None
+
+    def send(op, target=0, data=b""):
+        if len(data) > limit:
+            raise ValueError("payload too large")
+        pending = memoryview(pack("<IHHI", len(data), op, 0, target) + data)
+        while pending:
+            pending = pending[os.write(writer, pending):]
+
+    def read(n):
+        data = bytearray()
+        while len(data) < n:
+            chunk = os.read(reader, n - len(data))
+            if not chunk:
+                raise EOFError("connection closed")
+            data.extend(chunk)
+        return bytes(data)
+
+    def receive():
+        length, op, flags, target = unpack("<IHHI", read(12))
+        if length > limit or flags & ~8:
+            raise ValueError("oversized message or unsupported flags")
+        data = read(length)
+        if op == ERROR:
+            code, failed = unpack("<iH", data[:6])
+            raise ValueError(f"server error {code} on {failed:#x}: {contents(data[6:])!r}")
+        if op == PING:
+            unpack("<Q", data)
+            send(PONG, 0, data)
+        return op, target, data
+
+    def expect(expected):
+        while True:
+            op, target, data = receive()
+            if op == expected and not target:
+                return data
+            if op != PING:
+                raise ValueError(f"expected {expected:#x}, received {op:#x}")
+
+    offered = DRAW | RASTER | SHARING
+    send(HELLO, 0, pack("<4sHHQB", b"N2T0", 1, 0, offered, role) + blob(b"alt-viewer"))
+    magic, major, minor, caps, assigned, client = unpack("<4sHHQBI", expect(HELLO_ACK))
+    if (magic != b"N2T0" or (major, minor) != (1, 0) or assigned != role or not client
+            or caps & ~offered or caps & (DRAW | RASTER) != DRAW | RASTER):
+        raise ValueError("incompatible HELLO_ACK")
+    send(CAPS, 0, pack("<QI", caps, limit))
+    peer, maximum = unpack("<QI", expect(CAPS))
+    if peer != caps or maximum < 12:
+        raise ValueError("invalid capabilities")
+    limit = min(limit, maximum)
+    if args.session and args.session.isdecimal():
+        session = int(args.session)
+    else:
+        send(LIST)
+        for record in Payload(contents(expect(LIST_REPLY))).records():
+            session, = record.fields("I")
+            name = record.string()
+            record.fields("I")
+            if args.session is None or name == args.session:
+                break
+        else:
+            raise ValueError("no matching session")
+    if not 0 < session < 2**32:
+        raise ValueError("invalid session ID")
+    args.session = str(session)
+    send(ATTACH, session, bytes([args.read_only]))
+
+    def event(op, data):
+        if not args.read_only and not locked and not (op == RESIZE and fixed):
+            send(op, root, data)
+
+    def update():
+        nonlocal root, screen, locked, fixed
+        op, target, data = receive()
+        if op == POLICY and target == session:
+            locked, policy = unpack("<BB", data)
+            fixed = policy == 2
+        elif op in (CREATE, CONFIGURE):
+            if op == CREATE:
+                target, width, height, scale = unpack("<IIIf", data)
+            else:
+                width, height, scale = unpack("<IIf", data)
+            if not target or not width or not height:
+                raise ValueError("invalid surface")
+            if root is None and (not args.surface or target == args.surface):
+                root = target
+                event(FOCUS, b"\1")
+                event(RESIZE, pack("<IIf", args.width, args.height, 1))
+            if terminal and target == root:
+                screen = Screen(terminal, width, height)
+        elif op == DESTROY:
+            frames.pop(target, None)
+            if target == root:
+                raise EOFError("surface destroyed")
+        elif op in (DRAW_LIST, TILE):
+            frame = frames.setdefault(target, Frame())
+            frame.size += len(data)
+            if frame.size > 4 * LIMIT:
+                raise ValueError("uncommitted frame exceeds 64 MiB")
+            render = screen if target == root else None
+            if op == DRAW_LIST:
+                frame.draw(data, render)
+            else:
+                frame.tile(data, render)
+        elif op == COMMIT:
+            sequence, = unpack("<Q", data)
+            send(ACK, target, pack("<QI", sequence, 2))
+            frame = frames.pop(target, Frame())
+            if dump:
+                print(json.dumps(dict(connection=connection, session=session, surface=target,
+                                      sequence=sequence, text=frame.text, cells=frame.cells,
+                                      tiles=frame.tiles)), file=dump, flush=True)
+            if target == root:
+                if screen:
+                    screen.show()
+                return frame
+
+    if script is not None:
+        for line in script:
+            line = line.rstrip("\r\n")
+            if not line or line.startswith("#"):
+                continue
+            command, _, value = line.partition(" ")
+            if command == "quit":
+                return False
+            if command == "reconnect":
+                return True
+            if command == "sleep":
+                seconds = float(value)
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError("invalid sleep duration")
+                end = time.monotonic() + seconds
+                while select.select([reader], [], [], max(0, end-time.monotonic()))[0]:
+                    update()
+                    if time.monotonic() >= end:
+                        break
+                continue
+            if command in ("wait-frame", "wait-text"):
+                while True:
+                    frame = update()
+                    if frame and (command == "wait-frame" or value in "\n".join(frame.text)
+                                  or value in "".join(c[2] for c in frame.cells)):
+                        break
+                continue
+            while root is None:
+                update()
+            if command == "text":
+                event(TEXT, blob(value.encode()))
+            elif command == "key":
+                key, *rest = map(int, value.split())
+                action = rest[0] if rest else 1
+                mods = rest[1] if len(rest) == 2 else 0
+                if len(rest) > 2 or action not in range(3) or mods not in range(16):
+                    raise ValueError("expected key HID [ACTION [MODIFIERS]]")
+                event(KEY, pack("<IHB", key, mods, action))
+            elif command == "pointer":
+                x, y, button, action, *rest = value.split()
+                x, y, action = float(x), float(y), int(action)
+                mods = int(rest[0]) if rest else 0
+                if (len(rest) > 1 or not math.isfinite(x) or not math.isfinite(y)
+                        or action not in range(5) or mods not in range(16)):
+                    raise ValueError("expected pointer X Y BUTTON ACTION [MODIFIERS]")
+                event(POINTER, pack("<ffHBH", x, y, int(button), action, mods))
+            elif command == "resize":
+                width, height = map(int, value.split())
+                if min(width, height) <= 0:
+                    raise ValueError("invalid resize dimensions")
+                event(RESIZE, pack("<IIf", width, height, 1))
+            else:
+                raise ValueError(f"unknown command {command!r}")
+        return False
+
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    while True:
+        ready = select.select([reader, terminal] if terminal else [reader], [], [])[0]
+        if reader in ready:
+            update()
+        if terminal in ready:
+            for char in decoder.decode(os.read(terminal.fileno(), 4096)):
+                if char == "\x1d":
+                    return False
+                if root is None:
+                    continue
+                key = {"\n": 40, "\r": 40, "\x1b": 41, "\x7f": 42, "\t": 43, " ": 44}.get(char)
+                if "a" <= char <= "z":
+                    key = ord(char) - ord("a") + 4
+                if key:
+                    event(KEY, pack("<IHB", key, 0, 1))
+                if char.isprintable():
+                    event(TEXT, blob(char.encode()))
+                if key:
+                    event(KEY, pack("<IHB", key, 0, 0))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--n2t-describe", action="store_true")
+    endpoint = parser.add_mutually_exclusive_group()
+    endpoint.add_argument("--connect", "--socket", default="unix://", metavar="URI")
+    endpoint.add_argument("--stdio", action="store_true")
+    endpoint.add_argument("--fd", type=int)
+    parser.add_argument("--session", help="ID or name (default first listed session)")
+    parser.add_argument("--surface", type=int, default=0)
+    parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--width", type=int, default=800)
+    parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--dump-frames", metavar="FILE")
+    parser.add_argument("--script", metavar="FILE")
+    args = parser.parse_args()
+    if not all(0 < n < 2**32 for n in (args.width, args.height)):
+        parser.error("dimensions must be positive 32-bit integers")
+    with ExitStack() as stack:
+        terminal = dump = script = None
+        if args.script:
+            script = stack.enter_context(open(args.script, encoding="utf-8"))
+        if args.dump_frames:
+            if script and os.path.exists(args.dump_frames) and os.path.samefile(script.fileno(), args.dump_frames):
+                parser.error("--script and --dump-frames must be different files")
+            dump = stack.enter_context(open(args.dump_frames, "w", encoding="utf-8"))
+        if not (args.headless or script or dump):
+            fd = os.open("/dev/tty", os.O_RDWR)
+            terminal = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8"))
+            stack.callback(termios.tcsetattr, fd, termios.TCSADRAIN, termios.tcgetattr(fd))
+            tty.setcbreak(fd)
+            print("\033[?1049h\033[?25l", end="", file=terminal, flush=True)
+            stack.callback(terminal.write, "\033[0m\033[?25h\033[?1049l")
+        connection = 1
+        while True:
+            with ExitStack() as transport:
+                reader, writer = connect(args, transport)
+                if not run(args, reader, writer, terminal, dump, script, connection):
+                    return
+            if args.stdio or args.connect == "stdio://" or args.fd is not None:
+                parser.error("reconnect requires a socket address")
+            connection += 1
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (OSError, EOFError, ValueError, OverflowError, struct.error, termios.error) as error:
+        sys.exit(f"alt-viewer: {error}")

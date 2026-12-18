@@ -1,0 +1,169 @@
+/* Standalone integration test. Link like test_scene_session with server core and libn2t. */
+#include "n2t_client.h"
+#include "n2t_compress.h"
+#include "n2t_server.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+enum { W = 256, ROWS = 64, BLOCK = W * ROWS * 4, LIMIT = BLOCK + 26, Z = N2T_FLAG_COMPRESSED_ZSTD };
+
+static void *serve(void *server)
+{
+    CHECK(n2t_server_run(server) == 0);
+    return NULL;
+}
+
+static n2t_client *peer(n2t_server *server, bool local)
+{
+    n2t_transport *a, *b;
+    if (local) {
+        CHECK(n2t_transport_socketpair(&a, &b) == 0);
+    } else {
+        int up[2], down[2];
+        CHECK(pipe(up) == 0 && pipe(down) == 0);
+        a = n2t_transport_stdio_open(up[0], down[1]);
+        b = n2t_transport_stdio_open(down[0], up[1]);
+    }
+    CHECK(a && b && n2t_server_add_client(server, a, N2T_CONN_RAW) == 0);
+    n2t_client *c = n2t_client_from_transport(b);
+    CHECK(c);
+    return c;
+}
+
+static int receive(n2t_client *c, uint16_t op, uint32_t id, uint16_t flags, const uint8_t **data)
+{
+    n2t_header h;
+    size_t len;
+    int fd;
+    CHECK(n2t_client_step(c, 3000) == 1);
+    CHECK(n2t_client_poll_frame(c, &h, data, &len, &fd) == 1);
+    CHECK(h.opcode == op && h.target_id == id && h.flags == flags);
+    CHECK(fd == -1 && len == h.payload_len && len <= LIMIT);
+    return len;
+}
+
+static void barrier(n2t_client *c)
+{
+    const uint8_t *data;
+    CHECK(n2t_client_session_list(c) == 0);
+    receive(c, N2T_OP_SESSION_LIST_REPLY, 0, 0, &data);
+}
+
+static void expect_tile(n2t_client *c, uint32_t id, n2t_raster_tile expected, uint16_t flags)
+{
+    const uint8_t *data;
+    int len = receive(c, N2T_OP_RASTER_TILE, id, flags, &data);
+    n2t_raster_tile t;
+    CHECK(n2t_decode_raster_tile(&t, data, len) == len);
+    CHECK(t.x == expected.x && t.y == expected.y && t.w == expected.w && t.h == expected.h);
+    CHECK(t.format == N2T_PIXEL_FORMAT_RGBA8 && t.stride == t.w * 4);
+    uint8_t pixels[BLOCK];
+    int raw = t.stride * t.h;
+    CHECK(raw == (int)expected.pixels.len && raw <= BLOCK);
+    CHECK(flags ? t.pixels.len <= (unsigned)raw * 7 / 8 : t.pixels.len == (unsigned)raw);
+    CHECK(n2t_raster_decompress(flags, pixels, raw, t.pixels.data, t.pixels.len) == raw);
+    CHECK(!memcmp(pixels, expected.pixels.data, raw));
+}
+
+static void acknowledge(n2t_client *c, uint32_t id, uint64_t seq)
+{
+    const uint8_t *data;
+    int len = receive(c, N2T_OP_FRAME_COMMIT, id, N2T_FLAG_END_OF_FRAME, &data);
+    n2t_frame_commit m;
+    CHECK(n2t_decode_frame_commit(&m, data, len) == len && m.sequence == seq);
+    CHECK(n2t_client_frame_ack(c, id, seq, 1) == 0);
+    barrier(c);
+}
+
+static void run(bool local, uint64_t viewer_caps, bool use)
+{
+    n2t_server_config cfg = {.max_clients = 2, .max_surfaces = 1, .max_payload_len = LIMIT};
+    n2t_server *s = n2t_server_create(&cfg);
+    CHECK(s);
+    n2t_client *owner = peer(s, false), *viewer = peer(s, local);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, serve, s) == 0);
+    uint64_t caps = N2T_CAP_RASTER_TILE | N2T_CAP_LZ4;
+    CHECK(n2t_client_handshake(owner, N2T_CLIENT_ROLE_PLUGIN, caps, "p") == 0);
+    caps |= viewer_caps;
+    CHECK(n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, caps, "v") == 0);
+    CHECK(n2t_client_get_info(viewer)->caps == caps);
+    CHECK(n2t_client_session_create(owner, "r") == 0);
+    const uint8_t *data;
+    n2t_session_create session;
+    int len = receive(owner, N2T_OP_SESSION_CREATE, 0, 0, &data);
+    CHECK(n2t_decode_session_create(&session, data, len) == len);
+    uint32_t room = session.session_id;
+    int blocks = use ? 34 : 1;
+    CHECK(n2t_client_surface_create(owner, room, W, blocks * ROWS, 1) == 0);
+    n2t_surface_create surface;
+    len = receive(owner, N2T_OP_SURFACE_CREATE, room, 0, &data);
+    CHECK(n2t_decode_surface_create(&surface, data, len) == len);
+    uint32_t id = surface.surface_id;
+    CHECK(n2t_client_session_attach(viewer, room, false) == 0);
+    receive(viewer, N2T_OP_SURFACE_CONFIGURE, id, 0, &data);
+    receive(viewer, N2T_OP_SURFACE_TITLE, id, 0, &data);
+
+    /* Leave the viewer unread across a producer barrier. 17 noisy tiles
+     * exceed the output high-water mark, followed by 17 compressible ones. */
+    uint8_t noise[BLOCK], pattern[BLOCK];
+    uint32_t state = 1;
+    for (unsigned i = 0; i < BLOCK; ++i) {
+        state = state * 1664525u + 1013904223u;
+        noise[i] = state >> 24;
+        pattern[i] = i / 128;
+    }
+    n2t_raster_tile tile = {0, 0, W, ROWS, N2T_PIXEL_FORMAT_RGBA8, W * 4, {pattern, BLOCK}};
+    for (int i = 0; i < blocks; ++i) {
+        tile.y = i * ROWS;
+        tile.pixels.data = i < blocks / 2 ? noise : pattern;
+        CHECK(n2t_client_send_raster_tile(owner, id, &tile, 0) == 0);
+        CHECK(n2t_client_flush(owner, 3000) == 0);
+    }
+    CHECK(n2t_client_frame_commit(owner, id, 1) == 0);
+    barrier(owner);
+    for (int i = 0; i < blocks; ++i) {
+        tile.y = i * ROWS;
+        tile.pixels.data = i < blocks / 2 ? noise : pattern;
+        expect_tile(viewer, id, tile, use && i >= blocks / 2 ? Z : 0);
+    }
+    acknowledge(viewer, id, 1);
+
+    /* An ACK permits sparse, strided deltas straddling the size threshold. */
+    n2t_raster_tile a = {1, 1, 32, 32, N2T_PIXEL_FORMAT_RGBA8, 128, {pattern, 4096}};
+    n2t_raster_tile b = {200, 1, 31, 32, N2T_PIXEL_FORMAT_RGBA8, 124, {pattern, 3968}};
+    CHECK(n2t_client_send_raster_tile(owner, id, &a, 0) == 0);
+    CHECK(n2t_client_send_raster_tile(owner, id, &b, 0) == 0);
+    CHECK(n2t_client_frame_commit(owner, id, 2) == 0);
+    barrier(owner);
+    expect_tile(viewer, id, a, use ? Z : 0);
+    expect_tile(viewer, id, b, 0);
+    acknowledge(viewer, id, 2);
+    n2t_server_stop(s);
+    CHECK(pthread_join(thread, NULL) == 0);
+    n2t_server_destroy(s);
+    n2t_client_destroy(viewer);
+    n2t_client_destroy(owner);
+}
+
+int main(void)
+{
+    run(false, N2T_CAP_ZSTD, true);
+    run(false, 0, false);
+    run(true, 0, false);
+    run(true, N2T_CAP_ZSTD, false);
+    run(true, N2T_CAP_REMOTE_REPLAY, false);
+    run(true, N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD, true);
+    puts("PASS adaptive Zstd raster replay");
+}

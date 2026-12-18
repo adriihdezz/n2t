@@ -1,0 +1,1406 @@
+#include "n2t_gui_render.h"
+#include "n2t_gui_input.h"
+#include "n2t_compress.h"
+#include "n2t_draw.h"
+#include "../plugins/imgui/n2t_grid.h"
+
+/* The protocol typedef and the mapping function share the C identifier
+ * n2t_shm_attach. Bind a private declaration to the library symbol. */
+#define n2t_shm_attach map_buffer
+#include "n2t_shm.h"
+#undef n2t_shm_attach
+extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
+
+#include <SDL3_ttf/SDL_ttf.h>
+#include "n2t_utf8.h"
+#ifdef N2T_HAVE_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#endif
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+enum {
+    GLYPHS = 1024,
+    MAX_DEPTH = 64,
+    MAX_CLIPS = 256,
+    MAX_SIDE = 16384,
+    MAX_PIXELS = 64 * 1024 * 1024,
+    MAX_FONT = 256
+};
+
+typedef struct buffer {
+    n2t_shm_attach info;
+    n2t_shm map;
+} buffer;
+
+typedef struct child {
+    n2t_compose_embed embed;
+    struct child *next;
+} child;
+
+typedef struct cursor {
+    uint32_t id, color;
+    float x, y;
+    struct cursor *next;
+} cursor;
+
+typedef struct n2t_gui_surface {
+    uint32_t id, tree;
+    uint64_t generation;
+    uint32_t width, height;
+    n2t_buf list, pending_list;
+    SDL_Texture *texture, *scaled;
+    SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
+    SDL_Rect raster_dirty;
+    buffer snapshot;
+    child *children;
+    cursor *cursors;
+    bool drawing, has_pending_list;
+    struct n2t_gui_surface *next;
+} surface;
+
+typedef struct {
+    SDL_Texture *texture;
+    float size;
+    uint16_t style;
+    char *key;
+    size_t len;
+} glyph;
+
+struct n2t_gui_renderer {
+    SDL_Renderer *sdl;
+    SDL_Texture *canvas;
+    n2t_theme theme;
+    bool ttf;
+    TTF_Font *font, *bold;
+    char *font_path;
+    struct stat font_stat;
+#ifdef N2T_HAVE_FONTCONFIG
+    FcFontSet *matches;
+    TTF_Font *fallback[16];
+    size_t nfallback;
+#endif
+    float size;
+    n2t_grid grid;
+    glyph cache[GLYPHS];
+    surface *surfaces;
+    n2t_desktop_layer layers[256];
+    unsigned layer_count;
+};
+
+static surface *lookup(n2t_gui_renderer *r, uint32_t id, bool create)
+{
+    for (surface *s = r->surfaces; s; s = s->next)
+        if (s->id == id) return s;
+    if (!create) return NULL;
+    surface *s = calloc(1, sizeof *s);
+    if (s) {
+        s->id = id;
+        n2t_buf_init(&s->pending_list, N2T_MAX_PAYLOAD_LEN - sizeof(uint32_t));
+        n2t_buf_init(&s->list, s->pending_list.limit);
+        s->next = r->surfaces;
+        r->surfaces = s;
+    }
+    return s;
+}
+
+bool n2t_gui_valid_font_size(double size)
+{
+    return size >= 1 && size <= MAX_FONT;
+}
+
+#ifndef __EMSCRIPTEN__
+bool n2t_gui_resolve_font(const n2t_gui_config *cfg, const n2t_live_config *live,
+                          const char **path, float *size)
+{
+    const char *font = live ? live->font_path : getenv("N2T_TERM_FONT_PATH");
+    const char *value = live ? live->font_size : getenv("N2T_TERM_FONT_SIZE");
+    if (cfg) {
+        *path = cfg->font_path;
+        *size = cfg->font_size;
+        if (cfg->cli_font_path) font = NULL;
+        if (cfg->cli_font_size) value = NULL;
+    }
+    if (value && *value) {
+        char *end;
+        double n = strtod(value, &end);
+        if (*end || !n2t_gui_valid_font_size(n))
+            return SDL_SetError("Invalid N2T_TERM_FONT_SIZE");
+        *size = (float)n;
+    }
+    if (font && *font) *path = font;
+    return true;
+}
+
+bool n2t_gui_terminal_font(const char **path, float *size)
+{
+    return n2t_gui_resolve_font(NULL, NULL, path, size);
+}
+#endif
+
+/* Synthetic bold can widen the bitmap and force it to shrink back into the cell. */
+static TTF_Font *open_bold(TTF_Font *regular, const char *path, float size)
+{
+    const char *suffix = strrchr(path, '-');
+    if (!suffix) return NULL;
+    const char *replacement = NULL;
+    if (!strcmp(suffix, "-Regular.ttf")) replacement = "-Bold.ttf";
+    if (!strcmp(suffix, "-Regular.otf")) replacement = "-Bold.otf";
+    if (!replacement) return NULL;
+    char *name = SDL_strdup(path);
+    if (!name) return NULL;
+    strcpy(name + (suffix - path), replacement);
+    TTF_Font *bold = TTF_OpenFont(name, size);
+    SDL_free(name);
+    if (!bold) return NULL;
+    const char *family = TTF_GetFontFamilyName(regular);
+    const char *other = TTF_GetFontFamilyName(bold);
+    if (family && other && !strcmp(family, other)) return bold;
+    TTF_CloseFont(bold);
+    return NULL;
+}
+
+static n2t_grid resolved_grid(int w, int h)
+{
+    int ew = n2t_grid_dimension(getenv("N2T_TERM_CELL_W"));
+    int eh = n2t_grid_dimension(getenv("N2T_TERM_CELL_H"));
+    return (ew > 0 && eh > 0) ? n2t_grid_make(ew, eh) : n2t_grid_make(w, h);
+}
+
+static n2t_gui_renderer *create_renderer(SDL_Renderer *sdl, const char *path, float size,
+                                         const n2t_theme *theme)
+{
+    if (!n2t_gui_valid_font_size(size)) {
+        SDL_SetError("Invalid font size");
+        return NULL;
+    }
+    n2t_gui_renderer *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->sdl = sdl;
+    r->theme = theme ? *theme : n2t_theme_env();
+    r->size = size;
+    r->ttf = TTF_Init();
+    if (r->ttf && n2t_gui_renderer_reload_look(r, path, r->size, &r->theme) && path && *path)
+        n2t_gui_renderer_reload_look(r, NULL, r->size, &r->theme);
+    if (!r->font) r->grid = n2t_grid_env();
+    return r;
+}
+
+n2t_gui_renderer *n2t_gui_renderer_create(SDL_Renderer *sdl, const char *path, float size,
+                                          const n2t_theme *theme)
+{
+    return sdl ? create_renderer(sdl, path, size, theme) : NULL;
+}
+
+#ifndef __EMSCRIPTEN__
+bool n2t_gui_measure_font(const char *path, float size, int *w, int *h)
+{
+    n2t_gui_renderer *r = create_renderer(NULL, path, size, NULL);
+    bool ok = r && r->font;
+    if (ok) n2t_gui_renderer_cell_size(r, w, h);
+    n2t_gui_renderer_destroy(r);
+    return ok;
+}
+#endif
+
+void n2t_gui_renderer_cell_size(const n2t_gui_renderer *r, int *w, int *h)
+{
+    if (w) *w = r ? r->grid.cw : 0;
+    if (h) *h = r ? r->grid.ch : 0;
+}
+
+static void drop_child(surface *s, uint32_t id)
+{
+    child **p = &s->children;
+    while (*p && (*p)->embed.child_id != id) p = &(*p)->next;
+    if (*p) {
+        child *old = *p;
+        *p = old->next;
+        free(old);
+    }
+}
+
+static void clear_raster(surface *s)
+{
+    SDL_DestroyTexture(s->scaled);
+    s->scaled = NULL;
+    SDL_DestroyTexture(s->texture);
+    SDL_DestroySurface(s->pixels);
+    s->texture = NULL;
+    s->pixels = NULL;
+    s->raster_dirty = (SDL_Rect){0};
+}
+
+int n2t_gui_renderer_configure(n2t_gui_renderer *r, uint32_t id, uint32_t width, uint32_t height)
+{
+    if (!r || !id || !width || !height) return -EINVAL;
+    surface *s = lookup(r, id, true);
+    if (!s) return -ENOMEM;
+    if (s->width && (s->width != width || s->height != height)) {
+        clear_raster(s);
+        n2t_buf_clear(&s->pending_list);
+        s->has_pending_list = false;
+    }
+    s->width = width;
+    s->height = height;
+    return 0;
+}
+
+static void destroy_surface(surface *s)
+{
+    n2t_shm_destroy(&s->snapshot.map);
+    while (s->children) drop_child(s, s->children->embed.child_id);
+    while (s->cursors) {
+        cursor *c = s->cursors;
+        s->cursors = c->next;
+        free(c);
+    }
+    clear_raster(s);
+    n2t_buf_free(&s->list);
+    n2t_buf_free(&s->pending_list);
+    free(s);
+}
+
+int n2t_gui_renderer_remove_surface(n2t_gui_renderer *r, uint32_t id)
+{
+    if (!r || !id) return -EINVAL;
+    surface **p = &r->surfaces;
+    while (*p) {
+        surface *s = *p;
+        if (s->id == id) {
+            *p = s->next;
+            destroy_surface(s);
+        } else {
+            drop_child(s, id);
+            p = &s->next;
+        }
+    }
+    return 0;
+}
+
+static void drop_glyph(glyph *g)
+{
+    if (g->texture) SDL_DestroyTexture(g->texture);
+    free(g->key);
+}
+
+void n2t_gui_renderer_reset(n2t_gui_renderer *r)
+{
+    if (!r) return;
+    if (r->canvas) SDL_DestroyTexture(r->canvas);
+    r->canvas = NULL;
+    r->layer_count = 0;
+    while (r->surfaces) {
+        surface *s = r->surfaces;
+        r->surfaces = s->next;
+        destroy_surface(s);
+    }
+}
+
+static void close_fonts(n2t_gui_renderer *r)
+{
+    for (int i = 0; i < GLYPHS; i++) drop_glyph(&r->cache[i]);
+#ifdef N2T_HAVE_FONTCONFIG
+    for (size_t i = 0; i < r->nfallback; i++) TTF_CloseFont(r->fallback[i]);
+    r->nfallback = 0;
+#endif
+    if (r->bold) TTF_CloseFont(r->bold);
+    if (r->font) TTF_CloseFont(r->font);
+    SDL_free(r->font_path);
+}
+
+#ifdef N2T_HAVE_FONTCONFIG
+static TTF_Font *open_face(FcPattern *match, const FcChar8 *file, float size)
+{
+    int index;
+    if (FcPatternGetInteger(match, FC_INDEX, 0, &index) != FcResultMatch) return NULL;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) return NULL;
+    TTF_Font *font = NULL;
+    if (SDL_SetStringProperty(props, TTF_PROP_FONT_CREATE_FILENAME_STRING, (const char *)file) &&
+        SDL_SetNumberProperty(props, TTF_PROP_FONT_CREATE_FACE_NUMBER, index) &&
+        SDL_SetFloatProperty(props, TTF_PROP_FONT_CREATE_SIZE_FLOAT, size))
+        font = TTF_OpenFontWithProperties(props);
+    SDL_DestroyProperties(props);
+    return font;
+}
+
+static TTF_Font *open_fontconfig(const char *spec, float size, char **resolved)
+{
+    if (!FcInit()) return NULL;
+    FcPattern *pat = FcNameParse((const FcChar8 *)spec);
+    if (!pat) return NULL;
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result = FcResultNoMatch;
+    FcPattern *match = FcFontMatch(NULL, pat, &result);
+    FcPatternDestroy(pat);
+    if (!match) return NULL;
+    FcChar8 *file = NULL;
+    TTF_Font *font = NULL;
+    if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file && *file) {
+        font = open_face(match, file, size);
+        if (font && resolved) *resolved = SDL_strdup((const char *)file);
+    }
+    FcPatternDestroy(match);
+    return font;
+}
+#endif
+
+int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float size,
+                                 const n2t_theme *theme)
+{
+    static const char *const paths[] = {
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/IBM-Plex/IBMPlexMono-Regular.ttf",
+        "/usr/share/fonts/TTF/IBMPlexMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"};
+    if (!r || !theme) return -EINVAL;
+    r->theme = *theme;
+    if (!r->ttf || !n2t_gui_valid_font_size(size)) return -EINVAL;
+    if (!path) path = "";
+    struct stat st = {0};
+    if (*path && (stat(path, &st) || !S_ISREG(st.st_mode))) st = (struct stat){0};
+    const struct stat *last = &r->font_stat;
+    if (r->font_path && size == r->size && !strcmp(path, r->font_path) &&
+        st.st_dev == last->st_dev && st.st_ino == last->st_ino && st.st_size == last->st_size &&
+        st.st_mtim.tv_sec == last->st_mtim.tv_sec && st.st_mtim.tv_nsec == last->st_mtim.tv_nsec)
+        return 0;
+    TTF_Font *font = NULL;
+    char *resolved = NULL;
+    const char *opened = path;
+    if (*path) {
+        font = TTF_OpenFont(path, size);
+#ifdef N2T_HAVE_FONTCONFIG
+        if (!font && !strchr(path, '/')) {
+            font = open_fontconfig(path, size, &resolved);
+            if (resolved) opened = resolved;
+        }
+#endif
+    } else {
+        const char *primary = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf";
+        font = TTF_OpenFont(primary, size);
+        if (font) opened = primary;
+#ifdef N2T_HAVE_FONTCONFIG
+        if (!font) {
+            font = open_fontconfig("monospace", size, &resolved);
+            if (resolved) opened = resolved;
+        }
+#endif
+        for (size_t i = 0; !font && i < SDL_arraysize(paths); i++) {
+            font = TTF_OpenFont(paths[i], size);
+            if (font) opened = paths[i];
+        }
+    }
+    if (!font) {
+        SDL_free(resolved);
+        return -ENOENT;
+    }
+    int w, h;
+    if (!TTF_GetStringSize(font, "M", 1, &w, &h)) {
+        TTF_CloseFont(font);
+        SDL_free(resolved);
+        return -EINVAL;
+    }
+    char *name = SDL_strdup(path);
+    if (!name) {
+        TTF_CloseFont(font);
+        SDL_free(resolved);
+        return -ENOMEM;
+    }
+    close_fonts(r);
+    memset(r->cache, 0, sizeof r->cache);
+    r->font_path = name;
+    r->font_stat = st;
+    r->font = font;
+    if (r->sdl) r->bold = open_bold(font, opened, size);
+    SDL_free(resolved);
+    r->size = size;
+    r->grid = r->sdl ? resolved_grid(w, h) : n2t_grid_make(w, h);
+    return 0;
+}
+
+void n2t_gui_renderer_destroy(n2t_gui_renderer *r)
+{
+    if (!r) return;
+    n2t_gui_renderer_reset(r);
+    close_fonts(r);
+#ifdef N2T_HAVE_FONTCONFIG
+    if (r->matches) FcFontSetDestroy(r->matches);
+#endif
+    if (r->ttf) TTF_Quit();
+    free(r);
+}
+
+int n2t_gui_renderer_apply_compose_embed(n2t_gui_renderer *r, uint32_t id,
+                                         const n2t_compose_embed *e)
+{
+    if (!r || !id || !e || !e->child_id || e->child_id == id || !e->w || !e->h) return -EINVAL;
+    surface *s = lookup(r, id, true);
+    if (!s) return -ENOMEM;
+    child *c = malloc(sizeof *c);
+    if (!c) return -ENOMEM;
+    drop_child(s, e->child_id);
+    child **p = &s->children;
+    while (*p &&
+           ((*p)->embed.z < e->z || ((*p)->embed.z == e->z && (*p)->embed.child_id < e->child_id)))
+        p = &(*p)->next;
+    *c = (child){*e, *p};
+    *p = c;
+    return 0;
+}
+
+bool n2t_gui_renderer_has_stream(n2t_gui_renderer *r, uint32_t id)
+{
+    surface *s = lookup(r, id, false);
+    return s && s->tree;
+}
+
+static bool extent(uint32_t w, uint32_t h)
+{
+    return w && h && (uint64_t)w * h <= 4096 * 4096;
+}
+
+int n2t_gui_renderer_scene(n2t_gui_renderer *r, n2t_desktop_scene m)
+{
+    if (!r || (m.nodes.len && !m.nodes.data) || (m.layers.len && !m.layers.data)) return -EINVAL;
+    if (!m.revision || !m.input_epoch || !extent(m.width, m.height) ||
+        !isfinite(m.scale) || m.scale <= 0 || m.nodes.len % 44 || m.nodes.len / 44 > 512 ||
+        m.layers.len % 40 || m.layers.len / 40 > SDL_arraysize(r->layers)) return -EPROTO;
+
+    /* Parent-first records rebuild paint order while retaining compatible frames. */
+    for (surface *s = r->surfaces; s; s = s->next) {
+        s->tree = 0;
+        while (s->children) drop_child(s, s->children->embed.child_id);
+    }
+    for (unsigned i = 0; i < m.nodes.len; i += 44) {
+        n2t_desktop_node n;
+        if (n2t_decode_desktop_node(&n, m.nodes.data + i, 44) != 44 ||
+            !n.stream_id || !n.generation || !extent(n.width, n.height) ||
+            !n.w || !n.h || !isfinite(n.scale) || n.scale <= 0) return -EPROTO;
+        surface *parent = lookup(r, n.parent_stream_id, false);
+        if (n.parent_stream_id) {
+            if (!parent || !parent->tree) return -EPROTO;
+        } else if (n.x || n.y || n.w != n.width || n.h != n.height) return -EPROTO;
+        surface *s = lookup(r, n.stream_id, false);
+        if (s && s->tree) return -EPROTO;
+        if (s && (s->generation != n.generation || s->width != n.width || s->height != n.height))
+            n2t_gui_renderer_remove_surface(r, n.stream_id);
+        int rc = n2t_gui_renderer_configure(r, n.stream_id, n.width, n.height);
+        if (rc) return rc;
+        s = lookup(r, n.stream_id, false);
+        s->generation = n.generation;
+        s->tree = parent ? parent->tree : n.stream_id;
+        if (parent) {
+            n2t_compose_embed e = {n.stream_id, n.x, n.y, n.w, n.h, i / 44};
+            rc = n2t_gui_renderer_apply_compose_embed(r, parent->id, &e);
+            if (rc) return rc;
+        }
+    }
+    surface **link = &r->surfaces;
+    while (*link) {
+        surface *s = *link;
+        if (s->tree) link = &s->next;
+        else {
+            *link = s->next;
+            destroy_surface(s);
+        }
+    }
+    r->layer_count = m.layers.len / 40;
+    for (unsigned i = 0; i < r->layer_count; ++i) {
+        n2t_desktop_layer *l = &r->layers[i];
+        if (n2t_decode_desktop_layer(l, m.layers.data + i * 40, 40) != 40 ||
+            !l->placement_id || !extent(l->content_w, l->content_h) ||
+            !l->visible_w || !l->visible_h || l->visible_x < 0 || l->visible_y < 0 ||
+            l->visible_x < l->content_x || l->visible_y < l->content_y ||
+            (int64_t)l->visible_x + l->visible_w > m.width ||
+            (int64_t)l->visible_y + l->visible_h > m.height ||
+            (int64_t)l->visible_x + l->visible_w > (int64_t)l->content_x + l->content_w ||
+            (int64_t)l->visible_y + l->visible_h > (int64_t)l->content_y + l->content_h)
+            return -EPROTO;
+        for (unsigned j = 0; j < i; ++j)
+            if (r->layers[j].placement_id == l->placement_id) return -EPROTO;
+        surface *s = lookup(r, l->root_stream_id, false);
+        if (!s || s->tree != s->id) return -EPROTO;
+    }
+    return 0;
+}
+
+int n2t_gui_renderer_apply_compose_remove(n2t_gui_renderer *r, uint32_t id,
+                                          const n2t_compose_remove *m)
+{
+    if (!r || !id || !m) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (s) drop_child(s, m->child_id);
+    return 0;
+}
+
+int n2t_gui_renderer_apply_cursor_presence(n2t_gui_renderer *r, uint32_t id,
+                                           const n2t_cursor_presence *m)
+{
+    if (!r || !id || !m || !isfinite(m->x) || !isfinite(m->y)) return -EINVAL;
+    surface *s = lookup(r, id, m->visible != 0);
+    if (!s) return m->visible ? -ENOMEM : 0;
+    cursor **p = &s->cursors;
+    while (*p && (*p)->id < m->client_id) p = &(*p)->next;
+    if (*p && (*p)->id == m->client_id) {
+        if (!m->visible) {
+            cursor *old = *p;
+            *p = old->next;
+            free(old);
+            return 0;
+        }
+    } else {
+        if (!m->visible) return 0;
+        cursor *c = malloc(sizeof *c);
+        if (!c) return -ENOMEM;
+        c->next = *p;
+        *p = c;
+    }
+    **p = (cursor){m->client_id, m->color, m->x, m->y, (*p)->next};
+    return 0;
+}
+
+int n2t_gui_renderer_stage_draw_list(n2t_gui_renderer *r, uint32_t id, const void *payload,
+                                     size_t len)
+{
+    if (!r || !id || !payload) return -EINVAL;
+    n2t_draw_iter it;
+    int rc = n2t_draw_iter_init(&it, payload, len);
+    if (rc < 0) return rc;
+    n2t_bytes commands = {it.next, it.remaining};
+    n2t_draw_command cmd;
+    while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
+        if (it.depth > MAX_CLIPS) return -E2BIG;
+        if (cmd.header.opcode == N2T_DRAW_LINE) {
+            n2t_draw_line l = cmd.body.line;
+            if (!isfinite(l.x1) || !isfinite(l.x2) || !isfinite(l.y1) || !isfinite(l.y2) ||
+                !isfinite(l.width) || l.width < 0)
+                return -EINVAL;
+        } else if (cmd.header.opcode == N2T_DRAW_TEXT_RUN) {
+            n2t_draw_text_run t = cmd.body.text_run;
+            if (!isfinite(t.x) || !isfinite(t.y) || !isfinite(t.size) || t.size > (float)MAX_FONT)
+                return -EINVAL;
+        } else if (cmd.header.opcode == N2T_DRAW_ROUNDED_RECT &&
+                   !isfinite(cmd.body.rounded_rect.radius))
+            return -EINVAL;
+    }
+    if (rc < 0) return rc;
+    surface *s = lookup(r, id, true);
+    if (!s) return -ENOMEM;
+    rc = n2t_buf_write(&s->pending_list, commands.data, commands.len);
+    if (!rc) s->has_pending_list = true;
+    return rc;
+}
+
+static void commit_draw_lists(surface *s)
+{
+    if (!s->has_pending_list) return;
+    n2t_buf previous = s->list;
+    s->list = s->pending_list;
+    s->pending_list = previous;
+    n2t_buf_clear(&s->pending_list);
+    s->has_pending_list = false;
+}
+
+int n2t_gui_renderer_apply_draw_list(n2t_gui_renderer *r, uint32_t id, const void *payload,
+                                     size_t len)
+{
+    int rc = n2t_gui_renderer_stage_draw_list(r, id, payload, len);
+    if (!rc) commit_draw_lists(lookup(r, id, false));
+    return rc;
+}
+
+static SDL_PixelFormat pixel_format(uint16_t format)
+{
+    switch (format) {
+    case N2T_PIXEL_FORMAT_RGBA8:
+        return SDL_PIXELFORMAT_RGBA32;
+    case N2T_PIXEL_FORMAT_BGRA8:
+        return SDL_PIXELFORMAT_BGRA32;
+    case N2T_PIXEL_FORMAT_RGB8:
+        return SDL_PIXELFORMAT_RGB24;
+    default:
+        return SDL_PIXELFORMAT_UNKNOWN;
+    }
+}
+
+static bool fits(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t width, uint32_t height)
+{
+    return x >= 0 && y >= 0 && w && h && w <= width && h <= height && (uint32_t)x <= width - w &&
+           (uint32_t)y <= height - h;
+}
+
+static bool valid_layout(uint32_t w, uint32_t h, uint32_t stride, SDL_PixelFormat fmt)
+{
+    return fmt && fits(0, 0, w, h, MAX_SIDE, MAX_SIDE) && w * h <= MAX_PIXELS &&
+           stride >= w * SDL_BYTESPERPIXEL(fmt) && stride <= INT_MAX;
+}
+
+static int grow(surface *s, int w, int h)
+{
+    SDL_Surface *old = s->pixels;
+    if (old) {
+        w = SDL_max(w, old->w);
+        h = SDL_max(h, old->h);
+        if (w == old->w && h == old->h) return 0;
+    }
+    if (w * h > MAX_PIXELS) return -E2BIG;
+    SDL_PixelFormat fmt = SDL_PIXELFORMAT_RGBA32;
+    SDL_Surface *pixels = SDL_CreateSurface(w, h, fmt);
+    if (!pixels) return -ENOMEM;
+    if (old && !SDL_ConvertPixels(old->w, old->h, fmt, old->pixels, old->pitch,
+                                  fmt, pixels->pixels, pixels->pitch)) {
+        SDL_DestroySurface(pixels);
+        return -EIO;
+    }
+    SDL_DestroySurface(old);
+    s->pixels = pixels;
+    return 0;
+}
+
+static int stage_pixels(surface *s, SDL_Rect rect, SDL_PixelFormat fmt, const void *src, int pitch)
+{
+    SDL_Surface *p = s->pixels;
+    uint8_t *dst = (uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
+    if (!SDL_ConvertPixels(rect.w, rect.h, fmt, src, pitch, p->format, dst, p->pitch)) return -EIO;
+    SDL_GetRectUnion(&s->raster_dirty, &rect, &s->raster_dirty);
+    return 0;
+}
+
+int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
+{
+    if (!r || !id) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (!s) return 0;
+    if (s->raster_dirty.w) {
+        SDL_Surface *p = s->pixels;
+        SDL_Texture *texture = s->texture;
+        if (!texture || texture->w != p->w || texture->h != p->h) {
+            texture = SDL_CreateTexture(r->sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
+            if (!texture) return -EIO;
+            if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+                !SDL_UpdateTexture(texture, NULL, p->pixels, p->pitch)) {
+                SDL_DestroyTexture(texture);
+                return -EIO;
+            }
+            SDL_DestroyTexture(s->texture);
+            s->texture = texture;
+        } else {
+            SDL_Rect rect = s->raster_dirty;
+            const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
+            if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) return -EIO;
+        }
+        s->raster_dirty = (SDL_Rect){0};
+    }
+    commit_draw_lists(s);
+    return 0;
+}
+
+static bool oversized(uint32_t w, uint32_t h)
+{
+    return w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS;
+}
+
+int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_t flags,
+                                       const n2t_raster_tile *t)
+{
+    if (!r || !id || !t || !t->pixels.data) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (s && oversized(s->width, s->height)) return 0;
+    SDL_PixelFormat fmt = pixel_format(t->format);
+    if (!valid_layout(t->w, t->h, t->stride, fmt) ||
+        !fits(t->x, t->y, t->w, t->h, MAX_SIDE, MAX_SIDE))
+        return -EINVAL;
+    if (t->stride > N2T_MAX_PAYLOAD_LEN / t->h || t->pixels.len > N2T_MAX_PAYLOAD_LEN)
+        return -EMSGSIZE;
+    uint32_t size = t->stride * t->h;
+    uint8_t *decoded = NULL;
+    const void *src = t->pixels.data;
+    if (flags & (N2T_FLAG_COMPRESSED_LZ4 | N2T_FLAG_COMPRESSED_ZSTD)) {
+        decoded = malloc(size);
+        if (!decoded) return -ENOMEM;
+        int n = n2t_raster_decompress(flags, decoded, size, src, t->pixels.len);
+        if (n != (int)size) {
+            free(decoded);
+            return n < 0 ? n : -EINVAL;
+        }
+        src = decoded;
+    } else if (t->pixels.len != size)
+        return -EINVAL;
+    if (!s) s = lookup(r, id, true);
+    SDL_Rect rect = {t->x, t->y, (int)t->w, (int)t->h};
+    int rc = s ? grow(s, rect.x + rect.w, rect.y + rect.h) : -ENOMEM;
+    if (!rc) rc = stage_pixels(s, rect, fmt, src, (int)t->stride);
+    free(decoded);
+    return rc;
+}
+
+int n2t_gui_renderer_apply_shm_attach(n2t_gui_renderer *r, uint32_t id, const n2t_shm_attach *a,
+                                      int fd)
+{
+    if (!r || !id || !a || !a->buffer_id || fd < 0) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (!s || s->width != a->width || s->height != a->height) return -EINVAL;
+    if (oversized(s->width, s->height)) return -E2BIG;
+    if (!valid_layout(a->width, a->height, a->stride, pixel_format(a->format)) ||
+        a->format != N2T_PIXEL_FORMAT_RGBA8 || a->offset || a->stride != a->width * 4 ||
+        a->size > 64 * 1024 * 1024 || (uint64_t)a->stride * a->height != a->size)
+        return -EINVAL;
+    if (s->snapshot.map.size) return -EEXIST;
+    int rc = n2t_shm_check_snapshot(fd, (size_t)a->size);
+    if (rc < 0) return rc;
+    rc = map_buffer(fd, (size_t)a->size, 0, &s->snapshot.map);
+    if (rc < 0) return rc;
+    s->snapshot.info = *a;
+    return 0;
+}
+
+int n2t_gui_renderer_release_shm(n2t_gui_renderer *r, uint32_t id, uint32_t bid)
+{
+    if (!r || !id) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (!s || !s->snapshot.map.size || s->snapshot.info.buffer_id != bid) return -ENOENT;
+    n2t_shm_destroy(&s->snapshot.map);
+    return 0;
+}
+
+int n2t_gui_renderer_apply_shm_damage(n2t_gui_renderer *r, uint32_t id, const n2t_shm_damage *d)
+{
+    if (!r || !id || !d) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (!s || !s->snapshot.map.size || s->snapshot.info.buffer_id != d->buffer_id) return -ENOENT;
+    const n2t_shm_attach *a = &s->snapshot.info;
+    if (!d->sequence || !fits(d->x, d->y, d->w, d->h, a->width, a->height)) return -EINVAL;
+    SDL_PixelFormat fmt = pixel_format(a->format);
+    int rc = grow(s, (int)a->width, (int)a->height);
+    if (rc < 0) return rc;
+    const uint8_t *src = (const uint8_t *)s->snapshot.map.data +
+                         (size_t)d->y * a->stride + (size_t)d->x * 4;
+    return stage_pixels(s, (SDL_Rect){d->x, d->y, (int)d->w, (int)d->h}, fmt, src, (int)a->stride);
+}
+
+static bool color(SDL_Renderer *s, uint32_t c)
+{
+    return SDL_SetRenderDrawColor(s, n2t_rgba_r(c), n2t_rgba_g(c), n2t_rgba_b(c), n2t_rgba_a(c));
+}
+
+static bool fill(SDL_Renderer *s, SDL_Rect rect, uint32_t c)
+{
+    if (!rect.w || !rect.h) return true;
+    SDL_FRect f;
+    SDL_RectToFRect(&rect, &f);
+    return color(s, c) && SDL_RenderFillRect(s, &f);
+}
+
+/* Intersect before narrowing translated wire coordinates to SDL ints. */
+static SDL_Rect intersect(SDL_Rect clip, int64_t x, int64_t y, int64_t w, int64_t h)
+{
+    int64_t left = SDL_max(x, clip.x), top = SDL_max(y, clip.y);
+    int64_t right = SDL_min(x + w, clip.x + clip.w), bottom = SDL_min(y + h, clip.y + clip.h);
+    if (right <= left || bottom <= top) return (SDL_Rect){0};
+    return (SDL_Rect){(int)left, (int)top, (int)(right - left), (int)(bottom - top)};
+}
+
+#ifdef N2T_HAVE_FONTCONFIG
+static bool covers(n2t_string str, TTF_Font *font, FcCharSet *charset)
+{
+    size_t left = str.len;
+    while (left) {
+        Uint32 c = SDL_StepUTF8(&str.data, &left);
+        if (!c) break;
+        /* Joiners and variation selectors need no standalone glyph. */
+        if (c == 0x200c || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) ||
+            (c >= 0xe0100 && c <= 0xe01ef)) continue;
+        if (font ? !TTF_FontHasGlyph(font, c) : !FcCharSetHasChar(charset, c)) return false;
+    }
+    return true;
+}
+
+static TTF_Font *fallback_font(n2t_gui_renderer *r, n2t_string str, float size)
+{
+    for (size_t i = 0; i < r->nfallback; i++)
+        if (covers(str, r->fallback[i], NULL)) return r->fallback[i];
+    if (!r->matches) {
+        FcPattern *pattern = FcPatternCreate();
+        if (!pattern) return NULL;
+        FcConfigSubstitute(NULL, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+        FcResult result;
+        r->matches = FcFontSort(NULL, pattern, FcTrue, NULL, &result);
+        FcPatternDestroy(pattern);
+        if (!r->matches) return NULL;
+    }
+    for (int i = 0; i < r->matches->nfont; i++) {
+        FcPattern *match = r->matches->fonts[i];
+        FcCharSet *charset;
+        FcChar8 *file;
+        if (FcPatternGetCharSet(match, FC_CHARSET, 0, &charset) != FcResultMatch ||
+            !covers(str, NULL, charset) ||
+            FcPatternGetString(match, FC_FILE, 0, &file) != FcResultMatch) continue;
+        TTF_Font *font = open_face(match, file, size);
+        if (!font) continue;
+        if (!covers(str, font, NULL)) {
+            TTF_CloseFont(font);
+            continue;
+        }
+        if (r->nfallback == SDL_arraysize(r->fallback))
+            TTF_CloseFont(r->fallback[--r->nfallback]);
+        r->fallback[r->nfallback++] = font;
+        return font;
+    }
+    return NULL;
+}
+#endif
+
+static SDL_Texture *get_glyph(n2t_gui_renderer *r, n2t_string str, float size, uint16_t style)
+{
+    uint32_t hash = (uint32_t)(size * 64) + style;
+    for (uint32_t i = 0; i < str.len; i++) hash = hash * 16777619u ^ (uint8_t)str.data[i];
+    glyph *g = &r->cache[hash % GLYPHS];
+    if (g->texture && g->len == str.len && g->size == size && g->style == style &&
+        !memcmp(g->key, str.data, str.len))
+        return g->texture;
+    TTF_Font *font = r->font;
+    TTF_FontStyleFlags flags = style;
+    if (r->bold && (flags & TTF_STYLE_BOLD)) {
+        font = r->bold;
+        flags &= ~TTF_STYLE_BOLD;
+    }
+#ifdef N2T_HAVE_FONTCONFIG
+    if (!covers(str, font, NULL)) {
+        TTF_Font *fallback = fallback_font(r, str, size);
+        if (fallback) {
+            font = fallback;
+            flags = style;
+        }
+    }
+#endif
+    if (TTF_GetFontSize(font) != size && !TTF_SetFontSize(font, size)) return NULL;
+    TTF_SetFontStyle(font, flags);
+    int w, h;
+    if (!TTF_GetStringSize(font, str.data, str.len, &w, &h) || w <= 0 || h <= 0 ||
+        w > MAX_SIDE || h > MAX_SIDE || w * h > 1024 * 1024)
+        return NULL;
+    SDL_Surface *bitmap =
+        TTF_RenderText_Blended(font, str.data, str.len, (SDL_Color){255, 255, 255, 255});
+    if (!bitmap) return NULL;
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(r->sdl, bitmap);
+    SDL_DestroySurface(bitmap);
+    if (!texture) return NULL;
+    char *key = malloc(str.len);
+    if (!key) {
+        SDL_DestroyTexture(texture);
+        return NULL;
+    }
+    memcpy(key, str.data, str.len);
+    drop_glyph(g);
+    *g = (glyph){texture, size, style, key, str.len};
+    return texture;
+}
+
+/* Block elements tile the cell exactly, even when the font has fractional bearings. */
+static bool draw_block(SDL_Renderer *out, SDL_Rect cell, Uint32 cp, uint32_t fg)
+{
+    int w = cell.w, h = cell.h;
+    if (cp >= 0x2596) {
+        /* Quadrant bits in reading order, starting at the upper left. */
+        static const uint8_t masks[] = {4, 8, 1, 13, 9, 7, 11, 2, 6, 14};
+        for (int i = 0; i < 4; ++i) {
+            if (!(masks[cp - 0x2596] & (1 << i))) continue;
+            int x = i & 1 ? w / 2 : 0, y = i & 2 ? h / 2 : 0;
+            SDL_Rect q = {cell.x + x, cell.y + y, i & 1 ? w - x : w / 2, i & 2 ? h - y : h / 2};
+            if (!fill(out, q, fg)) return false;
+        }
+        return true;
+    }
+    if (cp == 0x2580 || cp == 0x2594)
+        cell.h = cp == 0x2580 ? h / 2 : SDL_max(1, h / 8);
+    else if (cp <= 0x2588) {
+        int top = h * (0x2588 - cp) / 8;
+        cell.y += top;
+        cell.h -= top;
+    } else if (cp <= 0x258f)
+        cell.w = SDL_max(1, w * (0x2590 - cp) / 8);
+    else {
+        int left = cp == 0x2590 ? w / 2 : w * 7 / 8;
+        cell.x += left;
+        cell.w -= left;
+    }
+    return fill(out, cell, fg);
+}
+
+static bool blank(n2t_string str)
+{
+    return !str.len || (str.len == 1 && str.data[0] == ' ');
+}
+
+static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, float size,
+                       uint16_t style, uint32_t fg, int cw, int ch)
+{
+    if (blank(str)) return true;
+    Uint32 cp = 0;
+    if (cw && str.len == 3 && (uint8_t)str.data[0] == 0xe2) {
+        const char *p = str.data;
+        size_t left = str.len;
+        cp = SDL_StepUTF8(&p, &left);
+        if ((cp >= 0x2580 && cp <= 0x2590) || (cp >= 0x2594 && cp <= 0x259f))
+            return draw_block(r->sdl, (SDL_Rect){(int)x, (int)y, cw, ch}, cp, fg);
+    }
+    SDL_Texture *t = r->font ? get_glyph(r, str, size, style) : NULL;
+    if (!t) {
+        char fallback[2] = {str.len == 1 ? str.data[0] : '?', 0};
+        const int side = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE;
+        if (!color(r->sdl, fg)) return false;
+        if (!cw) return SDL_RenderDebugText(r->sdl, x, y, fallback);
+        SDL_Rect saved;
+        bool small = cw < side || ch < side;
+        if (small) {
+            if (!SDL_GetRenderClipRect(r->sdl, &saved)) return false;
+            SDL_Rect cell = intersect(saved, (int64_t)x, (int64_t)y, cw, ch);
+            if (!SDL_SetRenderClipRect(r->sdl, &cell)) return false;
+        }
+        bool ok = SDL_RenderDebugText(r->sdl, x + (float)(cw - side) / 2,
+                                      y + (float)(ch - side) / 2, fallback);
+        if (small && !SDL_SetRenderClipRect(r->sdl, &saved)) return false;
+        return ok;
+    }
+    SDL_FRect dst = {x, y, (float)t->w, (float)t->h};
+    SDL_FRect src;
+    bool box = (cp >= 0x2500 && cp <= 0x2503) || (cp >= 0x250c && cp <= 0x254b) ||
+               (cp >= 0x2550 && cp <= 0x2570) || (cp >= 0x2574 && cp <= 0x257f);
+    if (box) {
+        /* Sample inside the antialiased ends of continuous box strokes. */
+        if (!SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST)) return false;
+        int dx = t->w / 8, dy = t->h / 8;
+        src = (SDL_FRect){dx, dy, t->w - 2 * dx, t->h - 2 * dy};
+        dst.w = cw;
+        dst.h = ch;
+    } else if (cw && ch) {
+        if (t->w > cw || t->h > ch) {
+            float scale = SDL_min((float)cw / t->w, (float)ch / t->h);
+            dst.w = SDL_max(1, SDL_roundf(t->w * scale));
+            dst.h = SDL_max(1, SDL_roundf(t->h * scale));
+        }
+        dst.x += (float)((cw - (int)dst.w) / 2);
+        dst.y += (float)((ch - (int)dst.h) / 2);
+    }
+    return SDL_SetTextureColorMod(t, n2t_rgba_r(fg), n2t_rgba_g(fg), n2t_rgba_b(fg)) &&
+           SDL_SetTextureAlphaMod(t, n2t_rgba_a(fg)) && SDL_RenderTexture(r->sdl, t, box ? &src : NULL, &dst);
+}
+
+static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, int64_t oy,
+                 SDL_Rect clip)
+{
+    int cw = d.cell_w ? d.cell_w : r->grid.cw, ch = d.cell_h ? d.cell_h : r->grid.ch;
+    /* Rasterize at the producer's cell size before fitting the entire surface. */
+    float scale = SDL_min((float)cw / r->grid.cw, (float)ch / r->grid.ch);
+    float size = SDL_clamp(r->size * scale, 1, MAX_FONT);
+    SDL_Rect run = {0};
+    uint32_t bg = 0;
+    while (d.cells.len) {
+        n2t_cell c;
+        int n = n2t_decode_cell(&c, d.cells.data, d.cells.len);
+        if (n <= 0) return false;
+        d.cells.data += n;
+        d.cells.len -= (uint32_t)n;
+        int64_t x = ox + d.x + (int64_t)c.col * cw, y = oy + d.y + (int64_t)c.row * ch;
+        SDL_Rect rect = intersect(clip, x, y, cw, ch);
+        bool merge = rect.w && n2t_rgba_a(c.bg) == 255 && blank(c.grapheme) &&
+                     !(c.style & (N2T_CELL_STYLE_UNDERLINE | N2T_CELL_STYLE_STRIKETHROUGH));
+        if (run.w) {
+            if (merge && c.bg == bg && rect.y == run.y && rect.x == run.x + run.w) {
+                run.w += rect.w;
+                continue;
+            }
+            if (!fill(r->sdl, run, bg)) return false;
+            run.w = 0;
+        }
+        if (!rect.w) continue;
+        if (merge) {
+            run = rect;
+            bg = c.bg;
+            continue;
+        }
+        uint16_t style = 0;
+        if (c.style & N2T_CELL_STYLE_BOLD) style |= TTF_STYLE_BOLD;
+        if (c.style & N2T_CELL_STYLE_ITALIC) style |= TTF_STYLE_ITALIC;
+        if (!fill(r->sdl, rect, c.bg) ||
+            !draw_glyph(r, c.grapheme, (float)x, (float)y, size, style, c.fg, cw, ch))
+            return false;
+        if ((c.style & N2T_CELL_STYLE_UNDERLINE) &&
+            !fill(r->sdl, intersect(clip, x, y + SDL_max(ch - 2, 0), cw, 1), c.fg))
+            return false;
+        if ((c.style & N2T_CELL_STYLE_STRIKETHROUGH) &&
+            !fill(r->sdl, intersect(clip, x, y + ch / 2, cw, 1), c.fg))
+            return false;
+    }
+    return fill(r->sdl, run, bg);
+}
+
+static bool text_run(n2t_gui_renderer *r, n2t_draw_text_run t, int64_t ox, int64_t oy,
+                     SDL_Rect clip)
+{
+    bool fixed = t.size < 1;
+    float size = fixed ? r->size : t.size;
+    float x = (float)ox + t.x, y = (float)oy + t.y;
+    int advance = r->grid.cw, height = r->grid.ch;
+    if (r->font && !fixed) {
+        if (TTF_GetFontSize(r->font) != size && !TTF_SetFontSize(r->font, size)) return false;
+        TTF_SetFontStyle(r->font, TTF_STYLE_NORMAL);
+        if (!TTF_GetStringSize(r->font, "M", 1, &advance, &height)) return false;
+    }
+    if (y + (float)height <= (float)clip.y || y >= (float)(clip.y + clip.h)) return true;
+    const char *p = t.text.data;
+    size_t left = t.text.len;
+    while (left && x < (float)(clip.x + clip.w)) {
+        int cells = 1;
+        size_t n = n2t_utf8_next(p, left, &cells);
+        n2t_string str = {p, (uint32_t)n};
+        p += n;
+        left -= n;
+        int width = advance * cells;
+        if (x + (float)width > (float)clip.x &&
+            !draw_glyph(r, str, x, y, size, 0, t.color,
+                        fixed ? width : 0, fixed ? height : 0))
+            return false;
+        x += (float)width;
+    }
+    return true;
+}
+
+static bool rounded(SDL_Renderer *s, n2t_draw_rounded_rect d, int64_t ox, int64_t oy, SDL_Rect clip)
+{
+    int64_t x = ox + d.x, y = oy + d.y;
+    SDL_Rect visible = intersect(clip, x, y, d.w, d.h);
+    double radius = SDL_min(d.radius, SDL_min(d.w, d.h) * 0.5);
+    if (radius <= 0) return fill(s, visible, d.color);
+    for (int row = visible.y; row < visible.y + visible.h; row++) {
+        double dy = SDL_max(0.0, radius - 0.5 - (double)SDL_min(row - y, y + d.h - 1 - row));
+        uint32_t inset = (uint32_t)(radius - SDL_sqrt(radius * radius - dy * dy) + 0.5);
+        if (inset <= d.w / 2 &&
+            !fill(s, intersect(clip, x + inset, row, d.w - 2 * inset, 1), d.color))
+            return false;
+    }
+    return true;
+}
+
+static bool line(SDL_Renderer *s, n2t_draw_line l, int64_t ox, int64_t oy)
+{
+    float x = (float)ox + l.x1, y = (float)oy + l.y1, u = (float)ox + l.x2, v = (float)oy + l.y2;
+    if (!color(s, l.color)) return false;
+    if (l.width <= 1) return SDL_RenderLine(s, x, y, u, v);
+    float dx = u - x, dy = v - y, len = SDL_sqrtf(dx * dx + dy * dy);
+    if (len == 0)
+        return SDL_RenderFillRect(s,
+                                  &(SDL_FRect){x - l.width / 2, y - l.width / 2, l.width, l.width});
+    float a = dy / len * l.width / 2, b = -dx / len * l.width / 2;
+    SDL_FColor c;
+    if (!SDL_GetRenderDrawColorFloat(s, &c.r, &c.g, &c.b, &c.a)) return false;
+    SDL_Vertex vertices[] = {{{x + a, y + b}, c, {0, 0}},
+                             {{x - a, y - b}, c, {0, 0}},
+                             {{u - a, v - b}, c, {0, 0}},
+                             {{u + a, v + b}, c, {0, 0}}};
+    const int indices[] = {0, 1, 2, 0, 2, 3};
+    return SDL_RenderGeometry(s, NULL, vertices, 4, indices, 6);
+}
+
+typedef struct {
+    n2t_gui_renderer *r;
+    unsigned visits;
+    bool overlay, cursors;
+} frame;
+
+static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Rect bounds,
+                           unsigned depth);
+
+static bool commands(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect bounds, unsigned depth)
+{
+    n2t_gui_renderer *r = f->r;
+    SDL_Renderer *out = r->sdl;
+    SDL_Rect clips[MAX_CLIPS + 1] = {bounds};
+    n2t_draw_iter it;
+    if (n2t_draw_iter_init_commands(&it, (n2t_bytes){s->list.data, s->list.len}) < 0)
+        return false;
+    n2t_draw_command cmd;
+    int rc;
+    while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
+        if (cmd.header.opcode == N2T_DRAW_CLIP_PUSH) {
+            n2t_draw_clip_push d = cmd.body.clip_push;
+            clips[it.depth] = intersect(clips[it.depth - 1], ox + d.x, oy + d.y, d.w, d.h);
+        }
+        SDL_Rect clip = clips[it.depth];
+        if (!clip.w) continue;
+        bool ok;
+        switch (cmd.header.opcode) {
+        case N2T_DRAW_CLIP_PUSH:
+        case N2T_DRAW_CLIP_POP:
+            ok = SDL_SetRenderClipRect(out, &clip);
+            break;
+        case N2T_DRAW_CLEAR:
+            ok = fill(out, clip, cmd.body.clear.color);
+            break;
+        case N2T_DRAW_FILL_RECT: {
+            n2t_draw_fill_rect d = cmd.body.fill_rect;
+            ok = fill(out, intersect(clip, ox + d.x, oy + d.y, d.w, d.h), d.color);
+            break;
+        }
+        case N2T_DRAW_ROUNDED_RECT:
+            ok = rounded(out, cmd.body.rounded_rect, ox, oy, clip);
+            break;
+        case N2T_DRAW_LINE:
+            ok = line(out, cmd.body.line, ox, oy);
+            break;
+        case N2T_DRAW_CELL_GRID_DELTA:
+            ok = grid(r, cmd.body.cell_grid_delta, ox, oy, clip);
+            break;
+        case N2T_DRAW_TEXT_RUN:
+            ok = text_run(r, cmd.body.text_run, ox, oy, clip);
+            break;
+        case N2T_DRAW_BLIT_SURFACE: {
+            n2t_draw_blit_surface d = cmd.body.blit_surface;
+            if (s->tree) {
+                surface *source = lookup(r, d.source_id, false);
+                if (!source || s->tree != source->tree) continue;
+            }
+            int64_t x = ox + d.x, y = oy + d.y;
+            SDL_Rect dest = intersect(clip, x, y, d.w, d.h);
+            bool cursors = f->cursors;
+            ok = render_surface(f, d.source_id, x - d.src_x, y - d.src_y, dest, depth + 1) &&
+                 SDL_SetRenderClipRect(out, &clip);
+            f->cursors = cursors;
+            break;
+        }
+        default:
+            return false;
+        }
+        if (!ok) return false;
+    }
+    return rc == 0;
+}
+
+static bool pointers(SDL_Renderer *out, cursor *c, int64_t ox, int64_t oy, SDL_Rect clip)
+{
+    for (; c; c = c->next) {
+        float x = (float)ox + c->x, y = (float)oy + c->y;
+        if (x < (float)clip.x - 16 || y < (float)clip.y - 16 || x > (float)(clip.x + clip.w) + 8 ||
+            y > (float)(clip.y + clip.h) + 8)
+            continue;
+        SDL_FPoint ring[25];
+        for (int i = 0; i < 25; i++) {
+            float a = (float)i * SDL_PI_F / 12;
+            ring[i] = (SDL_FPoint){x + 7 * SDL_cosf(a), y + 7 * SDL_sinf(a)};
+        }
+        if (!color(out, (c->color & 0xffffff00u) | (n2t_rgba_a(c->color) / 3u)) ||
+            !SDL_RenderLines(out, ring, 25) || !color(out, c->color))
+            return false;
+        for (int i = 0; i < 14; i++) {
+            int width = i <= 9 ? i : 13 - i;
+            if (!SDL_RenderLine(out, x, y + (float)i, x + (float)width, y + (float)i)) return false;
+        }
+    }
+    return true;
+}
+
+/* Scale the native image as a unit so glyphs, raster and nested clips agree. */
+static bool placement(frame *f, uint32_t id, int64_t x, int64_t y, uint32_t w, uint32_t h,
+                      SDL_Rect clip, unsigned depth)
+{
+    if (!clip.w) return true;
+    surface *s = lookup(f->r, id, false);
+    if (s && s->drawing) return true;
+    if (!s || !s->width || (w == s->width && h == s->height))
+        return render_surface(f, id, x, y, clip, depth);
+    if (oversized(s->width, s->height)) return true;
+    if (depth >= MAX_DEPTH) return false;
+    SDL_Renderer *out = f->r->sdl;
+    SDL_Texture *saved = SDL_GetRenderTarget(out);
+    if (!s->scaled) {
+        SDL_Texture *image = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA8888,
+                                               SDL_TEXTUREACCESS_TARGET, s->width, s->height);
+        if (!image) return false;
+        if (!SDL_SetTextureScaleMode(image, SDL_SCALEMODE_NEAREST) ||
+            !SDL_SetTextureBlendMode(image, SDL_BLENDMODE_BLEND_PREMULTIPLIED)) {
+            SDL_DestroyTexture(image);
+            return false;
+        }
+        s->scaled = image;
+    }
+    SDL_Rect native = {0, 0, s->width, s->height};
+    SDL_FRect dst = {x, y, w, h};
+    bool ok = SDL_SetRenderTarget(out, s->scaled) && color(out, 0) && SDL_RenderClear(out) &&
+              render_surface(f, id, 0, 0, native, depth);
+    return SDL_SetRenderTarget(out, saved) && ok && SDL_SetRenderClipRect(out, &clip) &&
+           SDL_RenderTexture(out, s->scaled, NULL, &dst);
+}
+
+static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Rect bounds,
+                           unsigned depth)
+{
+    if (!bounds.w) return true;
+    surface *s = lookup(f->r, id, false);
+    if (!s || s->drawing) return true;
+    if (depth >= MAX_DEPTH || ++f->visits > 65536)
+        return SDL_SetError("Surface traversal limit exceeded");
+    SDL_Renderer *out = f->r->sdl;
+    s->drawing = true;
+    bool ok = SDL_SetRenderClipRect(out, &bounds);
+    if (ok && !f->overlay) {
+        if (s->cursors) f->cursors = true;
+        if (s->texture) {
+            SDL_FRect dst = {(float)ox, (float)oy, s->texture->w, s->texture->h};
+            ok = SDL_RenderTexture(out, s->texture, NULL, &dst);
+        }
+        if (ok && s->list.len) ok = commands(f, s, ox, oy, bounds, depth);
+    }
+    for (child *c = s->children; ok && c; c = c->next) {
+        n2t_compose_embed e = c->embed;
+        int64_t x = ox + e.x, y = oy + e.y;
+        ok = placement(f, e.child_id, x, y, e.w, e.h,
+                       intersect(bounds, x, y, e.w, e.h), depth + 1);
+    }
+    if (ok && f->overlay && s->cursors)
+        ok = SDL_SetRenderClipRect(out, &bounds) && pointers(out, s->cursors, ox, oy, bounds);
+    s->drawing = false;
+    return ok;
+}
+
+int n2t_gui_renderer_desktop(n2t_gui_renderer *r)
+{
+    if (!r) return -EINVAL;
+    SDL_Renderer *out = r->sdl;
+    frame f = {.r = r};
+    if (!color(out, r->theme.bg) || !SDL_RenderClear(out) ||
+        !SDL_SetRenderDrawBlendMode(out, SDL_BLENDMODE_BLEND)) return -EIO;
+    for (unsigned i = 0; i < r->layer_count; ++i) {
+        n2t_desktop_layer l = r->layers[i];
+        SDL_Rect clip = {l.visible_x, l.visible_y, l.visible_w, l.visible_h};
+        f.cursors = false;
+        for (int pass = 0; pass <= (int)f.cursors; pass++) {
+            f.overlay = pass;
+            if (!placement(&f, l.root_stream_id, l.content_x, l.content_y,
+                           l.content_w, l.content_h, clip, 0)) return -EIO;
+        }
+    }
+    return SDL_SetRenderClipRect(out, NULL) ? 0 : -EIO;
+}
+
+int n2t_gui_renderer_render_only(n2t_gui_renderer *r, uint32_t id, int w, int h)
+{
+    if (!r || !id || w <= 0 || h <= 0) return -EINVAL;
+    SDL_Renderer *out = r->sdl;
+    SDL_Rect saved, bounds = {0, 0, w, h};
+    bool clipped = SDL_RenderClipEnabled(out);
+    SDL_BlendMode mode;
+    SDL_FColor c;
+    if (!SDL_GetRenderClipRect(out, &saved) || !SDL_GetRenderDrawBlendMode(out, &mode) ||
+        !SDL_GetRenderDrawColorFloat(out, &c.r, &c.g, &c.b, &c.a))
+        return -EIO;
+    frame f = {.r = r};
+    bool ok = color(out, r->theme.bg) && SDL_RenderClear(out) &&
+              SDL_SetRenderDrawBlendMode(out, SDL_BLENDMODE_BLEND) &&
+              render_surface(&f, id, 0, 0, bounds, 0);
+    /* Cursor presence belongs to the live composition, not copied BLIT pixels. */
+    f.overlay = true;
+    if (ok && f.cursors) ok = render_surface(&f, id, 0, 0, bounds, 0);
+    if (!SDL_SetRenderClipRect(out, clipped ? &saved : NULL) ||
+        !SDL_SetRenderDrawBlendMode(out, mode) ||
+        !SDL_SetRenderDrawColorFloat(out, c.r, c.g, c.b, c.a))
+        ok = false;
+    return ok ? 0 : -EIO;
+}
+
+int n2t_gui_renderer_fixed(n2t_gui_renderer *r, uint32_t id, SDL_Rect rect, int w, int h)
+{
+    if (!r || !id || w <= 0 || h <= 0 || rect.w <= 0 || rect.h <= 0) return -EINVAL;
+    if (oversized(w, h)) return -E2BIG;
+    SDL_Renderer *out = r->sdl;
+    if (r->canvas && (r->canvas->w != w || r->canvas->h != h)) {
+        SDL_DestroyTexture(r->canvas);
+        r->canvas = NULL;
+    }
+    if (!r->canvas) {
+        r->canvas = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBX8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (r->canvas && !SDL_SetTextureScaleMode(r->canvas, SDL_SCALEMODE_NEAREST)) {
+            SDL_DestroyTexture(r->canvas);
+            r->canvas = NULL;
+        }
+    }
+    SDL_Texture *saved = SDL_GetRenderTarget(out);
+    if (!r->canvas || !SDL_SetRenderTarget(out, r->canvas)) return -EIO;
+    int rc = n2t_gui_renderer_render_only(r, id, w, h);
+    if (!SDL_SetRenderTarget(out, saved)) return -EIO;
+    if (rc) return rc;
+    SDL_FRect dst = {rect.x, rect.y, rect.w, rect.h};
+    SDL_FColor c;
+    if (!SDL_GetRenderDrawColorFloat(out, &c.r, &c.g, &c.b, &c.a)) return -EIO;
+    bool ok = color(out, r->theme.bg) && SDL_RenderClear(out) &&
+              SDL_RenderTexture(out, r->canvas, NULL, &dst);
+    return SDL_SetRenderDrawColorFloat(out, c.r, c.g, c.b, c.a) && ok ? 0 : -EIO;
+}
+
+static int waiting(SDL_Renderer *r, n2t_theme theme, int w, int h, const char *status)
+{
+    int scale = w >= 480 && h >= 120 ? 2 : 1;
+    int x = (w / scale - (int)strlen(status) * 8) / 2;
+    int y = h / scale / 2;
+    bool ok = color(r, theme.bg) && SDL_RenderClear(r) &&
+              SDL_SetRenderScale(r, scale, scale) && color(r, theme.accent) &&
+              SDL_RenderDebugText(r, x, y - 14, "n2t") && color(r, theme.fg) &&
+              SDL_RenderDebugText(r, x, y + 4, status);
+    if (!SDL_SetRenderScale(r, 1, 1) || !ok) return -EIO;
+    return 0;
+}
+
+static int render_fitted(n2t_gui_renderer *r, uint32_t id, int w, int h)
+{
+    if (!r || !id || w <= 0 || h <= 0) return -EINVAL;
+    surface *s = lookup(r, id, false);
+    if (s && oversized(s->width, s->height))
+        return waiting(r->sdl, r->theme, w, h, "Surface too large");
+    int rc;
+    if (s && s->width && (s->width != (uint32_t)w || s->height != (uint32_t)h)) {
+        SDL_Rect rect = n2t_gui_fit_canvas(w, h, s->width, s->height);
+        rc = n2t_gui_renderer_fixed(r, id, rect, s->width, s->height);
+    } else {
+        rc = n2t_gui_renderer_render_only(r, id, w, h);
+    }
+    return rc;
+}
+
+int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t id, int w, int h)
+{
+    int rc = render_fitted(r, id, w, h);
+    if (rc) return rc;
+    return SDL_RenderPresent(r->sdl) ? 0 : -EIO;
+}
+
+int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
+                            const char *status, const n2t_origin *origin)
+{
+    if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
+    SDL_Renderer *out = r->sdl;
+    SDL_Rect content = n2t_gui_content(w, h, origin);
+    if (content.h) {
+        if (!SDL_SetRenderViewport(out, &content)) return -EIO;
+        int rc = status ? waiting(out, r->theme, w, content.h, status) :
+                 root ? render_fitted(r, root, w, content.h) : n2t_gui_renderer_desktop(r);
+        if (!SDL_SetRenderViewport(out, NULL)) return -EIO;
+        if (rc) return rc;
+    }
+    /* Paint trusted pixels last, outside the destination viewport. */
+    if (content.y) {
+        int ro = origin->read_only ? SDL_min(w, 30) : 0;
+        if (!SDL_SetRenderClipRect(out, NULL) ||
+            !fill(out, (SDL_Rect){0, 0, w, content.y}, origin->color) ||
+            (ro && !fill(out, (SDL_Rect){w - ro, 0, ro, content.y}, N2T_ORIGIN_RO_COLOR)))
+            return -EIO;
+    }
+    return SDL_RenderPresent(out) ? 0 : -EIO;
+}

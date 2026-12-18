@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "term",
+  "name": "Terminal",
+  "description": "Open a terminal.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["PUBSUB"]},
+  "arguments": [
+    {"name": "cwd", "type": "dir", "required": false, "positional": true, "prompt": "Working directory", "option": true},
+    {"name": "shell", "type": "string", "required": false, "option": true},
+    {"name": "width", "type": "integer", "required": false, "option": true},
+    {"name": "height", "type": "integer", "required": false, "option": true},
+    {"name": "cell-w", "type": "integer", "required": false, "option": true},
+    {"name": "cell-h", "type": "integer", "required": false, "option": true},
+    {"name": "scrollback", "type": "integer", "required": false, "option": true},
+    {"name": "selection", "type": "string", "required": false, "option": true}
+  ],
+  "default_persistent": false
+}

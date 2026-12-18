@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""A standalone n2t desktop picker using the public 1.1 wire protocol."""
+
+import json
+import os
+import sys
+
+OPTIONAL = ["CATALOG", "SESSION_LIST", "SESSION_WATCH", "SESSION_VIEW",
+            "SESSION_LAUNCH", "SESSION_MANAGE"]
+
+if sys.argv[1:] == ["--n2t-describe"] or os.getenv("N2T_DESCRIBE") == "1":
+    print(json.dumps({
+        "schema_version": 1, "id": "alt-picker", "name": "Alt Picker",
+        "description": "Search applications and running sessions.",
+        "version": "1.0.0", "roles": ["desktop"], "provides": ["picker", "overview"],
+        "protocol_version": "1.1", "min_protocol": "1.0",
+        "capabilities": {"required": ["DRAW_LIST"], "optional": OPTIONAL},
+        "arguments": [],
+    }))
+    sys.exit(0)
+
+import argparse
+import select
+import socket
+import struct
+import time
+from contextlib import ExitStack
+from struct import pack, unpack
+
+DRAW = 8
+CATALOG, LIST, WATCH, VIEW, LAUNCH, MANAGE = [1 << i for i in range(11, 17)]
+MAX = 16777216
+CAT_LIST, CAT_REPLY = 0x601, 0x603
+START, SNAP_LIST, SUBSCRIBE, SNAPSHOT, EVENT, ATTACH = range(0x610, 0x616)
+VIEW_REPLY, PERSIST, STOP, RESULT = 0x617, 0x61b, 0x61c, 0x61d
+REPLY = {CAT_LIST: CAT_REPLY, SNAP_LIST: SNAPSHOT, SUBSCRIBE: SNAPSHOT,
+         START: VIEW_REPLY, ATTACH: VIEW_REPLY, PERSIST: RESULT, STOP: RESULT}
+
+
+def check(condition, message="invalid n2t message"):
+    if not condition:
+        raise ValueError(message)
+
+
+def blob(data):
+    return pack("<I", len(data)) + data
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def fields(self, fmt):
+        values = struct.unpack_from("<" + fmt, self.data, self.pos)
+        self.pos += struct.calcsize("<" + fmt)
+        return values
+
+    def bytes(self):
+        size, = self.fields("I")
+        start = self.pos
+        self.pos += size
+        check(self.pos <= len(self.data))
+        return self.data[start:self.pos]
+
+    def text(self):
+        value = self.bytes().decode()
+        check("\0" not in value)
+        return value
+
+    def end(self):
+        check(self.pos == len(self.data), "trailing wire data")
+
+
+class Peer:
+    def __init__(self, sock, offer):
+        self.sock = sock
+        self.limit = MAX
+        self.send(1, pack("<4sHHQB", b"N2T0", 1, 1, offer, 1) + blob(b"alt-picker"))
+        magic, major, minor, caps, role, client = unpack("<4sHHQBI", self.expect(2))
+        check((magic, major, role) == (b"N2T0", 1, 1) and minor <= 1 and client
+              and not caps & ~offer, "invalid PLUGIN HELLO_ACK")
+        self.send(6, pack("<QI", caps, MAX))
+        mask, limit = unpack("<QI", self.expect(6))
+        check(mask == caps and limit >= (256 if caps & ~DRAW else 10), "invalid CAPABILITIES")
+        self.limit = min(limit, MAX)
+        self.caps = caps if minor else caps & DRAW
+
+    def send(self, op, data=b"", target=0, flags=0):
+        check(len(data) <= self.limit, "server payload limit exceeded")
+        self.sock.sendall(pack("<IHHI", len(data), op, flags, target) + data)
+
+    def read(self, size):
+        data = bytearray()
+        while len(data) < size:
+            part = self.sock.recv(size - len(data))
+            check(part, "server disconnected")
+            data.extend(part)
+        return data
+
+    def receive(self):
+        size, op, flags, target = unpack("<IHHI", self.read(12))
+        check(size <= self.limit and flags == (8 if op == 0x204 else 0))
+        data = bytes(self.read(size))
+        if op == 5:
+            code, failed = unpack("<iH", data[:6])
+            raise ValueError(f"server error {code} on opcode {failed:#x}")
+        if op == 3:
+            check(not target and size == 8)
+            self.send(4, data)
+        return op, target, data
+
+    def expect(self, expected, dest=0):
+        while True:
+            op, target, data = self.receive()
+            if op != 3:
+                check((op, target) == (expected, dest), f"unexpected opcode {op:#x}")
+                return data
+
+    def surface(self, session):
+        check(self.caps & DRAW, "server did not grant DRAW_LIST")
+        if session:
+            self.send(0x104, b"\0", session)
+        else:
+            self.send(0x101, pack("<I", 0) + blob(b"Alt Picker"))
+            reply = Reader(self.expect(0x101))
+            session, = reply.fields("I")
+            reply.text()
+            reply.end()
+            check(session)
+        self.send(0x110, pack("<IIIf", 0, 800, 520, 1), session)
+        surface, width, height, scale = unpack("<IIIf", self.expect(0x110, session))
+        check(surface and width and height)
+        self.send(0x113, blob(b"Alt Picker"), surface)
+        return surface, width, height
+
+
+def session_row(r):
+    sid, = r.fields("I")
+    launch, name, plugin = r.bytes(), r.text(), r.text()
+    pin, viewers, writers, expiring, seconds, managed = r.fields("BIIBIB")
+    check(sid and len(launch) == 16 and max(pin, expiring, managed) <= 1)
+    label = f"#{sid}  {name}  ({plugin})" + ("  [pinned]" if pin else "")
+    return (sid, launch), (label, managed)
+
+
+class Picker:
+    def __init__(self, peer, readonly, preview=False):
+        self.peer = peer
+        self.readonly = readonly
+        self.mode = 3 if preview else 2 if readonly else 1
+        self.previewing = False
+        self.apps, self.sessions, self.pending = {}, {}, {}
+        self.serial = self.watch = self.sequence = self.generation = self.offset = 0
+        self.selected = self.confirm = None
+        self.searching = self.slash = False
+        self.query = self.status = ""
+        self.poll = None
+        self.can_watch = bool(peer.caps & WATCH)
+        if peer.caps & CATALOG:
+            self.catalog()
+        if peer.caps & LIST:
+            self.request(SNAP_LIST)
+        required = (("Sessions", LIST), ("Preview", VIEW)) if preview else (
+            ("Catalog", CATALOG), ("Sessions", LIST))
+        missing = [name for name, bit in required if not peer.caps & bit]
+        if missing:
+            self.status = " / ".join(missing) + " unavailable. Requires an n2t 1.1 desktop grant."
+            print(self.status, file=sys.stderr)
+
+    def request(self, op, body=b"", key=None):
+        self.serial += 1
+        self.pending[self.serial] = op, key
+        self.peer.send(op, pack("<I", self.serial) + body)
+
+    def catalog(self):
+        self.request(CAT_LIST, pack("<QII", self.generation, self.offset, 0))
+
+    def page(self, r):
+        generation, offset = r.fields("QI")
+        check(generation and self.generation in (0, generation))
+        entries = Reader(r.bytes())
+        count = 0
+        while entries.pos < len(entries.data):
+            plugin, tier, origin, source = (entries.text() for _ in range(4))
+            state, = entries.fields("H")
+            diagnostic, descriptor = entries.text(), entries.text()
+            count += 1
+            check(state <= 6)
+            if state or not descriptor:
+                continue
+            app = json.loads(descriptor)
+            check(isinstance(app, dict) and app.get("id") == plugin)
+            if app.get("roles") == ["app"]:
+                name, pin = app.get("name"), app.get("default_persistent", False)
+                check(isinstance(name, str) and isinstance(pin, bool))
+                self.apps[plugin] = (f"{name}  ({plugin})", pin)
+        check(not offset or offset == self.offset + count and count)
+        self.generation, self.offset = generation, offset
+        if offset:
+            self.catalog()
+
+    def management(self, op, data):
+        r = Reader(data)
+        rid, = r.fields("I")
+        if op == EVENT:
+            seq, change, reason = r.fields("QHH")
+            check(change <= 5 and reason <= 4 and rid)
+            if rid != self.watch or seq != self.sequence + 1:
+                if self.watch:
+                    self.watch = 0
+                    self.sessions.clear()
+                    self.request(SUBSCRIBE, b"\1")
+                return
+            self.sequence = seq
+            request = None
+        else:
+            check(rid in self.pending, "unknown request ID")
+            request, key = self.pending.pop(rid)
+            if op == 0x600:
+                failed, code = r.fields("HH")
+                check(failed == request and 1 <= code <= 19)
+                self.status = f"Request {failed:#x} failed ({code})  {r.text()}"
+                r.end()
+                if request == SUBSCRIBE:
+                    self.can_watch = False
+                    self.poll = time.monotonic() + 3
+                if code == 7 and (request == START or request == CAT_LIST and self.offset):
+                    self.apps.clear()
+                    self.generation = self.offset = 0
+                    self.catalog()
+                return
+            check(REPLY[request] == op, "mismatched reply")
+        if op == CAT_REPLY:
+            self.page(r)
+        elif op == SNAPSHOT:
+            rows = Reader(r.bytes())
+            self.sessions.clear()
+            while rows.pos < len(rows.data):
+                pair, row = session_row(rows)
+                self.sessions[pair] = row
+            if request == SUBSCRIBE:
+                self.watch, self.sequence = rid, 0
+            elif self.can_watch:
+                self.request(SUBSCRIBE, b"\1")
+            else:
+                self.poll = time.monotonic() + 3
+        else:
+            record = Reader(r.bytes())
+            pair, row = session_row(record)
+            record.end()
+            if op == EVENT:
+                if change >= 4:
+                    self.sessions.pop(pair, None)
+                else:
+                    self.sessions[pair] = row
+            elif op == VIEW_REPLY:
+                mode, = r.fields("H")
+                check(mode == self.mode and len(r.bytes()) == 24)
+                ttl, = r.fields("I")
+                check(not r.text() and (request == START or pair == key))
+                if self.mode == 3:
+                    self.previewing = True
+                if ttl:
+                    self.status = "Timed view received. This picker supports local leases only."
+                else:
+                    self.status = ("Launched " if request == START else "Attached to ") + row[0]
+            else:
+                check(pair == key)
+                if request == STOP:
+                    self.sessions.pop(pair, None)
+                elif pair in self.sessions:
+                    self.sessions[pair] = row
+                self.status = ("Stopped " if request == STOP else "Updated ") + row[0]
+        r.end()
+
+    def rows(self):
+        query = self.query.casefold()
+        rows = [(key, label) for group in (self.sessions, self.apps)
+                for key, (label, _) in group.items() if query in label.casefold()]
+        if self.selected not in (key for key, _ in rows):
+            self.selected = rows[0][0] if rows else None
+            self.confirm = None
+        return rows
+
+    def act(self, key):
+        selected = self.selected
+        caps = self.peer.caps
+        if any(op in (START, ATTACH, PERSIST, STOP) for op, _ in self.pending.values()):
+            self.status = "Waiting for the previous action"
+            return
+        if isinstance(selected, str):
+            if key != 40:
+                return
+            if self.readonly or (caps & (VIEW | LAUNCH)) != (VIEW | LAUNCH) or self.offset:
+                self.status = "Launch unavailable"
+                return
+            pin = self.apps[selected][1]
+            body = (pack("<Q", self.generation) + blob(selected.encode()) + blob(b"") * 2
+                    + blob(os.getcwd().encode()) + pack("<HHBHI", 0, 0, pin, self.mode, 30))
+            self.request(START, body, selected)
+        elif selected:
+            sid, launch = selected
+            body = pack("<I", sid) + blob(launch)
+            if key == 40 and caps & VIEW:
+                if self.previewing:
+                    self.status = "Reopen the picker to preview another session"
+                    return
+                self.request(ATTACH, body + pack("<H", self.mode), selected)
+            elif (key in (19, 27) and not self.readonly and caps & MANAGE
+                  and self.sessions[selected][1]):
+                if key == 27:
+                    self.confirm = selected
+                    return
+                self.request(PERSIST, body + pack("<H", 2), selected)
+            else:
+                self.status = "Action unavailable for this session"
+                return
+        else:
+            return
+        self.status = "Waiting for server..."
+
+    def input(self, op, data):
+        if op == 0x302:
+            r = Reader(data)
+            text = r.text()
+            r.end()
+            if self.searching:
+                if self.slash and text.startswith("/"):
+                    text = text[1:]
+                self.slash = False
+                self.query = (self.query + "".join(c for c in text if c.isprintable()))[:128]
+            return True
+        key, mods, action = unpack("<IHB", data)
+        if not action or mods & ~1:
+            return True
+        self.slash = False
+        if self.confirm:
+            if key == 28 and action == 1 and self.confirm in self.sessions:  # Y
+                sid, launch = self.confirm
+                self.request(STOP, pack("<I", sid) + blob(launch), self.confirm)
+                self.status = "Stopping..."
+            self.confirm = None
+        elif key == 41:
+            if not self.searching and not self.query:
+                return False
+            self.searching, self.query = False, ""
+        elif key in (81, 82) or (not self.searching and key in (13, 14)):
+            rows = self.rows()
+            if rows:
+                index = next(i for i, row in enumerate(rows) if row[0] == self.selected)
+                self.selected = rows[(index + (1 if key in (81, 13) else -1)) % len(rows)][0]
+        elif key == 42 and self.searching:
+            self.query = self.query[:-1]
+        elif key == 56 and not self.searching:
+            self.searching = self.slash = True
+        elif action == 1 and (key == 40 or not self.searching and key in (19, 27)):
+            self.searching = False
+            self.act(key)
+        return True
+
+    def draw(self, ui, surface, width, height):
+        commands = bytearray()
+
+        def flush():
+            if commands:
+                ui.send(0x201, blob(commands), surface)
+                commands.clear()
+
+        def command(op, body):
+            if len(commands) + len(body) + 10 > ui.limit:
+                flush()
+            commands.extend(pack("<HI", op, len(body)) + body)
+
+        def rect(y, h, color):
+            command(1, pack("<iiIII", 0, y, width, h, color))
+
+        def text(x, y, value, color=0xEAF1FFFF, size=16):
+            value = "".join(c if c.isprintable() else " " for c in value[:max(1, (width-x)//10)])
+            encoded = value.encode()[:max(0, ui.limit - 34)].decode(errors="ignore").encode()
+            command(5, pack("<ffIfI", x, y, 0, size, color) + blob(encoded))
+
+        mint, muted = 0x70E4C0FF, 0xA8BBD3FF
+        rect(0, height, 0x101827FF)
+        title = "Alt Picker" + ("   Read only" if self.readonly else "")
+        text(18, 12, title, mint, 20)
+        text(18, 44, "/ " + self.query + ("_" if self.searching else ""), muted)
+        rows = self.rows()
+        if not rows:
+            text(18, 84, "No matches" if self.query else "No entries", muted)
+        else:
+            index = next(i for i, row in enumerate(rows) if row[0] == self.selected)
+            count = max(1, min(100, (height - 142) // 34))
+            start = max(0, min(index - count // 2, len(rows) - count))
+            for i, (key, label) in enumerate(rows[start:start + count]):
+                y = 76 + i * 34
+                if key == self.selected:
+                    rect(y, 32, 0x314765FF)
+                text(18, y + 6, "App" if isinstance(key, str) else "Running", mint, 14)
+                text(112, y + 6, label)
+        help_line = "Up/Down  j/k    / Search    Enter Open    Esc Back"
+        if self.mode == 3:
+            help_line = "Up/Down  j/k    / Search    Enter Preview    Esc Back"
+        if not self.readonly and self.peer.caps & MANAGE:
+            help_line += "    p Pin    x Stop"
+        if self.confirm:
+            text(18, height - 58, "Stop " + self.sessions[self.confirm][0] + "?", 0xFFBD88FF)
+            help_line = "Y Stop for everyone    Any other key cancels"
+        else:
+            text(18, height - 58, self.status, mint, 14)
+        text(18, height - 30, help_line, muted, 14)
+        flush()
+
+
+def run(ui, control, session, readonly, preview=False):
+    surface, width, height = ui.surface(session)
+    picker = Picker(control, readonly, preview)
+    if preview:
+        root, summary = None, ""
+    peers = {ui.sock: ui, control.sock: control}
+    frame = 0
+    dirty = True
+    while True:
+        if dirty:
+            picker.draw(ui, surface, width, height)
+            frame += 1
+            ui.send(0x204, pack("<Q", frame), surface, 8)
+            dirty = False
+        timeout = None if picker.poll is None else max(0, picker.poll - time.monotonic())
+        ready, _, _ = select.select(list(peers), [], [], timeout)
+        if picker.poll is not None and time.monotonic() >= picker.poll:
+            picker.request(SNAP_LIST)
+            picker.poll = None
+        for sock in ready:
+            peer = peers[sock]
+            op, target, data = peer.receive()
+            if op >= 0x600:
+                check(peer is control and not target)
+                picker.management(op, data)
+            elif preview and peer is control:
+                if op == 0x112 and root in (None, target):
+                    root = target
+                    w, h, scale = unpack("<IIf", data)
+                    geometry = f"{w}×{h}"
+                elif op == 0x201 and target == root:
+                    commands = Reader(Reader(data).bytes())
+                    while commands.pos < len(commands.data) and len(summary) < 128:
+                        kind, = commands.fields("H")
+                        body = Reader(commands.bytes())
+                        if kind == 5:  # TEXT_RUN
+                            body.fields("ffIfI")
+                            summary += " " + body.text()[:128]
+                elif op == 0x204:
+                    sequence, = unpack("<Q", data)
+                    control.send(0x205, pack("<QI", sequence, 1), target)
+                    if target == root:
+                        picker.status = f"Preview {geometry}:{summary}"
+                        summary = ""
+                        dirty = True
+                continue
+            elif peer is not ui or target != surface:
+                continue
+            elif op == 0x111:
+                return
+            elif op == 0x305:
+                width, height, scale = unpack("<IIf", data)
+                check(width and height)
+                ui.send(0x112, data, surface)
+            elif op in (0x301, 0x302):
+                if op == 0x301 and len(data) == 7 and not data[-1]:
+                    continue
+                if op == 0x302 and not picker.searching:
+                    continue
+                if not picker.input(op, data):
+                    ui.send(0x111, target=surface)
+                    return
+            else:
+                continue
+            dirty = True
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False, epilog="Use --n2t-describe alone for discovery.")
+    endpoint = parser.add_mutually_exclusive_group()
+    endpoint.add_argument("--socket", help="Unix socket path")
+    endpoint.add_argument("--connect", default="unix://", help="unix://[PATH]")
+    parser.add_argument("--session", type=int, help="assigned UI session ID")
+    parser.add_argument("--control-socket", help="separate authorized desktop Unix socket")
+    parser.add_argument("--read-only", action="store_true", help="spectator attaches only")
+    parser.add_argument("--preview", action="store_true", help="preview one session as text")
+    args = parser.parse_args()
+    if args.preview:
+        if not args.control_socket:
+            parser.error("--preview requires --control-socket")
+        args.read_only = True
+    if args.session is not None and not 0 < args.session < 2**32:
+        parser.error("expected a positive 32-bit session ID")
+    if args.socket == "" or args.control_socket == "" or not args.connect.startswith(("unix://", "/")):
+        parser.error("expected a Unix socket path or --connect unix://[PATH]")
+    runtime = os.getenv("XDG_RUNTIME_DIR")
+    default = os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+    offer = (DRAW if args.preview else CATALOG) | LIST | WATCH | VIEW
+    if not args.read_only:
+        offer |= LAUNCH | MANAGE
+    with ExitStack() as stack:
+        def connect(path, caps):
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+            sock.connect(path)
+            return Peer(sock, caps)
+
+        path = args.connect[7:] if args.connect.startswith("unix://") else args.connect
+        ui = connect(args.socket or path or default,
+                     DRAW if args.control_socket else DRAW | offer)
+        control = connect(args.control_socket, offer) if args.control_socket else ui
+        run(ui, control, args.session, args.read_only, args.preview)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, struct.error, RecursionError) as error:
+        sys.exit(f"n2t-alt-picker: {error}")

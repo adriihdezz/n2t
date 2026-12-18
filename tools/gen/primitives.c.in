@@ -1,0 +1,90 @@
+#include "n2t_proto.h"
+#include <errno.h>
+#include <float.h>
+#include <limits.h>
+#include <string.h>
+
+#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MAX_EXP != 128
+#error "n2t requires IEEE binary32 float"
+#endif
+typedef char n2t_float_size_check[sizeof(float) == sizeof(uint32_t) ? 1 : -1];
+#if INT_MAX < N2T_MAX_PAYLOAD_LEN || SIZE_MAX < N2T_MAX_PAYLOAD_LEN
+#error "n2t payloads must fit int and size_t"
+#endif
+
+static void put_u8(uint8_t *p, uint8_t v)
+{
+    p[0] = (uint8_t)(v >> 0);
+}
+
+static uint8_t get_u8(const uint8_t *p)
+{
+    return ((uint8_t)p[0] << 0);
+}
+
+static void put_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 0);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t get_u16(const uint8_t *p)
+{
+    return ((uint16_t)p[0] << 0) |
+           ((uint16_t)p[1] << 8);
+}
+
+static void put_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 0);
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 0) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void put_u64(uint8_t *p, uint64_t v)
+{
+    p[0] = (uint8_t)(v >> 0);
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+    p[4] = (uint8_t)(v >> 32);
+    p[5] = (uint8_t)(v >> 40);
+    p[6] = (uint8_t)(v >> 48);
+    p[7] = (uint8_t)(v >> 56);
+}
+
+static uint64_t get_u64(const uint8_t *p)
+{
+    return ((uint64_t)p[0] << 0) |
+           ((uint64_t)p[1] << 8) |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+/* Preserve object bits without aliasing, unaligned loads or signed casts. */
+static void put_f32(uint8_t *p, const float *v)
+{
+    uint32_t bits;
+    memcpy(&bits, v, sizeof bits);
+    put_u32(p, bits);
+}
+
+static void get_f32(const uint8_t *p, float *v)
+{
+    uint32_t bits = get_u32(p);
+    memcpy(v, &bits, sizeof bits);
+}
+

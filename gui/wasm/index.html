@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141617">
+  <title>n2t</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #141617; color: #d4be98; }
+    body { display: grid; place-items: center; overflow: hidden; font: 16px monospace; }
+    canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; outline: 0; touch-action: none; }
+    #status { position: relative; pointer-events: none; }
+    strong { color: #7daea3; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" tabindex="0" aria-label="n2t session"></canvas>
+  <div id="status" role="status"><strong>n2t</strong> · Loading…</div>
+  <script>
+    var Module = (() => {
+      const canvas = document.getElementById("canvas");
+      const statusLine = document.getElementById("status");
+      canvas.addEventListener("contextmenu", event => event.preventDefault());
+      function fail(message) {
+        statusLine.hidden = false;
+        statusLine.textContent = message;
+        statusLine.style.color = "#ea6962";
+      }
+
+      const options = {
+        canvas,
+        onRuntimeInitialized() {
+          statusLine.hidden = true;
+          canvas.focus();
+        },
+        onAbort() { fail("n2t could not start. Check the browser console."); },
+        onExit(code) { if (code) fail("n2t disconnected. Check the server and reload."); }
+      };
+
+      try {
+        const params = new URLSearchParams(location.search);
+        const ws = new URL(params.get("ws") || "ws://localhost:7421");
+        const surface = params.get("surface") ?? "0";
+        const readonly = params.get("readonly") ?? "0";
+        if (!["ws:", "wss:"].includes(ws.protocol) || ws.hash ||
+            !/^\d+$/.test(surface) || Number(surface) > 0xffffffff ||
+            !["0", "1"].includes(readonly)) throw new Error();
+        options.arguments = [ws.href, String(Number(surface)), readonly];
+        const script = document.createElement("script");
+        script.src = "n2t-gui.js";
+        script.onerror = () => fail("Missing n2t-gui.js. Build the browser client first.");
+        document.body.appendChild(script);
+      } catch {
+        fail("Invalid ws, surface or readonly parameter.");
+      }
+      return options;
+    })();
+  </script>
+</body>
+</html>

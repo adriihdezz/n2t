@@ -1,0 +1,1009 @@
+#define SDL_MAIN_USE_CALLBACKS 1
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include "n2t_client.h"
+#include "n2t_gui_config.h"
+#include "n2t_gui_input.h"
+#include "n2t_paste.h"
+#include "n2t_gui_render.h"
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __EMSCRIPTEN__
+#include "wasm/n2t_wasm_ws.h"
+#include <emscripten/html5.h>
+#else
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include "n2t_fd_internal.h"
+#include "../tools/cli/native/desktop_title.h"
+#include <unistd.h>
+#endif
+
+typedef struct {
+    n2t_gui_config cfg;
+    n2t_origin origin;
+#ifndef __EMSCRIPTEN__
+    int close_fd;
+    bool connecting;
+    pthread_t worker;
+    atomic_int handshake;
+    unsigned attempts;
+    Uint64 deadline, stable, next_check;
+    const char *live_path;
+    struct stat last;
+    bool hide_mouse;
+#endif
+    SDL_Window *window;
+    SDL_Renderer *sdl;
+    n2t_gui_renderer *renderer;
+    n2t_client *client;
+    bool desktop, desktop_closed, detached;
+    uint64_t revision, input_epoch;
+    uint32_t session, root;
+    uint32_t *sessions;
+    size_t count, next;
+    Uint64 retry;
+    n2t_surface_configure geometry;
+    uint32_t shm_stream, shm_buffer;
+    uint64_t shm_sequence;
+    bool shm_skip;
+    SDL_MouseButtonFlags pressed;
+    SDL_FPoint pointer;
+    bool ready, dirty, hovering, pending_move, submitted_input;
+    n2t_gui_clipboard clipboard;
+    n2t_gui_mapped_event move_event;
+} app;
+
+static const char mime[] = "text/plain;charset=utf-8";
+
+static SDL_AppResult failure(const char *where, int rc)
+{
+    SDL_Log("n2t-gui: %s: %s", where, rc ? strerror(-rc) : SDL_GetError());
+    return SDL_APP_FAILURE;
+}
+
+static int present(app *a)
+{
+    int w, h;
+    if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
+    a->dirty = false;
+    if (w <= 0 || h <= 0) return 0;
+    const char *status = a->root || (a->desktop && a->revision) ? NULL :
+        !a->ready ? "Connecting..." :
+        a->desktop ? "Waiting for a desktop..." :
+        a->session || a->cfg.surface_id ? "Waiting for a surface..." : "Waiting for a session...";
+    return n2t_gui_renderer_viewer(a->renderer, a->root, w, h, status, &a->origin);
+}
+
+static int desktop_event(app *a, n2t_gui_mapped_event *e)
+{
+    if (e->opcode == N2T_OP_RESIZE_EVENT) {
+        if (!e->resize.width || !e->resize.height) return 0;
+        n2t_desktop_output_size size = {e->resize.width, e->resize.height, e->resize.scale};
+        return n2t_client_desktop_output_size(a->client, &size);
+    }
+    if (e->opcode != N2T_OP_FOCUS_EVENT && !a->revision) return 0;
+    uint8_t small[32], *body = small;
+    int n;
+    switch (e->opcode) {
+    case N2T_OP_FOCUS_EVENT:
+        n = n2t_encode_focus_event(small, sizeof small, &e->focus);
+        break;
+    case N2T_OP_KEY_EVENT:
+        n = n2t_encode_key_event(small, sizeof small, &e->key);
+        break;
+    case N2T_OP_TEXT_INPUT:
+    case N2T_OP_TEXT_EDITING: {
+        bool editing = e->opcode == N2T_OP_TEXT_EDITING;
+        size_t size = editing ? 12 + e->editing.text.len : 4 + e->text.text.len;
+        if (size + 22 > n2t_client_get_info(a->client)->max_payload_len) return -EMSGSIZE;
+        if (size > sizeof small && !(body = malloc(size))) return -ENOMEM;
+        n = editing ? n2t_encode_text_editing(body, size, &e->editing) :
+                      n2t_encode_text_input(body, size, &e->text);
+        break;
+    }
+    case N2T_OP_POINTER_EVENT:
+        if (e->pointer.action == N2T_POINTER_ACTION_MOVE) e->pointer.button = 0;
+        if (e->pointer.button > 32 || !isfinite(e->pointer.x) || !isfinite(e->pointer.y) ||
+            (!e->pointer.button && (e->pointer.action == N2T_POINTER_ACTION_PRESS ||
+                                    e->pointer.action == N2T_POINTER_ACTION_RELEASE))) return 0;
+        n = n2t_encode_pointer_event(small, sizeof small, &e->pointer);
+        break;
+    case N2T_OP_SCROLL_EVENT: {
+        if (!isfinite(e->scroll_x) || !isfinite(e->scroll_y) ||
+            !isfinite(e->scroll.dx) || !isfinite(e->scroll.dy)) return 0;
+        n2t_desktop_scroll scroll = {e->scroll_x, e->scroll_y, e->scroll.dx, e->scroll.dy,
+                                     e->scroll.modifiers};
+        n = n2t_encode_desktop_scroll(small, sizeof small, &scroll);
+        break;
+    }
+    default:
+        return 0;
+    }
+    n2t_desktop_input input = {a->revision, a->input_epoch, e->opcode, {body, n}};
+    int rc = n < 0 ? n : n2t_client_desktop_input(a->client, &input);
+    if (!rc && e->opcode != N2T_OP_FOCUS_EVENT) a->submitted_input = true;
+    if (body != small) free(body);
+    return rc;
+}
+
+static int request_target(app *a)
+{
+    a->retry = 0;
+    a->desktop = (n2t_client_get_info(a->client)->caps & N2T_CAP_DESKTOP_OUTPUT) != 0;
+    if (a->desktop) {
+#ifndef __EMSCRIPTEN__
+        a->deadline = 0;
+        a->stable = SDL_GetTicks() + 2000;
+        if (a->close_fd >= 0 && !SDL_strncmp(a->cfg.connect_uri, "ssh://", 6))
+            send(a->close_fd, "R", 1, N2T_SEND_FLAGS);
+#endif
+        int w, h;
+        if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
+        n2t_gui_mapped_event size = {.opcode = N2T_OP_RESIZE_EVENT,
+                                     .resize = {w, n2t_gui_content(w, h, &a->origin).h,
+                                                SDL_GetWindowPixelDensity(a->window)}};
+        int rc = desktop_event(a, &size);
+        bool focused = (SDL_GetWindowFlags(a->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+        n2t_gui_mapped_event focus = {.opcode = N2T_OP_FOCUS_EVENT, .focus = {focused}};
+        return rc ? rc : desktop_event(a, &focus);
+    }
+    if (a->cfg.surface_id && !a->cfg.session_name) {
+        a->detached = false;
+        return n2t_client_surface_attach(a->client, a->cfg.surface_id);
+    }
+    return n2t_client_session_list(a->client);
+}
+
+/* SESSION_LIST has no surface IDs. When direct attachment needs membership,
+ * try one session at a time. SESSION_ATTACH also replays its visible trees. */
+static int join_next(app *a)
+{
+    a->dirty = true;
+    if (a->next == a->count) {
+        a->retry = SDL_GetTicks() + 1000;
+        return 0;
+    }
+    a->detached = false;
+    a->session = a->sessions[a->next++];
+    int rc = n2t_client_session_attach(a->client, a->session, a->cfg.read_only);
+    if (!rc && a->cfg.surface_id)
+        rc = n2t_client_surface_attach(a->client, a->cfg.surface_id);
+    return rc;
+}
+
+static int select_session(app *a, n2t_bytes records)
+{
+    free(a->sessions);
+    a->sessions = NULL;
+    a->next = a->count = 0;
+    if (records.len) {
+        a->sessions = calloc(records.len / 12 + 1, sizeof *a->sessions);
+        if (!a->sessions) return -ENOMEM;
+    }
+    const char *name = a->cfg.session_name;
+    while (records.len) {
+        n2t_session_info s;
+        int n = n2t_decode_session_info(&s, records.data, records.len);
+        if (n <= 0 || !s.session_id) return -EPROTO;
+        bool match = !name || (strlen(name) == s.name.len && !memcmp(name, s.name.data, s.name.len));
+        if (match)
+            a->sessions[a->count++] = s.session_id;
+        records.data += n;
+        records.len -= n;
+    }
+    return join_next(a);
+}
+
+static int leave(app *a)
+{
+    int rc = a->session ? n2t_client_session_detach(a->client, a->session) : 0;
+    ++a->clipboard.generation;
+    n2t_gui_renderer_reset(a->renderer);
+    a->pending_move = false;
+    a->root = a->session = 0;
+    a->detached = true;
+    a->pressed = 0;
+    a->origin.read_only = a->cfg.read_only;
+    a->hovering = false;
+    a->dirty = true;
+    SDL_SetWindowTitle(a->window, a->cfg.title);
+    return rc;
+}
+
+static bool writable(app *a)
+{
+    return a->root && !a->origin.read_only;
+}
+
+static int sync_viewer(app *a)
+{
+    bool focused = (SDL_GetWindowFlags(a->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    int rc = n2t_client_send_focus(a->client, a->root, focused);
+    int w, h;
+    if (!rc && a->cfg.resize_policy != N2T_RESIZE_POLICY_FIXED_SCALED &&
+        SDL_GetRenderOutputSize(a->sdl, &w, &h) && w > 0 && h > n2t_gui_origin_height(&a->origin))
+        rc = n2t_client_send_resize(a->client, a->root, w, n2t_gui_content(w, h, &a->origin).h,
+                                    SDL_GetWindowPixelDensity(a->window));
+    return rc;
+}
+
+static int configure(app *a, uint32_t id, n2t_surface_configure m)
+{
+    if (!id || !m.width || !m.height || !isfinite(m.scale) || m.scale <= 0) return -EPROTO;
+    int rc = n2t_gui_renderer_configure(a->renderer, id, m.width, m.height);
+    if (rc) return rc;
+    a->dirty = true;
+    if (id != a->root && (a->root || (a->cfg.surface_id && id != a->cfg.surface_id))) return 0;
+    bool first = !a->root;
+    if (first) ++a->clipboard.generation;
+    a->root = id;
+    a->geometry = m;
+    return first && writable(a) ? sync_viewer(a) : 0;
+}
+
+#define DECODE(type) \
+    n2t_##type m; \
+    if (n2t_decode_##type(&m, p, len) != (int)len) return -EPROTO
+
+static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
+{
+    uint32_t id = h.target_id;
+    n2t_gui_renderer *r = a->renderer;
+    if (a->shm_buffer && (id != a->shm_stream ||
+        (h.opcode != N2T_OP_SHM_DAMAGE && h.opcode != N2T_OP_FRAME_COMMIT)))
+        return -EPROTO;
+    /* An output has no direct session, clipboard or surface controls. */
+    if (a->desktop) {
+        switch (h.opcode) {
+        case N2T_OP_DESKTOP_SCENE: {
+            DECODE(desktop_scene);
+            if (id || h.flags || m.revision < a->revision || m.input_epoch < a->input_epoch)
+                return -EPROTO;
+            int rc = n2t_gui_renderer_scene(r, m);
+            if (rc) return rc;
+            if (a->input_epoch != m.input_epoch) {
+                ++a->clipboard.generation;
+                a->pending_move = false;
+                if (a->input_epoch) SDL_ClearComposition(a->window);
+            }
+            a->revision = m.revision;
+            a->input_epoch = m.input_epoch;
+            a->dirty = true;
+            return 0;
+        }
+        case N2T_OP_DRAW_LIST:
+        case N2T_OP_SHM_ATTACH:
+        case N2T_OP_SHM_DAMAGE:
+        case N2T_OP_RASTER_TILE:
+        case N2T_OP_CURSOR_PRESENCE:
+        case N2T_OP_FRAME_COMMIT:
+            if (!n2t_gui_renderer_has_stream(r, id)) return -EPROTO;
+            break;
+        case N2T_OP_ERROR: {
+            DECODE(error);
+            if (!id && !h.flags && !m.code && !m.failed_opcode && !m.message.len) {
+                a->desktop_closed = true;
+                return 0;
+            }
+            SDL_Log("Desktop error (%d): %.*s", m.code, (int)m.message.len, m.message.data);
+            return 0;
+        }
+        default:
+            return 0;
+        }
+    }
+    /* Probe replays can supply BLIT sources. Only drain stale frames after detach. */
+    if (a->detached && h.opcode >= N2T_OP_SURFACE_DESTROY &&
+        h.opcode != N2T_OP_SHM_ATTACH && h.opcode != N2T_OP_SHM_DAMAGE &&
+        h.opcode != N2T_OP_FRAME_COMMIT && h.opcode != N2T_OP_CLIPBOARD_DATA)
+        return 0;
+    switch (h.opcode) {
+    case N2T_OP_SESSION_LIST_REPLY: {
+        DECODE(session_list_reply);
+        return select_session(a, m.sessions);
+    }
+    case N2T_OP_ERROR: {
+        DECODE(error);
+        if (m.failed_opcode == N2T_OP_SURFACE_ATTACH && !a->root) {
+            if (!a->session) return n2t_client_session_list(a->client);
+            int rc = leave(a);
+            return rc ? rc : join_next(a);
+        }
+        if (m.failed_opcode == N2T_OP_SESSION_ATTACH && !a->cfg.surface_id) {
+            a->session = 0;
+            return join_next(a);
+        }
+        if (m.failed_opcode == N2T_OP_CLIPBOARD_GET)
+            n2t_gui_clipboard_reply(&a->clipboard);
+        else
+            SDL_Log("Server rejected %s (%d): %.*s", n2t_opcode_name(m.failed_opcode),
+                    m.code, (int)m.message.len, m.message.data);
+        return 0;
+    }
+    case N2T_OP_SHARE_POLICY: {
+        DECODE(share_policy);
+        if (id == a->session) {
+            bool read_only = a->cfg.read_only || m.read_only;
+            if (a->origin.read_only == read_only) return 0;
+            ++a->clipboard.generation;
+            a->origin.read_only = read_only;
+            a->dirty = true;
+            if (writable(a)) return sync_viewer(a);
+            a->pressed = 0;
+            a->hovering = a->pending_move = false;
+        }
+        return 0;
+    }
+    case N2T_OP_SURFACE_CONFIGURE: {
+        DECODE(surface_configure);
+        return configure(a, id, m);
+    }
+    case N2T_OP_SURFACE_TITLE: {
+        DECODE(surface_title);
+        if (id != a->root) return 0;
+        char *title = SDL_strndup(m.title.data, m.title.len);
+        if (!title) return -ENOMEM;
+        SDL_SetWindowTitle(a->window, *title ? title : a->cfg.title);
+        SDL_free(title);
+        return 0;
+    }
+    case N2T_OP_SURFACE_DESTROY: {
+        if (len || !id) return -EPROTO;
+        a->dirty = true;
+        int rc = n2t_gui_renderer_remove_surface(r, id);
+        if (rc || id != a->root) return rc;
+        a->retry = SDL_GetTicks() + 250;
+        return leave(a);
+    }
+    case N2T_OP_DRAW_LIST:
+        return n2t_gui_renderer_stage_draw_list(r, id, p, len);
+    case N2T_OP_RASTER_TILE: {
+        DECODE(raster_tile);
+        return n2t_gui_renderer_apply_raster_tile(r, id, h.flags, &m);
+    }
+#ifndef __EMSCRIPTEN__
+    case N2T_OP_SHM_ATTACH: {
+        DECODE(shm_attach);
+        if (!id || !m.buffer_id || *fd < 0) return -EPROTO;
+        a->shm_stream = id;
+        a->shm_buffer = m.buffer_id;
+        a->shm_sequence = 0;
+        a->shm_skip = a->detached;
+        if (a->shm_skip) return 0;
+        int rc = n2t_gui_renderer_apply_shm_attach(r, id, &m, *fd);
+        if (rc == -E2BIG) {
+            a->shm_skip = true;
+            return 0;
+        }
+        if (!rc) *fd = -1;
+        return rc;
+    }
+    case N2T_OP_SHM_DAMAGE: {
+        DECODE(shm_damage);
+        if (!m.sequence || !a->shm_buffer || m.buffer_id != a->shm_buffer ||
+            (a->shm_sequence && m.sequence != a->shm_sequence)) return -EPROTO;
+        a->shm_sequence = m.sequence;
+        return a->shm_skip ? 0 : n2t_gui_renderer_apply_shm_damage(r, id, &m);
+    }
+#else
+    case N2T_OP_SHM_ATTACH:
+    case N2T_OP_SHM_DAMAGE:
+        (void)fd;
+        return -EPROTO;
+#endif
+    case N2T_OP_COMPOSE_EMBED: {
+        DECODE(compose_embed);
+        a->dirty = true;
+        return n2t_gui_renderer_apply_compose_embed(r, id, &m);
+    }
+    case N2T_OP_COMPOSE_REMOVE: {
+        DECODE(compose_remove);
+        a->dirty = true;
+        return n2t_gui_renderer_apply_compose_remove(r, id, &m);
+    }
+    case N2T_OP_CURSOR_PRESENCE: {
+        DECODE(cursor_presence);
+        a->dirty = true;
+        return n2t_gui_renderer_apply_cursor_presence(r, id, &m);
+    }
+    case N2T_OP_CLIPBOARD_DATA: {
+        DECODE(clipboard_data);
+        if (!n2t_gui_clipboard_reply(&a->clipboard) || !writable(a) || id != a->root ||
+            SDL_GetKeyboardFocus() != a->window || m.mime.len != sizeof mime - 1 ||
+            memcmp(m.mime.data, mime, m.mime.len) ||
+            !n2t_paste_valid((const char *)m.data.data, m.data.len)) return 0;
+        char *text = SDL_strndup((const char *)m.data.data, m.data.len);
+        if (!text) return -ENOMEM;
+        if (!SDL_SetClipboardText(text)) SDL_Log("Clipboard: %s", SDL_GetError());
+        SDL_free(text);
+        return 0;
+    }
+    case N2T_OP_FRAME_COMMIT: {
+        DECODE(frame_commit);
+        if (!id) return -EPROTO;
+        if (a->shm_buffer && (!a->shm_sequence || m.sequence != a->shm_sequence))
+            return -EPROTO;
+        int rc = a->detached ? 0 : n2t_gui_renderer_commit_frame(r, id);
+#ifndef __EMSCRIPTEN__
+        if (!rc && a->shm_buffer) {
+            if (!a->shm_skip) rc = n2t_gui_renderer_release_shm(r, id, a->shm_buffer);
+            if (!rc) rc = n2t_client_send_shm_release(a->client, id, a->shm_buffer);
+            a->shm_buffer = 0;
+        }
+#endif
+        if (!rc) rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
+        if (!rc && (a->desktop || a->root)) a->dirty = true;
+        return rc;
+    }
+    default:
+        return 0;
+    }
+}
+#undef DECODE
+
+static int send_event(app *a, n2t_gui_mapped_event *e)
+{
+    n2t_client *c = a->client;
+    uint32_t id = a->root;
+    if (e->opcode == N2T_OP_POINTER_EVENT || e->opcode == N2T_OP_SCROLL_EVENT) {
+        bool wheel = e->opcode == N2T_OP_SCROLL_EVENT;
+        int w, h;
+        if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
+        SDL_Rect content = n2t_gui_content(w, h, &a->origin);
+        if (!wheel && e->pointer.action == N2T_POINTER_ACTION_RELEASE &&
+            e->pointer.button && SDL_RectEmpty(&content)) {
+            e->pointer.x = a->pointer.x;
+            e->pointer.y = a->pointer.y;
+            e->outside_canvas = true;
+        } else if (!n2t_gui_viewer_event(e, content, a->desktop ? 0 : a->geometry.width,
+                                        a->desktop ? 0 : a->geometry.height)) {
+            if (wheel || !e->outside_canvas || !a->hovering || a->pressed) return 0;
+            e->pointer = (n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE,
+                                             .modifiers = e->pointer.modifiers};
+        }
+        if (wheel) {
+            if (a->desktop) return desktop_event(a, e);
+            /* SCROLL_EVENT carries only deltas. The server routes by the last pointer. */
+            n2t_pointer_event pos = {.x = e->scroll_x, .y = e->scroll_y,
+                                     .action = N2T_POINTER_ACTION_MOVE,
+                                     .modifiers = n2t_gui_map_mods(SDL_GetModState())};
+            int rc = n2t_client_send_pointer(c, id, &pos);
+            if (rc) return rc;
+            a->submitted_input = true;
+            a->pointer = (SDL_FPoint){pos.x, pos.y};
+            a->hovering = true;
+            return n2t_client_send_scroll(c, id, &e->scroll);
+        }
+        uint16_t button = e->pointer.button;
+        if (button > 32) return 0;
+        if (button) {
+            SDL_MouseButtonFlags mask = SDL_BUTTON_MASK(button);
+            if (e->pointer.action == N2T_POINTER_ACTION_PRESS)
+                a->pressed |= mask;
+            else if (!(a->pressed & mask))
+                return 0;
+            else if (e->pointer.action == N2T_POINTER_ACTION_RELEASE)
+                a->pressed &= ~mask;
+        }
+        a->hovering = e->pointer.action != N2T_POINTER_ACTION_LEAVE;
+        if (a->hovering) a->pointer = (SDL_FPoint){e->pointer.x, e->pointer.y};
+        int rc = a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
+        if (!rc && !a->desktop) a->submitted_input = true;
+        if (rc || !a->hovering || !e->outside_canvas || a->pressed) return rc;
+        a->hovering = false;
+        e->pointer.action = N2T_POINTER_ACTION_LEAVE;
+        e->pointer.button = 0;
+        return a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
+    }
+    if (a->desktop) {
+        if (e->opcode == N2T_OP_FOCUS_EVENT && !e->focus.focused) {
+            a->pressed = 0;
+            a->hovering = false;
+        }
+        return desktop_event(a, e);
+    }
+    switch (e->opcode) {
+    case N2T_OP_KEY_EVENT:
+    case N2T_OP_TEXT_INPUT: {
+        int rc = e->opcode == N2T_OP_KEY_EVENT ? n2t_client_send_key(c, id, &e->key) :
+                                                 n2t_client_send_text(c, id, e->text.text.data);
+        if (!rc) a->submitted_input = true;
+        return rc;
+    }
+    case N2T_OP_RESIZE_EVENT:
+        if (a->cfg.resize_policy == N2T_RESIZE_POLICY_FIXED_SCALED) return 0;
+        if (!e->resize.width || !e->resize.height) return 0;
+        return n2t_client_send_resize(c, id, e->resize.width, e->resize.height,
+                                      e->resize.scale);
+    case N2T_OP_FOCUS_EVENT: {
+        if (!e->focus.focused) {
+            /* A release delivered to another window must not leave the app dragging. */
+            if (a->pressed || a->hovering) {
+                n2t_pointer_event p = {.x = a->pointer.x, .y = a->pointer.y,
+                                       .action = N2T_POINTER_ACTION_RELEASE};
+                for (unsigned button = 1; button <= 32; ++button) {
+                    if (!(a->pressed & SDL_BUTTON_MASK(button))) continue;
+                    p.button = button;
+                    int rc = n2t_client_send_pointer(c, id, &p);
+                    if (rc) return rc;
+                }
+                p.action = N2T_POINTER_ACTION_LEAVE;
+                p.button = 0;
+                int rc = n2t_client_send_pointer(c, id, &p);
+                if (rc) return rc;
+            }
+            a->pressed = 0;
+            a->hovering = false;
+        }
+        int rc = n2t_client_send_focus(c, id, e->focus.focused);
+        if (!rc && e->focus.focused) {
+            rc = n2t_client_clipboard_get(c, id, mime);
+            if (!rc) {
+                a->clipboard.requested = a->clipboard.generation;
+                ++a->clipboard.outstanding;
+            }
+        }
+        return rc;
+    }
+    default:
+        return 0;
+    }
+}
+
+#ifndef __EMSCRIPTEN__
+static SDL_AppResult transport_error(app *a, const char *where, int rc);
+#endif
+
+static int flush_pending_move(app *a)
+{
+    if (!a->pending_move) return 0;
+    a->pending_move = false;
+    if (!a->ready || !a->client || (!a->desktop && !writable(a))) return 0;
+    return send_event(a, &a->move_event);
+}
+
+SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
+{
+    app *a = appstate;
+    if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return SDL_APP_SUCCESS;
+    if (event->type == SDL_EVENT_WINDOW_EXPOSED) a->dirty = true;
+#ifndef __EMSCRIPTEN__
+    if (a->hide_mouse) {
+        bool hidden = !SDL_CursorVisible();
+        if (n2t_gui_mouse_hidden(hidden, event, true) != hidden) {
+            if (hidden) SDL_ShowCursor();
+            else SDL_HideCursor();
+        }
+    }
+#endif
+    n2t_gui_mapped_event e;
+    if (!n2t_gui_translate_event(event, SDL_GetWindowPixelDensity(a->window), &e))
+        return SDL_APP_CONTINUE;
+    if (e.quit) return SDL_APP_SUCCESS;
+    if (e.opcode == N2T_OP_FOCUS_EVENT) ++a->clipboard.generation;
+    if (e.opcode == N2T_OP_RESIZE_EVENT) {
+        a->dirty = true;
+        e.resize.height -= SDL_min(e.resize.height, (uint32_t)n2t_gui_origin_height(&a->origin));
+    }
+    if (!a->ready || (!a->desktop && !writable(a))) return SDL_APP_CONTINUE;
+    if (e.opcode == N2T_OP_POINTER_EVENT) {
+        e.pointer.modifiers = n2t_gui_map_mods(SDL_GetModState());
+        if (e.pointer.action == N2T_POINTER_ACTION_ENTER ||
+            e.pointer.action == N2T_POINTER_ACTION_LEAVE) {
+            SDL_GetMouseState(&e.pointer.x, &e.pointer.y);
+            float scale = SDL_GetWindowPixelDensity(a->window);
+            e.pointer.x *= scale;
+            e.pointer.y *= scale;
+        }
+    } else if (e.opcode == N2T_OP_SCROLL_EVENT) {
+        e.scroll.modifiers |= n2t_gui_map_mods(SDL_GetModState());
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+        if (event->type == SDL_EVENT_PINCH_UPDATE) {
+            SDL_GetMouseState(&e.scroll_x, &e.scroll_y);
+            float scale = SDL_GetWindowPixelDensity(a->window);
+            e.scroll_x *= scale;
+            e.scroll_y *= scale;
+        }
+#endif
+    }
+    if (e.opcode == N2T_OP_POINTER_EVENT && e.pointer.action == N2T_POINTER_ACTION_MOVE) {
+        a->move_event = e;
+        a->pending_move = true;
+        return SDL_APP_CONTINUE;
+    }
+    int rc = flush_pending_move(a);
+    if (rc) {
+#ifndef __EMSCRIPTEN__
+        if (a->desktop) return transport_error(a, "input", rc);
+#endif
+        return failure("input", rc);
+    }
+    if (!a->desktop && e.clipboard_sync) {
+        /* Ignore our own SDL_SetClipboardText and unrelated background copies. */
+        if (event->clipboard.owner || SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
+        uint64_t generation = ++a->clipboard.generation;
+        if (!SDL_HasClipboardText()) return SDL_APP_CONTINUE;
+        char *text = SDL_GetClipboardText();
+        if (text && generation == a->clipboard.generation && SDL_GetKeyboardFocus() == a->window) {
+            size_t n = SDL_strnlen(text, N2T_PASTE_MAX + 1);
+            if (n + 8 + sizeof mime - 1 <= n2t_client_get_info(a->client)->max_payload_len &&
+                n2t_paste_valid(text, n))
+                rc = n2t_client_clipboard_set(a->client, a->root, mime,
+                                               (n2t_bytes){(const uint8_t *)text, (uint32_t)n});
+        }
+        SDL_free(text);
+    } else if (e.paste) {
+        if (a->origin.read_only ||
+            SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
+        /* Clipboard access can pump events. Validate before arming the terminal. */
+        uint64_t gesture = ++a->clipboard.generation;
+        uint32_t limit = n2t_client_get_info(a->client)->max_payload_len;
+        char *text = SDL_GetClipboardText();
+        n2t_gui_mapped_event commit;
+        if (n2t_gui_take_paste(&a->clipboard, gesture, text, limit, a->desktop, &commit) &&
+            SDL_GetKeyboardFocus() == a->window) {
+            rc = send_event(a, &e);
+            if (!rc) rc = send_event(a, &commit);
+        }
+        SDL_free(text);
+    } else {
+        rc = send_event(a, &e);
+    }
+    if (rc == -EMSGSIZE) {
+        SDL_Log("Input exceeds the server payload limit");
+        return SDL_APP_CONTINUE;
+    }
+#ifndef __EMSCRIPTEN__
+    if (a->desktop && rc) return transport_error(a, "input", rc);
+#endif
+    return rc ? failure("input", rc) : SDL_APP_CONTINUE;
+}
+
+#ifndef __EMSCRIPTEN__
+int n2t_desktop_title_fd = -1;
+
+static int desktop_fd(const char *name, bool nonblock)
+{
+    const char *value = getenv(name);
+    if (!value) return -1;
+    char *end;
+    errno = 0;
+    long fd = strtol(value, &end, 10);
+    if (errno || *end || fd < 3 || fd > INT_MAX || n2t_configure_fd((int)fd, nonblock))
+        return -EINVAL;
+    return (int)fd;
+}
+
+static int handshake(app *a)
+{
+    n2t_gui_config *cfg = &a->cfg;
+    enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri);
+    const char *prefix = getenv("N2T_ZSTD_PREFIX");
+    if ((caps & N2T_CAP_DRAW_ZSTD) && prefix && !strcmp(prefix, "1"))
+        caps |= N2T_CAP_ZSTD_PREFIX;
+    return n2t_client_handshake(a->client, role, caps, "n2t-gui");
+}
+
+/* Only the worker touches the client until SDL joins it. */
+static void *handshake_worker(void *arg)
+{
+    app *a = arg;
+    int rc = handshake(a);
+    atomic_store(&a->handshake, rc ? rc : 1);
+    return NULL;
+}
+
+static void cancel_handshake(app *a)
+{
+    if (!a->connecting) return;
+    pthread_cancel(a->worker);
+    pthread_join(a->worker, NULL);
+    a->connecting = false;
+}
+
+static void viewer_ready(app *a)
+{
+    if (n2t_client_get_info(a->client)->role == N2T_CLIENT_ROLE_SPECTATOR)
+        a->origin.read_only = a->cfg.read_only = true;
+    a->ready = a->dirty = true;
+}
+
+static int connect_viewer(app *a)
+{
+    a->client = n2t_client_connect_uri(a->cfg.connect_uri, NULL);
+    if (!a->client) return -errno;
+    if (a->desktop) {
+        atomic_store(&a->handshake, 0);
+        int err = pthread_create(&a->worker, NULL, handshake_worker, a);
+        if (err) return -err;
+        a->connecting = true;
+        a->deadline = SDL_GetTicks() + 10000;
+        return 0;
+    }
+    int rc = handshake(a);
+    if (rc) return rc;
+    viewer_ready(a);
+    return request_target(a);
+}
+
+/* A fresh stream discards old queued frames and descriptors even when IDs
+ * are reused. */
+static void reset_viewer(app *a)
+{
+    ++a->clipboard.generation;
+    a->clipboard.outstanding = 0;
+    cancel_handshake(a);
+    a->deadline = a->stable = 0;
+    n2t_client_destroy(a->client);
+    a->client = NULL;
+    a->shm_buffer = 0;
+    a->detached = false;
+    n2t_gui_renderer_reset(a->renderer);
+    free(a->sessions);
+    a->sessions = NULL;
+    a->count = a->next = a->retry = 0;
+    a->root = a->session = a->cfg.surface_id = 0;
+    a->geometry = (n2t_surface_configure){0};
+    a->pressed = 0;
+    a->pending_move = a->submitted_input = false;
+    a->origin.read_only = a->cfg.read_only;
+    a->hovering = a->ready = false;
+    a->dirty = true;
+    SDL_ClearComposition(a->window);
+}
+
+static SDL_AppResult transport_error(app *a, const char *where, int rc)
+{
+    unsigned attempts = a->stable && SDL_GetTicks() >= a->stable ? 0 : a->attempts;
+    if (!a->desktop || attempts >= 4 ||
+        (rc != -EPIPE && rc != -ECONNRESET && rc != -ETIMEDOUT))
+        return failure(where, rc);
+    reset_viewer(a);
+    a->revision = a->input_epoch = 0;
+    a->retry = SDL_GetTicks() + (250u << attempts);
+    a->attempts = attempts + 1;
+    return SDL_APP_CONTINUE;
+}
+
+static SDL_AppResult poll_connection(app *a)
+{
+    if (a->deadline && SDL_GetTicks() >= a->deadline)
+        return transport_error(a, "connection", -ETIMEDOUT);
+    if (a->connecting) {
+        int rc = atomic_load(&a->handshake);
+        if (!rc) return SDL_APP_CONTINUE;
+        pthread_join(a->worker, NULL);
+        a->connecting = false;
+        if (rc < 0) return transport_error(a, "handshake", rc);
+        viewer_ready(a);
+        if (!(n2t_client_get_info(a->client)->caps & N2T_CAP_DESKTOP_OUTPUT))
+            return failure("desktop unavailable", -EPROTO);
+        if ((rc = request_target(a))) return transport_error(a, "desktop setup", rc);
+    }
+    return SDL_APP_CONTINUE;
+}
+#else
+#define transport_error(a, where, rc) failure(where, rc)
+#endif
+
+SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
+{
+    app *a = calloc(1, sizeof *a);
+    if (!a) return failure("allocation", -ENOMEM);
+    *appstate = a;
+    n2t_gui_config *cfg = &a->cfg;
+#ifdef __EMSCRIPTEN__
+    /* index.html passes the URL, surface ID and spectator flag in argv. */
+    if (argc != 4) return failure("browser arguments", -EINVAL);
+    double w, h;
+    if (emscripten_get_element_css_size("#canvas", &w, &h) != EMSCRIPTEN_RESULT_SUCCESS)
+        return failure("canvas", -EINVAL);
+    *cfg = (n2t_gui_config){.connect_uri = argv[1], .surface_id = (uint32_t)strtoul(argv[2], NULL, 10),
+                            .read_only = !strcmp(argv[3], "1"), .title = "n2t",
+                            .width = (int)w, .height = (int)h, .theme = n2t_theme_env(),
+                            .font_path = "/mono.ttf", .font_size = 16};
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas");
+#else
+    a->close_fd = -1;
+    if (n2t_gui_config_defaults(cfg) || n2t_gui_config_parse_args(cfg, argc, argv))
+        return failure("configuration", -EINVAL);
+    const char *path;
+    float size;
+    if (!n2t_gui_resolve_font(cfg, NULL, &path, &size)) return failure("font", 0);
+    if (cfg->measure_font) {
+        int w, h;
+        if (!n2t_gui_measure_font(path, size, &w, &h))
+            return failure("font measurement", 0);
+        printf("%d %d\n", w, h);
+        return SDL_APP_SUCCESS;
+    }
+    a->close_fd = desktop_fd("N2T_DESKTOP_CLOSE_FD", false);
+    if (a->close_fd < -1 || (a->close_fd >= 0 && n2t_no_sigpipe(a->close_fd)))
+        return failure("desktop close socket", -EINVAL);
+    n2t_desktop_title_fd = desktop_fd("N2T_DESKTOP_TITLE_FD", true);
+    if (n2t_desktop_title_fd < -1) return failure("desktop title socket", -EINVAL);
+    /* SDL would turn termination signals into a clean quit event. */
+    if (a->close_fd >= 0)
+        SDL_SetHintWithPriority(SDL_HINT_NO_SIGNAL_HANDLERS, "1", SDL_HINT_OVERRIDE);
+#endif
+    a->origin = n2t_origin_parse(cfg->connect_uri, cfg->read_only);
+    if (!SDL_Init(SDL_INIT_VIDEO)) return failure("SDL startup", 0);
+    /* Avoid initializing a second, accelerated framebuffer for X11 software rendering. */
+    const char *driver = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+    if (driver && !strcmp(driver, "software") && !strcmp(SDL_GetCurrentVideoDriver(), "x11"))
+        SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_DEFAULT);
+    if (!SDL_CreateWindowAndRenderer(cfg->title, cfg->width, cfg->height,
+                                     SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
+                                     &a->window, &a->sdl) ||
+        !SDL_StartTextInput(a->window)) return failure("SDL startup", 0);
+#ifdef __EMSCRIPTEN__
+    const char *path = cfg->font_path;
+    float size = cfg->font_size;
+#else
+    int rc = connect_viewer(a);
+    if (rc) return failure("connection setup", rc);
+    a->live_path = getenv("N2T_LIVE_CONFIG");
+    a->hide_mouse = n2t_gui_hide_mouse(getenv("N2T_TERM_HIDE_MOUSE"));
+#endif
+    a->renderer = n2t_gui_renderer_create(a->sdl, path, size, &cfg->theme);
+    if (!a->renderer) return failure("renderer", 0);
+    a->dirty = true;
+#ifdef __EMSCRIPTEN__
+    enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri);
+    int rc = n2t_wasm_ws_open(&a->client, cfg->connect_uri, role, caps);
+    if (rc) return failure("connection setup", rc);
+#endif
+    return SDL_APP_CONTINUE;
+}
+
+#ifndef __EMSCRIPTEN__
+static void reload_look(app *a)
+{
+    n2t_live_config cfg;
+    if (!n2t_live_read(a->live_path, &a->last, &cfg)) return;
+    a->cfg.theme = n2t_theme_parse(cfg.theme);
+    a->hide_mouse = n2t_gui_hide_mouse(cfg.hide_mouse);
+    if (!a->hide_mouse) SDL_ShowCursor();
+    const char *path;
+    float size;
+    if (!n2t_gui_resolve_font(&a->cfg, &cfg, &path, &size)) size = 0;
+    if (n2t_gui_renderer_reload_look(a->renderer, path, size, &a->cfg.theme))
+        SDL_Log("n2t-gui: keeping current font after failed reload");
+    a->dirty = true;
+}
+#endif
+
+SDL_AppResult SDL_AppIterate(void *appstate)
+{
+    app *a = appstate;
+#ifndef __EMSCRIPTEN__
+    if (a->live_path && SDL_GetTicks() >= a->next_check) {
+        a->next_check = SDL_GetTicks() + 500;
+        reload_look(a);
+    }
+    if (a->desktop && !a->ready) {
+        if (!a->client && SDL_GetTicks() >= a->retry) {
+            int rc = connect_viewer(a);
+            /* Closing the last tab removes the coordinator's per-window socket. */
+            if (rc == -ENOENT && a->close_fd >= 0 && SDL_strncmp(a->cfg.connect_uri, "unix://", 7) == 0)
+                return SDL_APP_SUCCESS;
+            if (rc) return transport_error(a, "connection", rc);
+        }
+        SDL_AppResult result = poll_connection(a);
+        if (result != SDL_APP_CONTINUE || !a->ready) {
+            if (result == SDL_APP_CONTINUE && a->dirty && present(a))
+                return failure("waiting screen", 0);
+            SDL_Delay(1);
+            return result;
+        }
+    }
+#endif
+    n2t_client *c = a->client;
+    int rc;
+#ifdef __EMSCRIPTEN__
+    if (!a->ready) {
+        rc = n2t_wasm_ws_ready(c);
+        if (rc < 0) return failure("WebSocket handshake", rc);
+        if (!rc) return a->dirty && present(a) ? failure("waiting screen", 0) : SDL_APP_CONTINUE;
+        a->ready = a->dirty = true;
+        if ((rc = request_target(a))) return failure("attach", rc);
+    }
+#endif
+    if (a->retry && SDL_GetTicks() >= a->retry && (rc = request_target(a)))
+        return failure("session discovery", rc);
+
+    /* A local stream may stop at every header/FD boundary. Step again
+     * after draining, but yield to SDL even under continuous traffic. */
+    unsigned received = 0;
+#ifndef __EMSCRIPTEN__
+    bool waited = false;
+#endif
+    for (;;) {
+        rc = received < 128 ? n2t_client_step(c, 0) : 0;
+        if (!rc) {
+            rc = flush_pending_move(a);
+            if (rc) return transport_error(a, "input", rc);
+#ifndef __EMSCRIPTEN__
+            /* Drain scene changes before sending motion. Wait at most once,
+             * and never hold up a frame that's ready to present. */
+            if (!received && !waited && !a->dirty &&
+                (a->submitted_input || n2t_client_want_write(c))) {
+                waited = true;
+                rc = n2t_client_step(c, 1);
+            }
+#endif
+        }
+        if (rc < 0) return transport_error(a, "receive", rc);
+        if (!rc) break;
+        do {
+            n2t_header h;
+            const uint8_t *p;
+            size_t len;
+            int fd;
+            rc = n2t_client_poll_frame(c, &h, &p, &len, &fd);
+            if (rc < 0) return failure("frame", rc);
+            if (!rc) break;
+            ++received;
+            rc = dispatch(a, h, p, len, &fd);
+#ifndef __EMSCRIPTEN__
+            if (fd >= 0) close(fd);
+#endif
+            if (a->desktop_closed) return SDL_APP_SUCCESS;
+            if (rc) return failure(n2t_opcode_name(h.opcode), rc);
+        } while (received < 128);
+    }
+    rc = n2t_client_flush(c, 0);
+    if (rc && rc != -EAGAIN) return transport_error(a, "flush", rc);
+    if (a->dirty) {
+        if (present(a)) return failure("present", 0);
+    }
+#ifndef __EMSCRIPTEN__
+    if (!received && !waited && !a->submitted_input && !n2t_client_want_write(c)) {
+        SDL_Delay(1);
+    }
+#endif
+    a->submitted_input = false;
+    return SDL_APP_CONTINUE;
+}
+
+void SDL_AppQuit(void *appstate, SDL_AppResult result)
+{
+    (void)result;
+    app *a = appstate;
+    if (!a) return;
+#ifndef __EMSCRIPTEN__
+    if (n2t_desktop_title_fd >= 0) {
+        close(n2t_desktop_title_fd);
+        n2t_desktop_title_fd = -1;
+    }
+    if (a->close_fd >= 0) {
+        if (a->desktop && !a->desktop_closed && result == SDL_APP_SUCCESS &&
+            send(a->close_fd, "C", 1, N2T_SEND_FLAGS) == 1) {
+            char ack;
+            while (recv(a->close_fd, &ack, 1, 0) < 0 && errno == EINTR) {
+            }
+        }
+        close(a->close_fd);
+    }
+    cancel_handshake(a);
+#endif
+    if (a->window) SDL_StopTextInput(a->window);
+    n2t_client_destroy(a->client);
+    free(a->sessions);
+    n2t_gui_renderer_destroy(a->renderer);
+    SDL_DestroyRenderer(a->sdl);
+    SDL_DestroyWindow(a->window);
+#ifndef __EMSCRIPTEN__
+    n2t_gui_config_free(&a->cfg);
+#endif
+    free(a);
+}

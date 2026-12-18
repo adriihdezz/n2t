@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "web",
+  "name": "Web browser",
+  "description": "Browse the web.",
+  "version": "0.3",
+  "roles": ["app"],
+  "protocol_version": "1.0",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["RASTER_TILE"], "optional": ["DRAW_LIST", "SHM"]},
+  "arguments": [
+    {"name": "url", "type": "url", "required": false, "positional": true, "prompt": "URL"},
+    {"name": "no-shm", "type": "boolean", "required": false, "option": true},
+    {"name": "background-fps", "type": "integer", "required": false, "option": true},
+    {"name": "no-throttle", "type": "boolean", "required": false, "option": true}
+  ],
+  "default_persistent": false
+}

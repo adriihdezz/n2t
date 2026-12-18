@@ -115,7 +115,7 @@ a viewer that negotiated Zstd can receive level 1 compression for tiles
 with at least 4,096 pixel bytes and at least 12.5% savings. Other tiles
 stay raw. On a Unix socket the same policy applies only if the viewer
 negotiated both `ZSTD` and `REMOTE_REPLAY` (`0x0200`). The GUI offers
-the hint over SSH and TCP, including through a tailnet relay. Direct
+the hint over SSH and TCP. Direct
 Unix GUI connections keep raw replay. The plugin's `--no-shm` option
 affects only uploads.
 Keyboard and pointer events stay outside the pixel codec.

@@ -1,0 +1,1727 @@
+#define _GNU_SOURCE
+#define SDL_MAIN_HANDLED
+#include "n2t_gui_config.h"
+#include "n2t_gui_input.h"
+#include "n2t_gui_render.h"
+#include "wasm/n2t_wasm_ws.h"
+#include "n2t_compress.h"
+#include "n2t_draw.h"
+#include "n2t_grid.h"
+
+/* Avoid the name collision with the protocol's n2t_shm_attach typedef. */
+#define n2t_shm_attach unused_shm_attach
+#include "n2t_shm.h"
+#undef n2t_shm_attach
+
+#include "n2t_transport.h"
+
+#ifdef N2T_HAVE_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(expr) do {                                                       \
+    if (!(expr)) {                                                             \
+        fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr);      \
+        exit(EXIT_FAILURE);                                                    \
+    }                                                                         \
+} while (0)
+
+enum { ROOT = 1, TILES, SHARED, BACK, FRONT, WIDTH = 160, HEIGHT = 96 };
+
+/* Observe the callback's wait choices without wall-clock timing assertions. */
+static int delays, waits, snapshot_fd;
+static n2t_client *reply_peer;
+
+static void record_delay(Uint32 ms)
+{
+    CHECK(ms == 1);
+    ++delays;
+}
+
+static int viewer_step(n2t_client *c, int timeout)
+{
+    if (timeout) {
+        CHECK(timeout == 1);
+        ++waits;
+        if (reply_peer) {
+            CHECK(!n2t_client_frame_commit(reply_peer, ROOT, 42));
+            CHECK(!n2t_client_flush(reply_peer, 0));
+        }
+    }
+    return n2t_client_step(c, timeout);
+}
+
+static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *len, int *fd)
+{
+    int rc = n2t_client_poll_frame(c, h, p, len, fd);
+    if (rc == 1 && *fd >= 0) snapshot_fd = *fd;
+    return rc;
+}
+
+/* The socket pair has no handshake, and the hidden window has no system clipboard. */
+static SDL_Window *keyboard_focus;
+#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = N2T_MAX_PAYLOAD_LEN})
+#define SDL_GetKeyboardFocus() keyboard_focus
+#define SDL_HasClipboardText() true
+#define SDL_GetClipboardText() SDL_strdup("copied")
+#define SDL_Delay record_delay
+#define n2t_client_step viewer_step
+#define n2t_client_poll_frame viewer_poll
+#define SDL_AppIterate n2t_gui_iterate
+#include "../gui/main.c"
+#undef SDL_AppIterate
+#include "../tools/cli/native/desktop_title.c"
+#undef main
+#undef n2t_client_poll_frame
+#undef n2t_client_step
+#undef SDL_Delay
+#undef SDL_GetKeyboardFocus
+#undef n2t_client_get_info
+#undef SDL_HasClipboardText
+#undef SDL_GetClipboardText
+
+static void check_theme(n2t_theme t)
+{
+    static const uint32_t expected[] = {
+        0x141617FF, 0x282828FF, 0x1D2021FF, 0x928374FF,
+        0xA89984FF, 0xD4BE98FF, 0xDDC7A1FF, 0xFFFFFFFF,
+        0xEA6962FF, 0xE78A4EFF, 0xD8A657FF, 0xA9B665FF,
+        0x89B482FF, 0x7DAEA3FF, 0xD3869BFF, 0x4B5F9BFF
+    };
+    for (size_t i = 0; i < SDL_arraysize(expected); ++i)
+        CHECK(t.base[i] == expected[i]);
+    CHECK(t.bg == expected[0] && t.fg == expected[5]);
+    CHECK(t.cursor == expected[6] && t.border == 0x2c2a26ff);
+    CHECK(t.accent == 0xdf91acff && t.selection == expected[2]);
+    CHECK(t.status_bg == expected[1] && t.status_fg == expected[5]);
+    CHECK(n2t_rgba_r(0x1234ABCD) == 0x12 && n2t_rgba_g(0x1234ABCD) == 0x34);
+    CHECK(n2t_rgba_b(0x1234ABCD) == 0xAB && n2t_rgba_a(0x1234ABCD) == 0xCD);
+}
+
+static void write_lua(char *path, const char *source)
+{
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    FILE *file = fdopen(fd, "w");
+    CHECK(file);
+    CHECK(fputs(source, file) >= 0);
+    CHECK(fclose(file) == 0);
+}
+
+static void test_origin(void)
+{
+    n2t_origin local = n2t_origin_parse("unix:///tmp/n2t.sock", false);
+    CHECK(!strcmp(local.label, "LOCAL") && local.color == 0x237A57FF && !local.read_only);
+    CHECK(n2t_origin_parse("unix://", false).color == local.color);
+    const char *invalid[] = {NULL, "", "LOCAL", "unix://host", "ssh://", "ssh://@host",
+                             "ssh://host\nLOCAL", "ssh://bad host", "ssh://user:secret@host",
+                             "tcp://dev", "tcp://:123", "tcp://dev:65536", "tcp://[bad]:5"};
+    for (size_t i = 0; i < SDL_arraysize(invalid); ++i) {
+        n2t_origin o = n2t_origin_parse(invalid[i], true);
+        CHECK(!strcmp(o.label, "? UNKNOWN") && o.color == 0x596273FF && o.read_only);
+    }
+    n2t_origin dev = n2t_origin_parse("ssh://dev/n2t-bridge --session LOCAL", true);
+    CHECK(!strcmp(dev.label, "SSH dev") && dev.color == 0xA13568FF && dev.read_only);
+    CHECK(n2t_origin_parse("ssh://dev", false).color == dev.color);
+    CHECK(n2t_origin_parse("ssh://prod", false).color == 0x315CA8FF);
+    CHECK(n2t_origin_parse("tcp://dev:7420", false).color == 0xA04B16FF);
+    CHECK(!strcmp(n2t_origin_parse("ssh://me@dev:22/cmd", false).label, "SSH me@dev:22"));
+    CHECK(!strcmp(n2t_origin_parse("tcp://[::1]:7420", false).label, "TCP [::1]:7420"));
+    CHECK(!strcmp(n2t_origin_parse("tcp://100.64.0.1:42", false).label, "TCP 100.64.0.1:42"));
+}
+
+static void test_viewer_caps(void)
+{
+    uint64_t local = n2t_gui_viewer_caps("unix:///tmp/n2t.sock");
+    CHECK(local & N2T_CAP_DESKTOP_OUTPUT);
+    CHECK(!(local & (N2T_CAP_CATALOG | N2T_CAP_SESSION_LIST | N2T_CAP_DESKTOP_LAYOUT)));
+    CHECK((local & N2T_CAP_SHM) && (local & N2T_CAP_SHM_REPLAY) && (local & N2T_CAP_ZSTD));
+    CHECK(!(local & (N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD)));
+    const char *remote[] = {"ssh://host/n2t-bridge", "tcp://100.64.0.1:7421",
+                            "ws://localhost:7421", "wss://host/n2t"};
+    for (size_t i = 0; i < SDL_arraysize(remote); ++i) {
+        uint64_t caps = n2t_gui_viewer_caps(remote[i]);
+        CHECK(caps == ((local & ~(uint64_t)(N2T_CAP_SHM | N2T_CAP_SHM_REPLAY)) | N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD));
+    }
+}
+
+static void test_config(void)
+{
+    n2t_gui_config c;
+    CHECK(n2t_gui_config_defaults(&c) == 0);
+    CHECK(c.width == 1280 && c.height == 800 && c.font_size == 29);
+    CHECK(!c.session_name && !c.font_path && !c.config_path && !c.read_only && !c.surface_id);
+    CHECK(c.resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT && !strcmp(c.title, "n2t"));
+    CHECK(!c.connect_uri);
+    char *defaults[] = {"test_gui", NULL};
+    CHECK(!n2t_gui_config_parse_args(&c, 1, defaults));
+    char socket_path[N2T_SOCKET_PATH_CAP];
+    CHECK(n2t_default_socket_path(socket_path, sizeof socket_path) == 0);
+    CHECK(!strncmp(c.connect_uri, "unix://", 7));
+    CHECK(!strcmp(c.connect_uri + 7, socket_path));
+    check_theme(c.theme);
+    CHECK(n2t_gui_hide_mouse(NULL) && n2t_gui_hide_mouse("1") && !n2t_gui_hide_mouse("0"));
+
+    char path[] = "/tmp/n2t-gui-XXXXXX";
+    write_lua(path,
+        "Config = { gui = {connect_uri='unix:///lua', session_name='one', surface_id=7,"
+        "read_only=false, resize_policy='min', width=900, height=600, font_size=13.5,"
+        "font_path='mono.ttf', title='Lua'}, theme = {base00='#aBcDeF', base05=0x12345678,"
+        "base0D='#11223344', fg='#654321', cursor=0xFEDCBA98} }");
+    CHECK(n2t_gui_config_load_lua(&c, path) == 0);
+    CHECK(!strcmp(c.config_path, path) && !strcmp(c.connect_uri, "unix:///lua"));
+    CHECK(!strcmp(c.session_name, "one") && c.surface_id == 7 && !c.read_only);
+    CHECK(!strcmp(c.font_path, "mono.ttf") && !strcmp(c.title, "Lua"));
+    CHECK(c.resize_policy == N2T_RESIZE_POLICY_MIN);
+    CHECK(c.width == 900 && c.height == 600 && c.font_size == 13.5f);
+    CHECK(c.theme.bg == 0xABCDEFFF && c.theme.accent == 0x11223344);
+    CHECK(c.theme.fg == 0x654321FF && c.theme.status_fg == 0x12345678);
+    CHECK(c.theme.cursor == 0xFEDCBA98 && c.theme.border == 0x2c2a26ff);
+    n2t_gui_config_free(&c);
+    CHECK(!c.connect_uri && !c.session_name && !c.font_path && !c.title && !c.config_path);
+
+    CHECK(!setenv("N2T_TERM_FONT_PATH", "env.ttf", 1));
+    CHECK(!setenv("N2T_TERM_FONT_SIZE", "21", 1));
+    const char *font;
+    float size;
+    n2t_live_config live = {.font_path = "live.ttf", .font_size = "24"};
+    char *partial[] = {"test_gui", "--font-size", "29", NULL};
+    CHECK(!n2t_gui_config_defaults(&c));
+    CHECK(!n2t_gui_config_parse_args(&c, 3, partial));
+    CHECK(n2t_gui_resolve_font(&c, NULL, &font, &size) && size == 29 && !strcmp(font, "env.ttf"));
+    CHECK(n2t_gui_resolve_font(&c, &live, &font, &size) && size == 29 && !strcmp(font, "live.ttf"));
+    n2t_gui_config_free(&c);
+
+    char *path_only[] = {"test_gui", "--font-path", "cli.ttf", NULL};
+    CHECK(!n2t_gui_config_defaults(&c));
+    CHECK(!n2t_gui_config_parse_args(&c, 3, path_only));
+    CHECK(n2t_gui_resolve_font(&c, NULL, &font, &size) && size == 21 && !strcmp(font, "cli.ttf"));
+    CHECK(n2t_gui_resolve_font(&c, &live, &font, &size) && size == 24 && !strcmp(font, "cli.ttf"));
+    n2t_gui_config_free(&c);
+
+    char *args[] = {"test_gui", "--read-only", "--session", "two", "--surface", "42",
+                    "--resize-policy", "fixed", "--width", "1024", "--height", "768",
+                    "--font-path", "cli.ttf", "--font-size", "18.25",
+                    "--connect", "ws://localhost", "--config", path, NULL};
+    CHECK(n2t_gui_config_defaults(&c) == 0);
+    CHECK(n2t_gui_config_parse_args(&c, SDL_arraysize(args) - 1, args) == 0);
+    CHECK(n2t_gui_resolve_font(&c, NULL, &font, &size) && size == 18.25f && !strcmp(font, "cli.ttf"));
+    CHECK(n2t_gui_resolve_font(&c, &live, &font, &size) && size == 18.25f && !strcmp(font, "cli.ttf"));
+    CHECK(!unsetenv("N2T_TERM_FONT_PATH") && !unsetenv("N2T_TERM_FONT_SIZE"));
+    CHECK(unlink(path) == 0);
+    CHECK(c.read_only && c.surface_id == 42 && !strcmp(c.session_name, "two"));
+    CHECK(c.resize_policy == N2T_RESIZE_POLICY_FIXED_SCALED);
+    CHECK(c.width == 1024 && c.height == 768 && c.font_size == 18.25f);
+    CHECK(!strcmp(c.connect_uri, "ws://localhost") && !strcmp(c.title, "Lua"));
+    CHECK(c.theme.bg == 0xABCDEFFF);
+    n2t_gui_config_free(&c);
+
+    CHECK(!n2t_gui_config_defaults(&c));
+    char *measure[] = {"test_gui", "--measure-font", NULL};
+    CHECK(!n2t_gui_config_parse_args(&c, 2, measure) && c.measure_font && !c.connect_uri);
+    for (int i = 0; i < 2; ++i) {
+        const char *bad = i ? "257" : "0.5";
+        CHECK(!setenv("N2T_TERM_FONT_SIZE", bad, 1));
+        CHECK(!n2t_gui_resolve_font(&c, NULL, &font, &size));
+        live.font_size = bad;
+        CHECK(!n2t_gui_resolve_font(&c, &live, &font, &size));
+        CHECK(!n2t_gui_measure_font(NULL, i ? 257 : 0.5f, NULL, NULL));
+    }
+    CHECK(!unsetenv("N2T_TERM_FONT_SIZE"));
+    n2t_gui_config_free(&c);
+
+    const char *bad_lua[] = {
+        "Config={gui={font_size=0.5}}", "Config={gui={font_size=257}}",
+        "Config = {", "Config={gui={width=0}}", "Config={gui={surface_id=1.5}}",
+        "Config={gui={resize_policy='bad'}}", "Config={gui={font_size=-1}}",
+        "Config={theme={bg='#abc'}}", "Config={theme={base0F='#abcdxy'}}",
+        "Config={theme={fg=4294967296}}"
+    };
+    for (size_t i = 0; i < SDL_arraysize(bad_lua); ++i) {
+        char bad_path[] = "/tmp/n2t-gui-XXXXXX";
+        write_lua(bad_path, bad_lua[i]);
+        CHECK(n2t_gui_config_defaults(&c) == 0);
+        int rc = n2t_gui_config_load_lua(&c, bad_path);
+        CHECK(unlink(bad_path) == 0);
+        n2t_gui_config_free(&c);
+        CHECK(rc == -1);
+    }
+    char *bad_cli[][2] = {
+        {"--font-size", "0.5"}, {"--font-size", "257"},
+        {"--width", "0"}, {"--height", "10px"}, {"--surface", "4294967296"},
+        {"--resize-policy", "bad"}, {"--font-size", "nan"}, {"--font-size", "0"}
+    };
+    for (size_t i = 0; i < SDL_arraysize(bad_cli); ++i) {
+        char *argv[] = {"test_gui", bad_cli[i][0], bad_cli[i][1], NULL};
+        CHECK(n2t_gui_config_defaults(&c) == 0);
+        CHECK(n2t_gui_config_parse_args(&c, 3, argv) == -1);
+        n2t_gui_config_free(&c);
+    }
+}
+
+static n2t_gui_mapped_event translate(SDL_Event e, float scale, uint16_t opcode)
+{
+    n2t_gui_mapped_event m;
+    CHECK(n2t_gui_translate_event(&e, scale, &m));
+    CHECK(m.opcode == opcode);
+    if (opcode) CHECK(!m.quit && !m.clipboard_sync);
+    return m;
+}
+
+
+static void test_mouse_visibility(void)
+{
+    SDL_Event e = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = "a"}};
+    CHECK(!n2t_gui_mouse_hidden(false, &e, false));
+    CHECK(n2t_gui_mouse_hidden(false, &e, true));
+    e = (SDL_Event){.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_LSHIFT}};
+    CHECK(!n2t_gui_mouse_hidden(false, &e, true));
+    e.key.scancode = SDL_SCANCODE_RETURN;
+    CHECK(n2t_gui_mouse_hidden(false, &e, true));
+    e.type = SDL_EVENT_KEY_UP;
+    CHECK(n2t_gui_mouse_hidden(true, &e, true));
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    CHECK(!n2t_gui_mouse_hidden(true, &e, true));
+}
+
+static void test_paste(void)
+{
+    n2t_gui_clipboard clip = {0};
+    SDL_Event e = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_V,
+                           .mod = SDL_KMOD_CTRL | SDL_KMOD_SHIFT}};
+    n2t_gui_mapped_event out = translate(e, 1, N2T_OP_KEY_EVENT);
+    CHECK(out.paste && out.key.action == N2T_KEY_ACTION_PRESS);
+    e.key.repeat = true;
+    CHECK(!n2t_gui_translate_event(&e, 1, &out));
+    e.type = SDL_EVENT_KEY_UP;
+    CHECK(!translate(e, 1, N2T_OP_KEY_EVENT).paste);
+    e = (SDL_Event){.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "界"}};
+    CHECK(!translate(e, 1, N2T_OP_TEXT_EDITING).paste);
+    CHECK(!n2t_gui_take_paste(&clip, 0, "x", 128, false, &out));
+    const char text[] = "é\n界\r\n🙂";
+    for (int desktop = 0; desktop <= 1; desktop++) {
+        uint32_t limit = sizeof text - 1 + (desktop ? 26 : 4);
+        uint64_t gesture = ++clip.generation;
+        CHECK(n2t_gui_take_paste(&clip, gesture, text, limit, desktop, &out));
+        CHECK(out.opcode == N2T_OP_TEXT_INPUT && out.text.text.len == sizeof text - 1);
+        CHECK(!memcmp(out.text.text.data, text, sizeof text - 1));
+        CHECK(!n2t_gui_take_paste(&clip, gesture, text, limit, desktop, &out));
+        gesture = ++clip.generation;
+        CHECK(!n2t_gui_take_paste(&clip, gesture, text, limit - 1, desktop, &out));
+        CHECK(!n2t_gui_take_paste(&clip, gesture, "x", limit, desktop, &out));
+        gesture = ++clip.generation;
+        CHECK(!n2t_gui_take_paste(&clip, gesture, "x", 1, desktop, &out));
+    }
+    const char *bad[] = {NULL, "", "\xc0\x80", "\xed\xa0\x80", "ok\xf0\x9f"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        uint64_t gesture = ++clip.generation;
+        CHECK(!n2t_gui_take_paste(&clip, gesture, bad[i], 128, false, &out));
+    }
+
+    /* A focus/scene change while SDL is reading cancels even a same-ID return. */
+    uint64_t gesture = ++clip.generation;
+    clip.requested = gesture;
+    clip.outstanding = 1;
+    ++clip.generation;
+    CHECK(!n2t_gui_take_paste(&clip, gesture, text, 128, true, &out));
+    CHECK(!n2t_gui_clipboard_reply(&clip));
+    /* Refocus before the old GET completes. Only the latest reply may apply. */
+    clip.outstanding = 2;
+    clip.requested = ++clip.generation;
+    CHECK(!n2t_gui_clipboard_reply(&clip));
+    CHECK(n2t_gui_clipboard_reply(&clip));
+    CHECK(!n2t_gui_clipboard_reply(&clip));
+}
+
+static void test_input(void)
+{
+    CHECK(n2t_gui_map_mods(SDL_KMOD_RSHIFT) == N2T_MOD_SHIFT);
+    CHECK(n2t_gui_map_mods(SDL_KMOD_LCTRL) == N2T_MOD_CTRL);
+    CHECK(n2t_gui_map_mods(SDL_KMOD_RALT) == N2T_MOD_ALT);
+    CHECK(n2t_gui_map_mods(SDL_KMOD_LGUI) == N2T_MOD_SUPER);
+    CHECK(n2t_gui_map_mods(SDL_KMOD_CAPS | SDL_KMOD_NUM) == 0);
+    SDL_Event e = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_A, .scancode = SDL_SCANCODE_A,
+                           .mod = SDL_KMOD_LSHIFT | SDL_KMOD_RCTRL | SDL_KMOD_LALT | SDL_KMOD_RGUI}};
+    n2t_gui_mapped_event m = translate(e, 1, N2T_OP_KEY_EVENT);
+    CHECK(m.keysym == SDLK_A && m.scancode == SDL_SCANCODE_A && m.key.hid_usage == 4);
+    CHECK(m.key.modifiers == (N2T_MOD_SHIFT | N2T_MOD_CTRL | N2T_MOD_ALT | N2T_MOD_SUPER));
+    CHECK(m.key.action == N2T_KEY_ACTION_PRESS);
+    e.key.repeat = true;
+    CHECK(translate(e, 1, N2T_OP_KEY_EVENT).key.action == N2T_KEY_ACTION_REPEAT);
+    e.type = SDL_EVENT_KEY_UP;
+    CHECK(translate(e, 1, N2T_OP_KEY_EVENT).key.action == N2T_KEY_ACTION_RELEASE);
+
+    /* A layout-specific symbol must leave the physical mux binding intact. */
+    e = (SDL_Event){.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_SPACE,
+                            .scancode = SDL_SCANCODE_SPACE, .mod = SDL_KMOD_RCTRL | SDL_KMOD_CAPS}};
+    m = translate(e, 1, N2T_OP_KEY_EVENT);
+    CHECK(m.key.hid_usage == 44 && m.key.modifiers == N2T_MOD_CTRL);
+    e.key = (SDL_KeyboardEvent){.type = SDL_EVENT_KEY_DOWN, .key = 0x0441,
+                                .scancode = SDL_SCANCODE_C};
+    m = translate(e, 1, N2T_OP_KEY_EVENT);
+    CHECK(m.keysym == 0x0441 && m.key.hid_usage == 6 && !m.key.modifiers);
+
+    const char utf8[] = "é界🙂";
+    e = (SDL_Event){.text = {.type = SDL_EVENT_TEXT_INPUT, .text = utf8}};
+    m = translate(e, 1, N2T_OP_TEXT_INPUT);
+    CHECK(m.text.text.data == utf8 && m.text.text.len == sizeof utf8 - 1);
+    e.text.text = NULL;
+    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+
+    e = (SDL_Event){.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = utf8, .start = 1, .length = 2}};
+    m = translate(e, 1, N2T_OP_TEXT_EDITING);
+    CHECK(m.editing.text.len == sizeof utf8 - 1 && m.editing.start == 1 && m.editing.length == 2);
+    e.edit.length = 3;
+    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+    e.edit.text = "";
+    e.edit.start = e.edit.length = -1;
+    m = translate(e, 1, N2T_OP_TEXT_EDITING);
+    CHECK(!m.editing.text.len && !m.editing.start && !m.editing.length);
+
+    e = (SDL_Event){.motion = {.type = SDL_EVENT_MOUSE_MOTION, .x = 3, .y = 7}};
+    m = translate(e, 1.5f, N2T_OP_POINTER_EVENT);
+    CHECK(m.pointer.action == N2T_POINTER_ACTION_MOVE && !m.pointer.modifiers && !m.pointer.button);
+    CHECK(m.pointer.x == 4.5f && m.pointer.y == 10.5f);
+    CHECK(translate(e, NAN, N2T_OP_POINTER_EVENT).pointer.x == 3);
+    for (int button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_RIGHT; button++) {
+        e.motion.state = SDL_BUTTON_MASK(button);
+        m = translate(e, 1, N2T_OP_POINTER_EVENT);
+        CHECK(m.pointer.action == N2T_POINTER_ACTION_MOVE && m.pointer.button == button);
+    }
+    e.motion.state = SDL_BUTTON_LMASK | SDL_BUTTON_RMASK;
+    CHECK(translate(e, 1, N2T_OP_POINTER_EVENT).pointer.button == SDL_BUTTON_LEFT);
+    e.motion.state = SDL_BUTTON_X1MASK;
+    CHECK(!translate(e, 1, N2T_OP_POINTER_EVENT).pointer.button);
+    for (int i = 0; i < 2; ++i) {
+        e = (SDL_Event){.button = {.type = i ? SDL_EVENT_MOUSE_BUTTON_UP : SDL_EVENT_MOUSE_BUTTON_DOWN,
+                                  .button = SDL_BUTTON_RIGHT, .x = 2.5f, .y = 6}};
+        m = translate(e, 2, N2T_OP_POINTER_EVENT);
+        CHECK(m.pointer.action == (i ? N2T_POINTER_ACTION_RELEASE : N2T_POINTER_ACTION_PRESS));
+        CHECK(m.pointer.button == SDL_BUTTON_RIGHT && m.pointer.x == 5 && m.pointer.y == 12);
+        e.type = i ? SDL_EVENT_WINDOW_MOUSE_LEAVE : SDL_EVENT_WINDOW_MOUSE_ENTER;
+        m = translate(e, 2, N2T_OP_POINTER_EVENT);
+        CHECK(m.pointer.action == (i ? N2T_POINTER_ACTION_LEAVE : N2T_POINTER_ACTION_ENTER));
+        CHECK(!m.pointer.x && !m.pointer.y && !m.pointer.button && !m.pointer.modifiers);
+
+        e = (SDL_Event){.wheel = {.type = SDL_EVENT_MOUSE_WHEEL, .x = 1.25f, .y = -2,
+                                 .mouse_x = 5, .mouse_y = 8,
+                                 .direction = i ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL}};
+        m = translate(e, 1.5f, N2T_OP_SCROLL_EVENT);
+        CHECK(m.scroll.dx == (i ? -1.25f : 1.25f) && m.scroll.dy == (i ? 2 : -2));
+        CHECK(m.scroll_x == 7.5f && m.scroll_y == 12);
+        e.type = i ? SDL_EVENT_WINDOW_FOCUS_LOST : SDL_EVENT_WINDOW_FOCUS_GAINED;
+        CHECK(translate(e, 1, N2T_OP_FOCUS_EVENT).focus.focused == !i);
+    }
+    e = (SDL_Event){.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 101, .data2 = 80}};
+    m = translate(e, 1.5f, N2T_OP_RESIZE_EVENT);
+    CHECK(m.resize.width == 152 && m.resize.height == 120 && m.resize.scale == 1.5f);
+    e.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+    m = translate(e, 2, N2T_OP_RESIZE_EVENT);
+    CHECK(m.resize.width == 101 && m.resize.height == 80 && m.resize.scale == 2);
+    e.type = SDL_EVENT_CLIPBOARD_UPDATE;
+    m = translate(e, 1, 0);
+    CHECK(m.clipboard_sync && !m.quit);
+    e.type = SDL_EVENT_QUIT;
+    m = translate(e, 1, 0);
+    CHECK(m.quit && !m.clipboard_sync);
+    e.type = SDL_EVENT_USER;
+    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+    CHECK(!m.opcode && !m.quit && !m.clipboard_sync);
+}
+
+static const struct {
+    const char *uri;
+    bool read_only;
+    int top;
+} viewer_cases[] = {
+    {"unix://", false, 0},
+    {"unix:///tmp/n2t.sock", false, 0},
+    {"ssh://dev/LOCAL", false, 4},
+    {"tcp://dev:7420", false, 4},
+    {NULL, false, 4},
+    {"unix://", true, 4},
+    {"ssh://dev", true, 4},
+};
+
+static void test_viewer_input(void)
+{
+    CHECK(n2t_gui_origin_height(NULL) == 0);
+    for (size_t i = 0; i < SDL_arraysize(viewer_cases); ++i) {
+        n2t_origin origin = n2t_origin_parse(viewer_cases[i].uri, viewer_cases[i].read_only);
+        int top = viewer_cases[i].top;
+        SDL_Rect content = n2t_gui_content(800, top + 600, &origin);
+        CHECK(content.x == 0 && content.y == top && content.w == 800 && content.h == 600);
+        CHECK(n2t_gui_content(800, 3, &origin).h == (top ? 0 : 3));
+        SDL_Event e = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                  .x = 100, .y = top / 2.0f}};
+        n2t_gui_mapped_event m = translate(e, 2, N2T_OP_POINTER_EVENT);
+        CHECK(n2t_gui_viewer_event(&m, content, 0, 0));
+        CHECK(m.pointer.x == 200 && m.pointer.y == 0);
+        e.button.y += 120;
+        m = translate(e, 2, N2T_OP_POINTER_EVENT);
+        CHECK(n2t_gui_viewer_event(&m, content, 320, 300));
+        CHECK(m.pointer.x == 60 && m.pointer.y == 120);
+        m.pointer.y = top - 1;
+        CHECK(!n2t_gui_viewer_event(&m, content, 0, 0) && m.outside_canvas);
+        m.pointer.action = N2T_POINTER_ACTION_RELEASE;
+        CHECK(n2t_gui_viewer_event(&m, content, 0, 0) && m.pointer.y == 0);
+
+        e = (SDL_Event){.wheel = {.type = SDL_EVENT_MOUSE_WHEEL, .y = -2,
+                                 .mouse_x = 100, .mouse_y = top / 2.0f + 120}};
+        m = translate(e, 2, N2T_OP_SCROLL_EVENT);
+        CHECK(n2t_gui_viewer_event(&m, content, 320, 300));
+        CHECK(m.scroll_x == 60 && m.scroll_y == 120 && m.scroll.dy == -2);
+        m.scroll_y = top - 1;
+        CHECK(!n2t_gui_viewer_event(&m, content, 0, 0));
+    }
+}
+
+static void test_canvas_input(void)
+{
+    SDL_Rect rect = n2t_gui_fit_canvas(800, 600, 320, 300);
+    CHECK(rect.x == 80 && rect.y == 0 && rect.w == 640 && rect.h == 600);
+    SDL_Event e = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                              .x = 100, .y = 120}};
+    n2t_gui_mapped_event m = translate(e, 2, N2T_OP_POINTER_EVENT);
+    CHECK(n2t_gui_canvas_event(&m, rect, 320, 300));
+    CHECK(m.pointer.x == 60 && m.pointer.y == 120);
+    m.pointer.x = 79;
+    CHECK(!n2t_gui_canvas_event(&m, rect, 320, 300));
+    m.pointer.action = N2T_POINTER_ACTION_MOVE;
+    m.pointer.x = 720;
+    CHECK(!n2t_gui_canvas_event(&m, rect, 320, 300));
+    m.pointer.action = N2T_POINTER_ACTION_RELEASE;
+    m.pointer.x = 750;
+    CHECK(n2t_gui_canvas_event(&m, rect, 320, 300));
+    CHECK(m.pointer.x >= 319 && m.pointer.x < 320);
+
+    rect = n2t_gui_fit_canvas(400, 400, 800, 480);
+    CHECK(rect.x == 0 && rect.y == 80 && rect.w == 400 && rect.h == 240);
+    e = (SDL_Event){.wheel = {.type = SDL_EVENT_MOUSE_WHEEL, .x = 1.25f, .y = -2,
+                             .mouse_x = 50, .mouse_y = 140}};
+    m = translate(e, 1, N2T_OP_SCROLL_EVENT);
+    CHECK(n2t_gui_canvas_event(&m, rect, 800, 480));
+    CHECK(m.scroll_x == 100 && m.scroll_y == 120);
+    CHECK(m.scroll.dx == 1.25f && m.scroll.dy == -2);
+    m.scroll_y = 320;
+    CHECK(!n2t_gui_canvas_event(&m, rect, 800, 480));
+
+    /* A drag released in the margin reaches the last logical pixel even at 4:1. */
+    rect = n2t_gui_fit_canvas(160, 96, 512, 384);
+    e = (SDL_Event){.button = {.type = SDL_EVENT_MOUSE_BUTTON_UP, .button = SDL_BUTTON_LEFT,
+                               .x = 75, .y = 23.25f}};
+    m = translate(e, 2, N2T_OP_POINTER_EVENT);
+    CHECK(n2t_gui_canvas_event(&m, rect, 512, 384) && m.outside_canvas);
+    CHECK(m.pointer.x >= 511 && m.pointer.x < 512 && m.pointer.y == 186);
+
+    e = (SDL_Event){.motion = {.type = SDL_EVENT_MOUSE_MOTION, .x = 71.5f, .y = 47.5f}};
+    m = translate(e, 2, N2T_OP_POINTER_EVENT);
+    CHECK(n2t_gui_canvas_event(&m, rect, 512, 384) && !m.outside_canvas);
+    CHECK(m.pointer.x == 508 && m.pointer.y == 380);
+}
+
+static void submit(n2t_gui_renderer *r, uint32_t id, n2t_draw_builder *b)
+{
+    n2t_bytes list;
+    CHECK(n2t_draw_builder_finish(b, &list) == 0);
+    CHECK(n2t_gui_renderer_apply_draw_list(r, id, list.data, list.len) == 0);
+    CHECK(n2t_gui_renderer_apply_draw_list(r, id, list.data, list.len - 1) < 0);
+    n2t_draw_builder_reset(b);
+}
+
+static void draw_lists(n2t_gui_renderer *r)
+{
+    n2t_draw_builder b;
+    CHECK(n2t_draw_builder_init(&b) == 0);
+    CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE01}) == 0);
+    CHECK(n2t_draw_builder_clip_push(&b, &(n2t_draw_clip_push){8, 8, 8, 8}) == 0);
+    CHECK(n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 24, 24, N2T_GOGH_BASE08}) == 0);
+    CHECK(n2t_draw_builder_clip_pop(&b, &(n2t_draw_clip_pop){0}) == 0);
+    CHECK(n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){24, 4, 16, 16, N2T_GOGH_BASE09}) == 0);
+    CHECK(n2t_draw_builder_rounded_rect(&b, &(n2t_draw_rounded_rect){
+        48, 4, 20, 20, 8, N2T_GOGH_BASE0A}) == 0);
+    CHECK(n2t_draw_builder_line(&b, &(n2t_draw_line){76, 8, 96, 8, 1, N2T_GOGH_BASE0B}) == 0);
+
+    uint8_t bytes[128];
+    n2t_cell cell = {.fg = N2T_GOGH_BASE07, .bg = N2T_GOGH_BASE0F,
+                     .style = N2T_CELL_STYLE_BOLD | N2T_CELL_STYLE_UNDERLINE,
+                     .grapheme = {"M", 1}};
+    int first = n2t_encode_cell(bytes, sizeof bytes, &cell);
+    CHECK(first > 0);
+    cell.col = 1;
+    cell.style = N2T_CELL_STYLE_ITALIC | N2T_CELL_STYLE_STRIKETHROUGH;
+    cell.grapheme = (n2t_string){" ", 1};
+    int second = n2t_encode_cell(bytes + first, sizeof bytes - first, &cell);
+    CHECK(second > 0);
+    CHECK(n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+        4, 32, 16, 24, {bytes, (uint32_t)(first + second)}}) == 0);
+    CHECK(n2t_draw_builder_text_run(&b, &(n2t_draw_text_run){
+        .x = 48, .y = 32, .size = 14, .color = N2T_GOGH_BASE07, .text = {"Hi", 2}}) == 0);
+    submit(r, ROOT, &b);
+    CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE0C}) == 0);
+    submit(r, BACK, &b);
+    CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE0D}) == 0);
+    submit(r, FRONT, &b);
+    n2t_draw_builder_free(&b);
+}
+
+static void upload_tiles(n2t_gui_renderer *r)
+{
+    const uint16_t flags[] = {0, N2T_FLAG_COMPRESSED_LZ4, N2T_FLAG_COMPRESSED_ZSTD};
+    const uint16_t formats[] = {N2T_PIXEL_FORMAT_RGBA8, N2T_PIXEL_FORMAT_BGRA8, N2T_PIXEL_FORMAT_RGB8};
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            uint8_t raw[4 * 20] = {0}, encoded[256];
+            uint8_t rgba[] = {0x10 + row, 0x20 + col, 0x30, 0xff};
+            uint8_t bgra[] = {0x30, 0x20 + col, 0x10 + row, 0xff};
+            int bpp = col == 2 ? 3 : 4;
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x)
+                    memcpy(raw + y * 20 + x * bpp, col == 1 ? bgra : rgba, bpp);
+            int n = n2t_raster_compress(flags[row], encoded, sizeof encoded, raw, sizeof raw);
+            CHECK(n > 0);
+            n2t_raster_tile t = {.x = col * 4, .y = row * 4, .w = 4, .h = 4,
+                                 .stride = 20, .format = formats[col], .pixels = {encoded, n}};
+            CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, flags[row], &t) == 0);
+            --t.pixels.len;
+            CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, flags[row], &t) < 0);
+        }
+    }
+    uint8_t pixel[4] = {0};
+    n2t_raster_tile t = {.w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
+                         .pixels = {pixel, sizeof pixel}};
+    t.x = -1;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, 0, &t) == -EINVAL);
+    t.x = INT32_MAX;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, 0, &t) == -EINVAL);
+    t.x = 0;
+    t.stride = 3;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, 0, &t) == -EINVAL);
+    t.stride = 4;
+    t.format = UINT16_MAX;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, TILES, 0, &t) == -EINVAL);
+    CHECK(n2t_gui_renderer_commit_frame(r, TILES) == 0);
+}
+
+static void check_closed(int fd)
+{
+    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+}
+
+static n2t_bytes receive_event(n2t_client *peer, uint32_t id, uint16_t opcode)
+{
+    n2t_header h;
+    const uint8_t *p;
+    size_t len;
+    int fd;
+    CHECK(n2t_client_step(peer, 1000) == 1);
+    CHECK(n2t_client_poll_frame(peer, &h, &p, &len, &fd) == 1);
+    CHECK(h.target_id == id && h.opcode == opcode && fd == -1);
+    return (n2t_bytes){p, len};
+}
+
+static void test_dispatch_shm(app *a, n2t_client *peer, uint32_t id, uint32_t width, bool skip)
+{
+    n2t_shm_attach attach = {.buffer_id = 10 + id, .width = width, .height = 8,
+                             .stride = width * 4, .size = width * 32, .format = N2T_PIXEL_FORMAT_RGBA8};
+    n2t_shm_damage damage = {.buffer_id = attach.buffer_id, .w = width, .h = 8, .sequence = 20 + id};
+    int fd = n2t_shm_snapshot_fd(attach.size);
+    CHECK(fd >= 0 && !n2t_shm_publish(fd));
+    CHECK(!n2t_client_send_shm_attach(peer, id, &attach, fd));
+    CHECK(!close(fd));
+    CHECK(!n2t_client_send_shm_damage(peer, id, &damage));
+    CHECK(!n2t_client_frame_commit(peer, id, damage.sequence));
+    CHECK(!n2t_client_flush(peer, 0));
+    snapshot_fd = -1;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(snapshot_fd >= 0 && a->shm_skip == skip);
+    check_closed(snapshot_fd);
+    n2t_bytes data = receive_event(peer, id, N2T_OP_SHM_RELEASE);
+    n2t_shm_release release;
+    CHECK(n2t_decode_shm_release(&release, data.data, data.len) == (int)data.len);
+    CHECK(release.buffer_id == attach.buffer_id);
+    data = receive_event(peer, id, N2T_OP_FRAME_ACK);
+    n2t_frame_ack ack;
+    CHECK(n2t_decode_frame_ack(&ack, data.data, data.len) == (int)data.len);
+    CHECK(ack.sequence == damage.sequence && !n2t_client_step(peer, 0));
+}
+
+static void test_detach(app *a, n2t_client *peer)
+{
+    a->session = 6;
+    n2t_surface_configure m = {.width = 16385, .height = 8, .scale = 1};
+    CHECK(!configure(a, 10, m) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    receive_event(peer, 10, N2T_OP_FOCUS_EVENT);
+    receive_event(peer, 10, N2T_OP_RESIZE_EVENT);
+    uint8_t pixel[4] = {0};
+    n2t_raster_tile tile = {.x = 16384, .w = 1, .h = 1, .stride = 4,
+                            .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {pixel, sizeof pixel}};
+    CHECK(!n2t_client_send_raster_tile(peer, 10, &tile, 0));
+    CHECK(!n2t_client_frame_commit(peer, 10, 29));
+    CHECK(!n2t_client_flush(peer, 0) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    receive_event(peer, 10, N2T_OP_FRAME_ACK);
+    test_dispatch_shm(a, peer, 10, m.width, true);
+    m.width = 8;
+    CHECK(!configure(a, 10, m) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    test_dispatch_shm(a, peer, 10, m.width, false);
+    CHECK(!configure(a, 11, m));
+    CHECK(!dispatch(a, (n2t_header){.opcode = N2T_OP_SURFACE_DESTROY, .target_id = 10},
+                    NULL, 0, NULL));
+    uint8_t buf[32];
+    int len = n2t_encode_surface_configure(buf, sizeof buf, &m);
+    CHECK(len > 0 && !dispatch(a, (n2t_header){.opcode = N2T_OP_SURFACE_CONFIGURE, .target_id = 11},
+                              buf, len, NULL));
+    CHECK(!a->root && !n2t_client_flush(a->client, 0));
+    receive_event(peer, 6, N2T_OP_SESSION_DETACH);
+    CHECK(!n2t_client_step(peer, 0));
+    a->retry = 0;
+}
+
+static void expect_pixel(SDL_Surface *s, int x, int y, uint32_t expected);
+
+static void test_probe(app *a, n2t_client *peer)
+{
+    a->cfg.surface_id = ROOT;
+    a->origin = n2t_origin_parse("unix://", true);
+    a->sessions = malloc(sizeof *a->sessions);
+    CHECK(a->sessions);
+    a->sessions[0] = 7;
+    a->count = 1;
+    CHECK(!join_next(a));
+    n2t_surface_configure m = {.width = 8, .height = 8, .scale = 1};
+    CHECK(!configure(a, TILES, m) && !a->root);
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}));
+    CHECK(!n2t_client_send_draw_list(peer, TILES, &b));
+    CHECK(!n2t_client_frame_commit(peer, TILES, 1));
+    CHECK(!n2t_client_flush(peer, 0) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    receive_event(peer, 7, N2T_OP_SESSION_ATTACH);
+    receive_event(peer, ROOT, N2T_OP_SURFACE_ATTACH);
+    receive_event(peer, TILES, N2T_OP_FRAME_ACK);
+    CHECK(!configure(a, ROOT, m) && a->root == ROOT);
+    n2t_draw_builder_reset(&b);
+    CHECK(!n2t_draw_builder_blit_surface(&b, &(n2t_draw_blit_surface){.source_id = TILES, .w = 8, .h = 8}));
+    submit(a->renderer, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_render_only(a->renderer, ROOT, 8, 4));
+    SDL_Surface *pixels = SDL_RenderReadPixels(a->sdl, NULL);
+    CHECK(pixels);
+    expect_pixel(pixels, 1, 1, N2T_GOGH_BASE08);
+    SDL_DestroySurface(pixels);
+}
+
+static void test_clipboard_wire(app *a, n2t_client *peer)
+{
+    keyboard_focus = a->window;
+    CHECK(SDL_AppEvent(a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
+    SDL_Event update = {.clipboard = {.type = SDL_EVENT_CLIPBOARD_UPDATE, .owner = false}};
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE);
+    keyboard_focus = NULL;
+    CHECK(!n2t_client_flush(a->client, 0));
+    receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
+    const char expected[] = "text/plain;charset=utf-8";
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_CLIPBOARD_GET);
+    n2t_clipboard_get get;
+    CHECK(n2t_decode_clipboard_get(&get, data.data, data.len) == (int)data.len);
+    CHECK(get.mime.len == sizeof expected - 1 && !memcmp(get.mime.data, expected, get.mime.len));
+    data = receive_event(peer, ROOT, N2T_OP_CLIPBOARD_SET);
+    n2t_clipboard_set set;
+    CHECK(n2t_decode_clipboard_set(&set, data.data, data.len) == (int)data.len);
+    CHECK(set.mime.len == sizeof expected - 1 && !memcmp(set.mime.data, expected, set.mime.len));
+    CHECK(set.data.len == 6 && !memcmp(set.data.data, "copied", 6));
+}
+
+static void test_restore_write(app *a, n2t_client *peer)
+{
+    n2t_header h = {.opcode = N2T_OP_SHARE_POLICY, .target_id = a->session};
+    uint8_t buf[8];
+    int len = n2t_encode_share_policy(buf, sizeof buf, &(n2t_share_policy){0});
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL) && writable(a));
+    CHECK(!dispatch(a, h, buf, len, NULL));
+    CHECK(!n2t_client_flush(a->client, 0));
+    receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_RESIZE_EVENT);
+    n2t_resize_event resize;
+    CHECK(n2t_decode_resize_event(&resize, data.data, data.len) == (int)data.len);
+    CHECK(resize.width == 32 && resize.height == N2T_GUI_ORIGIN_HEIGHT);
+    CHECK(!n2t_client_step(peer, 0));
+}
+
+static int test_titles(app *a)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    char value[32];
+    snprintf(value, sizeof value, "%d", pair[0]);
+    CHECK(!setenv("N2T_DESKTOP_TITLE_FD", value, 1));
+    n2t_desktop_title_fd = desktop_fd("N2T_DESKTOP_TITLE_FD", true);
+    CHECK(!unsetenv("N2T_DESKTOP_TITLE_FD"));
+    CHECK(n2t_desktop_title_fd == pair[0]);
+    CHECK(fcntl(pair[0], F_GETFD) & FD_CLOEXEC);
+    CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
+    CHECK(send(pair[1], "old\n", 4, 0) == 4);
+    CHECK(send(pair[1], "new\n", 4, 0) == 4);
+    CHECK(!close(pair[1]));
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(!strcmp(SDL_GetWindowTitle(a->window), "new"));
+    CHECK(n2t_desktop_title_fd == pair[0]);
+    return pair[0];
+}
+
+static void test_empty_release(app *a, n2t_client *peer)
+{
+    n2t_gui_mapped_event event = {.opcode = N2T_OP_POINTER_EVENT,
+        .pointer = {.action = N2T_POINTER_ACTION_PRESS, .button = SDL_BUTTON_LEFT,
+                    .x = 15.5f, .y = 2.5f}};
+    CHECK(!send_event(a, &event) && a->pressed == SDL_BUTTON_LMASK);
+    a->origin = n2t_origin_parse("ssh://dev", false);
+    event.pointer.action = N2T_POINTER_ACTION_RELEASE;
+    event.pointer.x = event.pointer.y = 0;
+    CHECK(!send_event(a, &event) && !a->pressed && !a->hovering);
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    n2t_pointer_event pointer;
+    CHECK(n2t_decode_pointer_event(&pointer, data.data, data.len) == (int)data.len);
+    CHECK(pointer.action == N2T_POINTER_ACTION_RELEASE && pointer.button == SDL_BUTTON_LEFT);
+    CHECK(pointer.x == 3 && pointer.y == 5);
+    data = receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    CHECK(n2t_decode_pointer_event(&pointer, data.data, data.len) == (int)data.len);
+    CHECK(pointer.action == N2T_POINTER_ACTION_LEAVE);
+}
+
+static void test_viewer_wait(app *a, n2t_client *peer)
+{
+    delays = waits = 0;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(delays == 1 && !waits);
+
+    n2t_gui_mapped_event input = {.opcode = N2T_OP_TEXT_INPUT, .text = {{"x", 1}}};
+    CHECK(!send_event(a, &input));
+    reply_peer = peer;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    reply_peer = NULL;
+    CHECK(delays == 1 && waits == 1 && !a->submitted_input);
+    receive_event(peer, ROOT, N2T_OP_TEXT_INPUT);
+    receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+
+    char buf[4096] = {0};
+    while (send(n2t_client_write_fd(a->client), buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+    CHECK(!n2t_client_send_focus(a->client, ROOT, true));
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(delays == 1 && waits == 2 && n2t_client_want_write(a->client));
+}
+
+static int upload_shm(n2t_gui_renderer *r)
+{
+    n2t_shm_attach a = {.buffer_id = 17, .width = 8, .height = 8,
+                        .stride = 32, .size = 8 * 32, .format = N2T_PIXEL_FORMAT_RGBA8};
+    CHECK(!n2t_gui_renderer_configure(r, SHARED, 8, 8));
+    int source = n2t_shm_snapshot_fd(a.size);
+    CHECK(source >= 0);
+    CHECK(pwrite(source, (uint8_t[]){0x41, 0x72, 0xbc, 0xff}, 4, 4 * a.stride + 3 * 4) == 4);
+    CHECK(n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, source) == -EPERM);
+#ifdef F_ADD_SEALS
+    CHECK(!fcntl(source, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW));
+    CHECK(n2t_shm_check_snapshot(source, a.size) == -EPERM);
+#endif
+    CHECK(!n2t_shm_publish(source));
+    CHECK(n2t_shm_check_snapshot(source, a.size - 1) == -EINVAL);
+    CHECK(n2t_shm_check_snapshot(source, a.size + 1) == -EINVAL);
+    int fd = dup(source);
+    CHECK(fd >= 0);
+    CHECK(n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, fd) == 0);
+    CHECK(n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, source) == -EEXIST);
+    n2t_shm_damage d = {.buffer_id = 17, .x = 2, .y = 3, .w = 7, .h = 3, .sequence = 1};
+    CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == -EINVAL);
+    d.w = 4;
+    CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == 0);
+    CHECK(pwrite(source, "x", 1, 0) == -1 && errno == EPERM);
+    CHECK(n2t_gui_renderer_release_shm(r, SHARED, 17) == 0);
+    check_closed(fd);
+    CHECK(n2t_gui_renderer_apply_shm_damage(r, SHARED, &d) == -ENOENT);
+    CHECK(n2t_gui_renderer_commit_frame(r, SHARED) == 0);
+
+    /* Leave a second mapping attached for surface removal. */
+    fd = dup(source);
+    CHECK(fd >= 0);
+    CHECK(n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, fd) == 0);
+    CHECK(!close(source));
+    return fd;
+}
+
+static void test_callbacks(void)
+{
+    n2t_transport *viewer, *server;
+    CHECK(!n2t_transport_socketpair(&viewer, &server));
+    n2t_client *peer = n2t_client_from_transport(server);
+    app *a = calloc(1, sizeof *a);
+    CHECK(a);
+    a->client = n2t_client_from_transport(viewer);
+    a->ready = true;
+    a->close_fd = -1;
+    a->cfg.title = strdup("n2t");
+    a->origin = n2t_origin_parse("unix://", false);
+    CHECK(a->cfg.title);
+    CHECK(peer && a->client);
+    SDL_Surface *target = SDL_CreateSurface(32, N2T_GUI_ORIGIN_HEIGHT, SDL_PIXELFORMAT_RGBA32);
+    CHECK(target);
+    a->sdl = SDL_CreateSoftwareRenderer(target);
+    a->renderer = n2t_gui_renderer_create(a->sdl, NULL, 16, NULL);
+    CHECK(a->renderer);
+    a->window = SDL_CreateWindow("n2t", 32, 32, SDL_WINDOW_HIDDEN);
+    CHECK(a->window);
+    test_detach(a, peer);
+    test_dispatch_shm(a, peer, TILES, 8, true);
+    test_probe(a, peer);
+    test_dispatch_shm(a, peer, ROOT, 8, false);
+    test_restore_write(a, peer);
+    test_clipboard_wire(a, peer);
+    int title_fd = test_titles(a);
+    test_empty_release(a, peer);
+    test_viewer_wait(a, peer);
+
+    int fd = upload_shm(a->renderer);
+    a->pending_move = true;
+    CHECK(!leave(a) && !a->pending_move && !a->root);
+    check_closed(fd);
+    SDL_AppQuit(a, SDL_APP_SUCCESS);
+    CHECK(n2t_desktop_title_fd == -1);
+    check_closed(title_fd);
+    n2t_client_destroy(peer);
+    SDL_DestroySurface(target);
+}
+
+static uint32_t pixel(SDL_Surface *s, int x, int y)
+{
+    Uint8 r, g, b, a;
+    CHECK(SDL_ReadSurfacePixel(s, x, y, &r, &g, &b, &a));
+    return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | a;
+}
+
+static void expect_pixel(SDL_Surface *s, int x, int y, uint32_t expected)
+{
+    uint32_t actual = pixel(s, x, y);
+    if (actual != expected) {
+        fprintf(stderr, "pixel (%d,%d) expected %08x, got %08x\n", x, y, expected, actual);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static SDL_Surface *snapshot(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    CHECK(n2t_gui_renderer_render_only(r, ROOT, WIDTH, HEIGHT) == 0);
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    return s;
+}
+
+static void test_zstd_replay(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    uint8_t base[12 * 4 * 4], patch[4 * 4 * 4], compressed[128], payload[192];
+    memset(base, 0xff, sizeof base);
+    n2t_raster_tile tile = {.w = 12, .h = 4, .stride = 48, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {base, sizeof base}};
+    CHECK(n2t_gui_renderer_configure(r, ROOT, 12, 4) == 0);
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+
+    for (size_t i = 0; i < sizeof patch; i += 4)
+        memcpy(patch + i, (uint8_t[]){0x12, 0x34, 0x56, 0xff}, 4);
+    const uint16_t flags = N2T_FLAG_COMPRESSED_ZSTD;
+    int n = n2t_raster_compress(flags, compressed, sizeof compressed, patch, sizeof patch);
+    CHECK(n > 0 && (size_t)n < sizeof patch);
+    tile.w = 4;
+    tile.stride = 16;
+    tile.pixels.data = compressed;
+    tile.pixels.len = n;
+    int len = n2t_encode_raster_tile(payload, sizeof payload, &tile);
+    CHECK(len > 0 && n2t_decode_raster_tile(&tile, payload, len) == len);
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, flags, &tile) == 0);
+
+    /* A rejected middle tile must leave the retained pixels intact. */
+    tile.x = 4;
+    tile.stride = 20;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, flags, &tile) == -EINVAL);
+    tile.stride = 16;
+    --tile.pixels.len;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, flags, &tile) < 0);
+    ++tile.pixels.len;
+    tile.x = 8;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, flags, &tile) == 0);
+    SDL_Surface *s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0xffffffff);
+    expect_pixel(s, 11, 3, 0xffffffff);
+    SDL_DestroySurface(s);
+
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x123456ff);
+    expect_pixel(s, 4, 0, 0xffffffff);
+    expect_pixel(s, 11, 3, 0x123456ff);
+    SDL_DestroySurface(s);
+    CHECK(n2t_gui_renderer_remove_surface(r, ROOT) == 0);
+}
+
+static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    uint8_t rgba[] = {0x10, 0x20, 0x30, 0xff};
+    n2t_raster_tile tile = {.w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {rgba, sizeof rgba}};
+    CHECK(n2t_gui_renderer_configure(r, ROOT, 4, 4) == 0);
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    rgba[0] = 0x40;
+    tile.x = 2;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, BACK) == 0);
+    SDL_Surface *s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x102030ff);
+    expect_pixel(s, 2, 0, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x102030ff);
+    expect_pixel(s, 2, 0, 0x402030ff);
+    SDL_DestroySurface(s);
+
+    tile.x = 0;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x102030ff);
+    SDL_DestroySurface(s);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x402030ff);
+    expect_pixel(s, 2, 0, 0x402030ff);
+    SDL_DestroySurface(s);
+
+    tile.x = 3;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    CHECK(n2t_gui_renderer_configure(r, ROOT, 6, 4) == 0);
+    tile.x = 0;
+    CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x402030ff);
+    expect_pixel(s, 2, 0, N2T_GOGH_BASE00);
+    expect_pixel(s, 3, 0, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(n2t_gui_renderer_remove_surface(r, ROOT) == 0);
+}
+
+static void test_retained_draw_lists(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    n2t_draw_builder b;
+    n2t_bytes list;
+    CHECK(n2t_draw_builder_init(&b) == 0);
+    CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE01}) == 0);
+    submit(r, ROOT, &b);
+
+    CHECK(n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}) == 0);
+    CHECK(n2t_draw_builder_finish(&b, &list) == 0);
+    CHECK(n2t_gui_renderer_stage_draw_list(r, ROOT, list.data, list.len) == 0);
+    n2t_draw_builder_reset(&b);
+    CHECK(n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 8, 8, N2T_GOGH_BASE09}) == 0);
+    CHECK(n2t_draw_builder_finish(&b, &list) == 0);
+    CHECK(n2t_gui_renderer_stage_draw_list(r, ROOT, list.data, list.len) == 0);
+    CHECK(n2t_gui_renderer_stage_draw_list(r, ROOT, list.data, list.len - 1) < 0);
+
+    CHECK(n2t_gui_renderer_commit_frame(r, BACK) == 0);
+    SDL_Surface *s = snapshot(r, out);
+    expect_pixel(s, 1, 1, N2T_GOGH_BASE01);
+    expect_pixel(s, 10, 10, N2T_GOGH_BASE01);
+    SDL_DestroySurface(s);
+
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 1, 1, N2T_GOGH_BASE09);
+    expect_pixel(s, 10, 10, N2T_GOGH_BASE08);
+    SDL_DestroySurface(s);
+
+    n2t_draw_builder_reset(&b);
+    CHECK(n2t_draw_builder_finish(&b, &list) == 0);
+    CHECK(n2t_gui_renderer_stage_draw_list(r, ROOT, list.data, list.len) == 0);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 1, 1, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    n2t_draw_builder_free(&b);
+}
+
+static void test_blank_runs(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    const uint32_t bg = N2T_GOGH_BASE08, selection = N2T_GOGH_BASE0C;
+    const n2t_cell cells[] = {
+        {.col = 0, .bg = bg}, {.col = 1, .bg = bg, .grapheme = {" ", 1}},
+        {.col = 2, .bg = selection}, {.col = 3, .bg = selection},
+        {.col = 4, .bg = selection, .fg = bg, .style = N2T_CELL_STYLE_UNDERLINE},
+        {.col = 5, .bg = selection, .fg = bg, .style = N2T_CELL_STYLE_STRIKETHROUGH},
+        {.col = 6, .bg = bg}, {.col = 7, .bg = bg},
+        {.col = 6, .bg = bg, .fg = selection, .grapheme = {"M", 1}},
+        {.col = 6, .bg = 0x11223380}, {.col = 6, .bg = 0x11223380},
+        {.row = 1, .col = 0, .bg = bg}, {.row = 1, .col = 1, .bg = bg},
+        {.row = 1, .col = 3, .bg = bg}, {.row = 1, .col = 4, .bg = bg},
+    };
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    SDL_Surface *images[2];
+    /* Separate grid commands force the reference to paint one cell at a time. */
+    for (int split = 0; split < 2; ++split) {
+        CHECK(!n2t_draw_builder_clip_push(&b, &(n2t_draw_clip_push){3, 2, 74, 34}));
+        uint8_t bytes[512];
+        unsigned len = 0;
+        for (size_t i = 0; i < SDL_arraysize(cells); ++i) {
+            int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cells[i]);
+            CHECK(n > 0);
+            len += n;
+            if (split || i + 1 == SDL_arraysize(cells)) {
+                CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+                    0, 0, 10, 20, {bytes, len}}));
+                len = 0;
+            }
+        }
+        CHECK(!n2t_draw_builder_clip_pop(&b, &(n2t_draw_clip_pop){0}));
+        CHECK(!n2t_grid_fill(&b, 10, 20, 30, 20, 0xabcdef55));
+        submit(r, ROOT, &b);
+        images[split] = snapshot(r, out);
+    }
+    for (int y = 0; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+            expect_pixel(images[0], x, y, pixel(images[1], x, y));
+    expect_pixel(images[0], 2, 2, N2T_GOGH_BASE00);
+    expect_pixel(images[0], 3, 2, bg);
+    expect_pixel(images[0], 30, 2, selection);
+    expect_pixel(images[0], 45, 18, bg);
+    expect_pixel(images[0], 55, 10, bg);
+    expect_pixel(images[0], 76, 2, bg);
+    expect_pixel(images[0], 77, 2, N2T_GOGH_BASE00);
+    SDL_DestroySurface(images[0]);
+    SDL_DestroySurface(images[1]);
+    n2t_draw_builder_free(&b);
+}
+
+static SDL_Surface *font_sample(SDL_Renderer *out, const char *path, uint16_t middle_style)
+{
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, path, 29, NULL);
+    CHECK(r);
+    uint8_t bytes[128];
+    int len = 0;
+    for (int col = 0; col < 3; ++col) {
+        n2t_cell cell = {.col = col, .fg = N2T_GOGH_BASE07, .bg = N2T_GOGH_BASE00,
+                         .style = col == 1 ? middle_style : 0, .grapheme = {"M", 1}};
+        int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cell);
+        CHECK(n > 0);
+        len += n;
+    }
+    n2t_draw_builder b;
+    CHECK(n2t_draw_builder_init(&b) == 0);
+    CHECK(n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+        0, 0, 15, 37, {bytes, (uint32_t)len}}) == 0);
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    SDL_Surface *s = snapshot(r, out);
+    n2t_gui_renderer_destroy(r);
+    return s;
+}
+
+static void test_bold_face(SDL_Renderer *out)
+{
+    const char *regular = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf";
+    const char *bold = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Bold.ttf";
+    if (access(regular, R_OK) || access(bold, R_OK)) {
+        regular = "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Regular.ttf";
+        bold = "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Bold.ttf";
+        if (access(regular, R_OK) || access(bold, R_OK)) return;
+    }
+    SDL_Surface *mixed = font_sample(out, regular, N2T_CELL_STYLE_BOLD);
+    SDL_Surface *reference = font_sample(out, bold, 0);
+    bool distinct = false;
+    for (int y = 0; y < 37; ++y) {
+        for (int x = 0; x < 15; ++x) {
+            CHECK(pixel(mixed, x + 15, y) == pixel(reference, x + 15, y));
+            CHECK(pixel(mixed, x, y) == pixel(mixed, x + 30, y));
+            distinct |= pixel(mixed, x, y) != pixel(mixed, x + 15, y);
+        }
+    }
+    CHECK(distinct);
+    SDL_DestroySurface(reference);
+    SDL_DestroySurface(mixed);
+}
+
+static void test_cell_edges(SDL_Renderer *out)
+{
+    const char *path = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf";
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, path, 29, NULL);
+    CHECK(r);
+    const char *rows[] = {"██▀▌▗──│", "██▄▐▚──│"};
+    uint8_t bytes[512];
+    int len = 0;
+    for (int row = 0; row < 2; row++) {
+        for (int col = 0; col < 8; col++) {
+            n2t_cell cell = {.row = row, .col = col, .fg = N2T_GOGH_BASE07, .bg = N2T_GOGH_BASE00,
+                             .grapheme = {rows[row] + 3 * col, 3}};
+            int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cell);
+            CHECK(n > 0);
+            len += n;
+        }
+    }
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+        0, 0, 15, 37, {bytes, (uint32_t)len}}));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    SDL_Surface *s = snapshot(r, out);
+    for (int y = 0; y < 74; ++y) {
+        bool top = y % 37 < 18;
+        for (int x = 0; x < 30; ++x)
+            expect_pixel(s, x, y, N2T_GOGH_BASE07);
+        for (int x = 0; x < 15; ++x) {
+            bool left = x < 7;
+            bool quadrant = y < 37 ? !top && !left : top == left;
+            expect_pixel(s, 30 + x, y, top == (y < 37) ? N2T_GOGH_BASE07 : N2T_GOGH_BASE00);
+            expect_pixel(s, 45 + x, y, left == (y < 37) ? N2T_GOGH_BASE07 : N2T_GOGH_BASE00);
+            expect_pixel(s, 60 + x, y, quadrant ? N2T_GOGH_BASE07 : N2T_GOGH_BASE00);
+        }
+    }
+    if (!access(path, R_OK)) {
+        for (int x = 75; x < 105; ++x) expect_pixel(s, x, 18, N2T_GOGH_BASE07);
+        for (int y = 0; y < 74; ++y) expect_pixel(s, 112, y, N2T_GOGH_BASE07);
+    }
+    SDL_DestroySurface(s);
+    n2t_gui_renderer_destroy(r);
+}
+
+static void test_font_replacement(SDL_Renderer *out)
+{
+    const char *mono = "/usr/share/fonts/TTF/IBMPlexMono-Regular.ttf";
+    const char *sans = "/usr/share/fonts/TTF/IBMPlexSans-Regular.ttf";
+    if (access(mono, R_OK) || access(sans, R_OK)) return;
+    char path[] = "/tmp/n2t-font-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && !close(fd) && SDL_CopyFile(mono, path));
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, path, 29, NULL);
+    CHECK(r);
+    int w, h, expected_w, expected_h;
+    n2t_gui_renderer_cell_size(r, &w, &h);
+    CHECK(n2t_gui_measure_font(sans, 29, &expected_w, &expected_h));
+    CHECK(w != expected_w || h != expected_h);
+    char replacement[] = "/tmp/n2t-font-XXXXXX";
+    fd = mkstemp(replacement);
+    CHECK(fd >= 0 && !close(fd) && SDL_CopyFile(sans, replacement));
+    CHECK(!rename(replacement, path));
+    n2t_theme theme = n2t_theme_gogh();
+    CHECK(!n2t_gui_renderer_reload_look(r, path, 29, &theme));
+    n2t_gui_renderer_cell_size(r, &w, &h);
+    CHECK(w == expected_w && h == expected_h);
+    n2t_gui_renderer_destroy(r);
+    CHECK(!unlink(path));
+}
+
+#ifdef N2T_HAVE_FONTCONFIG
+static void test_collection_face(void)
+{
+    const char *spec = "Iosevka Term:style=Extended";
+    FcPattern *pattern = FcNameParse((const FcChar8 *)spec);
+    CHECK(pattern && FcConfigSubstitute(NULL, pattern, FcMatchPattern));
+    FcDefaultSubstitute(pattern);
+    FcResult result;
+    FcPattern *match = FcFontMatch(NULL, pattern, &result);
+    FcPatternDestroy(pattern);
+    if (!match) return;
+    FcChar8 *file;
+    int index;
+    if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
+        SDL_strcasestr((const char *)file, ".ttc") &&
+        FcPatternGetInteger(match, FC_INDEX, 0, &index) == FcResultMatch && index > 0) {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        CHECK(props && SDL_SetStringProperty(props, TTF_PROP_FONT_CREATE_FILENAME_STRING, (const char *)file));
+        CHECK(SDL_SetNumberProperty(props, TTF_PROP_FONT_CREATE_FACE_NUMBER, index));
+        CHECK(SDL_SetFloatProperty(props, TTF_PROP_FONT_CREATE_SIZE_FLOAT, 29));
+        TTF_Font *reference = TTF_OpenFontWithProperties(props);
+        SDL_DestroyProperties(props);
+        int w, h, expected_w, expected_h;
+        CHECK(reference && TTF_GetStringSize(reference, "M", 1, &expected_w, &expected_h));
+        TTF_CloseFont(reference);
+        CHECK(n2t_gui_measure_font(spec, 29, &w, &h));
+        CHECK(w == expected_w && h == expected_h);
+    }
+    FcPatternDestroy(match);
+}
+#endif
+
+static void test_shared_grid(SDL_Renderer *out)
+{
+    CHECK(!setenv("N2T_TERM_CELL_W", "15", 1));
+    CHECK(!setenv("N2T_TERM_CELL_H", "30", 1));
+    CHECK(!setenv("N2T_TERM_FONT_SIZE", "21", 1));
+    const char *path = NULL;
+    float size = 16;
+    CHECK(n2t_gui_terminal_font(&path, &size) && size == 21);
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, path, size, NULL);
+    CHECK(r);
+    int cw, ch;
+    n2t_gui_renderer_cell_size(r, &cw, &ch);
+    CHECK(cw == 15 && ch == 30);
+    n2t_theme t = n2t_theme_gogh();
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_grid_fill(&b, 0, 0, WIDTH, HEIGHT, t.status_bg));
+    uint8_t bytes[64];
+    n2t_cell cell = {.fg = t.status_fg, .bg = t.base[15], .grapheme = {"M", 1}};
+    int len = n2t_encode_cell(bytes, sizeof bytes, &cell);
+    CHECK(len > 0);
+    CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+        0, 0, cw, ch, {bytes, (uint32_t)len}}));
+    CHECK(!n2t_grid_fill(&b, cw, ch, cw, ch, t.base[15]));
+    CHECK(!n2t_grid_text(&b, 0, ch, " M", t.status_fg));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    CHECK(!n2t_gui_renderer_render_only(r, ROOT, WIDTH, HEIGHT));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    bool ink = false;
+    for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+            uint32_t c = pixel(s, x, y);
+            ink |= c != t.base[15];
+            CHECK(c == pixel(s, x + cw, y + ch));
+        }
+    }
+    CHECK(ink);
+    SDL_DestroySurface(s);
+    n2t_gui_renderer_destroy(r);
+    unsetenv("N2T_TERM_CELL_W");
+    unsetenv("N2T_TERM_CELL_H");
+    unsetenv("N2T_TERM_FONT_SIZE");
+    const char *args[] = {N2T_GUI_PATH, "--measure-font", "--font-size", "29", NULL};
+    SDL_Process *process = SDL_CreateProcess(args, true);
+    CHECK(process);
+    int status;
+    char *result = SDL_ReadProcess(process, NULL, &status);
+    CHECK(result && status == 0);
+    SDL_DestroyProcess(process);
+    r = n2t_gui_renderer_create(out, NULL, 29, NULL);
+    CHECK(r);
+    int mw, mh;
+    n2t_gui_renderer_cell_size(r, &mw, &mh);
+    char expected[64];
+    snprintf(expected, sizeof expected, "%d %d\n", mw, mh);
+    CHECK(mw > 0 && mh > 0 && !strcmp(result, expected));
+    SDL_free(result);
+    n2t_gui_renderer_destroy(r);
+
+    /* Without N2T_TERM_CELL_W/H, a larger font size must keep its measured cell grid. */
+    n2t_gui_renderer *small = n2t_gui_renderer_create(out, NULL, 16, NULL);
+    n2t_gui_renderer *large = n2t_gui_renderer_create(out, NULL, 32, NULL);
+    CHECK(small && large);
+    int sw = 0, sh = 0, lw = 0, lh = 0;
+    n2t_gui_renderer_cell_size(small, &sw, &sh);
+    n2t_gui_renderer_cell_size(large, &lw, &lh);
+    CHECK(lw > sw && lh > sh);
+
+    /* Both viewers receive the same grid, including a cell at the far corner. */
+    CHECK(!n2t_draw_builder_init(&b));
+    cell.col = 3;
+    cell.row = 1;
+    len = n2t_encode_cell(bytes, sizeof bytes, &cell);
+    CHECK(len > 0);
+    CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+        0, 0, 20, 24, {bytes, (uint32_t)len}}));
+    n2t_bytes list;
+    CHECK(!n2t_draw_builder_finish(&b, &list));
+    int rows[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        r = i ? large : small;
+        CHECK(!n2t_gui_renderer_configure(r, ROOT, 80, 48));
+        CHECK(!n2t_gui_renderer_apply_draw_list(r, ROOT, list.data, list.len));
+        CHECK(!n2t_gui_renderer_present(r, ROOT, WIDTH, HEIGHT));
+        s = SDL_RenderReadPixels(out, NULL);
+        CHECK(s);
+        expect_pixel(s, 119, 48, t.bg);
+        expect_pixel(s, 120, 48, cell.bg);
+        expect_pixel(s, 159, 95, cell.bg);
+        for (int y = 48; y < HEIGHT; y += 2) {
+            ink = false;
+            for (int x = 120; x < WIDTH; x += 2) {
+                uint32_t c = pixel(s, x, y);
+                ink |= c != cell.bg;
+                CHECK(c == pixel(s, x + 1, y + 1));
+            }
+            rows[i] += ink;
+        }
+        SDL_DestroySurface(s);
+    }
+    CHECK(rows[0] > 0 && abs(rows[0] - rows[1]) <= 2);
+    n2t_draw_builder_free(&b);
+
+    /* A smaller viewer fits the entire composition, including the scaled child. */
+    CHECK(!n2t_gui_renderer_configure(large, BACK, 512, 384));
+    CHECK(!n2t_gui_renderer_apply_compose_embed(large, BACK,
+        &(n2t_compose_embed){ROOT, 352, 288, 160, 96, 0}));
+    CHECK(!n2t_gui_renderer_present(large, BACK, WIDTH, HEIGHT));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 143, 95, cell.bg);
+    expect_pixel(s, 144, 95, t.bg);
+    SDL_DestroySurface(s);
+    n2t_gui_renderer_destroy(small);
+    n2t_gui_renderer_destroy(large);
+}
+
+static void test_graphemes(SDL_Renderer *out)
+{
+    const char *mono = "/usr/share/fonts/TTF/IBMPlexMono-Regular.ttf";
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, mono, 16, NULL);
+    CHECK(r);
+    int cw, ch;
+    n2t_gui_renderer_cell_size(r, &cw, &ch);
+    n2t_theme t = n2t_theme_gogh();
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_grid_fill(&b, 0, 0, WIDTH, HEIGHT, t.status_bg));
+    CHECK(!n2t_grid_text(&b, 0, 0, "e\xcc\x81M", t.fg));
+    CHECK(!n2t_grid_text(&b, 0, ch, "中M文", t.fg));
+    CHECK(!n2t_grid_text(&b, 0, 2 * ch, " M", t.fg));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    CHECK(!n2t_gui_renderer_render_only(r, ROOT, WIDTH, HEIGHT));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    bool distinct = false;
+    for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+            uint32_t m = pixel(s, cw + x, 2 * ch + y);
+            CHECK(pixel(s, cw + x, y) == m);
+            CHECK(pixel(s, 2 * cw + x, ch + y) == m);
+        }
+        for (int x = 0; x < 2 * cw; x++)
+            distinct |= pixel(s, x, ch + y) != pixel(s, 3 * cw + x, ch + y);
+    }
+    /* Two different ideographs must not both render as the missing glyph. */
+#ifdef N2T_HAVE_FONTCONFIG
+    if (!access(mono, R_OK) && !access("/usr/share/fonts/TTF/IBMPlexSansJP-Regular.ttf", R_OK))
+        CHECK(distinct);
+#else
+    (void)distinct;
+#endif
+    SDL_DestroySurface(s);
+    n2t_gui_renderer_destroy(r);
+}
+
+static void test_desktop(SDL_Renderer *out)
+{
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, NULL, 16, NULL);
+    CHECK(r);
+    uint8_t layers[80], nodes[88];
+    n2t_desktop_layer layer = {1, ROOT, -4, 0, 40, 40, 2, 0, 28, 40};
+    n2t_desktop_node root = {ROOT, 7, 0, 0, 0, 20, 20, 20, 20, 1};
+    n2t_desktop_node child = {FRONT, 8, ROOT, 4, 2, 8, 8, 4, 4, 1};
+    CHECK(n2t_encode_desktop_node(nodes, 44, &root) == 44);
+    CHECK(n2t_encode_desktop_node(nodes + 44, 44, &child) == 44);
+    CHECK(n2t_encode_desktop_layer(layers, 40, &layer) == 40);
+    layer = (n2t_desktop_layer){2, ROOT, 60, 0, 20, 20, 60, 0, 20, 20};
+    CHECK(n2t_encode_desktop_layer(layers + 40, 40, &layer) == 40);
+    n2t_desktop_scene scene = {4, 3, WIDTH, HEIGHT, 1.5f, {layers, 80}, {nodes, 88}};
+    CHECK(!n2t_gui_renderer_scene(r, scene));
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}));
+    submit(r, ROOT, &b);
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE09}));
+    submit(r, FRONT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_desktop(r));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 1, 0, N2T_GOGH_BASE00);
+    expect_pixel(s, 2, 0, N2T_GOGH_BASE08);
+    expect_pixel(s, 19, 19, N2T_GOGH_BASE09);
+    expect_pixel(s, 20, 19, N2T_GOGH_BASE08);
+    expect_pixel(s, 30, 0, N2T_GOGH_BASE00);
+    expect_pixel(s, 71, 9, N2T_GOGH_BASE09);
+    SDL_DestroySurface(s);
+
+    /* The same scaled targets alternate between content and cursor overlays. */
+    n2t_cursor_presence cursor = {.client_id = 1, .visible = 1, .x = 1, .y = 1,
+                                  .color = N2T_GOGH_BASE0E};
+    for (int pass = 0; pass < 2; pass++) {
+        CHECK(!n2t_gui_renderer_apply_cursor_presence(r, FRONT, &cursor));
+        CHECK(!n2t_gui_renderer_desktop(r));
+        s = SDL_RenderReadPixels(out, NULL);
+        CHECK(s);
+        expect_pixel(s, 8, 12, cursor.visible ? cursor.color : N2T_GOGH_BASE09);
+        expect_pixel(s, 66, 6, cursor.visible ? cursor.color : N2T_GOGH_BASE09);
+        SDL_DestroySurface(s);
+        cursor.visible = 0;
+    }
+
+    /* A replacement scene can move an existing stream without replaying it. */
+    scene.nodes.len = 44;
+    scene.layers.len = 40;
+    layer.content_x = layer.visible_x = 40;
+    CHECK(n2t_encode_desktop_layer(layers, 40, &layer) == 40);
+    CHECK(!n2t_gui_renderer_scene(r, scene));
+    CHECK(!n2t_gui_renderer_has_stream(r, FRONT));
+    CHECK(!n2t_gui_renderer_desktop(r));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 45, 5, N2T_GOGH_BASE08);
+    expect_pixel(s, 71, 9, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    /* Even an oversized scene claiming the entire window starts below local chrome. */
+    layer = (n2t_desktop_layer){1, ROOT, 0, 0, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT};
+    CHECK(n2t_encode_desktop_layer(layers, 40, &layer) == 40);
+    CHECK(!n2t_gui_renderer_scene(r, scene));
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}));
+    CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 20, 1, N2T_GOGH_BASE0A}));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    for (size_t i = 0; i < SDL_arraysize(viewer_cases); ++i) {
+        n2t_origin origin = n2t_origin_parse(viewer_cases[i].uri, viewer_cases[i].read_only);
+        int top = viewer_cases[i].top;
+        CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &origin));
+        s = SDL_RenderReadPixels(out, NULL);
+        CHECK(s);
+        for (int y = 0; y < top; ++y)
+            for (int x = 0; x < WIDTH; ++x)
+                expect_pixel(s, x, y, origin.read_only && x >= WIDTH - 30
+                                      ? N2T_ORIGIN_RO_COLOR : origin.color);
+        expect_pixel(s, 0, top, N2T_GOGH_BASE0A);
+        expect_pixel(s, 0, HEIGHT - 1, N2T_GOGH_BASE08);
+        SDL_DestroySurface(s);
+    }
+
+    n2t_origin origin = n2t_origin_parse("ssh://dev", false);
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, WIDTH - 1, 0, origin.color);
+    expect_pixel(s, WIDTH / 2, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE0A);
+    expect_pixel(s, 0, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 0, 0, origin.color);
+    SDL_DestroySurface(s);
+
+    root.generation++;
+    CHECK(n2t_encode_desktop_node(nodes, 44, &root) == 44);
+    CHECK(!n2t_gui_renderer_scene(r, scene));
+    CHECK(!n2t_gui_renderer_desktop(r));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 45, 5, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    scene.nodes.len--;
+    CHECK(n2t_gui_renderer_scene(r, scene) == -EPROTO);
+    scene.nodes.len = 0;
+    CHECK(n2t_gui_renderer_scene(r, scene) == -EPROTO);
+    scene.layers.len = 0;
+    CHECK(!n2t_gui_renderer_scene(r, scene));
+    CHECK(!n2t_gui_renderer_has_stream(r, ROOT));
+    n2t_gui_renderer_destroy(r);
+}
+
+static void test_render(void)
+{
+    if (!getenv("SDL_VIDEODRIVER")) CHECK(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy"));
+    CHECK(SDL_Init(SDL_INIT_VIDEO));
+    test_callbacks();
+    SDL_Surface *target = SDL_CreateSurface(WIDTH, HEIGHT, SDL_PIXELFORMAT_RGBA32);
+    CHECK(target);
+    SDL_Renderer *out = SDL_CreateSoftwareRenderer(target);
+    CHECK(out);
+    test_bold_face(out);
+    test_shared_grid(out);
+    test_font_replacement(out);
+    test_cell_edges(out);
+    test_graphemes(out);
+    test_desktop(out);
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, NULL, 16, NULL);
+    CHECK(r);
+    n2t_theme theme = n2t_theme_gogh();
+    CHECK(n2t_gui_renderer_reload_look(r, NULL, 0.5f, &theme) == -EINVAL);
+    CHECK(n2t_gui_renderer_reload_look(r, NULL, 257, &theme) == -EINVAL);
+    int cw, ch;
+    n2t_gui_renderer_cell_size(r, &cw, &ch);
+    CHECK(cw > 0 && ch > 0 && cw <= ch);
+#ifdef N2T_HAVE_FONTCONFIG
+    test_collection_face();
+    {
+        n2t_theme th = n2t_theme_gogh();
+        CHECK(n2t_gui_renderer_reload_look(r, "monospace", 20, &th) == 0);
+        CHECK(n2t_gui_renderer_reload_look(r, "/nonexistent/n2t-missing.ttf", 20, &th) == -ENOENT);
+        CHECK(n2t_gui_renderer_reload_look(r, NULL, 16, &th) == 0);
+    }
+#endif
+    draw_lists(r);
+    upload_tiles(r);
+    int fd = upload_shm(r);
+    const n2t_compose_embed layers[] = {
+        {TILES, 4, 64, 12, 12, 0}, {SHARED, 24, 64, 8, 8, 0},
+        {FRONT, 112, 40, 32, 32, 2}, {BACK, 96, 32, 40, 32, 1}
+    };
+    for (size_t i = 0; i < SDL_arraysize(layers); ++i)
+        CHECK(n2t_gui_renderer_apply_compose_embed(r, ROOT, &layers[i]) == 0);
+    n2t_cursor_presence cursor = {.client_id = 9, .visible = 1, .x = 120, .y = 48,
+                                  .color = N2T_GOGH_BASE0E};
+    CHECK(n2t_gui_renderer_apply_cursor_presence(r, ROOT, &cursor) == 0);
+
+    SDL_Rect rect = n2t_gui_fit_canvas(WIDTH, HEIGHT, 64, 48);
+    CHECK(SDL_SetRenderDrawColor(out, 10, 20, 30, 255));
+    CHECK(!n2t_gui_renderer_fixed(r, ROOT, rect, 64, 48));
+    SDL_Color restored;
+    CHECK(SDL_GetRenderDrawColor(out, &restored.r, &restored.g, &restored.b, &restored.a));
+    CHECK(restored.r == 10 && restored.g == 20 && restored.b == 30 && restored.a == 255);
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 15, 22, N2T_GOGH_BASE00);
+    expect_pixel(s, 16, 22, N2T_GOGH_BASE01);
+    expect_pixel(s, 38, 22, N2T_GOGH_BASE08);
+    expect_pixel(s, 76, 20, N2T_GOGH_BASE09);
+    expect_pixel(s, 144, 22, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+
+    /* A fixed frame must leave the following unscaled frame at native coordinates. */
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, N2T_GOGH_BASE01);
+    expect_pixel(s, 7, 8, N2T_GOGH_BASE01);
+    expect_pixel(s, 8, 8, N2T_GOGH_BASE08);
+    expect_pixel(s, 15, 15, N2T_GOGH_BASE08);
+    expect_pixel(s, 15, 16, N2T_GOGH_BASE01);
+    expect_pixel(s, 25, 5, N2T_GOGH_BASE09);
+    expect_pixel(s, 48, 4, N2T_GOGH_BASE01);
+    expect_pixel(s, 58, 14, N2T_GOGH_BASE0A);
+    expect_pixel(s, 80, 8, N2T_GOGH_BASE0B);
+    expect_pixel(s, 5, 54, N2T_GOGH_BASE07);
+    expect_pixel(s, 21, 44, N2T_GOGH_BASE07);
+    expect_pixel(s, 21, 45, N2T_GOGH_BASE0F);
+    /* Font metrics vary across systems. Require visible ink in the run. */
+    bool ink = false;
+    for (int y = 32; y < 60; ++y)
+        for (int x = 48; x < 88; ++x)
+            ink |= pixel(s, x, y) != N2T_GOGH_BASE01;
+    CHECK(ink);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            expect_pixel(s, 6 + 4 * col, 66 + 4 * row, 0x102030FFu + (row << 24) + (col << 16));
+    expect_pixel(s, 27, 68, 0x4172BCFF);
+    expect_pixel(s, 26, 68, N2T_GOGH_BASE01);
+    expect_pixel(s, 100, 36, N2T_GOGH_BASE0C);
+    expect_pixel(s, 114, 42, N2T_GOGH_BASE0D);
+    expect_pixel(s, 144, 42, N2T_GOGH_BASE01);
+    expect_pixel(s, 122, 52, N2T_GOGH_BASE0E);
+    SDL_DestroySurface(s);
+
+    cursor.visible = 0;
+    CHECK(n2t_gui_renderer_apply_cursor_presence(r, ROOT, &cursor) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 122, 52, N2T_GOGH_BASE0D);
+    SDL_DestroySurface(s);
+    CHECK(n2t_gui_renderer_remove_surface(r, FRONT) == 0);
+    CHECK(n2t_gui_renderer_remove_surface(r, SHARED) == 0);
+    check_closed(fd);
+    CHECK(n2t_gui_renderer_apply_compose_remove(r, ROOT, &(n2t_compose_remove){TILES}) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 122, 52, N2T_GOGH_BASE0C);
+    expect_pixel(s, 27, 68, N2T_GOGH_BASE01);
+    expect_pixel(s, 6, 66, N2T_GOGH_BASE01);
+    SDL_DestroySurface(s);
+    CHECK(n2t_gui_renderer_remove_surface(r, ROOT) == 0);
+    s = snapshot(r, out);
+    expect_pixel(s, 25, 5, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    test_retained_raster(r, out);
+    test_zstd_replay(r, out);
+    test_retained_draw_lists(r, out);
+    test_blank_runs(r, out);
+    n2t_gui_renderer_destroy(r);
+    SDL_DestroyRenderer(out);
+    SDL_DestroySurface(target);
+    SDL_Quit();
+}
+
+static void test_ws_message(void)
+{
+    n2t_frame_reader rx;
+    CHECK(!n2t_frame_reader_init(&rx, 1024));
+    uint8_t data[2 * N2T_HEADER_SIZE] = {0};
+    n2t_header h = {.opcode = N2T_OP_SESSION_LIST};
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    memcpy(data + N2T_HEADER_SIZE, data, N2T_HEADER_SIZE);
+    CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE - 1) == -EPROTO);
+    CHECK(n2t_wasm_ws_message(&rx, data, sizeof data) == -EPROTO);
+    CHECK(!n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE));
+    h.payload_len = 1;
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE) == -EPROTO);
+    CHECK(!n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE + 1));
+    h = (n2t_header){.opcode = N2T_OP_SHM_ATTACH, .flags = N2T_FLAG_HAS_FD};
+    CHECK(n2t_encode_header(data, sizeof data, &h) == N2T_HEADER_SIZE);
+    CHECK(n2t_wasm_ws_message(&rx, data, N2T_HEADER_SIZE) == -EPROTO);
+    CHECK(rx.buf.len == 2 * N2T_HEADER_SIZE + 1);
+    n2t_frame_reader_free(&rx);
+}
+
+static void test_pinch_input(void)
+{
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_PINCH_UPDATE;
+    ev.pinch.scale = 1.15f;
+    n2t_gui_mapped_event out;
+    CHECK(n2t_gui_translate_event(&ev, 2.0f, &out));
+    CHECK(out.opcode == N2T_OP_SCROLL_EVENT);
+    CHECK(out.scroll.modifiers == N2T_MOD_CTRL);
+    CHECK(out.scroll.dy > 0.9f && out.scroll.dy < 1.1f);
+    ev.pinch.scale = 1.0f / 1.15f;
+    CHECK(n2t_gui_translate_event(&ev, 1.0f, &out));
+    CHECK(out.scroll.modifiers == N2T_MOD_CTRL);
+    CHECK(out.scroll.dy < -0.9f && out.scroll.dy > -1.1f);
+    ev.pinch.scale = 1.0f;
+    CHECK(!n2t_gui_translate_event(&ev, 1.0f, &out));
+    ev.pinch.scale = 0.0f;
+    CHECK(!n2t_gui_translate_event(&ev, 1.0f, &out));
+#endif
+}
+
+int main(void)
+{
+    check_theme(n2t_theme_gogh());
+    test_origin();
+    test_viewer_caps();
+    test_ws_message();
+    test_config();
+    test_input();
+    test_paste();
+    test_pinch_input();
+    test_viewer_input();
+    test_canvas_input();
+    test_mouse_visibility();
+    test_render();
+    n2t_client *client = NULL;
+    CHECK(n2t_wasm_ws_open(&client, "ws://localhost", N2T_CLIENT_ROLE_VIEWER, 0) == -ENOTSUP);
+    CHECK(!client && n2t_wasm_ws_ready(client) == -ENOTSUP);
+    puts("test_gui: OK");
+    return 0;
+}

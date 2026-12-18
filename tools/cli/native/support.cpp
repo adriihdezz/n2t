@@ -1,0 +1,424 @@
+#include "cli.hpp"
+#include <climits>
+#include <sodium.h>
+#include <sys/file.h>
+#include <sys/un.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
+#include <cwctype>
+#include <sstream>
+
+extern char **environ;
+
+namespace cli
+{
+fs::path executable_path(const char *argv0, std::error_code &ec)
+{
+    fs::path path;
+#ifdef __linux__
+    path = "/proc/self/exe";
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    vector<char> buf(size);
+    if (size && !_NSGetExecutablePath(buf.data(), &size))
+        path = buf.data();
+#elif defined(__FreeBSD__)
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    char buf[PATH_MAX];
+    size_t size = sizeof buf;
+    if (!sysctl(mib, 4, buf, &size, nullptr, 0) && size)
+        path = buf;
+#endif
+    if (!path.empty()) {
+        auto resolved = fs::canonical(path, ec);
+        if (!ec)
+            return resolved;
+    }
+    return fs::canonical(argv0, ec);
+}
+
+void init_locale()
+{
+    if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "UTF-8"))
+        setlocale(LC_CTYPE, "C");
+}
+
+string str(const J &v)
+{
+    if (!v.isString() || v.asString().find('\0') != string::npos)
+        throw runtime_error("invalid string");
+    return v.asString();
+}
+string dump(const J &v)
+{
+    Json::StreamWriterBuilder b;
+    b["indentation"] = "";
+    b["emitUTF8"] = true;
+    return Json::writeString(b, v);
+}
+J parse(const string &s)
+{
+    Json::CharReaderBuilder b;
+    b["failIfExtra"] = true;
+    b["allowComments"] = false;
+    b["stackLimit"] = 100;
+    std::istringstream input(s);
+    J v;
+    string error;
+    if (!Json::parseFromStream(b, input, &v, &error))
+        throw runtime_error("invalid JSON: " + error);
+    return v;
+}
+string trim(string s)
+{
+    const char *spaces = " \r\n\t\v\f";
+    s.erase(0, s.find_first_not_of(spaces));
+    s.erase(s.find_last_not_of(spaces) + 1);
+    return s;
+}
+bool printable(string s)
+{
+    std::mbstate_t state{};
+    for (size_t i = 0; i < s.size();) {
+        wchar_t c;
+        size_t n = std::mbrtowc(&c, s.data() + i, s.size() - i, &state);
+        if (!n || n > s.size() - i || c > 0x10ffff || !std::iswprint(c))
+            return false;
+        i += n;
+    }
+    return true;
+}
+string digest(string input)
+{
+    unsigned char bytes[crypto_hash_sha256_BYTES];
+    char hex[sizeof(bytes) * 2 + 1];
+    crypto_hash_sha256(bytes, reinterpret_cast<const unsigned char *>(input.data()), input.size());
+    return sodium_bin2hex(hex, sizeof(hex), bytes, sizeof(bytes));
+}
+bool is_private(const fs::path &path)
+{
+    struct stat st{};
+    check(lstat(path.c_str(), &st), path);
+    return S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077);
+}
+string directory(string type)
+{
+    string path = env("XDG_RUNTIME_DIR", "/tmp") + "/n2t-" + type + "-" + to_string(getuid());
+    if (mkdir(path.c_str(), 0700) < 0 && errno != EEXIST)
+        check(-1, path);
+    if (!is_private(path))
+        throw runtime_error("unsafe " + type + " directory: " + path);
+    return path;
+}
+Fd lock_file(string path)
+{
+    Fd fd(check(open(path.c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600), path));
+    check(flock(fd, LOCK_EX));
+    return fd;
+}
+J read_private(string path, size_t max)
+{
+    Fd fd(check(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), path));
+    struct stat st{};
+    check(fstat(fd, &st));
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) ||
+        size_t(st.st_size) > max)
+        throw runtime_error("unsafe private file: " + path);
+    string s(st.st_size, 0);
+    size_t n = 0;
+    while (n < s.size()) {
+        auto count = check(read(fd, s.data() + n, s.size() - n));
+        if (!count)
+            break;
+        n += count;
+    }
+    return parse(s);
+}
+static void publish_bytes(string path, const string &s)
+{
+    string tmp = path + ".XXXXXX";
+    Fd fd(check(mkstemp(tmp.data()), path));
+    try {
+        for (size_t n = 0; n < s.size();)
+            n += check(write(fd, s.data() + n, s.size() - n));
+        check(rename(tmp.c_str(), path.c_str()), path);
+    } catch (...) {
+        unlink(tmp.c_str());
+        throw;
+    }
+}
+void publish(string path, const J &data)
+{
+    publish_bytes(path, dump(data));
+}
+void record_binary() noexcept
+{
+    try {
+        fs::path state = env("XDG_STATE_HOME");
+        if (!state.is_absolute())
+            state = fs::path(env("HOME")) / ".local/state";
+        if (!state.is_absolute() || binary.string().find('\n') != string::npos)
+            return;
+        fs::create_directories(state);
+        auto dir = state / "n2t";
+        if (mkdir(dir.c_str(), 0700) && errno != EEXIST)
+            return;
+        struct stat st{};
+        if (lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+            (st.st_mode & 022))
+            return;
+        publish_bytes(dir / "bin-path", binary.string() + "\n");
+    } catch (const exception &) {
+        // SSH discovery is optional even on a read-only home.
+    }
+}
+static sockaddr_un address(string path)
+{
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (path.size() >= sizeof a.sun_path)
+        throw runtime_error("socket path too long: " + path);
+    strcpy(a.sun_path, path.c_str());
+    return a;
+}
+Fd listen_on(string path, int type)
+{
+    auto a = address(path);
+    Fd fd(check(n2t_socket(AF_UNIX, type, false)));
+    check(bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a), path);
+    check(chmod(path.c_str(), 0600));
+    check(listen(fd, SOMAXCONN));
+    return fd;
+}
+void timeout(int fd, int seconds)
+{
+    timeval t{seconds, 0};
+    for (int option : {SO_SNDTIMEO, SO_RCVTIMEO})
+        check(setsockopt(fd, SOL_SOCKET, option, &t, sizeof t));
+}
+Fd connect_to(string path, int type, int seconds)
+{
+    auto a = address(path);
+    Fd fd(check(n2t_socket(AF_UNIX, type, false)));
+    timeout(fd, seconds);
+    check(connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a), path);
+    return fd;
+}
+bool readable(int fd, int ms)
+{
+    pollfd p{fd, POLLIN, 0};
+    int n = poll(&p, 1, ms);
+    if (n < 0 && errno == EINTR)
+        return false;
+    return check(n) > 0;
+}
+void send_data(int fd, const string &data)
+{
+    for (size_t n = 0; n < data.size();) {
+        int sent = check(send(fd, data.data() + n, data.size() - n, N2T_SEND_FLAGS), "send");
+        if (!sent)
+            throw runtime_error("socket closed");
+        n += sent;
+    }
+}
+string packet_data(int fd, size_t max, int flags)
+{
+    string data(max, 0);
+    auto n = recv(fd, data.data(), max, flags);
+    if (n < 0 && (flags & MSG_DONTWAIT) && errno == EAGAIN)
+        return "";
+    data.resize(check(n, "recv"));
+    return data;
+}
+J read_line(int fd)
+{
+    string data;
+    while (data.size() <= limit) {
+        auto block = packet_data(fd, 8192);
+        if (block.empty())
+            break;
+        data += block;
+        auto end = data.find('\n');
+        if (end < limit)
+            return parse(data.substr(0, end));
+    }
+    throw runtime_error("incomplete or oversized manager message");
+}
+bool exited(pid_t pid)
+{
+    siginfo_t info{};
+    return waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid;
+}
+int wait_child(pid_t pid)
+{
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            check(-1, "waitpid");
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+bool cloexec_from_three()
+{
+#if defined(SYS_close_range) && defined(CLOSE_RANGE_CLOEXEC)
+    if (!syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC))
+        return true;
+#endif
+    long max = sysconf(_SC_OPEN_MAX);
+    for (int fd = 3; fd < max; ++fd)
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF)
+            return false;
+    return max >= 0;
+}
+
+void exec_checked(int fd, char **argv, char **vars)
+{
+#ifdef __APPLE__
+    // Keep the verified descriptor open for shebang interpreters.
+    int script = fcntl(fd, F_DUPFD, 3);
+    if (script >= 0) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/fd/%d", script);
+        execve(path, argv, vars);
+    }
+#else
+    fexecve(fd, argv, vars);
+    // A shebang interpreter must inherit the verified fd to read the script.
+    if (errno != ENOENT && errno != ENOEXEC)
+        return;
+    int script = fcntl(fd, F_DUPFD, 3);
+    if (script >= 0)
+        fexecve(script, argv, vars);
+#endif
+}
+pid_t Process::spawn(int io) const
+{
+    vector<char *> argv;
+    for (auto &a : args)
+        argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    // Snapshot sources above every target so cycles and identity mappings work.
+    int first = 3, program = executable;
+    for (auto [src, dst] : dup_fds) {
+        if (dst < 0 || dst == INT_MAX || dst == pass || fcntl(src, F_GETFD) < 0)
+            throw runtime_error("invalid child descriptor mapping");
+        first = std::max(first, dst + 1);
+    }
+    vector<Fd> sources;
+    sources.reserve(dup_fds.size());
+    for (auto &mapping : dup_fds)
+        sources.emplace_back(check(fcntl(mapping.first, F_DUPFD_CLOEXEC, first)));
+    Fd saved;
+    if (program >= 0 && program < first && !dup_fds.empty()) {
+        saved = Fd(check(fcntl(program, F_DUPFD_CLOEXEC, first)));
+        program = saved;
+    }
+    int pair[2];
+    check(n2t_pipe(pair, false));
+    Fd reader(pair[0]), writer(pair[1]);
+    if (writer < first)
+        writer = Fd(check(fcntl(writer, F_DUPFD_CLOEXEC, first)));
+#ifdef PR_SET_PDEATHSIG
+    auto parent = getpid();
+#endif
+    pid_t pid = check(fork(), "fork");
+    if (!pid) {
+        auto fail = [&]() {
+            int err = errno;
+            auto ignored = write(writer, &err, sizeof err);
+            (void)ignored;
+            _exit(127);
+        };
+        signal(SIGPIPE, SIG_DFL);
+#ifdef PR_SET_PDEATHSIG
+        // A private SSH master must not outlive a crashed connect supervisor.
+        if (supervised && (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent))
+            fail();
+#endif
+        // Only explicitly inherited descriptors survive exec beyond standard I/O.
+        if (!cloexec_from_three())
+            fail();
+        if ((daemon || supervised) && setsid() < 0)
+            fail();
+        if (daemon) {
+            io = open("/dev/null", O_RDWR | O_CLOEXEC);
+            if (io < 0 || dup2(io, 2) < 0)
+                fail();
+        }
+        if (io >= 0 && (dup2(io, 0) < 0 || dup2(io, 1) < 0))
+            fail();
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (dup2(sources[i], dup_fds[i].second) < 0)
+                fail();
+        if (pass >= 0 && fcntl(pass, F_SETFD, 0) < 0)
+            fail();
+        if (!cwd.empty() && chdir(cwd.c_str()) < 0)
+            fail();
+        for (auto &key : unset)
+            unsetenv(key.c_str());
+        for (auto &[key, v] : vars)
+            if (setenv(key.c_str(), v.c_str(), 1) < 0)
+                fail();
+        if (program >= 0)
+            exec_checked(program, argv.data(), environ);
+        else
+            execvp(argv[0], argv.data());
+        fail();
+    }
+    writer = Fd();
+    int err = 0;
+    ssize_t n;
+    do {
+        n = read(reader, &err, sizeof err);
+    } while (n < 0 && errno == EINTR);
+    if (check(n)) {
+        wait_child(pid);
+        throw std::system_error(err, std::generic_category(), args.front());
+    }
+    return pid;
+}
+string Process::capture(string input, int seconds) const
+{
+    int pair[2];
+    check(n2t_socketpair(SOCK_STREAM, pair, false));
+    Fd parent(pair[0]), child(pair[1]);
+    if (seconds)
+        timeout(parent, seconds);
+    auto pid = spawn(child);
+    child = Fd();
+    double deadline = now() + seconds;
+    string out;
+    try {
+        send_data(parent, input);
+        shutdown(parent, SHUT_WR);
+        for (;;) {
+            if (seconds && (!readable(parent, std::max(0, int((deadline - now()) * 1000))) ||
+                            now() > deadline))
+                throw runtime_error("Session command timed out");
+            auto s = packet_data(parent, 16384);
+            if (s.empty())
+                break;
+            out += s;
+        }
+        while (seconds && !exited(pid)) {
+            if (now() > deadline)
+                throw runtime_error("Session command timed out");
+            usleep(1000);
+        }
+    } catch (...) {
+        kill(pid, SIGKILL);
+        wait_child(pid);
+        throw;
+    }
+    int rc = wait_child(pid);
+    if (rc)
+        throw ProcessExit(args.front(), rc);
+    return out;
+}
+} // namespace cli
