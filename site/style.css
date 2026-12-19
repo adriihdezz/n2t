@@ -162,9 +162,8 @@ html { scroll-padding-top: 114px; }
 
 /* Preview */
 .showcase {
-  --host: #a13568;
   border: 1px solid var(--border-strong);
-  border-top: 4px solid var(--host);
+  border-top: 4px solid var(--accent);
   background: var(--bg-deep);
   box-shadow: 0 28px 80px #0008;
 }
@@ -258,7 +257,7 @@ html { scroll-padding-top: 114px; }
   background: var(--border-strong);
   grid-column: 1 / -1;
 }
-.paper div:last-child::after { width: 2.59%; background: var(--host); }
+.paper div:last-child::after { width: 2.59%; background: var(--accent); }
 .dashboard { margin: 1em auto; max-width: 48em; }
 .stats { margin: .6em 0; }
 .stats span { flex: 1; color: var(--muted); }
@@ -310,7 +309,7 @@ html { scroll-padding-top: 114px; }
   margin-right: auto;
   padding: 3px 8px;
   background: var(--surface);
-  border-left: 4px solid var(--host);
+  border-left: 4px solid var(--accent);
   color: var(--text-strong);
 }
 .tab-pill { padding: 6px 3px; border: 1px solid transparent; }
