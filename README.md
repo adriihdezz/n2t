@@ -1,6 +1,6 @@
 # n2t
 
-Run terminals, Wayland/X11 apps, and GPU-rendered games in persistent, shareable tabs — locally or over SSH.
+Run terminals, Wayland/X11 apps, and GPU-rendered games in persistent, shareable tabs. Locally or over SSH.
 
 [![n2t demo showing a terminal, PDF, Helium, VLC, and Balatro in live tabs](site/assets/demo.webp)](site/assets/demo.mp4)
 
@@ -72,4 +72,4 @@ Run `make check-program-deps` to verify prerequisites before compiling from sour
 
 ---
 
-Copyright (C) 2026 Hugo Coto Flórez. Licensed under [GNU GPLv3](LICENSE). Contact: `<hugo.coto@outlook.com>`.
+Copyright (C) 2026 Hugo Coto Flórez. Licensed under [GNU GPLv3](LICENSE).
