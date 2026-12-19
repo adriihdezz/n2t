@@ -181,7 +181,6 @@ static void fallback()
     auto bin = f.remote / "build '$(touch injected)'";
     fs::create_directory(bin);
     fs::copy_file(build / "n2t", bin / "n2t");
-    fs::create_symlink(build / "n2t-bridge", bin / "n2t-bridge");
     auto env = environment(f.remote);
     env["XDG_STATE_HOME"] = f.remote / "state dir";
     env["N2T_PLUGIN_PATH"] = build / "plugins";

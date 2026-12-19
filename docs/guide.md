@@ -162,7 +162,7 @@ Check `n2t.log.1` for older entries. If neither state directory is usable, look 
 
 ### Private installations
 
-For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
+For a headless host, run `make core` and keep `n2t`, `n2t-server` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
 
 For a terminal too, use `make term` (alias `make headless-apps`). Keep `n2t-term` and `ghostty-vt/lib/` alongside the core files. This builds without SDL, PNG, Poppler or Cairo.
 
@@ -286,7 +286,7 @@ Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host.
 
 #### SSH connections and recovery
 
-To display a shell from Termux or another host on your laptop, enable SSH on the laptop, put `n2t-bridge` on its noninteractive PATH and run `n2t server start` there. On the sending host, install OpenSSH (`pkg install openssh` on Termux) and run the following command.
+To display a shell from Termux or another host on your laptop, enable SSH on the laptop, put `n2t` on its noninteractive PATH and run `n2t server start` there. SSH runs `n2t bridge` on the laptop to relay data to the local server socket. On the sending host, install OpenSSH (`pkg install openssh` on Termux) and run the following command.
 
 ```sh
 n2t-term --connect ssh://user@host
@@ -294,7 +294,7 @@ n2t-term --connect ssh://user@host
 
 Use `build/n2t-term` from a checkout or `./n2t --headless --connect ssh://user@host` with the executable ZIP. In an interactive terminal, SSH can prompt for a host key and password or passphrase without a preconfigured key or SSH profile. Verify the fingerprint before accepting. Keep the command running and attach to the session on the laptop. The shell runs on the sending host.
 
-Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` and `n2t-bridge` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
+Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
 
 1. Enter your SSH username, press Tab, enter the hostname or SSH alias and press Enter.
 2. If OpenSSH asks about a new host, compare the fingerprint with one obtained independently from the host administrator. Use Page Down to read a long prompt. Cancel is selected by default. Only after a match, press Tab then Enter to approve. Press Esc to cancel.

@@ -204,9 +204,8 @@ $(TEST_DIR)/test_vt_backend: $(OBJ_DIR)/plugins/term/vt_backend.o
 $(TEST_DIR)/test_vt_backend: private DEP_LIBS += $(VT_LIBS)
 $(BUILD_DIR)/n2t-server: $(SERVER_OBJS)
 $(BUILD_DIR)/n2t-gui: $(GUI_OBJS)
-$(BUILD_DIR)/n2t-bridge: $(OBJ_DIR)/tools/n2t_bridge.o
 $(BUILD_DIR)/n2t-demo: $(OBJ_DIR)/examples/demo/demo_c.o
-PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server gui bridge demo layout)
+PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server gui demo layout)
 $(BUILD_DIR)/n2t-layout: $(call objects,$(wildcard examples/layout/*.c))
 $(TEST_DIR)/test_layout: $(OBJ_DIR)/examples/layout/layout_tree.o
 
@@ -365,7 +364,7 @@ test: test-cli-native
 endif
 
 .PHONY: core term headless-apps programs
-CORE_PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server bridge)
+CORE_PROGRAMS := $(BUILD_DIR)/n2t-server
 core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
 term headless-apps: core $(BUILD_DIR)/n2t-term
 programs: | check-program-deps

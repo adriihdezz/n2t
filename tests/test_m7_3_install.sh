@@ -63,8 +63,8 @@ make -sj6 core BUILD_DIR="$build" PKG_CONFIG="$root/pkg-config" CEF_LIB=/absent 
 [[ ! -e $root/denied && ! -e $build/plugins ]]
 mkdir "$core"
 install_notices "$core"
-cp "$build"/{n2t,n2t-server,n2t-bridge,n2t_config.lua} "$core/"
-for bin in "$core"/{n2t,n2t-server,n2t-bridge}; do
+cp "$build"/{n2t,n2t-server,n2t_config.lua} "$core/"
+for bin in "$core"/{n2t,n2t-server}; do
     deps=$(ldd "$bin")
     if grep -Ei 'not found|lib(SDL|X11|Xext|Xtst|xcb|wayland|ghostty|cef|cairo|poppler|png|fontconfig|EGL|GLX|GL\.)' <<<"$deps"; then
         exit 1

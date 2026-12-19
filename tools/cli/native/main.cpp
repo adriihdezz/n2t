@@ -1,9 +1,13 @@
 #include "cli.hpp"
 #include "n2t_log.h"
 extern "C" int n2t_server_main(int argc, char **argv);
+extern "C" int n2t_bridge_run(const char *path);
+extern "C" int n2t_bridge_main(int argc, char **argv);
 int main(int argc, char **argv)
 {
     using namespace cli;
+    if (argc >= 2 && string(argv[1]) == "bridge")
+        return n2t_bridge_main(argc - 1, argv + 1);
     std::error_code ec;
     binary = executable_path(argv[0], ec);
     if (!ec)
@@ -37,11 +41,7 @@ int main(int argc, char **argv)
             if (key.size() != 16 || key.find_first_not_of("0123456789abcdef") != string::npos)
                 throw runtime_error("invalid window");
             auto path = directory("manager") + "/" + key + "/n2t.sock";
-            auto bridge = binary.parent_path() / "n2t-bridge";
-            execl(bridge.c_str(), "n2t-bridge", "--socket", path.c_str(), nullptr);
-            if (errno == ENOENT)
-                execlp("n2t-bridge", "n2t-bridge", "--socket", path.c_str(), nullptr);
-            check(-1, "n2t-bridge");
+            return n2t_bridge_run(path.c_str());
         }
         if (argc == 3 && string(argv[1]) == "_destination")
             return destination(std::stoi(argv[2]));

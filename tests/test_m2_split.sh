@@ -46,7 +46,7 @@ build() {
     [[ -s $D/queries && ! -e $D/denied ]]
 }
 build core
-for bin in n2t n2t-server n2t-bridge; do
+for bin in n2t n2t-server; do
     deps=$(ldd "$D/core/$bin")
     if grep -Ei 'not found|lib(SDL|X11|Xext|Xtst|xcb|wayland|ghostty|cef|cairo|poppler|png|fontconfig|EGL|GLX|GL\.)' <<<"$deps"; then
         exit 1
@@ -112,7 +112,7 @@ echo 'PASS missing viewer guidance and local viewer launch'
 
 # Like tests/native/ssh_cli.cpp, run a private sshd per connection, without a listener.
 mkdir "$server/bin"
-cp "$D/core/"{n2t,n2t-bridge,n2t_config.lua} "$server/bin/"
+cp "$D/core/"{n2t,n2t_config.lua} "$server/bin/"
 install -Dm755 examples/external-app/n2t-counter "$apps/n2t-counter"
 cp "$D/core/n2t-demo" examples/demo/demo.n2t.json "$apps/"
 for key in host user; do
@@ -125,7 +125,7 @@ cd "$server" || exit 1
 case "\$SSH_ORIGINAL_COMMAND" in
     'n2t _rpc') set -- n2t _rpc ;;
     'n2t _view '*) set -- n2t _view "\${SSH_ORIGINAL_COMMAND#n2t _view }" ;;
-    n2t-bridge) set -- n2t-bridge ;;
+    'n2t bridge') set -- n2t bridge ;;
     *) exit 2 ;;
 esac
 exec env -i HOME="$server" XDG_RUNTIME_DIR="$server" TMPDIR="$D" PATH="$server/bin:/usr/bin:/bin" N2T_PLUGIN_PATH="$D/empty" "\$@"

@@ -18,7 +18,7 @@ chmod +x n2t
 
 Run `./n2t --headless` (or set `N2T_HEADLESS=1`) to build the core and terminal without desktop libraries. Termux and Android select this automatically. From source, run `make term` or `make headless-apps`.
 
-To show your phone’s shell on a laptop, start `n2t server start` on the laptop and put `n2t-bridge` on its SSH PATH. From Termux or another host with OpenSSH, run one of these in an interactive terminal. SSH can prompt for authentication without prior key setup.
+To show your phone’s shell on a laptop, start `n2t server start` on the laptop and put `n2t` on its SSH PATH. From Termux or another host with OpenSSH, run one of these in an interactive terminal. SSH can prompt for authentication without prior key setup.
 
 ```sh
 ./n2t --headless --connect ssh://user@host   # downloaded ZIP

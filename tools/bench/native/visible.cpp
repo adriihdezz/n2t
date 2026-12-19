@@ -89,7 +89,7 @@ static void ssh_fixture(string dir)
         checked(waitpid(pid, &status, 0));
         require(!status, "ssh-keygen failed");
     }
-    fs::create_symlink(bin / "n2t-bridge", "bridge");
+    fs::create_symlink(bin / "n2t", "n2t");
     fs::create_symlink(fs::canonical("/proc/self/exe"), "ssh");
     save("known_hosts", "visible " + file("host.pub"));
     save("sshd.conf",
@@ -97,7 +97,7 @@ static void ssh_fixture(string dir)
              pw->pw_name +
              "\nAuthenticationMethods publickey\nUsePAM no\nStrictModes no\nLogLevel "
              "ERROR\nDisableForwarding yes\nPermitTTY no\nPermitUserRC no\nForceCommand " +
-             dir + "/bridge --socket " + dir + "/sock\n");
+             dir + "/n2t bridge --socket " + dir + "/sock\n");
     string sshd = access("/usr/sbin/sshd", X_OK) == 0 ? "/usr/sbin/sshd" : "/usr/bin/sshd";
     save("ssh.conf", "User " + string(pw->pw_name) + "\nProxyCommand " + sshd + " -i -e -f " + dir +
                          "/sshd.conf\nIdentityFile " + dir + "/user\nUserKnownHostsFile " + dir +
@@ -271,7 +271,7 @@ try {
     if (name == "responder")
         return responder();
     if (name == "ssh") {
-        execl("/usr/bin/ssh", "ssh", "-F", "ssh.conf", "-T", "visible", "n2t-bridge", nullptr);
+        execl("/usr/bin/ssh", "ssh", "-F", "ssh.conf", "-T", "visible", "n2t bridge", nullptr);
         return 127;
     }
     Args args(argc, argv, "baseline|local|idle|ssh [--samples N]", "", "samples");

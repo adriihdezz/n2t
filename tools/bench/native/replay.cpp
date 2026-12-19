@@ -291,7 +291,7 @@ int smoke_main(int argc, char **argv)
     wait_socket(sock, server);
     vector<Num> sizes;
     for (string name : {"default", "hinted", "no-zstd"}) {
-        Child bridge({build / "n2t-bridge", "--socket", sock});
+        Child bridge({build / "n2t", "bridge", "--socket", sock});
         Peer v(move(bridge.out), move(bridge.in)), p(local(sock));
         p.ready(plugin);
         v.ready(viewer, 0, 0,

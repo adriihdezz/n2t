@@ -184,7 +184,7 @@ n2t_client *n2t_client_connect_unix(const char *path)
 
 n2t_client *n2t_client_connect_ssh(const char *host, const char *remote_cmd)
 {
-    return adopt(n2t_transport_ssh_spawn(host, remote_cmd ? remote_cmd : "n2t-bridge"));
+    return adopt(n2t_transport_ssh_spawn(host, remote_cmd ? remote_cmd : "n2t bridge"));
 }
 
 /* Peek in chunks so that any WebSocket frames following the upgrade

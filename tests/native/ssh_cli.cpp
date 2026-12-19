@@ -69,9 +69,9 @@ struct Remote : Fixture {
                        "    if [ -f \"../client/display-$key\" ]; then echo $$ > bridge.pid;\n"
                        "    else echo $$ > events.pid; fi\n    " +
                        exec + " n2t _view \"${SSH_ORIGINAL_COMMAND#n2t _view }\" ;;\n"
-                       "  n2t-bridge) " +
+                       "  'n2t bridge') " +
                        exec +
-                       " n2t-bridge ;;\n"
+                       " n2t bridge ;;\n"
                        "  *) exit 2 ;;\nesac\n",
                    true);
         write_file(root / "sshd.conf",

@@ -1207,7 +1207,7 @@ when SHM_REPLAY is negotiated.
 == SSH Forwarding
 
 The native SDK runs OpenSSH with `-T` and `BatchMode=yes`,
-using the remote command `n2t-bridge` by default. Frames
+using the remote command `n2t bridge` by default. Frames
 travel on stdin and stdout of the exec channel. Diagnostics
 use stderr. Host key verification and login policy follow the
 SSH installation and its configuration. The bridge opens a

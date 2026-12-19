@@ -100,7 +100,7 @@ struct Setup {
             cmd.push_back(built / "n2t-server");
         cmd.insert(cmd.end(), {built / "n2t-term", built / "n2t-nvim", built / "peer"});
         if (ssh)
-            cmd.push_back(built / "n2t-bridge");
+            cmd.push_back(built / "n2t");
         cerr << command(cmd, root);
     }
     J environment()
@@ -131,7 +131,7 @@ struct Setup {
             env["packages"][name] = trim(command({"pkg-config", "--modversion", name}));
         for (auto &entry : fs::directory_iterator(built)) {
             string name = entry.path().filename();
-            if (name == "peer" || name.rfind("n2t-", 0) == 0)
+            if (name == "peer" || name == "n2t" || name.rfind("n2t-", 0) == 0)
                 env["executable_sha256"][name] = sha(file(entry.path()));
         }
         env["executable_sha256"]["terminal"] = sha(file(bin / "terminal"));
@@ -149,7 +149,7 @@ struct Setup {
     {
         auto user = getpwuid(getuid());
         require(user, "cannot identify current user");
-        string common = " --socket " + dir.string() + "/", bridge = (built / "n2t-bridge").string();
+        string common = " --socket " + dir.string() + "/", bridge = (built / "n2t").string() + " bridge";
         save(dir / "sshd.conf",
              "HostKey " + work.string() + "/host\nAuthorizedKeysFile " + work.string() +
                  "/user.pub\nAllowUsers " + user->pw_name +

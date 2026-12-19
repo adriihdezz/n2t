@@ -500,6 +500,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   list [--json]                   List sessions
   server {start,stop,status}      Start, stop or inspect server
   server run [OPTIONS]            Run the local server in the foreground
+  bridge [--socket PATH]          Relay standard input and output to the server
   shutdown                        Stop apps and server
   attach ID_OR_NAME [--read-only] Open viewer
   pin ID_OR_NAME [--name NAME]    Make persistent and optionally rename

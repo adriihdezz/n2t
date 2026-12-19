@@ -13,6 +13,6 @@ $(connect_runner): $(connect_obj) $(filter-out %/ssh_cli.o,$(smoke_objects)) $(N
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ $(shell $(PKG_CONFIG) --libs $(smoke_packages)) $(N2T_LIB_LIBS) $(LDLIBS)
 
 .PHONY: smoke-connect
-smoke-connect: $(connect_runner) $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,connect server term bridge gui)
+smoke-connect: $(connect_runner) $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,connect server term gui)
 	xvfb-run $(smoke_display) -s "-screen 0 1280x800x24" \
 	    sh -c 'N2T_TEST_DISPLAY="$$DISPLAY" exec "$$@"' sh "$(connect_runner)" smoke-ssh-cli "$(BUILD_DIR)"

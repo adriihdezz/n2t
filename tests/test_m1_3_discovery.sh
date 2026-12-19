@@ -171,7 +171,7 @@ cat >"$work/remote" <<EOF
 cd "$server" || exit 1
 case "\$SSH_ORIGINAL_COMMAND" in
     'n2t _rpc') set -- n2t _rpc ;;
-    n2t-bridge) set -- n2t-bridge ;;
+    'n2t bridge') set -- n2t bridge ;;
     *) exit 2 ;;
 esac
 exec env -i HOME="$server" XDG_RUNTIME_DIR="$work/server" PATH="$PATH" N2T_PLUGIN_PATH="$N2T_PLUGIN_PATH" "\$@"

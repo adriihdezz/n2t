@@ -34,7 +34,6 @@ $(smoke_headless) smoke-picker smoke-tabs smoke-tabs-wayland smoke-ssh-cli $(smo
 smoke-picker: $(addprefix $(BUILD_DIR)/n2t-,board image)
 smoke-tabs smoke-tabs-wayland: $(addprefix $(BUILD_DIR)/n2t-,files nvim)
 smoke-ssh-cli: $(BUILD_DIR)/n2t-files
-smoke-ssh-cli $(smoke_loss): $(BUILD_DIR)/n2t-bridge
 ifeq ($(SYSTEM),Linux)
 # Host root is unmapped. Use subordinate IDs for a private root, keeping sshd unprivileged.
 smoke-ssh-loss: private smoke_prefix = unshare --mount --map-auto --map-current-user --keep-caps \

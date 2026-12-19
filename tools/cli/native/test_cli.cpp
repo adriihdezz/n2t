@@ -465,8 +465,8 @@ int ssh(Args args)
     set("XDG_STATE_HOME", env("REMOTE") + "/state");
     set("N2T_PLUGIN_PATH",env("REMOTE_PLUGINS"));
     fs::current_path(env("REMOTE"));
-    if (args.back() == "n2t-bridge") {
-        execlp("n2t-bridge", "n2t-bridge", nullptr);
+    if (args.back() == "n2t bridge") {
+        execlp("n2t", "n2t", "bridge", nullptr);
         check(-1);
     }
     if (args.back().rfind("n2t _view ", 0) == 0) {
@@ -1077,8 +1077,7 @@ void remote(bool config)
     std::ofstream(remote / "n2t/cli.lua") << "return {viewer='remote-only'}";
     fs::copy_file(binary, bin / "n2t");
     fs::copy_file(binary.parent_path() / "n2t_config.lua", bin / "n2t_config.lua");
-    for (auto name : {"n2t-bridge", "n2t-board"})
-        fs::create_symlink(binary.parent_path() / name, bin / name);
+    fs::create_symlink(binary.parent_path() / "n2t-board", bin / "n2t-board");
     fs::create_symlink(self, bin / "ssh");
     auto runtime = box.root;
     auto run = [&](Args args) {
@@ -1687,7 +1686,7 @@ void bridge_signal_test()
         check(n2t_socketpair(SOCK_STREAM, pair, false));
         Fd in(pair[0]), out(pair[1]);
         int input = check(fcntl(in, F_GETFL)), output = check(fcntl(out, F_GETFL));
-        Process bridge({binary.parent_path() / "n2t-bridge", "--socket", path});
+        Process bridge({binary, "bridge", "--socket", path});
         bridge.dup_fds = {{in, 0}, {out, 1}};
         auto pid = bridge.spawn();
         REQUIRE(readable(listener, 2000));

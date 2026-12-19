@@ -130,7 +130,7 @@ static void test_origin(void)
         n2t_origin o = n2t_origin_parse(invalid[i], true);
         CHECK(!strcmp(o.label, "? UNKNOWN") && o.color == 0x596273FF && o.read_only);
     }
-    n2t_origin dev = n2t_origin_parse("ssh://dev/n2t-bridge --session LOCAL", true);
+    n2t_origin dev = n2t_origin_parse("ssh://dev/n2t bridge --session LOCAL", true);
     CHECK(!strcmp(dev.label, "SSH dev") && dev.color == 0xA13568FF && dev.read_only);
     CHECK(n2t_origin_parse("ssh://dev", false).color == dev.color);
     CHECK(n2t_origin_parse("ssh://prod", false).color == 0x315CA8FF);
@@ -147,7 +147,7 @@ static void test_viewer_caps(void)
     CHECK(!(local & (N2T_CAP_CATALOG | N2T_CAP_SESSION_LIST | N2T_CAP_DESKTOP_LAYOUT)));
     CHECK((local & N2T_CAP_SHM) && (local & N2T_CAP_SHM_REPLAY) && (local & N2T_CAP_ZSTD));
     CHECK(!(local & (N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD)));
-    const char *remote[] = {"ssh://host/n2t-bridge", "tcp://100.64.0.1:7421",
+    const char *remote[] = {"ssh://host/n2t bridge", "tcp://100.64.0.1:7421",
                             "ws://localhost:7421", "wss://host/n2t"};
     for (size_t i = 0; i < SDL_arraysize(remote); ++i) {
         uint64_t caps = n2t_gui_viewer_caps(remote[i]);

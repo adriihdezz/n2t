@@ -134,10 +134,28 @@ static int relay(n2t_transport *socket)
     return rc;
 }
 
-int main(int argc, char **argv)
+int n2t_bridge_run(const char *path)
+{
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction action = { .sa_handler = terminate };
+    sigemptyset(&action.sa_mask);
+    if (fcntl(STDIN_FILENO, F_GETFL) < 0 || fcntl(STDOUT_FILENO, F_GETFL) < 0 ||
+        n2t_pipe(wakeup, true) < 0 || sigaction(SIGTERM, &action, NULL) < 0 ||
+        sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGHUP, &action, NULL) < 0) {
+        perror("n2t bridge");
+        return 1;
+    }
+    n2t_transport *socket = n2t_transport_unix_connect(path);
+    int rc = socket ? relay(socket) : -errno;
+    if (rc < 0) fprintf(stderr, "n2t bridge: %s: %s\n", path, strerror(-rc));
+    if (socket) n2t_transport_destroy(socket);
+    return stopping ? 128 + stopping : rc < 0;
+}
+
+int n2t_bridge_main(int argc, char **argv)
 {
     const char *path;
-    flag_program(.help = "Relay standard input and output to n2t-server");
+    flag_program(.name = "n2t bridge", .help = "Relay standard input and output to n2t-server");
     flag_add(&path, "--socket", .nargs = 1, .help = "Unix socket path");
     if (flag_parse(&argc, &argv) || argc != 1) {
         flag_show_help(STDERR_FILENO);
@@ -147,26 +165,13 @@ int main(int argc, char **argv)
     char fallback[N2T_SOCKET_PATH_CAP];
     if (!path) {
         if (n2t_default_socket_path(fallback, sizeof fallback) < 0) {
-            fprintf(stderr, "n2t-bridge: socket path too long\n");
+            fprintf(stderr, "n2t bridge: socket path too long\n");
             flag_free();
             return 1;
         }
         path = fallback;
     }
-    signal(SIGPIPE, SIG_IGN);
-    struct sigaction action = { .sa_handler = terminate };
-    sigemptyset(&action.sa_mask);
-    if (fcntl(STDIN_FILENO, F_GETFL) < 0 || fcntl(STDOUT_FILENO, F_GETFL) < 0 ||
-        n2t_pipe(wakeup, true) < 0 || sigaction(SIGTERM, &action, NULL) < 0 ||
-        sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGHUP, &action, NULL) < 0) {
-        perror("n2t-bridge");
-        flag_free();
-        return 1;
-    }
-    n2t_transport *socket = n2t_transport_unix_connect(path);
-    int rc = socket ? relay(socket) : -errno;
-    if (rc < 0) fprintf(stderr, "n2t-bridge: %s: %s\n", path, strerror(-rc));
-    if (socket) n2t_transport_destroy(socket);
+    int result = n2t_bridge_run(path);
     flag_free();
-    return stopping ? 128 + stopping : rc < 0;
+    return result;
 }

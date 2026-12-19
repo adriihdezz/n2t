@@ -246,7 +246,7 @@ else
     ln -s "$(cd "$GHOSTTY" && pwd)" "$CACHE/build/ghostty-vt"
 fi
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-(cd "$SRC" && "$make_bin" -j"$JOBS" "$target" BUILD_DIR=../build GHOSTTY=../build/ghostty-vt)
+(cd "$SRC" && "$make_bin" -j"$JOBS" "$target" BUILD_DIR=../build GHOSTTY=../build/ghostty-vt) >&2
 touch "$CACHE/.built"
 trap - EXIT HUP INT TERM
 exec "$CACHE/build/$app" "$@"

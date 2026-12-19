@@ -26,7 +26,7 @@ $(bench_programs) $(bench_tests)/smoke_bridge $(bench_tests)/test_bench: $(bench
 $(bench_bin)/run $(bench_tests)/test_bench: | $(bench_bin)/terminal
 test-bench-native: $(bench_tests)/test_bench $(bench_programs)
 	BENCH_GHOSTTY="$(BENCH_GHOSTTY)" $(bench_tests)/test_bench
-smoke-bridge: $(bench_tests)/smoke_bridge $(BUILD_DIR)/n2t-server $(BUILD_DIR)/n2t-bridge
+smoke-bridge: $(bench_tests)/smoke_bridge $(BUILD_DIR)/n2t-server $(BUILD_DIR)/n2t
 	$(bench_tests)/smoke_bridge "$(BUILD_DIR)"
 
 $(OBJ_DIR)/tools/bench/peer.o: private DEP_CFLAGS += -Igui $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
@@ -36,7 +36,7 @@ $(BUILD_DIR)/peer: $(OBJ_DIR)/tools/bench/peer.o $(OBJ_DIR)/gui/n2t_gui_render.o
 
 # Optional X11 probe, separate from the headless multicall tools.
 .PHONY: bench-visible
-bench-visible: $(bench_bin)/visible $(addprefix $(BUILD_DIR)/n2t-,server term gui bridge)
+bench-visible: $(bench_bin)/visible $(addprefix $(BUILD_DIR)/n2t-,server term gui) $(BUILD_DIR)/n2t
 $(bench_bin)/visible: $(bench_src)/visible.cpp $(bench_src)/common.hpp $(bench_src)/bench.mk $(CONFIG)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -DBENCH_ROOT='"$(CURDIR)"' \
