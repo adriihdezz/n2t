@@ -413,6 +413,7 @@ int main(void)
 
     assert(!unsetenv("N2T_TERM_CELL_W"));
     assert(!unsetenv("N2T_TERM_CELL_H"));
+    assert(!unsetenv("N2T_TERM_FONT_SIZE"));
     test_tree();
     test_navigation();
     test_preview();

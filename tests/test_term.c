@@ -32,11 +32,12 @@ static void reaped(pid_t pid)
     assert(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD);
 }
 
-static n2t_term *start_selection(char *script, bool foot)
+static n2t_term *start_selection(char *script, bool foot, bool manual)
 {
     char *args[] = {"/bin/sh", "-c", script, NULL};
     n2t_term_opts opts = {.shell = args[0], .argv = args, .cwd = "/", .surface_id = 42,
-                          .cols = 80, .rows = 24, .cell_w = 8, .cell_h = 16, .scrollback = 500};
+                          .cols = 80, .rows = 24, .cell_w = 8, .cell_h = 16, .scrollback = 500,
+                          .no_copy_on_select = manual};
     if (foot) {
         opts.selection_fg = 0x123456ffu;
         opts.selection_bg = 0x000000ffu;
@@ -50,7 +51,7 @@ static n2t_term *start_selection(char *script, bool foot)
 
 static n2t_term *start(char *script)
 {
-    return start_selection(script, false);
+    return start_selection(script, false, false);
 }
 
 typedef struct {
@@ -182,18 +183,30 @@ static void finish(n2t_term *t, pid_t pid)
     reaped(pid);
 }
 
-static void streaming_selection(void)
+static void send_key(n2t_term *t, unsigned hid, unsigned mods, unsigned action)
 {
-    n2t_term *t = start("stty -echo; printf '\\033[24;1Hkeep'; read line; printf '\\nlast'");
+    n2t_key_event key = {.hid_usage = hid, .modifiers = mods, .action = action};
+    assert(!n2t_term_handle_key(t, &key));
+}
+
+static void streaming_selection(bool manual)
+{
+    n2t_term *t = start_selection("stty -echo; printf '\\033[24;1Hkeep'; read line; "
+                                  "printf '\\nlast\\033[1;1Hdone'; read line", false, manual);
     screen s = {0};
     until(t, &s, "keep");
     n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS, .y = 23 * 16};
     assert(!n2t_term_handle_pointer(t, &p));
     assert(!n2t_term_handle_text(t, "\n", 1));
-    until(t, &s, NULL);
+    until(t, &s, "done");
+    assert(!s.eof);
     p.x = 3 * 8;
     p.action = N2T_POINTER_ACTION_RELEASE;
     assert(!n2t_term_handle_pointer(t, &p));
+    if (manual) {
+        assert(!n2t_term_take_selection(t).len);
+        send_key(t, 6, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    }
     n2t_bytes data = n2t_term_take_selection(t);
     assert(data.len == 4 && !memcmp(data.data, "keep", 4));
     render_frame(t, &s);
@@ -393,7 +406,7 @@ static void defaults_test(void)
 static void selection_repaint_test(bool foot)
 {
     n2t_term *t = start_selection("stty -echo; printf 'hello\\033[3;1H\\033]0;ready\\007'; "
-                        "read x; printf '\\033]12;#226644\\007\\033]0;done\\007'; read x", foot);
+                        "read x; printf '\\033]12;#226644\\007\\033]0;done\\007'; read x", foot, false);
     wait_title(t, "ready");
     screen s = {0};
     render(t, &s);
@@ -414,6 +427,9 @@ static void selection_repaint_test(bool foot)
     render(t, &s);
     assert(s.starts_with_clear && contains(&s, "hello") && s.commands == (foot ? 3u : 4u));
     assert(s.foot_cells == (foot ? 5u : 0u));
+    p.action = N2T_POINTER_ACTION_RELEASE;
+    assert(!n2t_term_handle_pointer(t, &p));
+    assert(n2t_term_take_selection(t).len == 5);
     n2t_theme theme = n2t_theme_gogh();
     n2t_term_set_theme(t, &theme, "123456/000000");
     render_frame(t, &s);
@@ -421,10 +437,14 @@ static void selection_repaint_test(bool foot)
     n2t_term_set_theme(t, &theme, "");
     render_frame(t, &s);
     assert(!s.foot_cells && s.commands == 4);
+    p.action = N2T_POINTER_ACTION_PRESS;
+    bool dirty = false;
+    assert(!n2t_term_dispatch_pointer(t, &p, &dirty) && dirty);
     p.action = N2T_POINTER_ACTION_RELEASE;
     assert(!n2t_term_handle_pointer(t, &p));
+    assert(!n2t_term_take_selection(t).len);
     render_frame(t, &s);
-    assert(!s.foot_cells && contains(&s, "hello"));
+    assert(!s.foot_cells && s.commands == 3 && contains(&s, "hello"));
     n2t_term_destroy(t);
 }
 
@@ -700,18 +720,204 @@ static void frame_budget_test(void)
     finish(t, pid);
 }
 
-static void send_key(n2t_term *t, unsigned hid, unsigned mods, unsigned action)
+static void click(n2t_term *t, unsigned col, const char *want)
 {
-    n2t_key_event key = {.hid_usage = hid, .modifiers = mods, .action = action};
-    assert(!n2t_term_handle_key(t, &key));
+    n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS, .x = col * 8};
+    assert(!n2t_term_handle_pointer(t, &p));
+    p.action = N2T_POINTER_ACTION_RELEASE;
+    assert(!n2t_term_handle_pointer(t, &p));
+    n2t_bytes data = n2t_term_take_selection(t);
+    assert(data.len == strlen(want) && (!data.len || !memcmp(data.data, want, data.len)));
 }
+
+static void click_test(bool manual)
+{
+    n2t_term *t = start_selection("printf 'x café hello'; read x", true, manual);
+    screen s = {0};
+    until(t, &s, "hello");
+    assert(!n2t_term_handle_resize(t, 8 * 8, 24 * 16));
+    click(t, 0, "");
+    click(t, 0, manual ? "" : "x");
+    render_frame(t, &s);
+    assert(s.foot_cells == 1);
+    send_key(t, 0x70006, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    n2t_bytes data = n2t_term_take_selection(t);
+    assert(data.len == 1 && *data.data == 'x');
+    click(t, 0, manual ? "" : "x café hello");
+    click(t, 3, "");
+    click(t, 3, manual ? "" : "café");
+    send_key(t, 6, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    data = n2t_term_take_selection(t);
+    assert(data.len == 5 && !memcmp(data.data, "café", 5));
+    assert(!n2t_term_handle_resize(t, 80 * 8, 24 * 16));
+    send_key(t, 6, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_take_selection(t).len);
+    n2t_term_destroy(t);
+}
+
+static void held_click_test(void)
+{
+    for (int clicks = 2; clicks <= 3; clicks++) {
+        n2t_term *t = start_selection("stty -echo; printf '界字 old'; read x; printf '\\rnew text'",
+                                      true, false);
+        screen s = {0};
+        until(t, &s, "old");
+        click(t, 1, "");
+        if (clicks == 3) click(t, 1, "界字");
+        n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS, .x = 8};
+        assert(!n2t_term_handle_pointer(t, &p));
+        render_frame(t, &s);
+        assert(s.foot_cells == (clicks == 2 ? 4u : 8u));
+        assert(!n2t_term_handle_text(t, "\n", 1));
+        until_draw(t, &s, NULL, render_frame);
+        assert(contains(&s, "new text") && !s.foot_cells);
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        assert(!n2t_term_handle_pointer(t, &p));
+        assert(!n2t_term_take_selection(t).len);
+        n2t_term_destroy(t);
+    }
+}
+
+static void scroll_test(void)
+{
+    n2t_term *t = start("stty -echo; i=0; while [ $i -lt 60 ]; do printf '%02d\\n' $i; "
+                        "i=$((i+1)); done; printf '60\\033]0;ready\\007'; read x");
+    wait_title(t, "ready");
+    screen s = {0};
+    render_frame(t, &s);
+    assert(!strncmp(s.rows[0], "37", 2));
+    for (int paste = 0; paste <= 1; paste++) {
+        send_key(t, 0x4a, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+        n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS};
+        assert(!n2t_term_handle_pointer(t, &p));
+        render_frame(t, &s);
+        assert(!strncmp(s.rows[0], "00", 2));
+        if (paste) assert(!n2t_term_paste(t, "b", 1));
+        else assert(!n2t_term_handle_text(t, "a", 1));
+        assert(n2t_term_needs_redraw(t));
+        render_frame(t, &s);
+        assert(!strncmp(s.rows[0], "37", 2));
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        p.x = 8;
+        assert(!n2t_term_handle_pointer(t, &p));
+        assert(!n2t_term_take_selection(t).len);
+    }
+    const unsigned keys[] = {0x70052, 0x52, 0x51, 0x4b, 0x4a, 0x4e, 0x4d, 0x4a};
+    const char *tops[] = {"36", "35", "36", "12", "00", "24", "37", "00"};
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
+        send_key(t, keys[i], N2T_MODIFIER_SHIFT, i == 1 ? N2T_KEY_ACTION_REPEAT : N2T_KEY_ACTION_PRESS);
+        assert(n2t_term_needs_redraw(t));
+        render_frame(t, &s);
+        assert(!strncmp(s.rows[0], tops[i], 2));
+    }
+    send_key(t, 0x4b, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_needs_redraw(t));
+    assert(!n2t_term_handle_text(t, "a", 1));
+    render_frame(t, &s);
+    assert(!strncmp(s.rows[0], "37", 2));
+    send_key(t, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    render_frame(t, &s);
+    assert(!n2t_term_paste(t, "b", 1));
+    render_frame(t, &s);
+    assert(!strncmp(s.rows[0], "37", 2));
+    n2t_term_destroy(t);
+}
+
+static void capture_test(void)
+{
+    n2t_term *t = start("stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY'; "
+                        "want=$(printf '\\033[<65;1;1M\\033[<65;1;1m"
+                        "\\033[<0;1;1M\\033[<36;3;1M\\033[<0;3;1m"
+                        "\\033[<35;4;1M\\033[<64;2;1M\\033[<1;1;1M'); "
+                        "got=$(head -c ${#want}); [ \"$got\" = \"$want\" ] "
+                        "&& printf '\\rMATCH' ");
+    screen s = {0};
+    until(t, &s, "READY");
+    const uint8_t buttons[] = {0, 5, 6, 32, 33};
+    for (size_t i = 0; i < sizeof buttons; i++) {
+        n2t_pointer_event p = {.button = buttons[i], .action = N2T_POINTER_ACTION_PRESS};
+        assert(!n2t_term_handle_pointer(t, &p));
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        assert(!n2t_term_handle_pointer(t, &p));
+    }
+    n2t_pointer_event app = {.button = 1, .action = N2T_POINTER_ACTION_PRESS};
+    assert(!n2t_term_handle_pointer(t, &app));
+    app.button = 0;
+    app.action = N2T_POINTER_ACTION_MOVE;
+    app.modifiers = N2T_MODIFIER_SHIFT;
+    app.x = 16;
+    assert(!n2t_term_handle_pointer(t, &app));
+    app.button = 1;
+    app.action = N2T_POINTER_ACTION_RELEASE;
+    app.modifiers = 0;
+    assert(!n2t_term_handle_pointer(t, &app));
+    n2t_pointer_event local = {.button = 1, .action = N2T_POINTER_ACTION_PRESS,
+                               .modifiers = N2T_MODIFIER_SHIFT};
+    assert(!n2t_term_handle_pointer(t, &local));
+    n2t_term_cancel_input(t);
+    n2t_pointer_event hover = {.action = N2T_POINTER_ACTION_MOVE, .x = 24};
+    assert(!n2t_term_handle_pointer(t, &hover));
+    hover.x = 8;
+    hover.modifiers = N2T_MODIFIER_SHIFT;
+    assert(!n2t_term_handle_pointer(t, &hover));
+    n2t_scroll_event scroll = {.dy = 1, .modifiers = N2T_MODIFIER_SHIFT};
+    assert(!n2t_term_handle_scroll(t, &scroll));
+    scroll.modifiers = 0;
+    assert(!n2t_term_handle_scroll(t, &scroll));
+    for (int cancel = 1; cancel >= 0; --cancel) {
+        n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS,
+                               .modifiers = N2T_MODIFIER_SHIFT};
+        assert(!n2t_term_handle_pointer(t, &p));
+        if (cancel) {
+            n2t_scroll_event wheel = {.dy = 1, .modifiers = N2T_MODIFIER_SHIFT};
+            assert(!n2t_term_handle_scroll(t, &wheel));
+        }
+        p.modifiers = 0;
+        p.x = 32;
+        p.button = 0;
+        p.action = N2T_POINTER_ACTION_MOVE;
+        assert(!n2t_term_handle_pointer(t, &p));
+        p.button = 1;
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        assert(!n2t_term_handle_pointer(t, &p));
+        assert(n2t_term_take_selection(t).len == (cancel ? 0u : 5u));
+    }
+    /* Trigger a PTY rewrite without typing or starting a new selection. */
+    n2t_pointer_event middle = {.button = 2, .action = N2T_POINTER_ACTION_PRESS};
+    assert(!n2t_term_handle_pointer(t, &middle));
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    send_key(t, 6, N2T_MODIFIER_SUPER, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_take_selection(t).len);
+    n2t_term_destroy(t);
+}
+
+static void interrupt_test(void)
+{
+    n2t_term *t = start("trap 'echo INTERRUPTED; exit' INT; printf 'READY'; read x");
+    screen s = {0};
+    until(t, &s, "READY");
+    send_key(t, 6, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS);
+    until(t, &s, NULL);
+    assert(contains(&s, "INTERRUPTED"));
+    n2t_term_destroy(t);
+}
+
+#define EVENT(op, type, ...) do {                                               \
+    uint8_t buf[64];                                                            \
+    int n = n2t_encode_##type(buf, sizeof buf, &(n2t_##type){__VA_ARGS__});     \
+    assert(n > 0 && !n2t_term_dispatch_keyboard(t, N2T_OP_##op, buf, n));       \
+} while (0)
+#define SOURCE(viewer, epoch, kind) EVENT(INPUT_SOURCE, input_source, viewer, epoch, kind)
+#define PASTE(action) EVENT(KEY_EVENT, key_event, 25, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, action)
 
 static void keyboard_test(void)
 {
     /* Neovim enables Kitty disambiguation and event reporting. SDL sends
      * physical keys separately from layout/IME commits, including repeats. */
     n2t_term *t = start("export LC_ALL=C; stty raw -echo; printf '\\033[>3uREADY'; "
-                        "want=$(printf ':q!aa\\033[113;1:3ué雪界\\033[99;5u"
+                        "want=$(printf '\\033[1;1:1A\\033[1;2:2A\\033[1;2:3A"
+                        ":q!aa\\033[113;1:3ué雪界\\033[99;5u"
                         "\\033[99;5:2u\\033[99;5:3u\\r'); "
                         "got=$(head -c ${#want}); "
                         "if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
@@ -719,6 +925,11 @@ static void keyboard_test(void)
     screen s = {0};
     until(t, &s, "READY");
     unsigned copy = N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT;
+    for (int i = 0; i < 2; i++) {
+        send_key(t, 6, i ? N2T_MODIFIER_SUPER : copy, N2T_KEY_ACTION_PRESS);
+        n2t_term_cancel_input(t);
+        send_key(t, 6, 0, N2T_KEY_ACTION_RELEASE);
+    }
     send_key(t, 6, copy, N2T_KEY_ACTION_PRESS);
     assert(!n2t_term_take_selection(t).len);
     send_key(t, 6, copy, N2T_KEY_ACTION_RELEASE);
@@ -733,12 +944,38 @@ static void keyboard_test(void)
             assert(!n2t_term_handle_pointer(t, &drag));
             assert(n2t_term_take_selection(t).len == 5);
         }
+        if (i) copy = N2T_MODIFIER_SUPER;
         send_key(t, 6, copy, N2T_KEY_ACTION_PRESS);
         n2t_bytes data = n2t_term_take_selection(t);
         assert(data.len == 5 && !memcmp(data.data, "READY", 5));
         send_key(t, 6, copy, N2T_KEY_ACTION_REPEAT);
-        send_key(t, 6, copy, N2T_KEY_ACTION_RELEASE);
+        send_key(t, 6, 0, N2T_KEY_ACTION_RELEASE);
     }
+    send_key(t, 0x7004b, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    send_key(t, 0x4b, 0, N2T_KEY_ACTION_REPEAT);
+    send_key(t, 0x4b, 0, N2T_KEY_ACTION_RELEASE);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    EVENT(KEY_EVENT, key_event, 25, 0, N2T_KEY_ACTION_RELEASE);
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    /* Disconnect with keys held, then reuse a slot while viewer 1 still owns Up. */
+    for (unsigned viewer = 3; viewer < 67; viewer++) {
+        SOURCE(viewer, 1, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+        SOURCE(viewer, 1, 0);
+    }
+    send_key(t, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    send_key(t, 0x52, 0, N2T_KEY_ACTION_RELEASE);
+    SOURCE(2, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_REPEAT);
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_RELEASE);
+    SOURCE(2, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_REPEAT);
+    SOURCE(2, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_RELEASE);
     send_key(t, 0x33, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
     assert(!n2t_term_handle_text(t, ":", 1));
     send_key(t, 0x14, 0, N2T_KEY_ACTION_PRESS);
@@ -798,13 +1035,6 @@ static void paste_gesture_test(void)
     assert(n2t_term_paste(t, "a\0b", 3) == -EINVAL);
     assert(n2t_term_paste(t, "\xf4\x90\x80\x80", 4) == -EINVAL);
 
-#define EVENT(op, type, ...) do {                                               \
-    uint8_t buf[64];                                                            \
-    int n = n2t_encode_##type(buf, sizeof buf, &(n2t_##type){__VA_ARGS__});     \
-    assert(n > 0 && !n2t_term_dispatch_keyboard(t, N2T_OP_##op, buf, n));       \
-} while (0)
-#define SOURCE(viewer, epoch, kind) EVENT(INPUT_SOURCE, input_source, viewer, epoch, kind)
-#define PASTE(action) EVENT(KEY_EVENT, key_event, 25, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, action)
 #define TEXT(str) EVENT(TEXT_INPUT, text_input, {str, sizeof(str) - 1})
 
     PASTE(N2T_KEY_ACTION_PRESS);
@@ -843,10 +1073,19 @@ static void paste_gesture_test(void)
     SOURCE(1, 5, N2T_OP_TEXT_INPUT);
     TEXT("é\n界🙂");
     PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_RELEASE);
     TEXT("ok"); /* Direct attachment without desktop source tags. */
     PASTE(N2T_KEY_ACTION_PRESS);
     EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
     TEXT("雪");
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(2, 4, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x1e, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_RELEASE);
+    SOURCE(2, 4, N2T_OP_TEXT_INPUT);
     TEXT("!");
 #undef TEXT
 #undef PASTE
@@ -1079,7 +1318,7 @@ static n2t_bytes next_message(n2t_client *viewer, uint16_t op, uint32_t *surface
     }
 }
 
-static void clipboard_test(const char *binary)
+static void clipboard_test(const char *binary, const char *env, const char *flag, bool automatic)
 {
     const char *slash = strrchr(binary, '/');
     char server[4096];
@@ -1117,8 +1356,10 @@ static void clipboard_test(const char *binary)
         /* OSC 52 is denied before focus. The later mouse copy must still work. */
         setenv("PS1", "\033]52;c;Y2xpcA==\007READY", 1);
         unsetenv("ENV");
+        if (env) setenv("N2T_TERM_COPY_ON_SELECT", env, 1);
+        else unsetenv("N2T_TERM_COPY_ON_SELECT");
         execl(binary, binary, "--connect", uri, "--session", sid, "--shell", "/bin/sh",
-              "--cell-w", "8", "--cell-h", "16", NULL);
+              "--cell-w", "8", "--cell-h", "16", flag, NULL);
         _exit(1);
     }
     screen s = {0};
@@ -1131,6 +1372,16 @@ static void clipboard_test(const char *binary)
     assert(!n2t_client_send_pointer(v, id, &(n2t_pointer_event){0, 0, 1, N2T_POINTER_ACTION_PRESS, 0}));
     assert(!n2t_client_send_pointer(v, id, &(n2t_pointer_event){32, 0, 1, N2T_POINTER_ACTION_RELEASE, 0}));
     n2t_clipboard_data clip;
+    if (!automatic) {
+        /* The highlighted frame follows any automatic clipboard publication. */
+        decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
+        assert(!n2t_client_clipboard_get(v, id, mime));
+        b = next_message(v, N2T_OP_CLIPBOARD_DATA, &id);
+        assert(n2t_decode_clipboard_data(&clip, b.data, b.len) > 0);
+        assert(clip.data.len == 3 && !memcmp(clip.data.data, "old", 3));
+        n2t_key_event copy = {.hid_usage = 6, .modifiers = N2T_MODIFIER_SUPER, .action = N2T_KEY_ACTION_PRESS};
+        assert(!n2t_client_send_key(v, id, &copy));
+    }
     for (int i = 0; i < 100; i++) {
         assert(!n2t_client_clipboard_get(v, id, mime));
         b = next_message(v, N2T_OP_CLIPBOARD_DATA, &id);
@@ -1139,6 +1390,13 @@ static void clipboard_test(const char *binary)
         usleep(10000);
     }
     assert(clip.data.len == 5 && !memcmp(clip.data.data, "READY", 5));
+    if (!automatic) {
+        /* No history or PTY output. Shift+Home still needs to clear the highlight. */
+        n2t_key_event home = {.hid_usage = 0x4a, .modifiers = N2T_MODIFIER_SHIFT, .action = N2T_KEY_ACTION_PRESS};
+        assert(!n2t_client_send_key(v, id, &home));
+        decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
+        assert(contains(&s, "READY"));
+    }
     assert(!n2t_client_send_text(v, id, "exit\n") && !n2t_client_flush(v, 1000));
     int status;
     assert(waitpid(term, &status, 0) == term && status == 0);
@@ -1170,6 +1428,7 @@ static void help_test(const char *binary)
     close(fds[0]);
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(strstr(buf, "--copy-on-select") && strstr(buf, "--no-copy-on-select"));
     assert(strstr(buf, "--connect") && strstr(buf, "--shell") && strstr(buf, "--cell-h"));
 }
 
@@ -1177,7 +1436,8 @@ int main(int argc, char **argv)
 {
     int count = fd_count();
     defaults_test();
-    streaming_selection();
+    streaming_selection(false);
+    streaming_selection(true);
     interrupted_selection();
     wrapped_selection();
     shell_test();
@@ -1193,6 +1453,12 @@ int main(int argc, char **argv)
     sync_output_test(false, true);
     burst_frame_test();
     frame_budget_test();
+    click_test(false);
+    click_test(true);
+    held_click_test();
+    scroll_test();
+    capture_test();
+    interrupt_test();
     keyboard_test();
     mode_test();
     paste_gesture_test();
@@ -1203,7 +1469,13 @@ int main(int argc, char **argv)
     held_slave_test();
 #ifdef __linux__
     foreground_test();
-    clipboard_test(argc > 1 ? argv[1] : "build/n2t-term");
+    const char *binary = argc > 1 ? argv[1] : "build/n2t-term";
+    clipboard_test(binary, NULL, NULL, true);
+    clipboard_test(binary, "false", NULL, false);
+    clipboard_test(binary, "0", NULL, false);
+    clipboard_test(binary, "0", "--copy-on-select", true);
+    clipboard_test(binary, "true", "--no-copy-on-select", false);
+    clipboard_test(binary, "1", NULL, true);
 #endif
     cleanup_test();
     help_test(argc > 1 ? argv[1] : "build/n2t-term");

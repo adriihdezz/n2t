@@ -12,6 +12,7 @@ typedef struct {
     uint16_t cols, rows, cell_w, cell_h;
     uint32_t scrollback, surface_id;
     uint32_t selection_fg, selection_bg; /* RGBA, zero keeps the theme overlay */
+    bool no_copy_on_select; /* Zero-initialized options copy on release. */
 } n2t_term_opts;
 
 /* One event loop per instance. Create returns NULL with errno. */
@@ -36,11 +37,12 @@ const char *n2t_term_cwd(n2t_term *t);
  * final output first), 0 on success or negative errno. Free osc52->data. */
 int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title_changed,
                       bool *cwd_changed, n2t_bytes *osc52);
+bool n2t_term_needs_redraw(const n2t_term *t);
 int n2t_term_handle_key(n2t_term *t, const n2t_key_event *key);
 int n2t_term_handle_text(n2t_term *t, const char *utf8, size_t len);
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *event);
-/* Left drag selects when the application does not capture the mouse.
- * Completed selection is borrowed until the next drag or destroy. */
+/* Consume a pending copy without clearing the highlight. Bytes are borrowed
+ * until the next selection change or destroy. */
 n2t_bytes n2t_term_take_selection(n2t_term *t);
 int n2t_term_handle_scroll(n2t_term *t, const n2t_scroll_event *event);
 /* Keep the current grid if the requested size exceeds the frame budget. */

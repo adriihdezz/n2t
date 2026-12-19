@@ -2,6 +2,9 @@
 #include "n2t_gui_input.h"
 #include "n2t_compress.h"
 #include "n2t_draw.h"
+#ifndef __EMSCRIPTEN__
+#include "n2t_log.h"
+#endif
 #include "../plugins/imgui/n2t_grid.h"
 
 /* The protocol typedef and the mapping function share the C identifier
@@ -19,6 +22,7 @@ extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -76,7 +80,7 @@ struct n2t_gui_renderer {
     SDL_Texture *canvas;
     n2t_theme theme;
     bool ttf;
-    TTF_Font *font, *bold;
+    TTF_Font *font, *bold, *italic, *bold_italic;
     char *font_path;
     struct stat font_stat;
 #ifdef N2T_HAVE_FONTCONFIG
@@ -142,28 +146,6 @@ bool n2t_gui_terminal_font(const char **path, float *size)
 }
 #endif
 
-/* Synthetic bold can widen the bitmap and force it to shrink back into the cell. */
-static TTF_Font *open_bold(TTF_Font *regular, const char *path, float size)
-{
-    const char *suffix = strrchr(path, '-');
-    if (!suffix) return NULL;
-    const char *replacement = NULL;
-    if (!strcmp(suffix, "-Regular.ttf")) replacement = "-Bold.ttf";
-    if (!strcmp(suffix, "-Regular.otf")) replacement = "-Bold.otf";
-    if (!replacement) return NULL;
-    char *name = SDL_strdup(path);
-    if (!name) return NULL;
-    strcpy(name + (suffix - path), replacement);
-    TTF_Font *bold = TTF_OpenFont(name, size);
-    SDL_free(name);
-    if (!bold) return NULL;
-    const char *family = TTF_GetFontFamilyName(regular);
-    const char *other = TTF_GetFontFamilyName(bold);
-    if (family && other && !strcmp(family, other)) return bold;
-    TTF_CloseFont(bold);
-    return NULL;
-}
-
 static n2t_grid resolved_grid(int w, int h)
 {
     int ew = n2t_grid_dimension(getenv("N2T_TERM_CELL_W"));
@@ -224,13 +206,11 @@ static void drop_child(surface *s, uint32_t id)
     }
 }
 
-static void clear_raster(surface *s)
+static void clear_staging(surface *s)
 {
     SDL_DestroyTexture(s->scaled);
     s->scaled = NULL;
-    SDL_DestroyTexture(s->texture);
     SDL_DestroySurface(s->pixels);
-    s->texture = NULL;
     s->pixels = NULL;
     s->raster_dirty = (SDL_Rect){0};
 }
@@ -241,7 +221,7 @@ int n2t_gui_renderer_configure(n2t_gui_renderer *r, uint32_t id, uint32_t width,
     surface *s = lookup(r, id, true);
     if (!s) return -ENOMEM;
     if (s->width && (s->width != width || s->height != height)) {
-        clear_raster(s);
+        clear_staging(s);
         n2t_buf_clear(&s->pending_list);
         s->has_pending_list = false;
     }
@@ -259,7 +239,8 @@ static void destroy_surface(surface *s)
         s->cursors = c->next;
         free(c);
     }
-    clear_raster(s);
+    clear_staging(s);
+    SDL_DestroyTexture(s->texture);
     n2t_buf_free(&s->list);
     n2t_buf_free(&s->pending_list);
     free(s);
@@ -308,9 +289,24 @@ static void close_fonts(n2t_gui_renderer *r)
     for (size_t i = 0; i < r->nfallback; i++) TTF_CloseFont(r->fallback[i]);
     r->nfallback = 0;
 #endif
+    if (r->bold_italic) TTF_CloseFont(r->bold_italic);
+    if (r->italic) TTF_CloseFont(r->italic);
     if (r->bold) TTF_CloseFont(r->bold);
     if (r->font) TTF_CloseFont(r->font);
     SDL_free(r->font_path);
+}
+
+static TTF_Font *open_index(const char *file, int index, float size)
+{
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) return NULL;
+    TTF_Font *font = NULL;
+    if (SDL_SetStringProperty(props, TTF_PROP_FONT_CREATE_FILENAME_STRING, file) &&
+        SDL_SetNumberProperty(props, TTF_PROP_FONT_CREATE_FACE_NUMBER, index) &&
+        SDL_SetFloatProperty(props, TTF_PROP_FONT_CREATE_SIZE_FLOAT, size))
+        font = TTF_OpenFontWithProperties(props);
+    SDL_DestroyProperties(props);
+    return font;
 }
 
 #ifdef N2T_HAVE_FONTCONFIG
@@ -318,15 +314,7 @@ static TTF_Font *open_face(FcPattern *match, const FcChar8 *file, float size)
 {
     int index;
     if (FcPatternGetInteger(match, FC_INDEX, 0, &index) != FcResultMatch) return NULL;
-    SDL_PropertiesID props = SDL_CreateProperties();
-    if (!props) return NULL;
-    TTF_Font *font = NULL;
-    if (SDL_SetStringProperty(props, TTF_PROP_FONT_CREATE_FILENAME_STRING, (const char *)file) &&
-        SDL_SetNumberProperty(props, TTF_PROP_FONT_CREATE_FACE_NUMBER, index) &&
-        SDL_SetFloatProperty(props, TTF_PROP_FONT_CREATE_SIZE_FLOAT, size))
-        font = TTF_OpenFontWithProperties(props);
-    SDL_DestroyProperties(props);
-    return font;
+    return open_index((const char *)file, index, size);
 }
 
 static TTF_Font *open_fontconfig(const char *spec, float size, char **resolved)
@@ -350,6 +338,68 @@ static TTF_Font *open_fontconfig(const char *spec, float size, char **resolved)
     return font;
 }
 #endif
+
+static bool same_family(TTF_Font *font, const char *family)
+{
+    const char *name = TTF_GetFontFamilyName(font);
+    return name && !strcmp(name, family);
+}
+
+static TTF_Font *open_variant(TTF_Font *primary, const char *path, float size, bool bold, bool italic)
+{
+    const char *family = TTF_GetFontFamilyName(primary);
+    if (!family || !*family) return NULL;
+
+    /* Prefer siblings of explicitly supplied fonts, including unregistered files. */
+    const char *suffix = strrchr(path, '-');
+    if (suffix && (!strcmp(suffix, "-Regular.ttf") || !strcmp(suffix, "-Regular.otf"))) {
+        char *name;
+        if (SDL_asprintf(&name, "%.*s-%s%s%s", (int)(suffix - path), path,
+                         bold ? "Bold" : "", italic ? "Italic" : "", strrchr(suffix, '.')) >= 0) {
+            TTF_Font *font = open_index(name, 0, size);
+            SDL_free(name);
+            if (font && same_family(font, family)) return font;
+            if (font) TTF_CloseFont(font);
+        }
+    }
+#ifdef N2T_HAVE_FONTCONFIG
+    int weight = bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR;
+    int requested = italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN;
+    FcPattern *pat = FcPatternBuild(NULL, FC_FAMILY, FcTypeString, family,
+                                    FC_WEIGHT, FcTypeInteger, weight,
+                                    FC_SLANT, FcTypeInteger, requested, NULL);
+    if (!pat) return NULL;
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result;
+    /* Inspect actual faces before Fontconfig can synthesize slant or weight. */
+    FcFontSet *faces = FcFontSort(NULL, pat, FcFalse, NULL, &result);
+    FcPatternDestroy(pat);
+    if (!faces) return NULL;
+    TTF_Font *font = NULL;
+    for (int i = 0; i < faces->nfont; ++i) {
+        FcPattern *face = faces->fonts[i];
+        FcChar8 *other, *file;
+        int w, slant;
+        if (FcPatternGetInteger(face, FC_WEIGHT, 0, &w) != FcResultMatch || w != weight ||
+            FcPatternGetInteger(face, FC_SLANT, 0, &slant) != FcResultMatch ||
+            (slant != requested && !(italic && slant == FC_SLANT_OBLIQUE)) ||
+            FcPatternGetString(face, FC_FILE, 0, &file) != FcResultMatch) continue;
+        for (int j = 0; FcPatternGetString(face, FC_FAMILY, j, &other) == FcResultMatch; ++j) {
+            if (strcmp((const char *)other, family)) continue;
+            font = open_face(face, file, size);
+            break;
+        }
+        if (font && same_family(font, family)) break;
+        if (font) TTF_CloseFont(font);
+        font = NULL;
+    }
+    FcFontSetDestroy(faces);
+    return font;
+#else
+    return NULL;
+#endif
+}
 
 int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float size,
                                  const n2t_theme *theme)
@@ -419,7 +469,11 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float si
     r->font_path = name;
     r->font_stat = st;
     r->font = font;
-    if (r->sdl) r->bold = open_bold(font, opened, size);
+    if (r->sdl) {
+        r->bold = open_variant(font, opened, size, true, false);
+        r->italic = open_variant(font, opened, size, false, true);
+        r->bold_italic = open_variant(font, opened, size, true, true);
+    }
     SDL_free(resolved);
     r->size = size;
     r->grid = r->sdl ? resolved_grid(w, h) : n2t_grid_make(w, h);
@@ -662,6 +716,8 @@ static int grow(surface *s, int w, int h)
     }
     SDL_DestroySurface(old);
     s->pixels = pixels;
+    /* After resize the previous texture may match the new staging size. */
+    s->raster_dirty = (SDL_Rect){0, 0, w, h};
     return 0;
 }
 
@@ -674,30 +730,55 @@ static int stage_pixels(surface *s, SDL_Rect rect, SDL_PixelFormat fmt, const vo
     return 0;
 }
 
+static bool exceeds_texture_limit(SDL_Renderer *sdl, uint32_t w, uint32_t h)
+{
+    Sint64 limit = SDL_GetNumberProperty(SDL_GetRendererProperties(sdl),
+                                         SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, MAX_SIDE);
+    return SDL_max(w, h) > SDL_clamp(limit, 1, MAX_SIDE);
+}
+
+static void upload_raster(SDL_Renderer *sdl, surface *s)
+{
+    SDL_Surface *p = s->pixels;
+    if (exceeds_texture_limit(sdl, p->w, p->h)) return;
+
+    SDL_Texture *texture = s->texture;
+    if (!texture || texture->w != p->w || texture->h != p->h) {
+        texture = SDL_CreateTexture(sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
+        if (!texture || !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+            !SDL_UpdateTexture(texture, NULL, p->pixels, p->pitch)) {
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "raster texture %dx%d: %s", p->w, p->h, SDL_GetError());
+#endif
+            fprintf(stderr, "n2t-gui: raster texture %dx%d: %s\n", p->w, p->h, SDL_GetError());
+            SDL_DestroyTexture(texture);
+            return;
+        }
+        SDL_DestroyTexture(s->texture);
+        s->texture = texture;
+    } else {
+        SDL_Rect rect = s->raster_dirty;
+        const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
+        if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) {
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "SDL_UpdateTexture: %s", SDL_GetError());
+#endif
+            fprintf(stderr, "n2t-gui: SDL_UpdateTexture: %s\n", SDL_GetError());
+            return;
+        }
+    }
+    s->raster_dirty = (SDL_Rect){0};
+}
+
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
 {
     if (!r || !id) return -EINVAL;
     surface *s = lookup(r, id, false);
     if (!s) return 0;
-    if (s->raster_dirty.w) {
-        SDL_Surface *p = s->pixels;
-        SDL_Texture *texture = s->texture;
-        if (!texture || texture->w != p->w || texture->h != p->h) {
-            texture = SDL_CreateTexture(r->sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
-            if (!texture) return -EIO;
-            if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
-                !SDL_UpdateTexture(texture, NULL, p->pixels, p->pitch)) {
-                SDL_DestroyTexture(texture);
-                return -EIO;
-            }
-            SDL_DestroyTexture(s->texture);
-            s->texture = texture;
-        } else {
-            SDL_Rect rect = s->raster_dirty;
-            const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
-            if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) return -EIO;
-        }
-        s->raster_dirty = (SDL_Rect){0};
+    if (s->raster_dirty.w) upload_raster(r->sdl, s);
+    else if (!s->pixels && s->texture) {
+        SDL_DestroyTexture(s->texture);
+        s->texture = NULL;
     }
     commit_draw_lists(s);
     return 0;
@@ -713,10 +794,10 @@ int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_
 {
     if (!r || !id || !t || !t->pixels.data) return -EINVAL;
     surface *s = lookup(r, id, false);
-    if (s && oversized(s->width, s->height)) return 0;
+    bool skip = s && oversized(s->width, s->height);
     SDL_PixelFormat fmt = pixel_format(t->format);
     if (!valid_layout(t->w, t->h, t->stride, fmt) ||
-        !fits(t->x, t->y, t->w, t->h, MAX_SIDE, MAX_SIDE))
+        !fits(t->x, t->y, t->w, t->h, skip ? s->width : MAX_SIDE, skip ? s->height : MAX_SIDE))
         return -EINVAL;
     if (t->stride > N2T_MAX_PAYLOAD_LEN / t->h || t->pixels.len > N2T_MAX_PAYLOAD_LEN)
         return -EMSGSIZE;
@@ -734,6 +815,10 @@ int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_
         src = decoded;
     } else if (t->pixels.len != size)
         return -EINVAL;
+    if (skip) {
+        free(decoded);
+        return 0;
+    }
     if (!s) s = lookup(r, id, true);
     SDL_Rect rect = {t->x, t->y, (int)t->w, (int)t->h};
     int rc = s ? grow(s, rect.x + rect.w, rect.y + rect.h) : -ENOMEM;
@@ -808,9 +893,11 @@ static SDL_Rect intersect(SDL_Rect clip, int64_t x, int64_t y, int64_t w, int64_
     return (SDL_Rect){(int)left, (int)top, (int)(right - left), (int)(bottom - top)};
 }
 
-#ifdef N2T_HAVE_FONTCONFIG
-static bool covers(n2t_string str, TTF_Font *font, FcCharSet *charset)
+static bool covers(n2t_string str, TTF_Font *font, const void *charset)
 {
+#ifndef N2T_HAVE_FONTCONFIG
+    (void)charset;
+#endif
     size_t left = str.len;
     while (left) {
         Uint32 c = SDL_StepUTF8(&str.data, &left);
@@ -818,11 +905,18 @@ static bool covers(n2t_string str, TTF_Font *font, FcCharSet *charset)
         /* Joiners and variation selectors need no standalone glyph. */
         if (c == 0x200c || c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) ||
             (c >= 0xe0100 && c <= 0xe01ef)) continue;
-        if (font ? !TTF_FontHasGlyph(font, c) : !FcCharSetHasChar(charset, c)) return false;
+#ifdef N2T_HAVE_FONTCONFIG
+        if (charset) {
+            if (!FcCharSetHasChar(charset, c)) return false;
+            continue;
+        }
+#endif
+        if (!TTF_FontHasGlyph(font, c)) return false;
     }
     return true;
 }
 
+#ifdef N2T_HAVE_FONTCONFIG
 static TTF_Font *fallback_font(n2t_gui_renderer *r, n2t_string str, float size)
 {
     for (size_t i = 0; i < r->nfallback; i++)
@@ -868,28 +962,31 @@ static SDL_Texture *get_glyph(n2t_gui_renderer *r, n2t_string str, float size, u
         !memcmp(g->key, str.data, str.len))
         return g->texture;
     TTF_Font *font = r->font;
-    TTF_FontStyleFlags flags = style;
-    if (r->bold && (flags & TTF_STYLE_BOLD)) {
+    TTF_FontStyleFlags primary = TTF_GetFontStyle(font);
+    TTF_FontStyleFlags requested = primary | style;
+    if (requested != primary && requested == (TTF_STYLE_BOLD | TTF_STYLE_ITALIC) && r->bold_italic)
+        font = r->bold_italic;
+    else if (primary == TTF_STYLE_NORMAL && (style & TTF_STYLE_ITALIC) && r->italic)
+        font = r->italic;
+    else if (primary == TTF_STYLE_NORMAL && (style & TTF_STYLE_BOLD) && r->bold)
         font = r->bold;
-        flags &= ~TTF_STYLE_BOLD;
-    }
+    if (font != r->font && !covers(str, font, NULL)) font = r->font;
 #ifdef N2T_HAVE_FONTCONFIG
-    if (!covers(str, font, NULL)) {
+    if (font == r->font && !covers(str, font, NULL)) {
         TTF_Font *fallback = fallback_font(r, str, size);
-        if (fallback) {
-            font = fallback;
-            flags = style;
-        }
+        if (fallback) font = fallback;
     }
 #endif
     if (TTF_GetFontSize(font) != size && !TTF_SetFontSize(font, size)) return NULL;
-    TTF_SetFontStyle(font, flags);
+    TTF_FontStyleFlags saved = TTF_GetFontStyle(font);
+    TTF_FontStyleFlags flags = saved | requested;
+    if (flags != saved) TTF_SetFontStyle(font, flags);
     int w, h;
-    if (!TTF_GetStringSize(font, str.data, str.len, &w, &h) || w <= 0 || h <= 0 ||
-        w > MAX_SIDE || h > MAX_SIDE || w * h > 1024 * 1024)
-        return NULL;
-    SDL_Surface *bitmap =
-        TTF_RenderText_Blended(font, str.data, str.len, (SDL_Color){255, 255, 255, 255});
+    SDL_Surface *bitmap = NULL;
+    if (TTF_GetStringSize(font, str.data, str.len, &w, &h) && w > 0 && h > 0 &&
+        w <= MAX_SIDE && h <= MAX_SIDE && w * h <= 1024 * 1024)
+        bitmap = TTF_RenderText_Blended(font, str.data, str.len, (SDL_Color){255, 255, 255, 255});
+    if (flags != saved) TTF_SetFontStyle(font, saved);
     if (!bitmap) return NULL;
     SDL_Texture *texture = SDL_CreateTextureFromSurface(r->sdl, bitmap);
     SDL_DestroySurface(bitmap);
@@ -1053,7 +1150,6 @@ static bool text_run(n2t_gui_renderer *r, n2t_draw_text_run t, int64_t ox, int64
     int advance = r->grid.cw, height = r->grid.ch;
     if (r->font && !fixed) {
         if (TTF_GetFontSize(r->font) != size && !TTF_SetFontSize(r->font, size)) return false;
-        TTF_SetFontStyle(r->font, TTF_STYLE_NORMAL);
         if (!TTF_GetStringSize(r->font, "M", 1, &advance, &height)) return false;
     }
     if (y + (float)height <= (float)clip.y || y >= (float)(clip.y + clip.h)) return true;
@@ -1217,18 +1313,22 @@ static bool placement(frame *f, uint32_t id, int64_t x, int64_t y, uint32_t w, u
     if (s && s->drawing) return true;
     if (!s || !s->width || (w == s->width && h == s->height))
         return render_surface(f, id, x, y, clip, depth);
-    if (oversized(s->width, s->height)) return true;
+    if (oversized(s->width, s->height) || exceeds_texture_limit(f->r->sdl, s->width, s->height))
+        return true;
     if (depth >= MAX_DEPTH) return false;
     SDL_Renderer *out = f->r->sdl;
     SDL_Texture *saved = SDL_GetRenderTarget(out);
     if (!s->scaled) {
         SDL_Texture *image = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA8888,
                                                SDL_TEXTUREACCESS_TARGET, s->width, s->height);
-        if (!image) return false;
-        if (!SDL_SetTextureScaleMode(image, SDL_SCALEMODE_NEAREST) ||
+        if (!image || !SDL_SetTextureScaleMode(image, SDL_SCALEMODE_NEAREST) ||
             !SDL_SetTextureBlendMode(image, SDL_BLENDMODE_BLEND_PREMULTIPLIED)) {
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "scaled texture: %s", SDL_GetError());
+#endif
+            fprintf(stderr, "n2t-gui: scaled texture: %s\n", SDL_GetError());
             SDL_DestroyTexture(image);
-            return false;
+            return true;
         }
         s->scaled = image;
     }
@@ -1362,7 +1462,8 @@ static int render_fitted(n2t_gui_renderer *r, uint32_t id, int w, int h)
 {
     if (!r || !id || w <= 0 || h <= 0) return -EINVAL;
     surface *s = lookup(r, id, false);
-    if (s && oversized(s->width, s->height))
+    if (s && (oversized(s->width, s->height) ||
+              exceeds_texture_limit(r->sdl, s->width, s->height)))
         return waiting(r->sdl, r->theme, w, h, "Surface too large");
     int rc;
     if (s && s->width && (s->width != (uint32_t)w || s->height != (uint32_t)h)) {

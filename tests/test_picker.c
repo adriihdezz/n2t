@@ -778,6 +778,22 @@ static void hosted_overview(void)
 }
 
 #ifndef N2T_PICKER_INTEGRATION
+static void favorite_launch(void)
+{
+    const char descriptor[] =
+        "{\"id\":\"helium\",\"name\":\"Helium\",\"roles\":[\"app\"],\"arguments\":[]}";
+    n2t_catalog_item item = {.plugin_id = {"helium", 6}, .tier = {"apps", 4},
+                             .descriptor = {descriptor, sizeof descriptor - 1}};
+    picker_ui picker = {.grid = {10, 20}};
+    assert(!picker_application(&picker, item) && !picker_init(&picker, NULL));
+    press(&picker, 40, 0);
+    assert(picker.done && !strcmp(picker.current->value[PROGRAM], "helium"));
+    assert(!picker.form || !*picker.inputs[NAME].text);
+    n2t_bytes args = {0};
+    assert(!picker_arguments(&picker, &args) && !args.len);
+    picker_free(&picker);
+}
+
 static void folder_rows(void)
 {
     char tmp[] = "/tmp/n2t-picker-XXXXXX", path[128], link[128];
@@ -1165,6 +1181,7 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     folder_rows();
+    favorite_launch();
 #endif
     hosted_lists();
     overview_grid();

@@ -1,11 +1,26 @@
 #define _GNU_SOURCE
+#include <drm_fourcc.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+static bool plane_fits(uint32_t offset, uint32_t stride, uint64_t modifier, int plane, int w, int h, uint64_t size) {
+    uint64_t end = (uint64_t)offset + stride;
+    if (!plane && (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)) {
+        if (stride < (uint32_t)w * 4) return false;
+        end = offset + (uint64_t)stride * (h - 1) + w * 4;
+    }
+    return !size || end <= size;
+}
+
+#ifndef N2T_WL_TEST_PLANE
 #include "wl_dmabuf.h"
+#include "n2t_log.h"
 #include "linux-dmabuf-v1-protocol.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#include <drm_fourcc.h>
+#include <inttypes.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <gbm.h>
@@ -106,7 +121,15 @@ static EGLImageKHR import(Buffer *b) {
         }
     }
     attrs[n] = EGL_NONE;
-    return b->ctx->create(b->ctx->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    EGLImageKHR image = b->ctx->create(b->ctx->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    if (!image) {
+        EGLint error = eglGetError();
+        n2t_log_msg(N2T_LOG_ERROR, "DMA-BUF EGL import failed format=0x%08x modifier=0x%016" PRIx64 " %dx%d error=0x%x",
+                    b->format, b->planes[0].modifier, b->w, b->h, error);
+        fprintf(stderr, "n2t-wl: EGL import failed format=0x%08x modifier=0x%016" PRIx64 " %dx%d error=0x%x\n",
+                b->format, b->planes[0].modifier, b->w, b->h, error);
+    }
+    return image;
 }
 
 int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, Buffer *b, int x, int y, int w, int h,
@@ -144,7 +167,10 @@ int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, Buffer *b, int x, int y, int w, int h
     return rc;
 }
 
-#define PARAM_ERROR(code) wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_##code, #code)
+#define PARAM_ERROR(code) do { \
+    n2t_log_msg(N2T_LOG_WARN, "Wayland DMA-BUF protocol error: " #code); \
+    wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_##code, #code); \
+} while (0)
 
 static void add(Client *client, Resource *r, int fd, uint32_t index, uint32_t offset, uint32_t stride,
                 uint32_t hi, uint32_t lo) {
@@ -186,12 +212,7 @@ static void create_immed(Client *client, Resource *r, uint32_t id, int32_t w, in
         if (p.fd < 0) { PARAM_ERROR(INCOMPLETE); return; }
         if (!supported(b->ctx, format, p.modifier)) { PARAM_ERROR(INVALID_FORMAT); return; }
         struct stat st;
-        uint64_t end = p.offset + (uint64_t)p.stride;
-        if (!i) {
-            if (p.stride < (uint32_t)w * 4) { PARAM_ERROR(OUT_OF_BOUNDS); return; }
-            end = p.offset + (uint64_t)p.stride * (h - 1) + w * 4;
-        }
-        if (fstat(p.fd, &st) || (st.st_size > 0 && end > (uint64_t)st.st_size)) {
+        if (fstat(p.fd, &st) || !plane_fits(p.offset, p.stride, p.modifier, i, w, h, st.st_size)) {
             PARAM_ERROR(OUT_OF_BOUNDS);
             return;
         }
@@ -200,7 +221,10 @@ static void create_immed(Client *client, Resource *r, uint32_t id, int32_t w, in
     b->h = h;
     b->format = format;
     b->flags = flags;
-    EGLImageKHR image = (flags & ~ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) ? EGL_NO_IMAGE_KHR : import(b);
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;
+    if (flags & ~ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
+        n2t_log_msg(N2T_LOG_WARN, "DMA-BUF import rejected flags=0x%x", flags);
+    else image = import(b);
     if (!image) {
         if (id) PARAM_ERROR(INVALID_WL_BUFFER);
         else zwp_linux_buffer_params_v1_send_failed(r);
@@ -281,15 +305,13 @@ static bool formats(n2t_wl_dmabuf *ctx) {
         EGLBoolean external[128];
         EGLint count;
         if (!query(ctx->dpy, codes[i], 128, mods, external, &count)) continue;
-        for (int j = 0; j < count + 2; j++) {
-            if (j < count && external[j]) continue;
-            uint64_t mod = j < count ? mods[j] : j == count ? DRM_FORMAT_MOD_INVALID : DRM_FORMAT_MOD_LINEAR;
-            if (supported(ctx, codes[i], mod)) continue;
+        for (int j = 0; j < count; j++) {
+            if (external[j] || supported(ctx, codes[i], mods[j])) continue;
             uint16_t *index = wl_array_add(&ctx->indices, sizeof *index);
             Format *f = wl_array_add(&ctx->formats, sizeof *f);
             if (!index || !f) return false;
             *index = ctx->formats.size / sizeof *f - 1;
-            *f = (Format){codes[i], 0, mod};
+            *f = (Format){codes[i], 0, mods[j]};
         }
     }
     ctx->table = memfd_create("dmabuf-formats", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -368,3 +390,4 @@ n2t_wl_dmabuf *n2t_wl_dmabuf_init(struct wl_display *display) {
     }
     return NULL;
 }
+#endif

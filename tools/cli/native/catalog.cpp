@@ -565,6 +565,7 @@ void app_env(Env &vars, const J &cfg, const string &program)
             vars["N2T_TERM_SHELL"] = str(cfg["term.shell"]);
         vars["N2T_TERM_CURSOR_STYLE"] = cfg.get("term.cursor_style", "block").asString();
         vars["N2T_TERM_CURSOR_BLINK"] = to_string(cfg.get("term.cursor_blink", false).asBool());
+        vars["N2T_TERM_COPY_ON_SELECT"] = to_string(cfg.get("term.copy_on_select", true).asBool());
     } else if (has({"wl", "x11", "web"}, program))
         vars["N2T_BACKGROUND_FPS"] = cfg.get("background_fps", "2").asString();
 }
@@ -599,6 +600,7 @@ J discover_apps(string priority, const J &cfg)
         launch_settings(row["settings"], cfg, id);
         row["tier"] = tier;
         row["recipe"] = app;
+        row["reuse"] = app.get("reuse", false);
         auto &d = row["descriptor"];
         row["id"] = d["id"] = id;
         d["name"] = app["name"];

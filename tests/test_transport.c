@@ -383,7 +383,7 @@ static void test_default_socket_path(void)
     CHECK(n2t_default_socket_path(path, strlen(path)) == -ENAMETOOLONG);
 
     CHECK(setenv("XDG_RUNTIME_DIR", "", 1) == 0);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
     CHECK(n2t_default_socket_path(path, sizeof path) == 0);
     CHECK(!strcmp(path, "/private/temp/n2t.sock"));
 #endif
@@ -514,6 +514,60 @@ static void test_refused(void)
 /* Re-exec this test as ssh in a private PATH, without network or credentials. */
 static int fake_ssh(int argc, char **argv)
 {
+    const char *scenario = getenv("N2T_TEST_MASTER");
+    if (scenario) {
+        const char *host = getenv("N2T_TEST_HOST");
+        const char *hash = !strcmp(host, "user@box") ? "ba4c7f698bc212c3" :
+                           !strcmp(host, "user@box2") ? "520f71587ac62f83" : "171bc963afc32d94";
+        char option[128];
+        snprintf(option, sizeof option, "ControlPath=%s/n2t-%lu/%s-%%C",
+                 getenv("XDG_RUNTIME_DIR"), (unsigned long)getuid(), hash);
+        int log = atoi(getenv("N2T_TEST_LOG_FD"));
+        if (!strcmp(argv[1], "-T")) {
+            CHECK(!strcmp(argv[3], "BatchMode=yes"));
+            if (!strcmp(scenario, "disabled") || !strcmp(scenario, "redirected") ||
+                !strcmp(scenario, "configured") || !strcmp(scenario, "query-failed")) {
+                CHECK(argc == 7 && !strcmp(argv[4], "--"));
+            } else if (!strcmp(scenario, "supplied")) {
+                CHECK(argc == 11 && !strcmp(argv[4], "-S") && !strcmp(argv[5], "existing"));
+                CHECK(!strcmp(argv[6], "-oStrictHostKeyChecking=yes"));
+                CHECK(!strcmp(argv[7], "-oUpdateHostKeys=no"));
+            } else {
+                CHECK(argc == 9 && !strcmp(argv[4], "-o") && !strcmp(argv[5], option));
+            }
+            CHECK(!strcmp(argv[argc - 3], "--") && !strcmp(argv[argc - 2], host));
+            CHECK(!strcmp(argv[argc - 1], "remote cmd"));
+            CHECK(write(log, "T", 1) == 1);
+            return write(1, "ok", 2) != 2;
+        }
+        CHECK(!strcmp(argv[argc - 2], "--") && !strcmp(argv[argc - 1], host));
+        if (!strcmp(argv[1], "-G")) {
+            CHECK(argc == 4 && write(log, "G", 1) == 1);
+            puts("hostname box");
+            if (!strcmp(scenario, "configured")) puts("controlpath /tmp/my socket");
+            if (!strcmp(scenario, "key")) puts("controlpath none");
+            return !strcmp(scenario, "query-failed");
+        }
+        if (!strcmp(argv[1], "-O")) {
+            CHECK(argc == 7 && !strcmp(argv[2], "check") && !strcmp(argv[4], option));
+            CHECK(!isatty(0) && !isatty(1) && !isatty(2));
+            CHECK(write(log, "C", 1) == 1);
+            return strcmp(scenario, "live") != 0;
+        }
+        CHECK((argc == 12 || argc == 10) && !strcmp(argv[1], "-MNf"));
+        CHECK(!strcmp(argv[argc - 7], "ControlMaster=auto") && !strcmp(argv[argc - 5], option));
+        CHECK(!strcmp(argv[argc - 3], "ControlPersist=10m"));
+        if (argc == 12) {
+            CHECK(!strcmp(argv[3], "BatchMode=yes"));
+            CHECK(write(log, "B", 1) == 1);
+            return strcmp(scenario, "key") != 0;
+        }
+        for (int i = 2; i < argc; ++i)
+            CHECK(!strstr(argv[i], "BatchMode"));
+        CHECK(isatty(0) && isatty(2));
+        CHECK(write(log, "I", 1) == 1);
+        return !strcmp(scenario, "denied");
+    }
     CHECK(argc == 7);
     CHECK(!strcmp(argv[1], "-T") && !strcmp(argv[2], "-o"));
     CHECK(!strcmp(argv[3], "BatchMode=yes") && !strcmp(argv[4], "--"));
@@ -535,7 +589,7 @@ static int fake_ssh(int argc, char **argv)
     return 0;
 }
 
-static char ssh_dir[] = "/tmp/test_transport-XXXXXX";
+static char ssh_dir[] = "/tmp/ntXXXXXX";
 static char ssh_path[sizeof ssh_dir + 4];
 
 static void cleanup_ssh(void)
@@ -591,9 +645,77 @@ static void record_exit(int sig, siginfo_t *info, void *context)
 
 static char *self;
 
+static void test_ssh_master(void)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
+    int tty = open(ptsname(master), O_RDWR | O_NOCTTY);
+    int saved = dup(2);
+    CHECK(tty >= 0 && saved >= 0 && dup2(tty, 0) == 0);
+    int log[2];
+    CHECK(pipe(log) == 0);
+    char fd[32];
+    snprintf(fd, sizeof fd, "%d", log[1]);
+    CHECK(!setenv("N2T_TEST_LOG_FD", fd, 1));
+    int nullfd = open("/dev/null", O_WRONLY);
+    CHECK(nullfd >= 0);
+    const char *cases[][2] = {
+        {"password", "GCBIT"}, {"key", "GCBT"}, {"live", "GCT"}, {"denied", "GCBI"},
+        {"configured", "GT"}, {"query-failed", "GT"},
+        {"batch", "GT"}, {"disabled", "T"}, {"redirected", "T"}, {"supplied", "T"}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const char *scenario = cases[i][0];
+        const char *host = !strcmp(scenario, "key") ? "user@box" :
+                           !strcmp(scenario, "live") ? "user@box2" : "test.invalid";
+        CHECK(!setenv("N2T_TEST_HOST", host, 1));
+        CHECK(!setenv("N2T_TEST_MASTER", scenario, 1));
+        CHECK(!setenv("N2T_SSH_BATCH", !strcmp(scenario, "batch") ? "1" : "0", 1));
+        CHECK(!setenv("N2T_SSH_AUTO", !strcmp(scenario, "disabled") ? "0" : "1", 1));
+        if (!strcmp(scenario, "supplied")) {
+            CHECK(!setenv("N2T_SSH_CONTROL_HOST", "test.invalid", 1));
+            CHECK(!setenv("N2T_SSH_CONTROL_PATH", "existing", 1));
+        }
+        CHECK(dup2(!strcmp(scenario, "redirected") ? nullfd : tty, 2) == 2);
+        n2t_transport *t = n2t_transport_ssh_spawn(host, "remote cmd");
+        int error = errno;
+        CHECK(dup2(saved, 2) == 2);
+        if (!strcmp(scenario, "denied")) {
+            CHECK(!t && error == EACCES);
+        } else {
+            CHECK(t);
+            expect_data(t, "ok");
+            n2t_transport_destroy(t);
+        }
+        char buf[16];
+        size_t len = strlen(cases[i][1]);
+        wait_ready(log[0], POLLIN);
+        CHECK(read(log[0], buf, sizeof buf) == (ssize_t)len);
+        CHECK(!memcmp(buf, cases[i][1], len));
+    }
+    close(nullfd);
+    close(log[0]);
+    close(log[1]);
+    close(saved);
+    close(tty);
+    close(master);
+    char dir[128];
+    snprintf(dir, sizeof dir, "%s/n2t-%lu", ssh_dir, (unsigned long)getuid());
+    struct stat st;
+    CHECK(!lstat(dir, &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    CHECK(!rmdir(dir));
+}
+
 static void test_ssh(void)
 {
+    int saved = dup(0);
+    int nullfd = open("/dev/null", O_RDONLY);
+    CHECK(saved >= 0 && nullfd >= 0 && dup2(nullfd, 0) == 0);
+    close(nullfd);
     CHECK(mkdtemp(ssh_dir));
+    CHECK(!setenv("XDG_RUNTIME_DIR", ssh_dir, 1));
+    CHECK(!unsetenv("N2T_SSH_CONTROL_PATH") && !unsetenv("N2T_SSH_AUTO"));
+    CHECK(!unsetenv("N2T_TEST_MASTER"));
     CHECK(atexit(cleanup_ssh) == 0);
     snprintf(ssh_path, sizeof ssh_path, "%s/ssh", ssh_dir);
     CHECK(setenv("PATH", ssh_dir, 1) == 0);
@@ -643,6 +765,9 @@ static void test_ssh(void)
     CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     CHECK(sigaction(SIGCHLD, &old, NULL) == 0);
     n2t_transport_destroy(t);
+    test_ssh_master();
+    CHECK(dup2(saved, 0) == 0);
+    close(saved);
     CHECK(unlink(ssh_path) == 0);
     *ssh_path = '\0';
     CHECK(rmdir(ssh_dir) == 0);

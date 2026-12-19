@@ -19,10 +19,13 @@
 
 ### Known issues
 
+- [x] **Terminal italics.** The [renderer](gui/n2t_gui_render.c) uses matching italic and bold-italic faces from the configured family and synthesizes missing styles.
 - [ ] **Multi-viewer shared tab resizing.** Fixed the fallback for `fixed`. The active viewer still controls sizing by default. To change the policy from `active`, set `Config.server.default_resize_policy` to `"min"` or `"fixed"` in `config.lua`.
 - [x] **Multi-viewer mismatched font sizes.** Startup preserves the grid measured from the font, and shared surfaces now scale per viewer with aspect-preserving nearest-neighbor rendering and mapped pointer/scroll coordinates.
 - [x] **Local web scrolling and hover latency.** Raised CEF to 60 fps, fixed the event pump stall on hover and key input, coalesced GUI pointer moves, and added negotiated immutable shared-memory raster replay between `n2t-server` and local Unix `n2t-gui` viewers.
 - [x] **Firefox inside and outside n2t.** Both bridges disable Firefox D-Bus remote control by default. The [Firefox examples](docs/guide.md#wayland-apps-and-favorites) use a dedicated profile to avoid lock conflicts.
+- [ ] **Helium / Chromium web pages killing `n2t`.** Fixed verified DMA-BUF modifier negotiation, non-linear plane checks, fractional viewport validation/damage, nonfatal metadata/clipboard errors, popup configure ordering, and GUI texture upload recovery; added file logging and crash reports to capture any remaining live crash.
+- [x] **Single-instance desktop apps stacking in one tab.** Added opt-in `reuse = true` on `apps.<name>` favorites in `cli.lua` so launching an already-open favorite focuses/reuses its live managed session instead of spawning a second overlapping window, plus documented `--user-data-dir` profile isolation in [docs/guide.md](docs/guide.md).
 
 ### Desktop features
 
@@ -33,14 +36,12 @@
 - [x] **Default config generation.** Use `n2t config path` to locate `cli.lua`, `n2t config default` to preview defaults and `n2t config init` to write them.
 - [x] **Mouse tab switching and reordering.** Click tabs to switch or drag and drop them to reorder.
 - [x] **Pinch-to-zoom gestures.** With SDL 3.4+, the viewer forwards touchpad pinches as Ctrl+scroll for apps that support zooming.
+- [x] **Terminal mouse selection/copy and keyboard scrolling.** Allow selecting and copying text from the terminal screen with the mouse, and scrolling terminal history with keyboard shortcuts.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional
   Lua-controlled transitions for Overview, group switches and dialogs.
-- [ ] **Logging and crash reports.** Write bounded server, GUI and plugin logs
-  to `$XDG_STATE_HOME/n2t/` instead of discarding daemon `stderr` to
-  `/dev/null`, and record crash signals (`SIGSEGV`/`SIGABRT`) with backtraces
-  and exit reasons.
+- [x] **Logging and crash reports.** Write bounded, rotated server, GUI and plugin logs to `$XDG_STATE_HOME/n2t/n2t.log` (capturing detached daemon and plugin `stderr` instead of discarding to `/dev/null`), and record fatal crash signals (`SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGILL`) to `crash.log` via an async-signal-safe handler that survives Landlock sandboxing and rotation.
 
 ## Research-driven improvements (proposed)
 
@@ -125,15 +126,17 @@ Follow the [research proposals and comparison protocol](docs/research.md). Start
 - [x] **Socket location.** Move the six copies of the `XDG_RUNTIME_DIR` → `/tmp/n2t-UID.sock` fallback (server, SDK, GUI, bridge, [CLI manager](tools/cli/native/manager.cpp) and [Lua](protocol/n2t_proto.lua)) into one place. Prefer per-user `$TMPDIR` on macOS and respect the 104-byte `sun_path` limit on macOS and BSD.
 - [ ] **Linux-only features.** Live terminal cwd (`/proc/PID/cwd`), pidfd exit tracking and `PR_SET_CHILD_SUBREAPER` compile out elsewhere. Add equivalents (`proc_pidinfo`, `kqueue` `EVFILT_PROC`, `procctl`) or document the gaps.
 
-### Windows and interoperability
+### Windows (very future — POSIX-only for now)
 
-- [ ] **Windows platform layer.** Put spawn, IPC, PTY, shared memory and the event loop behind `libn2t`. Windows needs replacements for Unix sockets with `SCM_RIGHTS` fd passing, `fork`/`exec`/`waitpid`/signals, `posix_openpt` (ConPTY), `poll` over mixed handles, `flock`, `shm_open` and POSIX paths. Consider a client-only Windows build (GUI + SSH) first.
-- [ ] **Cross-platform protocol semantics.** The wire encoding is already platform-neutral. Decide whether paths, working directories and commands are opaque host-owned strings or normalized, and handle Windows drive letters, separators and UTF-16. The SSH remote path runs `n2t-bridge` through the remote login shell, which is cmd or PowerShell on Windows OpenSSH. Review TCP transport authentication for non-SSH peers.
+- [ ] **Windows client-only port (very future).** Keep the codebase POSIX-only (Linux, macOS, BSD, Android/Termux) for the foreseeable future. Later, if needed, add a small internal OS shim in `libn2t` (~300–500 LOC) for native `n2t-gui.exe` (SDL3) and `n2t-term.exe` (ConPTY) connecting over SSH/TCP to a Linux/macOS/WSL2 `n2t-server` — avoiding a native Windows server port.
+- [ ] **Cross-platform protocol semantics (very future).** The wire encoding is already platform-neutral. When Windows clients are added, decide whether paths, working directories and commands are opaque host-owned strings or normalized, handle Windows drive letters/separators/UTF-16, and check Windows OpenSSH remote shell semantics.
 
 ### Distribution and CI
 
 - [x] Update the [archive inputs](tools/dist.sh) for the consolidated documentation.
   Verify both [source packages](docs/guide.md#packaging) and repeat the
   [clean installation tests](tests/test_m7_3_install.sh) before publication.
+- [ ] **Prebuilt `libghostty-vt` release artifacts.** Cross-compile `libghostty-vt` in [.github/workflows/release.yml](.github/workflows/release.yml) for common targets (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-linux-android`, macOS) and publish tarballs with `.sha256` checksums. Teach the launcher in [tools/dist.sh](tools/dist.sh) to detect the host platform, fetch and verify the matching prebuilt `libghostty-vt` (or use a system `libghostty-vt` package when present), and pass `GHOSTTY=...` to skip Zig compilation—falling back to building from source only when no prebuilt matches.
+- [ ] **Reduce source-build dependencies.** Investigate ways to cut down the external packages required to build `n2t` from source—comparing vendoring/bundling lightweight dependencies alongside the source (while keeping archive size and compile times reasonable), making heavy plugin dependencies optional, and shipping prebuilt artifacts for large ones.
 - [ ] **Packaging and distribution.** Verify library relocation across platforms, including macOS `@rpath`. Vendor or statically link dependencies that distros rarely ship (Zig 0.17.x, SDL3, CEF). Add macOS app bundles, codesigning and notarization, and a Windows build without GNU Make or pkg-config.
 - [ ] **Architectures and CI.** Add FreeBSD, macOS and native arm64 CI jobs. Test an x86_64 client against an arm64 server over SSH. Check `stdatomic` memory orders and plain-`char` signedness on aarch64.

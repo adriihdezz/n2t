@@ -39,6 +39,7 @@ struct Sandbox {
         root = tmp;
         for (auto key : {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"})
             set(key, root);
+        set("XDG_STATE_HOME", root / "state");
         for (auto key : {"N2T_TABS", "N2T_TAB_SOCKET", "N2T_TAB_FD", "N2T_PICKER_PREFIX"})
             unsetenv(key);
     }
@@ -288,7 +289,7 @@ void arguments()
     }
     for (string setting : {"typo=true", "scrollback=-1", "scrollback=4294967296", "cell_w=0",
                            "cell_h=65536", "font_size=1.5", "font_path=\"\"", "font_path=\"a\\nb\"",
-                           "hide_mouse=1", "selection=\"fff/000\""}) {
+                           "hide_mouse=1", "copy_on_select=0", "selection=\"fff/000\""}) {
         std::ofstream(path) << "return {term={" << setting << "}}";
         Errors errors;
         fails(defaults);
@@ -353,6 +354,14 @@ void arguments()
     execute({"term"});
     REQUIRE(last["args"] == arr() && last["persistent"] == true);
     auto apps = installed();
+    for (bool enabled : {false, true}) {
+        auto config = obj({{"term.copy_on_select", enabled}});
+        Options({"term"}, apps).execute(call, "", "", config, viewer);
+        REQUIRE(last["args"] == arr());
+        string flag = enabled ? "--no-copy-on-select" : "--copy-on-select";
+        Options({"term", flag}, apps).execute(call, "", "", config, viewer);
+        REQUIRE(last["args"] == arr({flag}));
+    }
     auto pair = application(apps, "board");
     pair["descriptor"]["arguments"] = parse(R"([
         {"name":"first","type":"string","positional":true,"required":false},
@@ -420,6 +429,20 @@ int failed_term(Args args)
     };
     n2t_surface_create own{};
     auto client = producer(own);
+    if (has(args, "log-exit") || has(args, "log-signal")) {
+        REQUIRE(!n2t_client_frame_commit(client.get(), own.surface_id, 1));
+        REQUIRE(!n2t_client_flush(client.get(), 2000));
+        for (auto end = now() + 5; !fs::exists(env("HOME") + "/finish");) {
+            REQUIRE(now() < end);
+            usleep(10000);
+        }
+        std::ofstream(env("HOME") + "/plugin-pid") << getpid();
+        string marker = has(args, "log-signal") ? "signal" : "exit";
+        std::cerr << marker + " diagnostic one\n" + marker + " diagnostic two\n";
+        if (has(args, "log-signal"))
+            raise(SIGKILL);
+        return 128 + SIGKILL;
+    }
     if (has(args, "race")) {
         REQUIRE(!n2t_client_frame_commit(client.get(), own.surface_id, 1));
         REQUIRE(!n2t_client_flush(client.get(), 2000));
@@ -439,6 +462,7 @@ int ssh(Args args)
             Args({"-T", "-o", "BatchMode=yes", "--", "me@dev"}));
     for (auto key : {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"})
         set(key, env("REMOTE"));
+    set("XDG_STATE_HOME", env("REMOTE") + "/state");
     set("N2T_PLUGIN_PATH",env("REMOTE_PLUGINS"));
     fs::current_path(env("REMOTE"));
     if (args.back() == "n2t-bridge") {
@@ -1447,7 +1471,7 @@ void favorite_apps(const fs::path &plugins)
     fs::create_directory(box.root / "n2t");
     auto config = config_path();
     std::ofstream(config) << R"(return {apps={
-        helium={"helium","--flag"}, plain={cmd={"plain"}},
+        helium={"helium","--flag"}, plain={cmd={"plain"},reuse=true}, badreuse={cmd={"bad"},reuse="true"},
         bogus={cmd={"bad"},backend="bogus"},
         bad={}, hole={[1]="x",[3]="y"}, badenv={cmd={"x"},env={KEY=1}},
         badsize={cmd={"x"},width=1.5}, badpin={cmd={"x"},persistent=1}
@@ -1460,6 +1484,8 @@ void favorite_apps(const fs::path &plugins)
         REQUIRE(apps["helium"]["backend"] == "wl" && apps["plain"]["backend"] == "wl");
         REQUIRE(errors.text().find("skipping apps.bogus") != string::npos);
         REQUIRE(apps["plain"]["name"] == "plain");
+        REQUIRE(apps["helium"]["reuse"] == false && apps["plain"]["reuse"] == true);
+        REQUIRE(errors.text().find("skipping apps.badreuse") != string::npos);
         REQUIRE(errors.text().find("skipping apps.badenv") != string::npos);
     }
     auto dir = box.root / ".local/share/applications";
@@ -1502,7 +1528,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
     std::ofstream(config) << R"(return {background_fps=7,discover_desktop_apps=true,apps={
         legacy={cmd={"xterm"},backend="x11",persistent=true,background_fps=false},
         myalias={name="My App",cmd={"editor","--new"},env={APP_TEST="secret=value"},
-                 persistent=true,width=1440,height=900},
+                 persistent=true,reuse=true,width=1440,height=900},
         board={"ignored"},list={"ignored"}
     }})";
     auto call = [](string op, J kw) { return request("", op, kw); };
@@ -1522,13 +1548,16 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
     for (auto id : {"nodisplay", "terminal", "hidden", "list"})
         fails([&] { application(rows, id); });
     auto run = [&](Args args, string expected) {
+        J launched;
         Options opts(args);
         opts.execute(call, "", "", defaults(), [&](Call, J result, string, string, bool) {
+            launched = result;
             REQUIRE(result["session"]["persistent"] == true || opts.op == "fixture");
             std::ifstream file(box.root / "received");
             REQUIRE(string(std::istreambuf_iterator<char>(file), {}) == expected);
             return 0;
         });
+        return launched;
     };
     string base = "secret=value\n--width\n1440\n--height\n900\n--\neditor\n--new\n";
     REQUIRE(Options({"myalias", "--detach"}, rows).flags["detach"] == true);
@@ -1537,14 +1566,24 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
     string fps;
     REQUIRE((std::ifstream(box.root / "fps") >> fps) && fps == "7");
     run({"wl", "legacy"}, "\n--\nlegacy\n");
-    run({"myalias"}, base);
-    run({"myalias", "a b"}, base + "a b\n");
+    auto first = run({"myalias"}, base);
+    auto again = run({"myalias", "--temporary"}, base);
+    auto id = first["session"]["launch_id"];
+    REQUIRE(again["session"]["launch_id"] == id && again["session"]["viewers"] == 2);
+    REQUIRE(!str(again["token"]).empty() && again["token"] != first["token"]);
+    REQUIRE(run({"wl", "myalias"}, base)["session"]["launch_id"] == id);
+    REQUIRE(run({"myalias", "--name", "custom"}, base)["session"]["launch_id"] != id);
+    REQUIRE(run({"myalias", "a b"}, base + "a b\n")["session"]["launch_id"] != id);
     run({"wl", "myalias", "--flag"}, base + "--flag\n");
     run({"wl", "--width", "800", "myalias"},
         "secret=value\n--width\n800\n--height\n900\n--\neditor\n--new\n");
     run({"wl", "--", "myalias"}, "\n--\nmyalias\n");
     run({"fixture"}, "\n--\ndemo\ntwo words\n");
-    std::ofstream(config) << "return {apps={changed={cmd={'new'},backend='x11'}}}";
+    std::ofstream(config) << R"(return {apps={
+        myalias={name="My App",cmd={"editor","--new"},env={APP_TEST="secret=value"},
+                 persistent=true,reuse=false,width=1440,height=900},
+        changed={cmd={"new"},backend="x11",reuse=true}
+    }})";
     auto end = now() + 3;
     do {
         rows = catalog(call);
@@ -1554,8 +1593,88 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
         usleep(10000);
     } while (true);
     REQUIRE(application(rows, "changed")["descriptor"]["description"] == "X11: new");
-    fails([&] { application(rows, "myalias"); });
+    REQUIRE(run({"myalias"}, base)["session"]["launch_id"] != id);
+    fails([&] { application(rows, "legacy"); });
     fails([&] { application(rows, "fixture"); });
+    auto detach = [&] {
+        auto launch = [&](bool detached) {
+            return call("launch", obj({{"program", "changed"}, {"args", arr()},
+                                       {"persistent", detached}, {"detached", detached}}))["session"];
+        };
+        auto temp = launch(false);
+        REQUIRE(temp["persistent"] == false);
+        REQUIRE(launch(false)["launch_id"] == temp["launch_id"]);
+        auto pinned = launch(true);
+        REQUIRE(pinned["persistent"] == true && pinned["launch_id"] != temp["launch_id"]);
+        REQUIRE(launch(true)["launch_id"] == pinned["launch_id"]);
+    };
+    detach();
+    call("shutdown", obj());
+
+    // A standalone server selects the legacy manager path.
+    auto server = Process({binary, "server", "run"}).spawn();
+    try {
+        for (auto end = now() + 3; call("status", obj())["running"] != true;) {
+            REQUIRE(now() < end);
+            usleep(10000);
+        }
+        REQUIRE(call("start", obj())["_managed"] != true);
+        auto favorite = obj({{"program", "changed"}, {"args", arr()}, {"persistent", false}});
+        auto original = call("launch", favorite);
+        call("release", obj({{"token", original["token"]}, {"reason", "close"},
+                             {"context", ""}, {"prefix", "C-b"}}));
+        auto replacement = call("launch", favorite);
+        auto resumed = call("continue", obj({{"context", ""}}))["session"];
+        REQUIRE(resumed["launch_id"] != original["session"]["launch_id"]);
+        REQUIRE(resumed["launch_id"] != replacement["session"]["launch_id"]);
+        detach();
+        call("shutdown", obj());
+    } catch (...) {
+        kill(server, SIGTERM);
+        wait_child(server);
+        throw;
+    }
+    check(kill(server, SIGTERM));
+    REQUIRE(!wait_child(server));
+}
+
+void plugin_logging_test()
+{
+    Sandbox box;
+    auto plugins = env("N2T_PLUGIN_PATH");
+    set("N2T_PLUGIN_PATH", env("REMOTE_PLUGINS"));
+    Process daemon({self, "--check-missing-logger"});
+    daemon.daemon = true;
+    auto missing = box.root / "missing";
+    binary.swap(missing);
+    auto daemon_pid = daemon.spawn();
+    binary.swap(missing);
+    REQUIRE(!wait_child(daemon_pid));
+
+    auto path = box.root / "state/n2t/n2t.log";
+    for (bool signal : {false, true}) {
+        fs::remove(box.root / "finish");
+        auto args = arr({"--shell", signal ? "log-signal" : "log-exit"});
+        request("", "launch", obj({{"program", "term"}, {"args", args}}));
+        auto offset = fs::exists(path) ? fs::file_size(path) : 0;
+        std::ofstream(box.root / "finish") << "done";
+        for (auto end = now() + 3; !request("", "list", obj())["sessions"].empty();) {
+            REQUIRE(now() < end);
+            usleep(10000);
+        }
+        string pid;
+        REQUIRE(std::ifstream(box.root / "plugin-pid") >> pid);
+        std::ifstream file(path);
+        file.seekg(offset);
+        string log(std::istreambuf_iterator<char>(file), {});
+        string marker = signal ? "signal" : "exit";
+        REQUIRE(log.find("plugin[" + pid + "] STDERR " + marker + " diagnostic one") != string::npos);
+        REQUIRE(log.find(marker + " diagnostic two") != string::npos);
+        string child = "child=" + pid;
+        REQUIRE((log.find(child + " exit=" + to_string(128 + SIGKILL)) != string::npos) == !signal);
+        REQUIRE((log.find(child + " signal=" + to_string(SIGKILL)) != string::npos) == signal);
+    }
+    set("N2T_PLUGIN_PATH", plugins);
 }
 
 void bridge_signal_test()
@@ -1796,7 +1915,8 @@ void folder_tests()
         fs::create_directories(home / root / "child");
     auto discover = [&](J configured) {
         Process rpc({binary, "_rpc"});
-        rpc.vars = {{"HOME", home}, {"XDG_CONFIG_HOME", home}, {"XDG_RUNTIME_DIR", home}};
+        rpc.vars = {{"HOME", home}, {"XDG_CONFIG_HOME", home}, {"XDG_RUNTIME_DIR", home},
+                    {"XDG_STATE_HOME", home / "state"}};
         auto query = obj({{"op", "folders"}, {"roots", configured}});
         auto folders = parse(rpc.capture(dump(query), 10))["folders"];
         REQUIRE(folders.isArray());
@@ -2467,6 +2587,7 @@ static void config_subcommand_test()
     REQUIRE(cfg["timeout"] == unconfigured.get("timeout", 30));
     REQUIRE(cfg["remote_persistent"] == unconfigured.get("remote_persistent", true));
     REQUIRE(cfg["term.hide_mouse"] == unconfigured.get("term.hide_mouse", true));
+    REQUIRE(cfg["term.copy_on_select"] == true);
     REQUIRE(cfg["window.width"] == "1280" && cfg["window.height"] == "800");
     REQUIRE(cfg["tabs.height"] == "32" && cfg["tabs.position"] == "bottom");
     REQUIRE(grid(cfg) == grid(unconfigured));
@@ -2475,6 +2596,10 @@ static void config_subcommand_test()
         app_env(before, unconfigured, id);
         app_env(after, cfg, id);
         REQUIRE(before == after);
+        if (id == "term")
+            REQUIRE(before.at("N2T_TERM_COPY_ON_SELECT") == "1");
+        else
+            REQUIRE(!before.count("N2T_TERM_COPY_ON_SELECT"));
     }
     REQUIRE(!cfg.isMember("term.cell_w") && !cfg.isMember("term.cell_h"));
     std::ofstream(expected) << "return { timeout = 42 }";
@@ -2488,7 +2613,7 @@ static void config_subcommand_test()
     /* Verify background_fps parsing in cli.lua (integer and false). */
     std::ofstream(expected) << R"LUA(return {
   prefix = "C-b", leader = "Ctrl+F1", timeout = 0, background_fps = 7,
-  term = { shell = "/my shell", cursor_style = "underline", cursor_blink = true },
+  term = { shell = "/my shell", cursor_style = "underline", cursor_blink = true, copy_on_select = false },
   apps = {
     game = { cmd = { "game" }, background_fps = 0 },
     music = { cmd = { "music" }, background_fps = false },
@@ -2498,7 +2623,9 @@ static void config_subcommand_test()
     auto custom = defaults();
     REQUIRE(custom["prefix"] == "Ctrl+F1" && custom["timeout"] == 0);
     Env vars;
+    REQUIRE(custom["term.copy_on_select"] == false);
     app_env(vars, custom, "term");
+    REQUIRE(vars.at("N2T_TERM_COPY_ON_SELECT") == "0");
     REQUIRE(vars["N2T_TERM_SHELL"] == "/my shell" && vars["N2T_TERM_CURSOR_STYLE"] == "underline" &&
             vars["N2T_TERM_CURSOR_BLINK"] == "1");
     app_env(vars, custom, "wl");
@@ -2524,6 +2651,13 @@ int main(int argc, char **argv)
         signal(SIGPIPE, SIG_IGN);
         Args args(argv + 1, argv + argc);
         auto name = fs::path(argv[0]).filename();
+        if (args == Args{"--check-missing-logger"}) {
+            struct stat err{}, null{};
+            REQUIRE(!fstat(STDERR_FILENO, &err) && !stat("/dev/null", &null));
+            REQUIRE(err.st_dev == null.st_dev && err.st_ino == null.st_ino);
+            REQUIRE(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD);
+            return 0;
+        }
         if (name == "ssh")
             return ssh(args);
         if (name == "n2t-sdl")
@@ -2568,6 +2702,7 @@ int main(int argc, char **argv)
         remote(false);
         fs::copy_file(self, remote_plugins / "n2t-term", fs::copy_options::overwrite_existing);
         remote(true);
+        plugin_logging_test();
         startup_tests();
         bridge_signal_test();
         live_config_test();

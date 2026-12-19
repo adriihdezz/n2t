@@ -188,6 +188,35 @@ static void test_copy_viewport(void)
     n2t_vt_destroy(vt);
 }
 
+static void test_select_at(void)
+{
+    n2t_vt *vt = create();
+    n2t_buf text;
+    n2t_buf_init(&text, 1024);
+    uint32_t a, b;
+    feed(vt, "x café\r\n0123456789abcdef\r\nlast");
+    assert(n2t_vt_scroll_edge(vt, false) == 1);
+    assert(!n2t_vt_scroll_edge(vt, false));
+    assert(!n2t_vt_select_at(vt, 0, 0, false, &a, &b, &text));
+    assert(!a && !b && text.len == 1 && *text.data == 'x');
+    assert(!n2t_vt_select_at(vt, 5, 0, false, &a, &b, &text));
+    assert(a == 2 && b == 5 && text.len == 5 && !memcmp(text.data, "café", 5));
+    assert(!n2t_vt_select_at(vt, 2, 2, true, &a, &b, &text));
+    assert(a == 12 && b == 27 && text.len == 16 && !memcmp(text.data, "0123456789abcdef", 16));
+    assert(n2t_vt_scroll_edge(vt, true) == 1);
+    assert(!n2t_vt_scroll_edge(vt, true));
+    feed(vt, "\r\nmore");
+    assert(!n2t_vt_select_at(vt, 0, 0, true, &a, &b, &text));
+    assert(!a && b == 3 && text.len == 16);
+    feed(vt, "\033[?1049h");
+    assert(!n2t_vt_scroll_edge(vt, false) && !n2t_vt_scroll_edge(vt, true));
+    feed(vt, "\033[Hx 界字");
+    assert(!n2t_vt_select_at(vt, 3, 0, false, &a, &b, &text));
+    assert(a == 2 && b == 5 && text.len == 6 && !memcmp(text.data, "界字", 6));
+    n2t_buf_free(&text);
+    n2t_vt_destroy(vt);
+}
+
 static void test_unicode_scroll(void)
 {
     n2t_vt *vt = create();
@@ -217,6 +246,7 @@ static void test_unicode_scroll(void)
     feed(vt, "zero\r\none\r\ntwo\r\nthree\r\nfour");
     assert(!n2t_vt_scroll_viewport(vt, -100));
     line(vt, 0, "two");
+    assert(!n2t_vt_scroll_edge(vt, false) && !n2t_vt_scroll_edge(vt, true));
     n2t_vt_destroy(vt);
 }
 
@@ -549,6 +579,7 @@ int main(void)
     test_grid();
     test_styles();
     test_copy_viewport();
+    test_select_at();
     test_unicode_scroll();
     test_effects();
     test_input();

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "n2t_server.h"
 #include "n2t_management_internal.h"
+#include "n2t_log.h"
 #include "n2t_compress.h"
 #include "n2t_crypto.h"
 #include "n2t_draw.h"
@@ -25,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3521,11 +3523,45 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     char wanted[PATH_MAX];
     n2t_bytes override;
     bool resolved = term && term_directory(&m, wanted, &override);
-    if (g->folder_picker) {
+    uint64_t generation;
+    uint32_t count;
+    const n2t_catalog_item *items;
+    int rc = s->supervisor.catalog(s->supervisor.context, false, m.plugin_id, &generation, &items,
+                                   &count);
+    if (rc)
+        return rc;
+    if (count && !items)
+        return N2T_MGMT_CODE_INTERNAL;
+    if (m.generation != generation)
+        return N2T_MGMT_CODE_CATALOG_CHANGED;
+    uint32_t selected = 0;
+    int selection = N2T_MGMT_CODE_NOT_FOUND;
+    for (uint32_t i = 0; i < count; ++i) {
+        const n2t_catalog_item *item = items + i;
+        if (item->plugin_id.len != m.plugin_id.len ||
+            memcmp(item->plugin_id.data, m.plugin_id.data, m.plugin_id.len))
+            continue;
+        if (item->state == N2T_CATALOG_STATE_SELECTED) {
+            if (!selection)
+                return N2T_MGMT_CODE_CONFLICT;
+            selected = i;
+            selection = 0;
+            continue;
+        }
+        if (item->state == N2T_CATALOG_STATE_CONFLICT)
+            return N2T_MGMT_CODE_CONFLICT;
+        if (selection)
+            selection = N2T_MGMT_CODE_INCOMPATIBLE;
+    }
+    if (selection)
+        return selection;
+    bool reuse = !slot && !m.name.len && !m.argv.len && (c->caps & N2T_CAP_SESSION_VIEW) &&
+                 s->supervisor.reuse && s->supervisor.reuse(s->supervisor.context, selected);
+    if (g->folder_picker || reuse) {
         if (term && !resolved)
             return N2T_MGMT_CODE_INVALID_ARGUMENT;
         for (room *r = s->rooms; r; r = r->next) {
-            if (!r->app || !visible(c, r) || r->app->reason ||
+            if (!r->app || !visible(c, r) || r->app->reason || (!m.mode && !r->pinned) ||
                 (r->expires && r->expires <= now_ms()))
                 continue;
             n2t_session_launch *q = &r->app->launch;
@@ -3535,9 +3571,10 @@ static int launch(client *c, n2t_session_launch m, history *slot)
             if (term) {
                 if (!r->app->term_dir || strcmp(r->app->term_dir, wanted))
                     continue;
-            } else if (q->cwd.len != m.cwd.len || memcmp(q->cwd.data, m.cwd.data, m.cwd.len) ||
-                       q->argv.len != m.argv.len ||
-                       (m.argv.len && memcmp(q->argv.data, m.argv.data, m.argv.len)))
+            } else if (!reuse && (q->cwd.len != m.cwd.len ||
+                                  memcmp(q->cwd.data, m.cwd.data, m.cwd.len) ||
+                                  q->argv.len != m.argv.len ||
+                                  (m.argv.len && memcmp(q->argv.data, m.argv.data, m.argv.len))))
                 continue;
             n2t_server_desktop_handoff(s, g->desktop_view_id, r->session->session_id, g->view_id);
             return acquire(c, r, m.request_id, m.mode, NULL, text(NULL));
@@ -3558,12 +3595,19 @@ static int launch(client *c, n2t_session_launch m, history *slot)
         m.name = text(label);
         if (!label_ok(m.name))
             return N2T_MGMT_CODE_INVALID_ARGUMENT;
-    } else if (auto_named) {
+    } else if (auto_named || (g->control_only && !reuse && !m.name.len && !m.argv.len)) {
+        /* Preserve CLI numbering when the destination declines favorite reuse. */
         unsigned n = 1;
-        do
-            snprintf(label, sizeof label, "term-%u", n++);
-        while (n2t_session_find_by_name(&s->store, label));
-        /* Keep the launch recipe unnamed so history relaunches also follow the foreground. */
+        do {
+            if ((size_t)snprintf(label, sizeof label, "%.*s-%u", (int)m.plugin_id.len,
+                                 m.plugin_id.data, n++) >= sizeof label)
+                return N2T_MGMT_CODE_INVALID_ARGUMENT;
+        } while (n2t_session_find_by_name(&s->store, label));
+        if (!label_ok(text(label)))
+            return N2T_MGMT_CODE_INVALID_ARGUMENT;
+        /* Keep terminal recipes unnamed so history relaunches also follow the foreground. */
+        if (!auto_named)
+            m.name = text(label);
     } else if (!m.name.len) {
         n2t_string base = launch_base(m);
         size_t out = 0;
@@ -3598,36 +3642,6 @@ static int launch(client *c, n2t_session_launch m, history *slot)
             (slot ? text(slot->prefix).len : 0) >
         c->limit)
         return N2T_MGMT_CODE_LIMIT;
-    uint64_t generation;
-    uint32_t count;
-    const n2t_catalog_item *items;
-    int rc = s->supervisor.catalog(s->supervisor.context, false, m.plugin_id, &generation, &items,
-                                   &count);
-    if (rc)
-        return rc;
-    if (count && !items)
-        return N2T_MGMT_CODE_INTERNAL;
-    if (m.generation != generation)
-        return N2T_MGMT_CODE_CATALOG_CHANGED;
-    int selection = N2T_MGMT_CODE_NOT_FOUND;
-    for (uint32_t i = 0; i < count; ++i) {
-        const n2t_catalog_item *item = items + i;
-        if (item->plugin_id.len != m.plugin_id.len ||
-            memcmp(item->plugin_id.data, m.plugin_id.data, m.plugin_id.len))
-            continue;
-        if (item->state == N2T_CATALOG_STATE_SELECTED) {
-            if (!selection)
-                return N2T_MGMT_CODE_CONFLICT;
-            selection = 0;
-            continue;
-        }
-        if (item->state == N2T_CATALOG_STATE_CONFLICT)
-            return N2T_MGMT_CODE_CONFLICT;
-        if (selection)
-            selection = N2T_MGMT_CODE_INCOMPATIBLE;
-    }
-    if (selection)
-        return selection;
     process *app = calloc(1, sizeof *app);
     if (!app)
         return N2T_MGMT_CODE_INTERNAL;
@@ -3698,6 +3712,60 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     return 0;
 }
 
+/* shortcut: plugin stderr goes to user-private 0600 n2t.log, redact before automatic sharing. */
+static void drain_stderr(process *app, bool reaped)
+{
+    char buf[4096];
+    int left = sizeof buf;
+    /* Descendants may keep writing after exit. Drain only the buffered tail. */
+    if (reaped && app->stderr_fd >= 0)
+        ioctl(app->stderr_fd, FIONREAD, &left);
+    while (app->stderr_fd >= 0 && left > 0) {
+        ssize_t n = read(app->stderr_fd, buf, (size_t)left < sizeof buf ? (size_t)left : sizeof buf);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            close(app->stderr_fd);
+            app->stderr_fd = -1;
+            return;
+        }
+        left -= n;
+        char label[64];
+        snprintf(label, sizeof label, "plugin[%ld]", (long)app->pid);
+        n2t_log_write_raw(label, buf, (size_t)n);
+        for (ssize_t i = 0; i < n && app->stderr_len < sizeof app->stderr_buf - 1; ++i) {
+            if (buf[i] == '\n' || buf[i] == '\r' || !buf[i]) {
+                app->stderr_len = sizeof app->stderr_buf - 1;
+                break;
+            }
+            app->stderr_buf[app->stderr_len++] = buf[i];
+        }
+    }
+}
+
+static void reap_app(process *app, int flags)
+{
+    int status;
+    pid_t pid;
+    do {
+        pid = waitpid(app->pid, &status, flags);
+    } while (pid < 0 && errno == EINTR);
+    bool gone = pid < 0 && errno == ECHILD;
+    if (pid > 0 || gone)
+        drain_stderr(app, true);
+    if (pid > 0) {
+        if (WIFEXITED(status))
+            n2t_log_msg(WEXITSTATUS(status) ? N2T_LOG_WARN : N2T_LOG_INFO,
+                        "child=%ld exit=%d", (long)pid, WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            n2t_log_msg(N2T_LOG_WARN, "child=%ld signal=%d", (long)pid, WTERMSIG(status));
+    }
+    if (pid > 0 || gone)
+        app->pid = 0;
+}
+
 static void free_management(room *r)
 {
     while (r->leases)
@@ -3711,8 +3779,7 @@ static void free_management(room *r)
     }
     if (app->pid > 0) {
         kill(app->pid, SIGKILL);
-        while (waitpid(app->pid, NULL, 0) < 0 && errno == EINTR) {
-        }
+        reap_app(app, 0);
     }
     if (app->continuation)
         app->continuation->pending = false;
@@ -3723,31 +3790,7 @@ static void free_management(room *r)
     free(app);
 }
 
-static void drain_stderr(process *app)
-{
-    char buf[4096];
-    while (app->stderr_fd >= 0) {
-        ssize_t n = read(app->stderr_fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return;
-        if (n <= 0) {
-            close(app->stderr_fd);
-            app->stderr_fd = -1;
-            return;
-        }
-        for (ssize_t i = 0; i < n && app->stderr_len < sizeof app->stderr_buf - 1; ++i) {
-            if (buf[i] == '\n' || buf[i] == '\r' || !buf[i]) {
-                app->stderr_len = sizeof app->stderr_buf - 1;
-                break;
-            }
-            app->stderr_buf[app->stderr_len++] = buf[i];
-        }
-    }
-}
-
-static int service_management(n2t_server *s, int timeout)
+static int service_management(n2t_server *s, int timeout, bool after_poll)
 {
     int64_t now = now_ms();
     int64_t next = INT64_MAX;
@@ -3775,12 +3818,11 @@ static int service_management(n2t_server *s, int timeout)
         bool lost = !app->producer || app->producer->dead || app->producer->closing;
         bool publishing = !app->published && app->committed && now >= app->committed + 80;
         if (now >= app->check_at || (!app->reason && (lost || publishing))) {
-            pid_t status = waitpid(app->pid, NULL, WNOHANG);
-            if (status > 0 || (status < 0 && errno == ECHILD))
-                app->pid = 0;
+            reap_app(app, WNOHANG);
             app->check_at = now + (app->reason ? 10 : 250);
         }
-        drain_stderr(app);
+        if (after_poll && app->pid)
+            drain_stderr(app, false);
         client *c = lookup(s, app->requester);
         if (!app->published && !app->reason) {
             int error = 0;
@@ -5902,7 +5944,7 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
     if (s->stopped)
         return 0;
     s->shm_work = 0;
-    timeout_ms = service_management(s, timeout_ms);
+    timeout_ms = service_management(s, timeout_ms, false);
     refresh_desktops(s);
     size_t count = 4 + (size_t)s->num_clients * 2 + s->num_sessions;
     if (count > s->poll_capacity) {
@@ -5983,7 +6025,7 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
         s->stopped = true;
         return 0;
     }
-    service_management(s, 0);
+    service_management(s, 0, true);
     refresh_desktops(s);
     now = now_ms();
     for (client *c = s->clients; c; c = c->next) {

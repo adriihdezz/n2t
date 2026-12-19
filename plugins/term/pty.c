@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "pty.h"
+#include "n2t_log.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -21,6 +22,10 @@ static void reap(n2t_pty *p, int flags)
 {
     pid_t rc;
     do rc = waitpid(p->pid, &p->status, flags); while (rc < 0 && errno == EINTR);
+    if (rc > 0 && WIFEXITED(p->status))
+        n2t_log_msg(N2T_LOG_INFO, "child exited with status %d", WEXITSTATUS(p->status));
+    else if (rc > 0 && WIFSIGNALED(p->status))
+        n2t_log_msg(N2T_LOG_WARN, "child killed by signal %d", WTERMSIG(p->status));
     if (rc > 0 || (rc < 0 && errno == ECHILD)) p->pid = 0;
 }
 

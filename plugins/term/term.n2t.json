@@ -16,6 +16,8 @@
     {"name": "cell-w", "type": "integer", "required": false, "option": true},
     {"name": "cell-h", "type": "integer", "required": false, "option": true},
     {"name": "scrollback", "type": "integer", "required": false, "option": true},
+    {"name": "copy-on-select", "type": "boolean", "required": false, "option": true},
+    {"name": "no-copy-on-select", "type": "boolean", "required": false, "option": true},
     {"name": "selection", "type": "string", "required": false, "option": true}
   ],
   "default_persistent": false

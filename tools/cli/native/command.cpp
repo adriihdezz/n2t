@@ -26,7 +26,7 @@ static string default_cli_config()
 -- Location: $XDG_CONFIG_HOME/n2t/cli.lua (default: ~/.config/n2t/cli.lua)
 -- Live: local viewer font and hide_mouse, terminal theme and selection,
 -- tabs, leader and mappings. Changing folder_roots or theme reopens the folder picker.
--- New sessions: timeout, persistence, background_fps, shell, cursor, scrollback and grid.
+-- New sessions: timeout, persistence, background_fps, shell, cursor, scrollback, grid and copy_on_select.
 -- Startup only: viewer and window size. SSH viewers keep their initial local appearance.
 
 return {
@@ -59,6 +59,7 @@ return {
         -- shell = "/usr/bin/fish", -- defaults to $SHELL or /bin/sh
         cursor_style = "block", -- block, bar or underline
         cursor_blink = false,
+        copy_on_select = true,
         scrollback = 10000,
         -- selection = "d4be98/3c3836",
         hide_mouse = true,
@@ -90,6 +91,7 @@ return {
     -- background_fps: 0 pauses frames when unfocused, 1..60 caps FPS (default 2),
     -- false disables throttling (useful for music or live-monitoring apps).
     apps = {
+        -- helium = { cmd = { "helium" }, reuse = true },
         -- Use a separate profile to run Firefox inside and outside n2t simultaneously:
         -- First create it with `firefox -CreateProfile n2t`.
         -- firefox = {
@@ -146,14 +148,15 @@ J defaults()
                 app[field].append(value);
             else if (field.rfind("env.", 0) == 0)
                 app["env"][field.substr(4)] = value;
-            else if (field == "persistent")
+            else if (field == "persistent" || field == "reuse")
                 app[field] = value == "true";
             else
                 app[field] = value;
         } else if (key == "viewer" || key.rfind("theme.", 0) == 0 || key.rfind("desktop.", 0) == 0 ||
                    key.rfind("plugin_overrides.", 0) == 0 || key == "prefix" || key == "leader" ||
                    key == "background_fps" || key.rfind("window.", 0) == 0 || key.rfind("tabs.", 0) == 0 ||
-                   (key.rfind("term.", 0) == 0 && key != "term.hide_mouse" && key != "term.cursor_blink"))
+                   (key.rfind("term.", 0) == 0 && key != "term.hide_mouse" && key != "term.cursor_blink" &&
+                    key != "term.copy_on_select"))
             cfg[key] = value;
         else if (key.rfind("mappings.", 0) == 0) {
             if (value.empty())
@@ -439,6 +442,8 @@ J Options::plugin_args(const J &cfg) const
 {
     if (app["tier"] == "apps" || app["tier"] == "desktop") {
         J args = arr();
+        if (tokens == Args{"--"})
+            return args;
         for (auto &token : tokens)
             args.append(token);
         return args;
@@ -570,6 +575,8 @@ int Options::execute(Call call, string host, string inherited, const J &cfg, Vie
             throw runtime_error("invalid launch command");
         // Destination settings can affect the launch, never the local viewer.
         auto launch = cfg;
+        // Boolean options are enabled by presence. Only app_env supplies this default.
+        launch.removeMember("term.copy_on_select");
         if (!host.empty())
             launch_settings(launch, app["settings"], op);
         auto timeout = flags.isMember("timeout") ? integer(str(flags["timeout"]))

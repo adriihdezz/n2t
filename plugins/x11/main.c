@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "n2t_log.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
 #undef n2t_shm_attach
@@ -51,6 +52,13 @@ static int x_error(Display *d, XErrorEvent *e) {
     (void)d;
     (void)e;
     return 0; // A mapped window may already be gone.
+}
+
+static int x_io_error(Display *d) {
+    (void)d;
+    n2t_log_msg(N2T_LOG_ERROR, "lost connection to Xvfb");
+    fprintf(stderr, "n2t-x11: lost connection to Xvfb\n");
+    return 0;
 }
 
 static void drop_image(void) {
@@ -392,6 +400,21 @@ static int connect_server(const char *url, uint64_t caps) {
     return 0;
 }
 
+static pid_t reap(pid_t group, int options, int *result) {
+    int status;
+    pid_t pid = waitpid(group, &status, options);
+    if (pid <= 0 || (pid != app && pid != xvfb)) return pid;
+    const char *name = pid == app ? "child" : "Xvfb";
+    if (WIFEXITED(status)) {
+        n2t_log_msg(N2T_LOG_INFO, "%s exited with status %d", name, WEXITSTATUS(status));
+        if (pid == app && result) *result = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        n2t_log_msg(N2T_LOG_WARN, "%s killed by signal %d", name, WTERMSIG(status));
+        if (pid == app && result) *result = 128 + WTERMSIG(status);
+    }
+    return pid;
+}
+
 static int loop(int signals) {
     uint32_t last = 0;
     for (;;) {
@@ -433,12 +456,10 @@ static int loop(int signals) {
             struct signalfd_siginfo info;
             if (read(signals, &info, sizeof info) != sizeof info) return -EIO;
             if (info.ssi_signo != SIGCHLD) return 0;
-            int status, result = -EIO;
+            int result = -EIO;
             bool finished = false;
             pid_t pid;
-            while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-                if (pid == app)
-                    result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            while ((pid = reap(-1, WNOHANG, &result)) > 0) {
                 if (pid == app || pid == xvfb) finished = true;
             }
             if (finished) return result;
@@ -450,12 +471,12 @@ static void stop(pid_t pid) {
     if (pid <= 0) return;
     kill(-pid, SIGTERM);
     for (int i = 0; i < 50; i++) {
-        while (waitpid(-pid, NULL, WNOHANG) > 0) {}
+        while (reap(-pid, WNOHANG, NULL) > 0) {}
         if (kill(-pid, 0) && errno == ESRCH) return;
         usleep(10000);
     }
     kill(-pid, SIGKILL);
-    while (waitpid(-pid, NULL, 0) > 0) {}
+    while (reap(-pid, 0, NULL) > 0) {}
 }
 
 static void cleanup(void) {
@@ -524,6 +545,7 @@ static int run(char **cmd) {
     dpy = XOpenDisplay(name);
     if (!dpy) return -ENODEV;
     XSetErrorHandler(x_error);
+    XSetIOErrorHandler(x_io_error);
     int error;
     if (!XDamageQueryExtension(dpy, &damage_event, &error)) return -ENOTSUP;
     root = DefaultRootWindow(dpy);
@@ -590,6 +612,8 @@ int main(int argc, char **argv) {
             if (fps >= 0) bg_fps = fps;
         }
     }
+    n2t_log_init("n2t-x11");
+    n2t_log_crash_init();
     signal(SIGPIPE, SIG_IGN);
     setlocale(LC_CTYPE, "C.UTF-8");
     atexit(cleanup);
@@ -602,7 +626,10 @@ int main(int argc, char **argv) {
     if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 1000);
     if (client) n2t_client_destroy(client);
     n2t_shm_destroy(&shared);
-    if (rc < 0) fprintf(stderr, "n2t-x11: %s\n", strerror(-rc));
+    if (rc < 0) {
+        n2t_log_msg(N2T_LOG_ERROR, "bridge failed: %s (%d)", strerror(-rc), rc);
+        fprintf(stderr, "n2t-x11: %s\n", strerror(-rc));
+    }
     return rc < 0 ? 1 : rc;
 usage:
     fprintf(stderr, "usage: n2t-x11 [--connect URL] [--session ID] [--width W] [--height H] "

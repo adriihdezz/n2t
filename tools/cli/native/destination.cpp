@@ -1,6 +1,7 @@
 #include "management.hpp"
 extern "C" {
 #include "n2t_server.h"
+#include "n2t_log.h"
 #include "n2t_commands.h"
 }
 #include <array>
@@ -329,6 +330,12 @@ struct Host {
         return 0;
     } catch (...) {
         return N2T_MGMT_CODE_INTERNAL;
+    }
+
+    static bool reuse(void *ctx, uint32_t index)
+    {
+        const auto &h = *static_cast<Host *>(ctx);
+        return h.rows[index]["reuse"] == true;
     }
 
     static int spawn(void *ctx, const n2t_session_launch *m, uint32_t id, int producer,
@@ -1171,14 +1178,15 @@ int destination(int fd)
                                                                       n2t_server_destroy);
     n2t_server_config_free(&cfg);
     auto s = server.get();
-    n2t_supervisor supervisor{&h, Host::catalog, Host::spawn, h.dir.c_str(), Host::input};
+    n2t_supervisor supervisor{&h, Host::catalog, Host::spawn, h.dir.c_str(), Host::input, Host::reuse};
     if (!s)
         throw runtime_error("cannot start destination server");
     h.server = s;
     n2t_server_set_supervisor(s, &supervisor);
     h.reload(s, true);
     double poll_config = now() + 0.5;
-    while (n2t_server_step(s, 10) >= 0) {
+    int rc;
+    while ((rc = n2t_server_step(s, 10)) >= 0) {
         bool request_ready = readable(fd);
         if (request_ready) {
             if (packet_data(fd, 1, MSG_PEEK).empty())
@@ -1247,6 +1255,8 @@ int destination(int fd)
             h.close_window(s, key, false);
         }
     }
+    if (rc < 0)
+        n2t_log_msg(N2T_LOG_ERROR, "destination server: %s", strerror(-rc));
     if (h.listener >= 0)
         unlink(h.picker.c_str());
     for (auto &[path, p] : h.pending)

@@ -80,7 +80,9 @@ int n2t_scene_init(n2t_surface *, uint32_t id, uint32_t session_id,
 void n2t_scene_destroy(n2t_surface *);
 int n2t_scene_set_title(n2t_surface *, n2t_string);
 /* Resizing discards pending updates and invalidates the old raster. Valid
- * stale raster updates can be dropped until the next commit or discard. */
+ * stale raster updates are dropped until a commit publishes current-size
+ * raster pixels or an explicit discard clears the history. Retired SHM
+ * buffer IDs expire at the next commit or discard. */
 int n2t_scene_configure(n2t_surface *, const n2t_surface_configure *);
 
 /* Inputs are decoded, decompressed and borrowed. Draw commands concatenate

@@ -5,7 +5,11 @@ VT_RPATH := -Wl,-rpath,@loader_path/ghostty-vt/lib -Wl,-rpath,@loader_path/../gh
 else
 SHLIB_EXT := so
 VT_RPATH := -Wl,-rpath,'$$ORIGIN/ghostty-vt/lib:$$ORIGIN/../ghostty-vt/lib'
+ANDROID_HOST := $(or $(TERMUX_VERSION),$(__ANDROID__),$(filter /data/data/com.termux/%,$(PREFIX) $(prefix)),\
+                     $(filter Android,$(SYSTEM) $(shell uname -o 2>/dev/null)))
+ifeq ($(ANDROID_HOST),)
 PTY_LIBS := -lutil
+endif
 endif
 
 CC ?= cc
@@ -14,7 +18,7 @@ CFLAGS ?= -O2 -g
 
 # Override LUA_PKG to select a specific Lua installation.
 ifndef LUA_PKG
-LUA_PKG := $(shell for pkg in lua lua5.4 lua5.3 luajit; do \
+LUA_PKG := $(shell for pkg in lua lua5.4 lua-5.4 lua5.3 luajit; do \
 	$(PKG_CONFIG) --exists $$pkg 2>/dev/null && { echo $$pkg; break; }; done)
 endif
 LUA_CFLAGS := $(if $(LUA_PKG),$(shell $(PKG_CONFIG) --cflags $(LUA_PKG)))
@@ -83,7 +87,12 @@ endif
 
 $(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
 test: all
-	@set -e; for t in $(TESTS); do echo "Running $$t"; \
+	@set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
+	for v in $$(env | sed -n 's/^\(N2T_[A-Za-z0-9_]*\)=.*/\1/p'); do \
+		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \
+	done; \
+	export XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg"; \
+	for t in $(TESTS); do echo "Running $$t"; \
 		case "$$t" in \
 			*/test_term) "$$t" "$(BUILD_DIR)/n2t-term" ;; \
 			*/test_tabs_plugin) "$$t" "$(BUILD_DIR)/n2t-tabs" "$(BUILD_DIR)/n2t-picker" ;; \
@@ -153,10 +162,10 @@ $(CORE_LIB) $(N2T_LIB):
 # Static archives follow the objects that reference them.
 SERVER_CORE := $(filter-out %/main.o,$(SERVER_OBJS))
 GUI_CORE := $(filter-out %/main.o,$(GUI_OBJS))
-GHOSTTY := $(abspath $(BUILD_DIR)/ghostty-vt)
+GHOSTTY ?= $(abspath $(BUILD_DIR)/ghostty-vt)
 VT_LIB := $(GHOSTTY)/lib/libghostty-vt.$(SHLIB_EXT)
 $(VT_LIB):
-	cd thirdparty/ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix $(GHOSTTY)
+	cd thirdparty/ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$(abspath $(GHOSTTY))"
 
 $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: $(VT_LIB)
 $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: private DEP_CFLAGS += -I$(GHOSTTY)/include
@@ -345,6 +354,8 @@ ifneq ($(OBSOLETE_PLUGINS),)
 endif
 n2t-tabs: $(PLUGIN_STAGE)/n2t-tabs $(PLUGIN_STAGE)/tabs.n2t.json
 include tools/cli/native/cli.mk
+# Keep the absolute path in cli.mk's compiler definition a single shell argument.
+CLI_CFLAGS := $(subst \"$(abspath $(BUILD_DIR))\",'"$(abspath $(BUILD_DIR))"',$(CLI_CFLAGS))
 include tools/bench/native/bench.mk
 include tests/native/smoke.mk
 include tests/native/connect.mk
@@ -353,9 +364,10 @@ $(smoke_headless) $(smoke_desktop) smoke-connect smoke-hyprland smoke-viewer-clo
 test: test-cli-native
 endif
 
-.PHONY: core programs
+.PHONY: core term headless-apps programs
 CORE_PROGRAMS := $(addprefix $(BUILD_DIR)/n2t-,server bridge)
 core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
+term headless-apps: core $(BUILD_DIR)/n2t-term
 programs: | check-program-deps
 programs: $(PROGRAMS) $(BUILD_DIR)/n2t
 $(TESTS): $(TEST_DIR)/%: $(OBJ_DIR)/tests/%.o

@@ -48,6 +48,11 @@ const char *n2t_vt_cwd(const n2t_vt *vt);
  * Caller frees the returned bytes. NULL if none pending. */
 uint8_t *n2t_vt_take_osc52_clipboard(n2t_vt *vt, size_t *len);
 int n2t_vt_scroll_viewport(n2t_vt *vt, int delta_lines); /* negative scrolls up */
+/* Return 1 if moved, 0 at the requested edge or negative errno. */
+int n2t_vt_scroll_edge(n2t_vt *vt, bool bottom);
+/* Copy the full word or logical line and clip inclusive highlight bounds to the viewport. */
+int n2t_vt_select_at(n2t_vt *vt, uint16_t col, uint16_t row, bool line,
+                     uint32_t *start, uint32_t *end, n2t_buf *out);
 /* Read one visible physical row, trimming trailing spaces. Length excludes
  * the trailing NUL. Returns -ENOBUFS and required length for a short buffer. */
 int n2t_vt_read_line(n2t_vt *vt, uint16_t row, char *out, size_t cap, size_t *out_len);

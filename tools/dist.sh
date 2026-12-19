@@ -90,75 +90,167 @@ if [[ ${1:-} == package ]]; then
 set -eu
 HASH="$hash"
 GHOSTTY_REV="$revision"
+EOF
+        cat >> n2t <<'EOF'
 GHOSTTY_URL="https://github.com/ghostty-org/ghostty.git"
-CACHE_ROOT="\${XDG_CACHE_HOME:-\$HOME/.cache}/n2t"
-CACHE="\$CACHE_ROOT/\$HASH"
-if [ -x "\$CACHE/build/n2t" ] && [ -f "\$CACHE/.built" ]; then
-    exec "\$CACHE/build/n2t" "\$@"
-fi
-case "\$0" in
-    /*) SELF="\$0" ;;
-    */*) SELF="\$(cd "\$(dirname "\$0")" && pwd)/\$(basename "\$0")" ;;
-    *) SELF="\$(command -v "\$0")" ;;
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/n2t"
+CACHE="$CACHE_ROOT/$HASH"
+target=programs
+app=n2t
+os=$(uname -s 2>/dev/null || :)
+case "${PREFIX:-${prefix:-}}" in
+    /data/data/com.termux/*) os=Android ;;
 esac
-CC_BIN="\${CC:-cc}"
-CXX_BIN="\${CXX:-c++}"
-PC_BIN="\${PKG_CONFIG:-pkg-config}"
+if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2>/dev/null || :)" = Android ]; then
+    os=Android
+fi
+if [ "${1:-}" = --headless ]; then
+    target=term
+    shift
+fi
+if [ "${N2T_HEADLESS:-}" = 1 ] || [ "$os" = Android ]; then
+    target=term
+fi
+if [ "$target" = term ]; then
+    CACHE=$CACHE-term
+    [ "$#" -eq 0 ] && set -- --help
+    case "$1" in
+        --connect|--connect=*) app=n2t-term ;;
+    esac
+fi
+if [ -x "$CACHE/build/$app" ] && [ -f "$CACHE/.built" ]; then
+    exec "$CACHE/build/$app" "$@"
+fi
+case "$os" in
+    Darwin|FreeBSD|OpenBSD) make_bin=gmake ;;
+    *) make_bin=make ;;
+esac
+CC_BIN="${CC:-cc}"
+CXX_BIN="${CXX:-c++}"
+PC_BIN="${PKG_CONFIG:-pkg-config}"
 HAVE_GHOSTTY=0
-if [ -n "\${GHOSTTY:-}" ] && { [ -f "\$GHOSTTY/lib/libghostty-vt.so" ] || [ -f "\$GHOSTTY/lib/libghostty-vt.dylib" ]; }; then
+ext=so
+[ "$os" = Darwin ] && ext=dylib
+if [ -n "${GHOSTTY:-}" ] && [ -f "$GHOSTTY/lib/libghostty-vt.$ext" ]; then
     HAVE_GHOSTTY=1
 fi
 missing_tools=""
-for t in unzip make "\$CC_BIN" "\$CXX_BIN" "\$PC_BIN"; do
-    command -v "\$t" >/dev/null 2>&1 || missing_tools="\$missing_tools \$t"
+for t in unzip "$make_bin" "$CC_BIN" "$CXX_BIN" "$PC_BIN"; do
+    command -v "$t" >/dev/null 2>&1 || missing_tools="$missing_tools $t"
 done
-if [ "\$HAVE_GHOSTTY" -eq 0 ]; then
+if [ "$HAVE_GHOSTTY" -eq 0 ]; then
     for t in zig git; do
-        command -v "\$t" >/dev/null 2>&1 || missing_tools="\$missing_tools \$t"
+        command -v "$t" >/dev/null 2>&1 || missing_tools="$missing_tools $t"
     done
 fi
 missing_pkgs=""
-if command -v "\$PC_BIN" >/dev/null 2>&1; then
-    lua_ok=0
-    for p in \${LUA_PKG:-lua lua5.4 lua5.3 luajit}; do
-        if "\$PC_BIN" --exists "\$p" 2>/dev/null; then
-            lua_ok=1
-            break
+if command -v "$PC_BIN" >/dev/null 2>&1; then
+    check_lua() {
+        if [ -n "${LUA_PKG:-}" ]; then
+            "$PC_BIN" --exists "$LUA_PKG"
+            return
         fi
-    done
-    [ "\$lua_ok" -eq 1 ] || missing_pkgs="\$missing_pkgs lua"
-    for p in liblz4 libzstd libsodium jsoncpp sdl3 sdl3-ttf libpng poppler-glib cairo; do
-        "\$PC_BIN" --exists "\$p" 2>/dev/null || missing_pkgs="\$missing_pkgs \$p"
-    done
+        for p in lua lua5.4 lua-5.4 lua5.3 luajit; do
+            "$PC_BIN" --exists "$p" && return 0
+        done
+        return 1
+    }
+    check_lua 2>/dev/null || missing_pkgs="$missing_pkgs lua"
+    check_packages() {
+        for p in "$@"; do
+            "$PC_BIN" --exists "$p" 2>/dev/null || missing_pkgs="$missing_pkgs $p"
+        done
+    }
+    check_packages liblz4 libzstd libsodium jsoncpp
+    if [ "$target" = programs ]; then
+        check_packages sdl3 sdl3-ttf libpng poppler-glib cairo
+    fi
 fi
-if [ -n "\$missing_tools\$missing_pkgs" ]; then
-    [ -n "\$missing_tools" ] && printf 'n2t: missing required tools:%s\n' "\$missing_tools" >&2
-    [ -n "\$missing_pkgs" ] && printf 'n2t: missing required pkg-config packages:%s\n' "\$missing_pkgs" >&2
-    printf 'n2t: install build dependencies first (or run "unzip %s" to inspect the source).\n' "\$0" >&2
+if [ -n "$missing_tools$missing_pkgs" ]; then
+    [ -n "$missing_tools" ] && printf 'n2t: missing required tools:%s\n' "$missing_tools" >&2
+    [ -n "$missing_pkgs" ] && printf 'n2t: missing required pkg-config packages:%s\n' "$missing_pkgs" >&2
+    case "$os" in
+        Android) manager=termux ;;
+        Darwin) manager=brew ;;
+        FreeBSD) manager=pkg ;;
+        OpenBSD) manager=pkg_add ;;
+        *)
+            manager=
+            for m in pacman apt-get dnf zypper apk brew pkg_add; do
+                if command -v "$m" >/dev/null 2>&1; then
+                    manager=$m
+                    break
+                fi
+            done ;;
+    esac
+    extra=
+    [ "$HAVE_GHOSTTY" -eq 1 ] || extra=" git zig"
+    desktop=
+    case "$manager" in
+        termux)
+            install="pkg install unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp" ;;
+        pacman)
+            install="sudo pacman -S base-devel unzip pkgconf lua lz4 zstd libsodium jsoncpp"
+            desktop=" sdl3 sdl3_ttf libpng poppler-glib cairo fontconfig" ;;
+        apt-get)
+            install="sudo apt-get update && sudo apt-get install -y unzip build-essential pkg-config liblua5.4-dev liblz4-dev libzstd-dev libsodium-dev libjsoncpp-dev"
+            desktop=" libsdl3-dev libsdl3-ttf-dev libpng-dev libpoppler-glib-dev libcairo2-dev libfontconfig-dev"
+            if [ "$HAVE_GHOSTTY" -eq 0 ] && ! apt-cache show zig >/dev/null 2>&1; then
+                extra=" git"
+                command -v zig >/dev/null 2>&1 || echo "n2t: install Zig separately or set GHOSTTY to a libghostty-vt prefix." >&2
+            fi ;;
+        dnf)
+            install="sudo dnf install unzip make gcc gcc-c++ pkgconf-pkg-config lua-devel lz4-devel libzstd-devel libsodium-devel jsoncpp-devel"
+            desktop=" SDL3-devel SDL3_ttf-devel libpng-devel poppler-glib-devel cairo-devel fontconfig-devel" ;;
+        zypper)
+            install="sudo zypper install unzip make gcc gcc-c++ pkg-config lua54-devel liblz4-devel libzstd-devel libsodium-devel jsoncpp-devel"
+            desktop=" SDL3-devel SDL3_ttf-devel libpng16-devel libpoppler-glib-devel cairo-devel fontconfig-devel" ;;
+        apk)
+            install="sudo apk add unzip build-base pkgconf lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev"
+            desktop=" sdl3-dev sdl3_ttf-dev libpng-dev poppler-dev cairo-dev fontconfig-dev" ;;
+        brew)
+            install="brew install unzip make pkgconf lua lz4 zstd libsodium jsoncpp"
+            desktop=" sdl3 sdl3_ttf libpng poppler cairo fontconfig" ;;
+        pkg)
+            install="sudo pkg install unzip gmake pkgconf lua54 liblz4 zstd libsodium jsoncpp"
+            desktop=" sdl3 sdl3_ttf png poppler-glib cairo fontconfig" ;;
+        pkg_add)
+            install="doas pkg_add unzip gmake lua%5.4 lz4 zstd libsodium jsoncpp"
+            desktop=" sdl3 png poppler cairo"
+            if [ "$target" = programs ]; then
+                echo "n2t: install SDL3_ttf separately if missing, or use --headless." >&2
+            fi ;;
+        *) install= ;;
+    esac
+    [ "$target" = programs ] || desktop=
+    if [ -n "$install" ]; then
+        printf 'n2t: install build dependencies with:\n%s%s%s\n' "$install" "$extra" "$desktop" >&2
+    else
+        printf 'n2t: install build dependencies first (or run "unzip %s" to inspect the source).\n' "$0" >&2
+    fi
     exit 1
 fi
-rm -rf "\$CACHE"
-mkdir -p "\$CACHE"
-trap 'rm -rf "\$CACHE"' EXIT HUP INT TERM
-printf 'n2t: first run: extracting and building in %s...\n' "\$CACHE" >&2
-unzip -q "\$SELF" -d "\$CACHE"
-SRC="\$CACHE/n2t-source"
-if [ "\$HAVE_GHOSTTY" -eq 0 ]; then
-    mkdir -p "\$SRC/thirdparty/ghostty"
-    git -C "\$SRC/thirdparty/ghostty" init -q
-    git -C "\$SRC/thirdparty/ghostty" fetch --depth 1 "\$GHOSTTY_URL" "\$GHOSTTY_REV"
-    git -C "\$SRC/thirdparty/ghostty" checkout -q FETCH_HEAD
-fi
-JOBS=\$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-if [ "\$HAVE_GHOSTTY" -eq 1 ]; then
-    make -C "\$SRC" -j"\$JOBS" programs BUILD_DIR="\$CACHE/build" GHOSTTY="\$GHOSTTY"
+rm -rf "$CACHE"
+mkdir -p "$CACHE"
+trap 'rm -rf "$CACHE"' EXIT HUP INT TERM
+printf 'n2t: first run: extracting and building in %s...\n' "$CACHE" >&2
+unzip -q "$0" -d "$CACHE"
+SRC="$CACHE/n2t-source"
+if [ "$HAVE_GHOSTTY" -eq 0 ]; then
+    mkdir -p "$SRC/thirdparty/ghostty"
+    git -C "$SRC/thirdparty/ghostty" init -q
+    git -C "$SRC/thirdparty/ghostty" fetch --depth 1 "$GHOSTTY_URL" "$GHOSTTY_REV"
+    git -C "$SRC/thirdparty/ghostty" checkout -q FETCH_HEAD
 else
-    make -C "\$SRC" -j"\$JOBS" programs BUILD_DIR="\$CACHE/build"
+    mkdir -p "$CACHE/build"
+    ln -s "$(cd "$GHOSTTY" && pwd)" "$CACHE/build/ghostty-vt"
 fi
-touch "\$CACHE/.built"
+JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+(cd "$SRC" && "$make_bin" -j"$JOBS" "$target" BUILD_DIR=../build GHOSTTY=../build/ghostty-vt)
+touch "$CACHE/.built"
 trap - EXIT HUP INT TERM
-exec "\$CACHE/build/n2t" "\$@"
-exit \$?
+exec "$CACHE/build/$app" "$@"
+exit $?
 EOF
         cat "$name.zip" >> n2t
         zip -qA n2t

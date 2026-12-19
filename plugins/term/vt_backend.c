@@ -316,6 +316,25 @@ int n2t_vt_viewport_offset(n2t_vt *vt, uint64_t *offset)
     return 0;
 }
 
+int n2t_vt_scroll_edge(n2t_vt *vt, bool bottom)
+{
+    if (!vt) return -EINVAL;
+    if (bottom) {
+        bool live;
+        CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &live));
+        if (live) return 0;
+    } else {
+        uint64_t offset;
+        int rc = n2t_vt_viewport_offset(vt, &offset);
+        if (rc || !offset) return rc;
+    }
+    GhosttyTerminalScrollViewport scroll = {.tag = bottom ? GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM
+                                                         : GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP};
+    CHECK(ghostty_terminal_scroll_viewport(vt->term, scroll));
+    vt->stale = true;
+    return 1;
+}
+
 int n2t_vt_copy_begin(n2t_vt *vt)
 {
     GhosttyPoint top = {.tag = GHOSTTY_POINT_TAG_VIEWPORT};
@@ -368,13 +387,7 @@ static bool restore_view(n2t_vt *vt, copy_view view)
 {
     bool moved = false;
     if (view.live) {
-        bool live = false;
-        ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &live);
-        if (!live) {
-            GhosttyTerminalScrollViewport bottom = {.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM};
-            moved = !ghostty_terminal_scroll_viewport(vt->term, bottom);
-            vt->stale |= moved;
-        }
+        moved = n2t_vt_scroll_edge(vt, true) > 0;
     } else {
         /* Fall back to the oldest retained row on eviction. */
         uint64_t offset, row = 0;
@@ -429,6 +442,46 @@ static int format_selection(GhosttyFormatter fmt, GhosttySelection *selection, n
     CHECK(r);
     out->len = len;
     return 0;
+}
+
+static int copy_text(n2t_vt *vt, GhosttySelection *selection, n2t_buf *out)
+{
+    GhosttyFormatter fmt;
+    CHECK(ghostty_formatter_terminal_new(NULL, &fmt, vt->term));
+    int rc = format_selection(fmt, selection, out);
+    ghostty_formatter_free(fmt);
+    return rc;
+}
+
+int n2t_vt_select_at(n2t_vt *vt, uint16_t col, uint16_t row, bool line,
+                     uint32_t *start, uint32_t *end, n2t_buf *out)
+{
+    n2t_buf_clear(out);
+    GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_VIEWPORT, .value.coordinate = {col, row}};
+    GhosttyGridRef ref;
+    CHECK(ghostty_terminal_grid_ref(vt->term, point, &ref));
+    GhosttySelection selection;
+    GhosttyResult r;
+    if (line) {
+        GhosttyTerminalSelectLineOptions opts = {.size = sizeof opts, .ref = ref};
+        r = ghostty_terminal_select_line(vt->term, &opts, &selection);
+    } else {
+        GhosttyTerminalSelectWordOptions opts = {.size = sizeof opts, .ref = ref};
+        r = ghostty_terminal_select_word(vt->term, &opts, &selection);
+    }
+    if (r == GHOSTTY_NO_VALUE) return 0;
+    CHECK(r);
+    GhosttyPointCoordinate a, b;
+    CHECK(ghostty_terminal_point_from_grid_ref(vt->term, &selection.start, GHOSTTY_POINT_TAG_SCREEN, &a));
+    CHECK(ghostty_terminal_point_from_grid_ref(vt->term, &selection.end, GHOSTTY_POINT_TAG_SCREEN, &b));
+    uint64_t top;
+    int rc = n2t_vt_viewport_offset(vt, &top);
+    if (rc) return rc;
+    if (b.y < top || a.y >= top + vt->height) return 0;
+    *start = a.y < top ? 0 : (a.y - top) * vt->width + a.x;
+    *end = b.y >= top + vt->height ? (uint32_t)vt->height * vt->width - 1
+                                   : (b.y - top) * vt->width + b.x;
+    return copy_text(vt, &selection, out);
 }
 
 /* Plain formatting drops trailing blank rows. If the selection ends
@@ -487,10 +540,7 @@ int n2t_vt_copy_range(n2t_vt *vt, int x0, int y0, int x1, int y1, n2t_buf *out)
     GhosttySelection selection = {0};
     CHECK(ghostty_terminal_grid_ref(vt->term, a, &selection.start));
     CHECK(ghostty_terminal_grid_ref(vt->term, b, &selection.end));
-    GhosttyFormatter fmt;
-    CHECK(ghostty_formatter_terminal_new(NULL, &fmt, vt->term));
-    int rc = format_selection(fmt, &selection, out);
-    ghostty_formatter_free(fmt);
+    int rc = copy_text(vt, &selection, out);
     return rc ? rc : finish_selection(vt, a, b, out);
 }
 

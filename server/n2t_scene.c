@@ -488,11 +488,12 @@ int n2t_scene_commit_retire_draw(n2t_surface *s, uint64_t sequence, uint8_t **re
     if (s->pending.rgba) {
         n2t_pixels_release(s->committed.rgba);
         s->committed.rgba = s->pending.rgba;
+        s->resize_count = 0;
     }
     s->pending = (n2t_scene_frame){0};
     s->committed_seq = sequence;
     finish_damage(s);
-    clear_resize_history(s);
+    s->retired_count = 0;
     return 0;
 }
 

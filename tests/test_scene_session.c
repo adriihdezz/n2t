@@ -540,10 +540,15 @@ static void test_resize_tiles(void)
     CHECK(!s.pending.rgba);
 
     CHECK(n2t_scene_commit(&s, 1) == -EINVAL);
+    for (uint64_t seq = 2; seq <= 3; seq++) {
+        CHECK(n2t_scene_raster_tile(&s, &tile) == 0);
+        CHECK(n2t_scene_commit(&s, seq) == 0);
+        CHECK(s.committed_seq == seq && !s.committed.rgba);
+    }
     CHECK(n2t_scene_raster_tile(&s, &tile) == 0);
     n2t_raster_tile current = {0, 0, 1, 1, N2T_PIXEL_FORMAT_RGBA8, 4, {bytes, 4}};
     CHECK(n2t_scene_raster_tile(&s, &current) == 0);
-    CHECK(n2t_scene_commit(&s, 2) == 0);
+    CHECK(n2t_scene_commit(&s, 4) == 0);
     CHECK(!memcmp(s.committed.rgba, bytes, 4));
     CHECK(n2t_scene_raster_tile(&s, &tile) == -EINVAL);
     n2t_scene_destroy(&s);
@@ -607,6 +612,7 @@ static void test_resize_damage(void)
     CHECK(!s.pending.rgba && !n2t_scene_take_release(&s, &release));
     CHECK(n2t_scene_commit(&s, 3) == -EINVAL);
     CHECK(n2t_scene_commit(&s, 2) == 0);
+    CHECK(s.retired_count == 0);
     CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 2);
     CHECK(fcntl(live, F_GETFD) == -1 && errno == EBADF);
     CHECK(!n2t_scene_take_release(&s, &release) && !s.committed.rgba);
@@ -619,13 +625,18 @@ static void test_resize_damage(void)
     CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
     CHECK(n2t_scene_configure(&s, &(n2t_surface_configure){1, 1, 1}) == 0);
     CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 1);
-    CHECK(n2t_scene_shm_attach(&s, &info, make_buffer()) == 0);
     damage.x = 1;
     damage.h = 2;
-    CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
-    CHECK(n2t_scene_commit(&s, 3) == 0);
-    CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 1);
-    CHECK(!n2t_scene_take_release(&s, &release));
+    for (damage.sequence = 3; damage.sequence <= 5; damage.sequence++) {
+        CHECK(n2t_scene_shm_attach(&s, &info, make_buffer()) == 0);
+        CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
+        CHECK(n2t_scene_commit(&s, damage.sequence) == 0);
+        CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 1);
+        CHECK(!n2t_scene_take_release(&s, &release) && !s.committed.rgba);
+    }
+    n2t_scene_discard(&s);
+    CHECK(n2t_scene_shm_attach(&s, &info, make_buffer()) == 0);
+    CHECK(n2t_scene_shm_damage(&s, &damage) == -EINVAL);
     n2t_scene_destroy(&s);
     CHECK(fd_count() == before);
 }

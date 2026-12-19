@@ -82,7 +82,7 @@ local function app(key, value)
     assert(type(value) == "table", "expected a table")
     local short = value.cmd == nil
     if not short then
-        local fields = {backend=true, cmd=true, name=true, env=true, persistent=true, width=true, height=true, background_fps=true}
+        local fields = {backend=true, cmd=true, name=true, env=true, persistent=true, reuse=true, width=true, height=true, background_fps=true}
         for k in pairs(value) do assert(fields[k], "invalid app field") end
     end
     local cmd = short and value or value.cmd
@@ -105,6 +105,7 @@ local function app(key, value)
     emit(prefix .. "name", name, "string")
     for _, arg in ipairs(cmd) do emit(prefix .. "cmd", arg, "string") end
     if value.persistent ~= nil then emit(prefix .. "persistent", value.persistent, "boolean") end
+    emit(prefix .. "reuse", value.reuse or false, "boolean")
     for _, field in ipairs({"width", "height"}) do
         local n = value[field]
         if n ~= nil then
@@ -220,7 +221,7 @@ for key, value in pairs(cfg) do
             elseif name == "font_path" or name == "shell" then
                 assert(type(v) == "string" and v ~= "" and not v:find("%c"), "invalid " .. setting)
                 emit(setting, v, "string")
-            elseif name == "hide_mouse" or name == "cursor_blink" then
+            elseif name == "hide_mouse" or name == "cursor_blink" or name == "copy_on_select" then
                 emit(setting, v, "boolean")
             else
                 error("unknown CLI setting " .. setting)

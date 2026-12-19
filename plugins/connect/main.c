@@ -1,4 +1,5 @@
 #include "n2t_ui.h"
+#include "n2t_log.h"
 #include "n2t_utf8.h"
 #include "n2t_gui_render.h"
 #include <poll.h>
@@ -355,9 +356,18 @@ static bool answer(void)
     return writev(STDOUT_FILENO, line, 4) == (ssize_t)(strlen(a) + strlen(b) + 1 + (ui.mode == LOGIN));
 }
 
+static int fatal(const char *reason)
+{
+    n2t_log_msg(N2T_LOG_ERROR, "%s", reason);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 1;
+    n2t_log_init("n2t-connect");
+    n2t_log_crash_init();
+    n2t_log_msg(N2T_LOG_INFO, "starting");
+    if (argc != 2) return fatal("expected one prompt");
     const char *hint = getenv("SSH_ASKPASS_PROMPT");
     ui.prompt = argv[1];
     if (!strcmp(ui.prompt, "--login")) {
@@ -370,16 +380,17 @@ int main(int argc, char **argv)
 
     struct stat st;
     if (fstat(STDOUT_FILENO, &st) ||
-        (ui.mode == SECRET && !S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode))) return 1;
+        (ui.mode == SECRET && !S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode)))
+        return fatal("invalid output channel");
     signal(SIGPIPE, SIG_IGN);
 #ifdef __linux__
-    if (prctl(PR_SET_DUMPABLE, 0L)) return 1;
+    if (prctl(PR_SET_DUMPABLE, 0L)) return fatal("cannot disable core dumps");
 #else
-    if (setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0})) return 1;
+    if (setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0})) return fatal("cannot disable core dumps");
 #endif
     SDL_SetHintWithPriority(SDL_HINT_EVENT_LOGGING, "0", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_IME_IMPLEMENTED_UI, "composition,candidates", SDL_HINT_OVERRIDE);
-    if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
+    if (!SDL_Init(SDL_INIT_VIDEO)) return fatal("video initialization failed");
     if (!strcmp(SDL_GetCurrentVideoDriver(), "x11")) SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     const char *title[] = {"n2t  ·  Connect", "n2t  ·  SSH authentication",
                            "n2t  ·  SSH confirmation", "n2t  ·  SSH notice"};
@@ -394,7 +405,11 @@ int main(int argc, char **argv)
     ok = ok && ui.cols >= 40 && ROWS * ui.grid.ch <= bounds.h &&
          SDL_CreateWindowAndRenderer(title[ui.mode], ui.cols * ui.grid.cw, ROWS * ui.grid.ch,
                                      SDL_WINDOW_HIDDEN, &window, &renderer) &&
-         start(window, renderer) && answer();
+         start(window, renderer);
+    if (ok) {
+        ok = answer();
+        if (!ok) n2t_log_msg(N2T_LOG_ERROR, "response write failed");
+    } else if (!ui.cancelled) n2t_log_msg(N2T_LOG_ERROR, "dialog failed");
     sodium_memzero(ui.input, sizeof ui.input);
     n2t_draw_builder_free(&ui.draw);
     n2t_gui_renderer_destroy(ui.gui);

@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "n2t_log.h"
 extern "C" int n2t_server_main(int argc, char **argv);
 int main(int argc, char **argv)
 {
@@ -9,6 +10,22 @@ int main(int argc, char **argv)
         record_binary();
     if (argc >= 3 && string(argv[1]) == "server" && string(argv[2]) == "run")
         return n2t_server_main(argc - 2, argv + 2);
+    n2t_log_init("n2t");
+    n2t_log_crash_init();
+    if (argc == 2 && string(argv[1]) == "_log_stderr") {
+        struct stat st{};
+        if (fstat(STDIN_FILENO, &st) || !S_ISFIFO(st.st_mode))
+            return 1;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return n < 0;
+            n2t_log_write_raw("daemon", buf, n);
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
     // Session labels are UTF-8 even when SSH has stripped the user's locale.
     init_locale();

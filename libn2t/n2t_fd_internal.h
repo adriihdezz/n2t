@@ -7,11 +7,32 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+static inline int n2t_memfd_create(const char *name, unsigned int flags)
+{
+#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 30)
+#ifdef SYS_memfd_create
+    return (int)syscall(SYS_memfd_create, name, flags);
+#else
+    (void)name;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+#else
+    return memfd_create(name, flags);
+#endif
+}
+#endif
 
 static inline int n2t_tmpfd(const char *name)
 {
 #if defined(__linux__) && defined(MFD_CLOEXEC)
-    return memfd_create(name, MFD_CLOEXEC);
+    return n2t_memfd_create(name, MFD_CLOEXEC);
 #else
     (void)name;
     FILE *file = tmpfile();

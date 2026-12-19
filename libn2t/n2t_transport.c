@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 /* Linux UAPI value, also needed with older libc headers. */
@@ -600,15 +601,21 @@ int n2t_transport_finish_connect(n2t_transport *t)
     return connect_result(t->wfd, &t->pending);
 }
 
+static const char *runtime_dir(void)
+{
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+#if defined(__APPLE__) || defined(__ANDROID__)
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+#endif
+    return dir && *dir ? dir : NULL;
+}
+
 int n2t_default_socket_path(char *out, size_t cap)
 {
     if (!out) return -EINVAL;
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-#ifdef __APPLE__
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-#endif
+    const char *dir = runtime_dir();
     if (cap > N2T_SOCKET_PATH_CAP) cap = N2T_SOCKET_PATH_CAP;
-    int n = dir && *dir
+    int n = dir
         ? snprintf(out, cap, "%s%sn2t.sock", dir, dir[strlen(dir) - 1] == '/' ? "" : "/")
         : snprintf(out, cap, "/tmp/n2t-%lu.sock", (unsigned long)getuid());
     return n < 0 || (size_t)n >= cap ? -ENAMETOOLONG : 0;
@@ -830,6 +837,99 @@ fail:
     return -1;
 }
 
+static int ssh_control_option(const char *host, char *option, size_t cap)
+{
+    const char *base = runtime_dir();
+    char dir[N2T_SOCKET_PATH_CAP];
+    if (!base || *base != '/' || strpbrk(base, "%$\\'\" \t\r\n"))
+        base = "/tmp";
+    int n = snprintf(dir, sizeof dir, "%s/n2t-%lu", base, (unsigned long)getuid());
+    /* Allow for /, the destination hash and dash, expanded %C, OpenSSH's temporary suffix and NUL. */
+    if (n < 0 || (size_t)n + 1 + 17 + 40 + 17 + 1 > sizeof dir)
+        snprintf(dir, sizeof dir, "/tmp/n2t-%lu", (unsigned long)getuid());
+    if (mkdir(dir, 0700) && errno != EEXIST)
+        return 0;
+    struct stat st;
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 0777) != 0700)
+        return 0;
+    /* %C alone can merge distinct aliases or ambiguous host/port pairs. */
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)host; *p; ++p)
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    n = snprintf(option, cap, "ControlPath=%s/%016llx-%%C", dir, (unsigned long long)hash);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int ssh_run(char *const argv[], int quiet, int *configured)
+{
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error)
+        return -error;
+    int out[2];
+    if (configured && make_pipe(out) < 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return -errno;
+    }
+    for (int fd = 0; quiet && !error && fd <= STDERR_FILENO; ++fd) {
+        if (configured && fd == STDOUT_FILENO)
+            error = posix_spawn_file_actions_adddup2(&actions, out[1], fd);
+        else
+            error = posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0);
+    }
+    pid_t pid;
+    if (!error)
+        error = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (configured) {
+        close(out[1]);
+        FILE *config = error ? NULL : fdopen(out[0], "r");
+        if (config) {
+            char *line = NULL;
+            size_t cap = 0;
+            while (getline(&line, &cap, config) >= 0) {
+                if (!strncmp(line, "controlpath ", 12) && strcmp(line + 12, "none\n"))
+                    *configured = 1;
+            }
+            if (!feof(config)) *configured = 1;
+            free(line);
+            fclose(config);
+        } else {
+            close(out[0]);
+            *configured = 1;
+        }
+    }
+    if (error)
+        return -error;
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -errno;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -EINTR;
+}
+
+static int ssh_needs_control_path(char *host)
+{
+    char *query[] = {"ssh", "-G", "--", host, NULL};
+    int configured = 0;
+    return ssh_run(query, 1, &configured) == 0 && !configured;
+}
+
+static int ssh_master(char *host, char *option)
+{
+    char *check[] = {"ssh", "-O", "check", "-o", option, "--", host, NULL};
+    char *master[] = {"ssh", "-MNf", "-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+                      "-o", option, "-o", "ControlPersist=10m", "--", host, NULL};
+    int rc = ssh_run(check, 1, NULL);
+    if (rc <= 0) return rc;
+    rc = ssh_run(master, 1, NULL);
+    if (rc <= 0) return rc;
+    /* Drop -o BatchMode=yes so the retry inherits the host policy. */
+    master[2] = master[0];
+    master[3] = master[1];
+    return ssh_run(master + 2, 0, NULL);
+}
+
 n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
 {
     if (!host || !*host || !remote_cmd || !*remote_cmd) {
@@ -838,6 +938,9 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
     }
     char *argv[12] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
+    char option[N2T_SOCKET_PATH_CAP];
+    const char *auto_ssh = getenv("N2T_SSH_AUTO");
+    const char *batch = getenv("N2T_SSH_BATCH");
     char *path = getenv("N2T_SSH_CONTROL_PATH");
     const char *target = getenv("N2T_SSH_CONTROL_HOST");
     if (path && *path && target && !strcmp(host, target)) {
@@ -846,6 +949,18 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
         /* A lost master can cause OpenSSH to start a fresh connection. */
         argv[n++] = "-oStrictHostKeyChecking=yes";
         argv[n++] = "-oUpdateHostKeys=no";
+    } else if ((!auto_ssh || strcmp(auto_ssh, "0")) &&
+               isatty(STDIN_FILENO) && isatty(STDERR_FILENO) &&
+               ssh_needs_control_path((char *)host) && ssh_control_option(host, option, sizeof option)) {
+        if (!batch || strcmp(batch, "1")) {
+            int rc = ssh_master((char *)host, option);
+            if (rc) {
+                errno = rc < 0 ? -rc : EACCES;
+                return NULL;
+            }
+        }
+        argv[n++] = "-o";
+        argv[n++] = option;
     }
     argv[n++] = "--";
     argv[n++] = (char *)host;

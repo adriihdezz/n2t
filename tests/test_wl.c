@@ -4,12 +4,15 @@
 #include "xdg-shell-client.h"
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -18,11 +21,33 @@
 #include "linux-dmabuf-v1-client.h"
 #include <fcntl.h>
 #include <gbm.h>
+#define N2T_WL_TEST_PLANE
+#include "../plugins/wl/wl_dmabuf.c"
+
+static void test_plane_size(void) {
+    uint64_t tiled = I915_FORMAT_MOD_X_TILED;
+    assert(plane_fits(8, 64, tiled, 0, 64, 48, 72));
+    assert(!plane_fits(8, 64, tiled, 0, 64, 48, 71));
+    assert(!plane_fits(8, 64, DRM_FORMAT_MOD_LINEAR, 0, 64, 48, 72));
+    assert(!plane_fits(8, 256, DRM_FORMAT_MOD_INVALID, 0, 64, 48, 264));
+    assert(plane_fits(8, 256, DRM_FORMAT_MOD_LINEAR, 0, 64, 48, 8 + 256 * 48));
+}
 
 static struct zwp_linux_dmabuf_v1 *dmabuf;
 static struct wl_buffer *created;
+static bool linear, implicit;
 #endif
 
+/* The test target has no generated viewporter client binding. */
+enum { WP_VIEWPORT_ERROR_BAD_SIZE = 1, WP_VIEWPORT_ERROR_OUT_OF_BUFFER = 2 };
+static const struct wl_message viewport_requests[] = {
+    {"destroy", "", NULL}, {"set_source", "ffff", NULL}, {"set_destination", "ii", NULL}};
+static const struct wl_interface wp_viewport_interface = {"wp_viewport", 1, 3, viewport_requests, 0, NULL};
+static const struct wl_interface *viewport_types[] = {&wp_viewport_interface, &wl_surface_interface};
+static const struct wl_message viewporter_requests[] = {{"destroy", "", NULL}, {"get_viewport", "no", viewport_types}};
+static const struct wl_interface wp_viewporter_interface = {"wp_viewporter", 1, 2, viewporter_requests, 0, NULL};
+static struct wl_proxy *viewporter;
+static unsigned popup_configures;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct wl_subcompositor *subs;
@@ -36,7 +61,8 @@ static unsigned version = 2;
 static bool suspended, capabilities, repositioned;
 static bool configured, resized, key, button, motion, frame, entered, keymap;
 static uint32_t frame_time;
-static bool oversized;
+static bool oversized, stall;
+static const int orientations[] = {0, 2, 4, 6, 1, 3, 5, 7, 0, 1};
 static const char mime[] = "text/plain;charset=utf-8";
 
 static void global(void *data, struct wl_registry *r, uint32_t id, const char *name, uint32_t v) {
@@ -47,8 +73,9 @@ static void global(void *data, struct wl_registry *r, uint32_t id, const char *n
         var = wl_registry_bind(r, id, &type##_interface, version);                                                \
     }
 #ifdef N2T_WL_HAVE_DMABUF
-    BIND(dmabuf, zwp_linux_dmabuf_v1, 4)
+    BIND(dmabuf, zwp_linux_dmabuf_v1, 3)
 #endif
+    BIND(viewporter, wp_viewporter, 1)
     BIND(compositor, wl_compositor, 4)
     BIND(shm, wl_shm, 1)
     BIND(subs, wl_subcompositor, 1)
@@ -60,12 +87,21 @@ static void global(void *data, struct wl_registry *r, uint32_t id, const char *n
 static int event(const void *iface, void *proxy, uint32_t op, const struct wl_message *msg, union wl_argument *a) {
     const char *name = msg->name;
 #ifdef N2T_WL_HAVE_DMABUF
+    if (iface == &zwp_linux_dmabuf_v1_interface && !strcmp(name, "modifier") && a[0].u == GBM_FORMAT_XRGB8888) {
+        uint64_t mod = (uint64_t)a[1].u << 32 | a[2].u;
+        linear |= mod == DRM_FORMAT_MOD_LINEAR;
+        implicit |= mod == DRM_FORMAT_MOD_INVALID;
+    }
     if (iface == &zwp_linux_buffer_params_v1_interface) {
         assert(!strcmp(name, "created"));
         created = (void *)a[0].o;
         return 0;
     }
 #endif
+    if (iface == &xdg_popup_interface && !strcmp(name, "configure")) {
+        assert(a[0].i == 4 && a[1].i == 5 && a[2].i == 1 && a[3].i == 1);
+        popup_configures++;
+    }
     if (iface == &xdg_popup_interface && !strcmp(name, "repositioned")) {
         assert(a[0].u == 42);
         repositioned = true;
@@ -87,9 +123,9 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
         }
         assert(!suspended || (version == 6 && !activated));
         if (!configured) {
-            assert(a[0].i == 64 && a[1].i == 48);
+            assert(a[0].i == (stall ? 1024 : 64) && a[1].i == (stall ? 512 : 48));
             configured = true;
-        } else if (a[0].i == 96 && a[1].i == 80) resized = true;
+        } else if ((a[0].i == 96 || a[0].i == 1028) && a[1].i == 80) resized = true;
     } else if (iface == &xdg_surface_interface) xdg_surface_ack_configure(proxy, a[0].u);
     else if (iface == &wl_keyboard_interface) {
         if (!strcmp(name, "keymap")) {
@@ -134,6 +170,13 @@ static struct wl_buffer *gpu_buffer(struct wl_display *d, bool invert, uint32_t 
     assert(dev);
     struct gbm_bo *bo = gbm_bo_create(dev, 64, 48, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
     assert(bo);
+    uint64_t mod = gbm_bo_get_modifier(bo);
+    if (!((linear && mod == DRM_FORMAT_MOD_LINEAR) || (implicit && mod == DRM_FORMAT_MOD_INVALID))) {
+        gbm_bo_destroy(bo);
+        gbm_device_destroy(dev);
+        close(node);
+        return NULL;
+    }
     uint32_t stride;
     void *map = NULL;
     uint8_t *pixels = gbm_bo_map(bo, 0, 0, 64, 48, GBM_BO_TRANSFER_WRITE, &stride, &map);
@@ -145,7 +188,6 @@ static struct wl_buffer *gpu_buffer(struct wl_display *d, bool invert, uint32_t 
     gbm_bo_unmap(bo, map);
     int fd = gbm_bo_get_fd(bo);
     assert(fd >= 0);
-    uint64_t mod = gbm_bo_get_modifier(bo);
     struct zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(dmabuf);
     zwp_linux_buffer_params_v1_add(params, fd, 0, 0, gbm_bo_get_stride(bo), mod >> 32, mod);
     if (invert) {
@@ -191,12 +233,18 @@ static int app(const char *mode) {
     if (!strcmp(mode, "immed") || !strcmp(mode, "hidden-shm")) version = 6;
     if (!strcmp(mode, "invert")) version = 5;
 #endif
+    bool grow = !strcmp(mode, "grow");
+    stall = grow || !strcmp(mode, "stall");
+    int width = grow ? 8192 : 1024;
     struct wl_display *d = wl_display_connect(NULL);
     assert(d);
     struct wl_registry *reg = wl_display_get_registry(d);
     static const struct wl_registry_listener listener = {.global = global};
     wl_registry_add_listener(reg, &listener, NULL);
     assert(wl_display_roundtrip(d) >= 0 && compositor && wm && seat && shm && manager);
+#ifdef N2T_WL_HAVE_DMABUF
+    if (dmabuf) LISTEN(dmabuf, zwp_linux_dmabuf_v1);
+#endif
     LISTEN(wl_seat_get_keyboard(seat), wl_keyboard);
     LISTEN(wl_seat_get_pointer(seat), wl_pointer);
     struct wl_data_device *device = wl_data_device_manager_get_data_device(manager, seat);
@@ -210,24 +258,73 @@ static int app(const char *mode) {
     wl_surface_commit(surface);
     assert(wl_display_roundtrip(d) >= 0 && configured);
     int fd = memfd_create("pixels", MFD_CLOEXEC);
-    size_t size = 64 * 48 * 4, pool_size = size * (version == 6 ? 4 : 1);
+    size_t size = stall ? width * 512 * 4 : 64 * 48 * 4, pool_size = size * (version == 6 ? 4 : 1);
     assert(fd >= 0 && !ftruncate(fd, pool_size));
     uint32_t *pixels = mmap(NULL, pool_size, PROT_WRITE, MAP_SHARED, fd, 0);
     assert(pixels != MAP_FAILED);
     for (int i = 0; i < 64 * 48; i++) pixels[i] = 0x00123456;
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, pool_size);
     close(fd);
+    if (stall) {
+        char signal;
+        struct wl_buffer *large = wl_shm_pool_create_buffer(pool, 0, width, 512, width * 4, WL_SHM_FORMAT_XRGB8888);
+        for (int i = 0; i < width * 512; i++) pixels[i] = i;
+        assert(read(1, &signal, 1) == 1);
+        wl_surface_attach(surface, large, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, width, 512);
+        LISTEN(wl_surface_frame(surface), wl_callback);
+        wl_surface_commit(surface);
+        assert(wl_display_roundtrip(d) >= 0);
+        while (!captures(atoi(getenv("N2T_TEST_COUNTER")))) usleep(1000);
+        assert(wl_display_roundtrip(d) >= 0 && !frame);
+        if (!grow) {
+            pixels[1024 * 512 - 1] = 0xff0000;
+            wl_surface_attach(surface, large, 0, 0);
+            wl_surface_damage_buffer(surface, 1023, 511, 1, 1);
+            wl_surface_commit(surface);
+            assert(wl_display_roundtrip(d) >= 0 && !frame);
+        }
+        assert(write(1, "R", 1) == 1);
+        while (!key) assert(wl_display_dispatch(d) >= 0);
+        assert(frame);
+        if (grow) {
+            struct wl_proxy *viewport = wl_proxy_marshal_constructor(viewporter, 1, &wp_viewport_interface, NULL, surface);
+            wl_proxy_marshal(viewport, 2, 1, 1);
+            wl_surface_set_buffer_scale(surface, 2);
+            wl_surface_attach(surface, wl_shm_pool_create_buffer(pool, 0, 3, 2, 12, WL_SHM_FORMAT_XRGB8888), 0, 0);
+            wl_surface_commit(surface);
+        } else wl_surface_set_buffer_transform(surface, 8);
+        assert(wl_display_roundtrip(d) < 0 && wl_display_get_error(d) == EPROTO);
+        const struct wl_interface *iface;
+        uint32_t error = wl_display_get_protocol_error(d, &iface, NULL);
+        assert(error == (grow ? WL_SURFACE_ERROR_INVALID_SIZE : WL_SURFACE_ERROR_INVALID_TRANSFORM));
+        assert(iface == &wl_surface_interface);
+        wl_display_disconnect(d);
+        return 0;
+    }
     struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, 64, 48, 256, WL_SHM_FORMAT_XRGB8888);
+    if (!strcmp(mode, "small")) {
+        for (int i = 0; i < 64 * 48; i++) pixels[i] = i;
+        wl_surface_attach(surface, buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, 64, 48);
+        wl_surface_commit(surface);
+        while (!key) assert(wl_display_dispatch(d) >= 0);
+        wl_display_disconnect(d);
+        return 0;
+    }
     struct wl_buffer *green = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_XRGB8888);
     struct wl_buffer *red = wl_shm_pool_create_buffer(pool, 4, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
     struct wl_buffer *first = buffer;
     if (!strcmp(mode, "software")) {
+        struct sigaction action;
+        assert(!sigaction(SIGXFSZ, NULL, &action) && action.sa_handler == SIG_DFL);
         assert(getenv("LIBGL_ALWAYS_SOFTWARE") && !strcmp(getenv("LIBGL_ALWAYS_SOFTWARE"), "1"));
 #ifdef N2T_WL_HAVE_DMABUF
         assert(!dmabuf);
     } else if (strcmp(mode, "shm") && strcmp(mode, "hidden-shm") && !access("/dev/dri/renderD128", R_OK | W_OK)) {
-        if (dmabuf) first = gpu_buffer(d, !strcmp(mode, "invert"), 0x123456);
-        else fprintf(stderr, "wl dmabuf skipped (no EGL import)\n");
+        struct wl_buffer *gpu = (linear || implicit) ? gpu_buffer(d, !strcmp(mode, "invert"), 0x123456) : NULL;
+        if (gpu) first = gpu;
+        else fprintf(stderr, "wl dmabuf skipped (no matching EGL modifier)\n");
 #endif
     }
     wl_surface_attach(surface, first, 0, 0);
@@ -262,7 +359,6 @@ static int app(const char *mode) {
             while (!frame) assert(wl_display_dispatch(d) >= 0);
         }
     }
-    wl_shm_pool_destroy(pool);
     while (!(frame && key)) assert(wl_display_dispatch(d) >= 0);
     if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
         assert(repaint(d, buffer, pixels, 0xff0000) < 16);
@@ -289,6 +385,9 @@ static int app(const char *mode) {
     xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
     struct xdg_popup *menu_role = xdg_surface_get_popup(menu, xdg, pos);
     LISTEN(menu_role, xdg_popup);
+    assert(wl_display_roundtrip(d) >= 0 && !popup_configures);
+    wl_surface_commit(popup);
+    assert(wl_display_roundtrip(d) >= 0 && popup_configures == 1);
 #ifdef XDG_POPUP_REPOSITION_SINCE_VERSION
     if (version >= 3) {
         xdg_positioner_set_reactive(pos);
@@ -296,8 +395,11 @@ static int app(const char *mode) {
         assert(wl_display_roundtrip(d) >= 0 && repositioned);
     }
 #endif
-    wl_surface_commit(popup);
-    assert(wl_display_roundtrip(d) >= 0);
+    assert(viewporter);
+    struct wl_proxy *viewport = wl_proxy_marshal_constructor(viewporter, 1, &wp_viewport_interface, NULL, popup);
+    wl_fixed_t half = wl_fixed_from_double(0.5);
+    wl_proxy_marshal(viewport, 1, 0, 0, half, half);
+    wl_proxy_marshal(viewport, 2, 1, 1);
     pixels[0] = 0x0000ff00;
     pixels[1] = 0x80800000;
     wl_surface_attach(sub, green, 0, 0);
@@ -328,6 +430,74 @@ static int app(const char *mode) {
     send_selection(d, device);
     xdg_toplevel_set_title(top, "copied");
     while (key) assert(wl_display_dispatch(d) >= 0);
+    unsigned before = popup_configures;
+    wl_surface_attach(popup, NULL, 0, 0);
+    wl_surface_commit(popup);
+    assert(wl_display_roundtrip(d) >= 0 && popup_configures == before);
+    wl_surface_commit(popup);
+    assert(wl_display_roundtrip(d) >= 0 && popup_configures == before + 1);
+    if (!strcmp(mode, "software") || !strcmp(mode, "invert")) {
+        struct wl_buffer *wide = wl_shm_pool_create_buffer(pool, 0, 1024, 1, 4096, WL_SHM_FORMAT_XRGB8888);
+        if (!strcmp(mode, "invert")) {
+            xdg_toplevel_set_title(top, "crop");
+            wl_proxy_marshal(viewport, 2, 1024, 1);
+            for (int i = 0; i < 6; i++) {
+                if (i < 2) wl_proxy_marshal(viewport, 1, 256 - i, 0, 1, wl_fixed_from_int(1));
+                else if (i == 2) wl_proxy_marshal(viewport, 1, 255, 0, 3, wl_fixed_from_int(1));
+                else if (i == 3) pixels[1] = 0x000000ff;
+                else if (i == 4) wl_proxy_marshal(viewport, 1, 255, 0, 5, wl_fixed_from_int(1));
+                else pixels[0] = 0x00ff0000;
+                if (i != 1) { /* Pan using only the viewport on the second commit. */
+                    wl_surface_attach(popup, wide, 0, 0);
+                    if (i == 3) wl_surface_damage_buffer(popup, 1, 0, 1, 1);
+                    else wl_surface_damage_buffer(popup, 0, 0, i == 5 ? 1 : 2, 1);
+                }
+                frame = false;
+                LISTEN(wl_surface_frame(popup), wl_callback);
+                wl_surface_commit(popup);
+                while (!frame) assert(wl_display_dispatch(d) >= 0);
+            }
+            struct wl_buffer *grid = wl_shm_pool_create_buffer(pool, 0, 3, 2, 12, WL_SHM_FORMAT_XRGB8888);
+            for (int i = 0; i < 6; i++) pixels[i] = i + 1;
+            wl_proxy_marshal(viewport, 2, -1, -1);
+            wl_proxy_marshal(viewport, 1, -256, -256, -256, -256);
+            wl_surface_attach(popup, grid, 0, 0);
+            wl_surface_damage_buffer(popup, 0, 0, 3, 2);
+            for (int i = 0; i <= 10; i++) {
+                if (i == 9) wl_proxy_marshal(viewport, 1, 0, 0, wl_fixed_from_int(2), wl_fixed_from_int(3));
+                if (i == 10) {
+                    pixels[0] = 9;
+                    wl_surface_attach(popup, grid, 0, 0);
+                    wl_surface_damage_buffer(popup, 0, 0, 1, 1);
+                } else wl_surface_set_buffer_transform(popup, orientations[i]);
+                frame = false;
+                LISTEN(wl_surface_frame(popup), wl_callback);
+                wl_surface_commit(popup);
+                while (!frame) assert(wl_display_dispatch(d) >= 0);
+            }
+            wl_surface_set_buffer_transform(popup, WL_OUTPUT_TRANSFORM_NORMAL);
+        }
+        wl_surface_attach(popup, wide, 0, 0);
+        wl_proxy_marshal(viewport, 1, 0, 0, 1, 1); /* 1/256 pixel on each axis */
+        wl_proxy_marshal(viewport, 2, 8192, 8192);
+        wl_surface_damage_buffer(popup, 1, 0, 1023, 1);
+        wl_surface_commit(popup);
+        assert(wl_display_roundtrip(d) >= 0);
+        wl_surface_damage_buffer(popup, 0, 0, 1024, 1);
+        wl_surface_commit(popup);
+        assert(wl_display_roundtrip(d) >= 0);
+
+        bool bad_size = !strcmp(mode, "software");
+        if (bad_size) wl_proxy_marshal(viewport, 2, -1, -1);
+        else wl_proxy_marshal(viewport, 1, wl_fixed_from_int(1024), 0, half, half);
+        wl_surface_commit(popup);
+        assert(wl_display_roundtrip(d) < 0 && wl_display_get_error(d) == EPROTO);
+        const struct wl_interface *iface;
+        uint32_t error = wl_display_get_protocol_error(d, &iface, NULL);
+        assert(iface == &wp_viewport_interface);
+        assert(error == (bad_size ? WP_VIEWPORT_ERROR_BAD_SIZE : WP_VIEWPORT_ERROR_OUT_OF_BUFFER));
+    }
+    wl_shm_pool_destroy(pool);
     munmap(pixels, pool_size);
     wl_display_disconnect(d);
     return 0;
@@ -374,6 +544,11 @@ static void expect_pixel(const char *rgba) {
 
 static void exercise(const char *self, const char *codec, const char *mode, const char *fps) {
     viewer = NULL;
+    bool grow = !strcmp(mode, "grow");
+    stall = grow || !strcmp(mode, "stall");
+    bool small = !strcmp(mode, "small");
+    unsigned width = small ? 64 : grow ? 8192 : 1024;
+    int height = small ? 48 : 512;
     char dir[] = "/tmp/n2t-wl-XXXXXX";
     assert(mkdtemp(dir) && !setenv("XDG_RUNTIME_DIR", dir, 1));
     char path[128];
@@ -382,8 +557,8 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     assert(server >= 0);
     if (!server) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (!strcmp(mode, "software"))
-            execl(BIN_DIR "/n2t-server", "n2t-server", "--socket", path, "--max-payload-len", "32768", NULL);
+        if (small || stall || !strcmp(mode, "software"))
+            execl(BIN_DIR "/n2t-server", "n2t-server", "--socket", path, "--max-payload-len", small ? "64" : "32768", NULL);
         else execl(BIN_DIR "/n2t-server", "n2t-server", "--socket", path, NULL);
         _exit(1);
     }
@@ -392,6 +567,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         viewer = n2t_client_connect_unix(path);
     }
     assert(viewer && !n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_RASTER_TILE, "wl-test"));
+    if (small) assert(n2t_client_get_info(viewer)->max_payload_len == 64);
     assert(!n2t_client_session_create(viewer, "test"));
     n2t_bytes b = next(N2T_OP_SESSION_CREATE);
     n2t_session_create session;
@@ -399,7 +575,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     char sid[16];
     snprintf(sid, sizeof sid, "%u", session.session_id);
     int counter = memfd_create("readbacks", 0), sync[2];
-    assert(counter >= 0 && !pipe(sync));
+    assert(counter >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, sync));
     pid_t plugin = fork();
     assert(plugin >= 0);
     if (!plugin) {
@@ -411,6 +587,9 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         setenv("WAYLAND_DISPLAY", "host", 1);
         setenv("WAYLAND_SOCKET", "99", 1);
         assert(!setenv("N2T_BACKGROUND_FPS", fps, 1));
+        if (stall)
+            execl(BIN_DIR "/n2t-wl", "n2t-wl", "--session", sid, "--width", "1024", "--height", "512",
+                  "--no-shm", "--compress", "raw", "--no-throttle", "--", self, mode, NULL);
         if (!strcmp(fps, "0"))
             execl(BIN_DIR "/n2t-wl", "n2t-wl", "--session", sid, "--width", "64", "--height", "48",
                   "--no-throttle", "--", self, mode, NULL);
@@ -424,8 +603,54 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     }
     close(sync[1]);
     title("wl-test-title");
-    b = next(N2T_OP_RASTER_TILE);
     n2t_raster_tile tile;
+    int status;
+    if (stall) {
+        assert(!kill(server, SIGSTOP) && waitpid(server, &status, WUNTRACED) == server && WIFSTOPPED(status));
+        assert(write(sync[0], "S", 1) == 1);
+        char signal;
+        int ready = poll(&(struct pollfd){sync[0], POLLIN, 0}, 1, 2000);
+        if (grow) {
+            assert(!n2t_client_send_resize(viewer, id, width, 512, 1));
+            assert(!n2t_client_flush(viewer, 1000));
+        }
+        assert(!kill(server, SIGCONT));
+        assert(ready == 1 && read(sync[0], &signal, 1) == 1 && signal == 'R');
+    }
+    if (stall || small) {
+        for (int x = 0, y = 0; y < height;) {
+            b = next(N2T_OP_RASTER_TILE);
+            assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+            assert(tile.x == x && tile.y == y && tile.w && x + tile.w <= width);
+            assert(tile.h && y + tile.h <= (unsigned)height && (tile.w == width || tile.h == 1));
+            for (unsigned i = 0; i < tile.w * tile.h; i++) {
+                unsigned pixel = y * width + x + i;
+                const uint8_t rgba[] = {pixel >> 16, pixel >> 8, pixel, 255};
+                assert(!memcmp(tile.pixels.data + 4 * i, rgba, 4));
+            }
+            x += tile.w;
+            if ((unsigned)x == width) {
+                x = 0;
+                y += tile.h;
+            }
+        }
+        next(N2T_OP_FRAME_COMMIT);
+        if (stall && !grow) {
+            do {
+                b = next(N2T_OP_RASTER_TILE);
+                assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+            } while (tile.y + tile.h < 512);
+            assert(tile.x + tile.w == 1024 && !memcmp(tile.pixels.data + tile.pixels.len - 4, "\xff\0\0\xff", 4));
+            next(N2T_OP_FRAME_COMMIT);
+        }
+        assert(!n2t_client_send_focus(viewer, id, true));
+        assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
+        assert(!n2t_client_flush(viewer, 1000));
+        close(sync[0]);
+        close(counter);
+        goto done;
+    }
+    b = next(N2T_OP_RASTER_TILE);
     assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
     /* The server replays a full snapshot before it has an acknowledged base. */
     assert(tile.format == N2T_PIXEL_FORMAT_RGBA8 && tile.w == 64 && tile.h == 48);
@@ -462,6 +687,11 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
 #endif
     close(sync[0]);
     close(counter);
+    if (!strcmp(mode, "software")) {
+        /* Force a short pwrite at (2,3), then EFBIG on retry and any later SHM resize. */
+        rlim_t limit = (3 * 64 + 2) * 4 + 1;
+        assert(!prlimit(plugin, RLIMIT_FSIZE, &(struct rlimit){limit, limit}, NULL));
+    }
     assert(!n2t_client_send_focus(viewer, id, true));
     assert(!n2t_client_clipboard_set(viewer, id, mime, (n2t_bytes){(uint8_t *)"in", 2}));
     assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
@@ -484,7 +714,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     assert(tile.x == 4 && tile.y == 5 && tile.w == 1 && tile.h == 1);
     assert(!memcmp(tile.pixels.data, "\x80\x7f\x00\xff", 4));
     next(N2T_OP_FRAME_COMMIT);
-    assert(!n2t_client_send_resize(viewer, id, 96, 80, 1));
+    assert(!n2t_client_send_resize(viewer, id, !strcmp(mode, "invert") ? 1028 : 96, 80, 1));
     assert(!n2t_client_send_pointer(viewer, id, &(n2t_pointer_event){4, 5, 1, N2T_POINTER_ACTION_PRESS, 0}));
     title("copied");
     n2t_clipboard_data clip;
@@ -498,7 +728,40 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     assert(clip.data.len == 3 && !memcmp(clip.data.data, "out", 3));
     assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_RELEASE}));
     assert(!n2t_client_flush(viewer, 1000));
-    int status;
+    if (!strcmp(mode, "invert")) {
+        title("crop");
+        const char *rgba[] = {"\x80\x00\x00\xff", "\x00\xff\x00\xff", "\x80\x00\x00\xff", "\x00\x00\xff\xff",
+                              "\x00\xff\x00\xff", "\xff\x00\x00\xff"};
+        for (int i = 0; i < 6; i++) {
+            b = next(N2T_OP_RASTER_TILE);
+            assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+            uint32_t width = i >= 4 ? 256 : 1024;
+            assert(tile.x <= 4 && tile.y <= 5 && tile.x + tile.w >= 4 + width && tile.y + tile.h > 5);
+            const uint8_t *row = tile.pixels.data + (5 - tile.y) * tile.stride + (4 - tile.x) * 4;
+            for (uint32_t x = 0; x < width; x++)
+                assert(!memcmp(row + x * 4, rgba[i], 4));
+        }
+        const char *grid[] = {"123456", "415263", "654321", "362514", "321654", "142536", "456123", "635241"};
+        for (int i = 0; i < 10; i++) {
+            b = next(N2T_OP_RASTER_TILE);
+            assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+            int transform = orientations[i];
+            unsigned w = transform % 2 ? 2 : 3;
+            assert(tile.x == 4 && tile.y == 5 && tile.w >= w && tile.h >= 6 / w);
+            if (i && (orientations[i - 1] % 2 == transform % 2))
+                assert(tile.w == w && tile.h == 6 / w);
+            for (unsigned j = 0; j < 6; j++) {
+                const uint8_t rgba[] = {0, 0, grid[transform][j] - '0', 255};
+                assert(!memcmp(tile.pixels.data + j / w * tile.stride + j % w * 4, rgba, 4));
+            }
+            next(N2T_OP_FRAME_COMMIT);
+        }
+        b = next(N2T_OP_RASTER_TILE);
+        assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+        assert(tile.x == 5 && tile.y == 5 && tile.w == 1 && tile.h == 1);
+        assert(!memcmp(tile.pixels.data, "\0\0\x09\xff", 4));
+    }
+done:
     assert(waitpid(plugin, &status, 0) == plugin && status == 0);
     n2t_client_destroy(viewer);
     assert(!kill(server, SIGTERM) && waitpid(server, &status, 0) == server);
@@ -509,7 +772,13 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
 int main(int argc, char **argv) {
     alarm(30);
     if (argc == 2) return app(argv[1]);
+#ifdef N2T_WL_HAVE_DMABUF
+    test_plane_size();
+#endif
     assert(!prctl(PR_SET_CHILD_SUBREAPER, 1));
+    exercise(argv[0], "raw", "small", "off");
+    exercise(argv[0], "raw", "stall", "off");
+    exercise(argv[0], "raw", "grow", "off");
     exercise(argv[0], "raw", "immed", "2");
     exercise(argv[0], "lz4", "invert", "2");
     exercise(argv[0], "raw", "hidden-shm", "2");

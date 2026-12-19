@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_client.h"
+#include "n2t_log.h"
 #define n2t_shm_attach n2t_unused_map
 #include "n2t_shm.h"
 #undef n2t_shm_attach
@@ -33,12 +34,15 @@ struct Surface {
     Resource *wl, *xdg, *role, *buffer, *viewport;
     struct wl_listener lost;
     Surface *parent;
+    Position position;
     struct wl_list link, children, pending, cached;
     Region damage, pixels, staged, input;
     pixman_image_t *image, *next;
     int x, y, dx, dy, w, h, scale, gx, gy, dw, dh, nw, nh;
     double sx, sy, sw, sh;
     pixman_transform_t transform;
+    int orientation;
+    bool constant;
     bool attached, changed, sync, below, popup, configured, mapped, has_input;
 };
 
@@ -57,6 +61,12 @@ static n2t_wl_dmabuf *gpu;
 static uint64_t sequence;
 static pixman_image_t *canvas;
 static Region dirty;
+static struct {
+    pixman_image_t *image;
+    pixman_box32_t remaining;
+    int x;
+    struct wl_list callbacks;
+} raster;
 static const char mime[] = "text/plain;charset=utf-8";
 static int copy_fd = -1, paste_fd = -1;
 static uint8_t *copy_data, *paste_data;
@@ -208,6 +218,23 @@ static void output(Resource *r) {
     }
 }
 
+static int offset(int anchor, int gravity, int span, int size, bool horizontal) {
+    static const int direction[][2] = {{0, 0},   {0, -1}, {0, 1},  {-1, 0}, {1, 0},
+                                       {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
+    return (direction[anchor][!horizontal] + 1) * span / 2 + (direction[gravity][!horizontal] - 1) * size / 2;
+}
+
+static void configure_popup(Surface *s) {
+    Position *pos = &s->position;
+    int x = pos->x + pos->dx + offset(pos->anchor, pos->gravity, pos->aw, pos->w, true);
+    int y = pos->y + pos->dy + offset(pos->anchor, pos->gravity, pos->ah, pos->h, false);
+    s->dx = x + s->parent->gx;
+    s->dy = y + s->parent->gy;
+    xdg_popup_send_configure(s->role, x, y, pos->w, pos->h);
+    xdg_surface_send_configure(s->xdg, serial());
+    s->configured = true;
+}
+
 static void configure(Surface *s) {
     uint32_t flags[2] = {XDG_TOPLEVEL_STATE_MAXIMIZED};
     size_t count = 1;
@@ -230,18 +257,32 @@ static void configure_roots(void) {
     wl_list_for_each(s, &roots, link) if (s->role && s->xdg && !s->popup && s->configured) configure(s);
 }
 
+static int fatal(const char *reason, int rc) {
+    n2t_log_msg(N2T_LOG_ERROR, "%s: %s (%d)", reason, strerror(-rc), rc);
+    fprintf(stderr, "n2t-wl: %s: %s (%d)\n", reason, strerror(-rc), rc);
+    return rc;
+}
+
 static void resize(uint32_t w, uint32_t h) {
     if (canvas && w == (unsigned)width && h == (unsigned)height) return;
-    if (!extent(w, h)) { failure = -EINVAL; return; }
-    if (canvas) pixman_image_unref(canvas);
+    if (!extent(w, h)) { failure = fatal("resize", -EINVAL); return; }
+    if (raster.image) {
+        pixman_image_unref(raster.image);
+        raster.image = NULL;
+        raster.remaining = (pixman_box32_t){0};
+        raster.x = 0;
+    }
+    if (canvas) {
+        pixman_image_unref(canvas);
+        pixman_region32_union_rect(&dirty, &dirty, 0, 0, w, h);
+    }
     canvas = pixman_image_create_bits(PIXMAN_a8b8g8r8, w, h, NULL, 0);
-    if (!canvas) { failure = -ENOMEM; return; }
+    if (!canvas) { failure = fatal("canvas allocation", -ENOMEM); return; }
     width = w;
     height = h;
     Resource *r;
     wl_resource_for_each(r, &outputs) output(r);
     configure_roots();
-    if (focus) pixman_region32_union_rect(&dirty, &dirty, 0, 0, w, h);
 }
 
 /* Tie the backing to the image so synchronized subsurfaces can stage a separate commit. */
@@ -286,6 +327,7 @@ static void acquire_pixels(pixman_image_t *image) {
         wl_shm_buffer_end_access(b->shm);
 #ifdef N2T_WL_HAVE_DMABUF
     } else if (n2t_wl_dmabuf_read(gpu, b->dma, 0, 0, w, h, dst, w, NULL)) {
+        n2t_log_msg(N2T_LOG_ERROR, "DMA-BUF read failed for %dx%d buffer", w, h);
         memset(dst, 0, (size_t)w * h * 4);
 #endif
     }
@@ -307,6 +349,51 @@ static void paint(Surface *s, pixman_box32_t b) {
     wl_list_for_each(c, &s->children, link) if (c->mapped && !c->below) paint(c, b);
 }
 
+static int write_shm(int fd, const void *data, size_t size, off_t offset) {
+    const uint8_t *p = data;
+    while (size) {
+        ssize_t n = pwrite(fd, p, size, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -errno;
+        if (!n) return -EIO;
+        p += n;
+        size -= n;
+        offset += n;
+    }
+    return 0;
+}
+
+static int send_tile(void) {
+    pixman_box32_t *b = &raster.remaining;
+    int pixels = ((int)n2t_client_get_info(client)->max_payload_len - 26) / 4;
+    if (pixels < 1) return -EMSGSIZE;
+    int w = b->x2 - raster.x;
+    if (w > pixels) w = pixels;
+    int rows = w == b->x2 - b->x1 ? pixels / w : 1;
+    if (rows > b->y2 - b->y1) rows = b->y2 - b->y1;
+    int stride = pixman_image_get_stride(raster.image) / 4;
+    uint32_t *src = pixman_image_get_data(raster.image) + b->y1 * stride + raster.x;
+    uint32_t *buf = NULL;
+    if (rows > 1 && stride != w) {
+        buf = malloc(rows * w * 4);
+        if (!buf) return -ENOMEM;
+        for (int i = 0; i < rows; i++) memcpy(buf + i * w, src + i * stride, w * 4);
+        src = buf;
+    }
+    n2t_raster_tile t = {raster.x, b->y1, w, rows, N2T_PIXEL_FORMAT_RGBA8, w * 4, {(uint8_t *)src, w * rows * 4}};
+    int rc = n2t_client_send_raster_tile(client, target, &t, codec);
+    free(buf);
+    if (rc) return rc;
+    raster.x += w;
+    if (raster.x < b->x2) return 0;
+    raster.x = b->x1;
+    b->y1 += rows;
+    if (b->y1 < b->y2) return 0;
+    pixman_image_unref(raster.image);
+    raster.image = NULL;
+    return n2t_client_frame_commit(client, target, ++sequence);
+}
+
 static int render(void) {
     pixman_region32_intersect_rect(&dirty, &dirty, 0, 0, width, height);
     if (!pixman_region32_not_empty(&dirty)) return 0;
@@ -315,40 +402,38 @@ static int render(void) {
     pixman_image_fill_boxes(PIXMAN_OP_SRC, canvas, &(pixman_color_t){0}, 1, &b);
     Surface *s;
     wl_list_for_each(s, &roots, link) if (s->mapped) paint(s, b);
-    uint32_t *src = pixman_image_get_data(canvas) + b.y1 * width + b.x1;
-    int rc = 0;
-    if (use_shm) {
-        size_t size = (size_t)width * height * 4;
-        if (shared.size != size) {
-            n2t_shm_destroy(&shared);
-            if ((rc = n2t_shm_create(size, &shared))) return rc;
-        }
-        uint32_t *dst = (uint32_t *)shared.data + b.y1 * width + b.x1;
-        for (int i = 0; i < h; i++) memcpy(dst + i * width, src + i * width, w * 4);
-        n2t_shm_attach a = {1, 0, size, width, height, width * 4, N2T_PIXEL_FORMAT_RGBA8};
-        n2t_shm_damage d = {1, b.x1, b.y1, w, h, sequence + 1};
-        rc = n2t_client_send_shm_attach(client, target, &a, shared.fd);
-        if (!rc) rc = n2t_client_send_shm_damage(client, target, &d);
-        busy = true;
-    } else {
-        unsigned rows = (n2t_client_get_info(client)->max_payload_len - 64) / (4 * w);
-        if (!rows) return -EMSGSIZE;
-        if (rows > (unsigned)h) rows = h;
-        uint32_t *buf = malloc(rows * w * 4);
-        if (!buf) return -ENOMEM;
-        for (int y = 0; y < h && !rc; y += rows) {
-            if (rows > (unsigned)(h - y)) rows = h - y;
-            for (unsigned i = 0; i < rows; i++) memcpy(buf + i * w, src + (y + i) * width, w * 4);
-            n2t_raster_tile t = {
-                b.x1, b.y1 + y, w, rows, N2T_PIXEL_FORMAT_RGBA8, w * 4, {(uint8_t *)buf, w * rows * 4}};
-            rc = n2t_client_send_raster_tile(client, target, &t, codec);
-            if (!rc && y + (int)rows < h) rc = n2t_client_flush(client, 5000);
-        }
-        free(buf);
-    }
     early_frame = false;
     pixman_region32_clear(&dirty);
-    return rc ? rc : n2t_client_frame_commit(client, target, ++sequence);
+    if (use_shm) {
+        int stride = pixman_image_get_stride(canvas);
+        size_t size = (size_t)stride * height;
+        int rc = 0;
+        if (shared.size != size) {
+            n2t_shm_destroy(&shared);
+            rc = n2t_shm_create(size, &shared);
+        }
+        uint8_t *src = (uint8_t *)pixman_image_get_data(canvas);
+        int rows = w == width ? h : 1;
+        for (int y = b.y1; !rc && y < b.y2; y += rows) {
+            int offset = y * stride + b.x1 * 4;
+            rc = write_shm(shared.fd, src + offset, rows * w * 4, offset);
+        }
+        if (!rc) {
+            n2t_shm_attach a = {1, 0, size, width, height, stride, N2T_PIXEL_FORMAT_RGBA8};
+            n2t_shm_damage d = {1, b.x1, b.y1, w, h, sequence + 1};
+            rc = n2t_client_send_shm_attach(client, target, &a, shared.fd);
+            if (!rc) rc = n2t_client_send_shm_damage(client, target, &d);
+            if (rc) return rc;
+            busy = true;
+            return n2t_client_frame_commit(client, target, ++sequence);
+        }
+        n2t_shm_destroy(&shared);
+        use_shm = false;
+    }
+    raster.image = pixman_image_ref(canvas);
+    raster.remaining = b;
+    raster.x = b.x1;
+    return send_tile();
 }
 
 static void invalidate(Surface *s) {
@@ -387,6 +472,7 @@ static void apply(Surface *s, bool update) {
     if (update && s->image) {
         s->w = s->nw;
         s->h = s->nh;
+        pixman_image_set_repeat(s->image, s->constant ? PIXMAN_REPEAT_PAD : PIXMAN_REPEAT_NONE);
         pixman_image_set_transform(s->image, &s->transform);
     }
     if (mapped && !s->mapped) {
@@ -427,6 +513,11 @@ static void lost_buffer(struct wl_listener *listener, void *buffer) {
     detach_buffer(s);
 }
 
+static void protocol_error(Resource *r, uint32_t code, const char *reason) {
+    n2t_log_msg(N2T_LOG_WARN, "Wayland protocol error: %s", reason);
+    wl_resource_post_error(r, code, "%s", reason);
+}
+
 static void retain_buffer(Surface *s) {
     struct wl_shm_buffer *b = wl_shm_buffer_get(s->buffer);
     int w, h, stride = 0;
@@ -441,17 +532,17 @@ static void retain_buffer(Surface *s) {
         n2t_wl_dmabuf_size(s->buffer, &w, &h);
 #endif
     } else {
-        wl_resource_post_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "unsupported buffer");
+        protocol_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "unsupported buffer");
         return;
     }
     if (!extent(w, h) || (b && stride < w * 4)) {
-        wl_resource_post_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "invalid buffer");
+        protocol_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "invalid buffer");
         return;
     }
     s->next = pixman_image_create_bits_no_clear(fmt, w, h, NULL, 0);
-    if (!s->next) { failure = -ENOMEM; return; }
+    if (!s->next) { failure = fatal("buffer image allocation", -ENOMEM); return; }
     Backing *backing = calloc(1, sizeof *backing);
-    if (!backing) { failure = -ENOMEM; return; }
+    if (!backing) { failure = fatal("buffer backing allocation", -ENOMEM); return; }
     backing->resource = s->buffer;
     backing->lost.notify = lost_backing;
     wl_resource_add_destroy_listener(s->buffer, &backing->lost);
@@ -463,8 +554,28 @@ static void retain_buffer(Surface *s) {
     detach_buffer(s);
 }
 
+static double damage_edge(int edge, double start, double size, int dest) {
+    if (edge <= start) return 0;
+    if (edge >= start + size) return dest;
+    return (edge - start) * dest / size;
+}
+
+static pixman_box32_t transpose(pixman_box32_t b) {
+    return (pixman_box32_t){b.y1, b.x1, b.y2, b.x2};
+}
+
+static pixman_box32_t reflect(pixman_box32_t b, int w, int h, bool flip_x, bool flip_y) {
+    if (flip_x) b = (pixman_box32_t){w - b.x2, b.y1, w - b.x1, b.y2};
+    if (flip_y) b = (pixman_box32_t){b.x1, h - b.y2, b.x2, h - b.y1};
+    return b;
+}
+
 static void commit(Surface *s) {
-    if (s->role && s->xdg && !s->configured && !s->popup) configure(s);
+    if (s->attached && !s->buffer && s->configured) s->configured = false;
+    else if (s->role && s->xdg && !s->configured) {
+        if (!s->popup) configure(s);
+        else if (s->parent) configure_popup(s);
+    }
     if (s->attached) {
         if (s->next) pixman_image_unref(s->next);
         s->next = NULL;
@@ -474,25 +585,59 @@ static void commit(Surface *s) {
     }
     pixman_image_t *img = s->changed ? s->next : s->image;
     if (img) {
-        int w = pixman_image_get_width(img), h = pixman_image_get_height(img);
+        /* Surface to buffer is a horizontal flip followed by counterclockwise rotation. */
+        int rotation = s->orientation & 3;
+        bool swap = rotation & 1;
+        bool flip_x = (rotation == 1 || rotation == 2) != (s->orientation >= WL_OUTPUT_TRANSFORM_FLIPPED);
+        bool flip_y = rotation >= 2;
+        int w = swap ? pixman_image_get_height(img) : pixman_image_get_width(img);
+        int h = swap ? pixman_image_get_width(img) : pixman_image_get_height(img);
+        if (w % s->scale || h % s->scale) {
+            protocol_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "buffer size incompatible with scale");
+            return;
+        }
         double x = s->sx * s->scale, y = s->sy * s->scale;
         double sw = s->sw ? s->sw * s->scale : w, sh = s->sh ? s->sh * s->scale : h;
-        if (x + sw > w || y + sh > h || sw < s->scale || sh < s->scale) {
-            wl_resource_post_error(s->wl, WL_SURFACE_ERROR_INVALID_SIZE, "invalid viewport");
+        if (x + sw > w || y + sh > h) {
+            protocol_error(s->viewport, WP_VIEWPORT_ERROR_OUT_OF_BUFFER, "viewport outside buffer");
             return;
         }
         s->nw = s->dw ? s->dw : (int)sw / s->scale;
         s->nh = s->dh ? s->dh : (int)sh / s->scale;
-        pixman_transform_init_scale(&s->transform, pixman_double_to_fixed(sw / s->nw),
-                                    pixman_double_to_fixed(sh / s->nh));
-        s->transform.matrix[0][2] = pixman_double_to_fixed(x);
-        s->transform.matrix[1][2] = pixman_double_to_fixed(y);
-        pixman_region32_intersect_rect(&s->pixels, &s->pixels, 0, 0, w, h);
+        if (!s->dw && s->sw && (s->sw != s->nw || s->sh != s->nh)) {
+            protocol_error(s->viewport, WP_VIEWPORT_ERROR_BAD_SIZE, "fractional viewport without destination");
+            return;
+        }
+        pixman_fixed_t sx = pixman_double_to_fixed(sw / s->nw), sy = pixman_double_to_fixed(sh / s->nh);
+        s->constant = !sx || !sy;
+        pixman_fixed_t tx = pixman_double_to_fixed(sx ? x : x + sw * 0.5);
+        pixman_fixed_t ty = pixman_double_to_fixed(sy ? y : y + sh * 0.5);
+        pixman_transform_t previous = s->transform;
+        s->transform = (pixman_transform_t){0};
+        s->transform.matrix[swap][0] = flip_x ? -sx : sx;
+        s->transform.matrix[swap][2] = flip_x ? pixman_int_to_fixed(w) - tx : tx;
+        s->transform.matrix[!swap][1] = flip_y ? -sy : sy;
+        s->transform.matrix[!swap][2] = flip_y ? pixman_int_to_fixed(h) - ty : ty;
+        s->transform.matrix[2][2] = pixman_fixed_1;
+        if (s->image && memcmp(&previous, &s->transform, sizeof previous))
+            pixman_region32_union_rect(&s->damage, &s->damage, 0, 0, s->nw, s->nh);
+
+        /* Clip in raw buffer space before taking extents, then undo the orientation. */
+        pixman_box32_t clip = {floor(x), floor(y), ceil(x + sw), ceil(y + sh)};
+        clip = reflect(clip, w, h, flip_x, flip_y);
+        if (swap) clip = transpose(clip);
+        pixman_region32_intersect_rect(&s->pixels, &s->pixels, clip.x1, clip.y1, clip.x2 - clip.x1, clip.y2 - clip.y1);
         if (pixman_region32_not_empty(&s->pixels)) {
             pixman_box32_t b = *pixman_region32_extents(&s->pixels);
-            int l = floor((b.x1 - x) * s->nw / sw), t = floor((b.y1 - y) * s->nh / sh);
-            pixman_region32_union_rect(&s->damage, &s->damage, l, t, ceil((b.x2 - x) * s->nw / sw) - l,
-                                       ceil((b.y2 - y) * s->nh / sh) - t);
+            if (swap) b = transpose(b);
+            b = reflect(b, w, h, flip_x, flip_y);
+            if (sx) { x = pixman_fixed_to_double(tx); sw = pixman_fixed_to_double(sx) * s->nw; }
+            if (sy) { y = pixman_fixed_to_double(ty); sh = pixman_fixed_to_double(sy) * s->nh; }
+            int l = floor(damage_edge(b.x1, x, sw, s->nw)), t = floor(damage_edge(b.y1, y, sh, s->nh));
+            int r = ceil(damage_edge(b.x2, x, sw, s->nw)), bottom = ceil(damage_edge(b.y2, y, sh, s->nh));
+            if (!sx) { l = 0; r = s->nw; }
+            if (!sy) { t = 0; bottom = s->nh; }
+            pixman_region32_union_rect(&s->damage, &s->damage, l, t, r - l, bottom - t);
         }
     }
     pixman_region32_union(&s->staged, &s->staged, &s->damage);
@@ -603,21 +748,30 @@ static void selection(Resource *source) {
     close(fds[1]);
 }
 
+static bool optional_error(uint16_t op, int rc) {
+    if (!rc) return false;
+    fprintf(stderr, "n2t-wl: %s (%d)\n", n2t_opcode_name(op), rc);
+    if (rc != -EAGAIN && rc != -EBUSY && rc != -ENOMEM && rc != -ENOBUFS && rc != -EMSGSIZE &&
+        rc != -EACCES && rc != -ENOENT && rc != -EEXIST && rc != -ENOSPC && rc != -EINVAL)
+        failure = rc < 0 ? rc : -EPROTO;
+    return true;
+}
+
 static void copy(void) {
     size_t payload = n2t_client_get_info(client)->max_payload_len;
     size_t overhead = 8 + sizeof mime - 1;
-    if (payload < overhead) {
+    if (!copy_data && payload >= overhead) copy_data = malloc(payload - overhead + 1);
+    if (payload < overhead || !copy_data) {
         close(copy_fd);
         copy_fd = -1;
         return;
     }
     size_t limit = payload - overhead;
-    if (!copy_data) copy_data = malloc(limit + 1);
-    if (!copy_data) { failure = -ENOMEM; return; }
     ssize_t n = read(copy_fd, copy_data + copied, limit + 1 - copied);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (n > 0 && (copied += n) <= limit) return;
-    if (!n) failure = n2t_client_clipboard_set(client, target, mime, (n2t_bytes){copy_data, copied});
+    if (!n) optional_error(N2T_OP_CLIPBOARD_SET,
+                           n2t_client_clipboard_set(client, target, mime, (n2t_bytes){copy_data, copied}));
     close(copy_fd);
     copy_fd = -1;
 }
@@ -636,22 +790,6 @@ static void paste(void) {
     written = remaining = 0;
     free(paste_data);
     paste_data = NULL;
-}
-
-static int offset(int anchor, int gravity, int span, int size, bool horizontal) {
-    static const int direction[][2] = {{0, 0},   {0, -1}, {0, 1},  {-1, 0}, {1, 0},
-                                       {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
-    return (direction[anchor][!horizontal] + 1) * span / 2 + (direction[gravity][!horizontal] - 1) * size / 2;
-}
-
-static void configure_popup(Surface *s, Resource *role, Position *pos) {
-    int x = pos->x + pos->dx + offset(pos->anchor, pos->gravity, pos->aw, pos->w, true);
-    int y = pos->y + pos->dy + offset(pos->anchor, pos->gravity, pos->ah, pos->h, false);
-    s->dx = x + s->parent->gx;
-    s->dy = y + s->parent->gy;
-    xdg_popup_send_configure(role, x, y, pos->w, pos->h);
-    xdg_surface_send_configure(s->xdg, serial());
-    s->configured = true;
 }
 
 static int bounded(int64_t v) { return v < -32767 ? -32767 : v > 32767 ? 32767 : v; }
@@ -718,6 +856,10 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         } else if (REQ(set_input_region)) {
             s->has_input = a[0].o != NULL;
             if (s->has_input) pixman_region32_copy(&s->input, data((Resource *)a[0].o));
+        } else if (REQ(set_buffer_transform)) {
+            if (a[0].u > WL_OUTPUT_TRANSFORM_FLIPPED_270)
+                protocol_error(r, WL_SURFACE_ERROR_INVALID_TRANSFORM, "invalid buffer transform");
+            else s->orientation = a[0].i;
         } else if (REQ(set_buffer_scale)) {
             if (a[0].i < 1) goto invalid;
             s->scale = a[0].i;
@@ -788,7 +930,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
             if (s->popup) {
                 Position *pos = data((Resource *)a[2].o);
                 if (pos->w <= 0 || pos->h <= 0) goto invalid;
-                configure_popup(s, child, pos);
+                s->position = *pos;
             }
         }
         s->role = child;
@@ -798,7 +940,8 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         Position *pos = data((Resource *)a[0].o);
         if (!s || !s->parent || !s->xdg || pos->w <= 0 || pos->h <= 0) goto invalid;
         xdg_popup_send_repositioned(r, a[1].u);
-        configure_popup(s, r, pos);
+        s->position = *pos;
+        if (s->configured) configure_popup(s);
 #endif
     } else if (IS(wl_subsurface) && s && s->parent) {
         if (REQ(set_position)) {
@@ -822,7 +965,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         s->gx = bounded(a[0].i);
         s->gy = bounded(a[1].i);
     } else if (REQ(set_title) && s && *a[0].s) {
-        failure = n2t_client_surface_title(client, target, a[0].s);
+        optional_error(N2T_OP_SURFACE_TITLE, n2t_client_surface_title(client, target, a[0].s));
     } else if (REQ(get_keyboard)) {
         wl_keyboard_send_keymap(child, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
         if (v >= 4) wl_keyboard_send_repeat_info(child, 25, 400);
@@ -838,11 +981,12 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         else {
             paste_fd = a[1].h;
             fcntl(paste_fd, F_SETFL, O_NONBLOCK);
-            failure = n2t_client_clipboard_get(client, target, mime);
+            if (optional_error(N2T_OP_CLIPBOARD_GET, n2t_client_clipboard_get(client, target, mime))) paste();
         }
     }
     return 0;
 invalid:
+    n2t_log_msg(N2T_LOG_WARN, "Wayland protocol error: invalid %s", msg->name);
     wl_resource_post_error(r, 0, "invalid %s", msg->name);
     return 0;
 oom:
@@ -865,13 +1009,14 @@ static int receive(int timeout) {
     if (h.opcode == N2T_OP_VISIBILITY_EVENT && h.target_id != target) return -EPROTO;
     if (h.opcode == N2T_OP_ERROR) {
         DECODE(error);
-        if (m.failed_opcode == N2T_OP_CLIPBOARD_GET) {
-            paste();
+        if (m.failed_opcode == N2T_OP_CLIPBOARD_GET || m.failed_opcode == N2T_OP_CLIPBOARD_SET ||
+            m.failed_opcode == N2T_OP_SURFACE_TITLE) {
+            if (m.failed_opcode == N2T_OP_CLIPBOARD_GET) paste();
+            optional_error(m.failed_opcode, m.code);
             return 1;
         }
-        if (m.failed_opcode == N2T_OP_CLIPBOARD_SET) return 1;
         fprintf(stderr, "n2t-wl: %s (%d)\n", n2t_opcode_name(m.failed_opcode), m.code);
-        return -EPROTO;
+        return m.code < 0 ? m.code : -EPROTO;
     }
     if (!session && h.opcode == N2T_OP_SESSION_CREATE) {
         DECODE(session_create);
@@ -915,7 +1060,7 @@ static int receive(int timeout) {
                 return 1;
             }
             paste_data = malloc(m.data.len);
-            if (!paste_data) return -ENOMEM;
+            if (!paste_data) { paste(); return 1; }
             memcpy(paste_data, m.data.data, m.data.len);
             remaining = m.data.len;
         }
@@ -944,27 +1089,46 @@ static int connect_server(const char *url, uint64_t caps) {
     return failure;
 }
 
+static int wait_child(pid_t pid, int options) {
+    int status;
+    if (waitpid(pid, &status, options) != pid) return -1;
+    if (WIFEXITED(status)) {
+        n2t_log_msg(N2T_LOG_INFO, "child exited with status %d", WEXITSTATUS(status));
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        n2t_log_msg(N2T_LOG_WARN, "child killed by signal %d", WTERMSIG(status));
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
+}
+
 static int loop(int signals, pid_t pid) {
     struct wl_event_loop *events = wl_display_get_event_loop(display);
     uint32_t last = 0;
     while (!failure && !quit) {
         int rc;
         while ((rc = receive(0)) > 0 && !quit && !failure) {}
-        if (rc < 0) return rc;
+        if (rc < 0) return fatal("server receive", rc);
         if (quit || failure) break;
         int delay = -1;
         bool background = !focused && throttle;
         bool paused = hidden || (background && !bg_fps && sequence);
-        if (!paused && !busy && !n2t_client_want_write(client) &&
+        if (raster.image && !n2t_client_want_write(client)) delay = 0;
+        else if (!paused && !busy && !n2t_client_want_write(client) &&
             (!wl_list_empty(&ready) || pixman_region32_not_empty(&dirty))) {
             uint32_t interval = background && bg_fps ? (uint32_t)(1000 / bg_fps) : 16u;
             uint32_t elapsed = now() - last;
             delay = early_frame || elapsed >= interval ? 0 : (int)(interval - elapsed);
         }
         if (!delay) {
-            if ((rc = render())) return rc;
-            callbacks(&ready, true);
-            last = now();
+            if (!raster.image) move_list(&raster.callbacks, &ready);
+            rc = raster.image ? send_tile() : render();
+            if (rc) return fatal("render", rc);
+            if (!raster.image) {
+                callbacks(&raster.callbacks, true);
+                last = now();
+            }
             delay = -1;
         }
         struct pollfd fds[] = {{wl_event_loop_get_fd(events), POLLIN, 0},
@@ -976,19 +1140,18 @@ static int loop(int signals, pid_t pid) {
         wl_display_flush_clients(display);
         if (poll(fds, 6, delay) < 0) {
             if (errno == EINTR) continue;
-            return -errno;
+            return fatal("poll", -errno);
         }
         if (fds[2].revents) {
             struct signalfd_siginfo info;
-            if (read(signals, &info, sizeof info) != sizeof info) return -errno;
+            if (read(signals, &info, sizeof info) != sizeof info) return fatal("signal read", -errno);
             if (info.ssi_signo != SIGCHLD) break;
-            int status;
-            if (waitpid(pid, &status, WNOHANG) == pid)
-                return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            rc = wait_child(pid, WNOHANG);
+            if (rc >= 0) return rc;
         }
         if (fds[4].revents) copy();
         if (fds[5].revents) paste();
-        if (fds[0].revents && wl_event_loop_dispatch(events, 0) < 0) return -errno;
+        if (fds[0].revents && wl_event_loop_dispatch(events, 0) < 0) return fatal("Wayland dispatch", -errno);
     }
     return failure;
 }
@@ -1002,7 +1165,7 @@ static int run(char **cmd) {
     char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
     if (!text) return -ENOMEM;
     int rc = n2t_shm_create(strlen(text) + 1, &keys);
-    if (!rc) memcpy(keys.data, text, keys.size);
+    if (!rc) rc = write_shm(keys.fd, text, keys.size, 0);
     free(text);
     if (rc) return rc;
     display = wl_display_create();
@@ -1045,6 +1208,7 @@ static int run(char **cmd) {
     if (!pid) {
         if (setpgid(0, 0) || sigprocmask(SIG_SETMASK, &old, NULL)) _exit(126);
         signal(SIGPIPE, SIG_DFL);
+        signal(SIGXFSZ, SIG_DFL);
         unsetenv("DISPLAY");
         unsetenv("WAYLAND_SOCKET");
         const char *vars[] = {"GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER",
@@ -1063,12 +1227,12 @@ static int run(char **cmd) {
     rc = loop(signals, pid);
     if (!kill(-pid, SIGTERM)) {
         for (int i = 0; i < 50 && !kill(-pid, 0); i++) {
-            waitpid(pid, NULL, WNOHANG);
+            wait_child(pid, WNOHANG);
             usleep(10000);
         }
         kill(-pid, SIGKILL);
     }
-    waitpid(pid, NULL, 0);
+    wait_child(pid, 0);
     close(signals);
     return rc;
 }
@@ -1122,9 +1286,13 @@ int main(int argc, char **argv) {
             if (fps >= 0) bg_fps = fps;
         }
     }
+    n2t_log_init("n2t-wl");
+    n2t_log_crash_init();
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);
     wl_list_init(&roots);
     wl_list_init(&ready);
+    wl_list_init(&raster.callbacks);
     pixman_region32_init(&dirty);
     wl_list_init(&keyboards);
     wl_list_init(&pointers);
@@ -1142,13 +1310,17 @@ int main(int argc, char **argv) {
     if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 1000);
     if (client) n2t_client_destroy(client);
     if (canvas) pixman_image_unref(canvas);
+    if (raster.image) pixman_image_unref(raster.image);
     pixman_region32_fini(&dirty);
     n2t_shm_destroy(&shared);
     n2t_shm_destroy(&keys);
     xkb_keymap_unref(keymap);
     free(copy_data);
     free(paste_data);
-    if (rc < 0) fprintf(stderr, "n2t-wl: %s\n", strerror(-rc));
+    if (rc < 0) {
+        n2t_log_msg(N2T_LOG_ERROR, "bridge failed: %s (%d)", strerror(-rc), rc);
+        fprintf(stderr, "n2t-wl: %s\n", strerror(-rc));
+    }
     return rc < 0 ? 1 : rc;
 usage:
     fprintf(stderr, "usage: n2t-wl [--connect URL] [--session ID] [--width W] [--height H] "

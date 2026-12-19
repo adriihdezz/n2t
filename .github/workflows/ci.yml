@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PORTABLE_TESTS: >-
+    tests/bin/test_protocol tests/bin/test_framing tests/bin/test_commands
+    tests/bin/test_pubsub_sharing tests/bin/test_scene_session tests/bin/test_client_sdk
+    tests/bin/test_crypto_ws tests/bin/test_transport tests/bin/test_thirdparty
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config zip unzip liblua5.4-dev liblz4-dev \
+            libzstd-dev libsodium-dev libjsoncpp-dev
+
+      - name: Build core and run headless tests
+        run: |
+          tests="$PORTABLE_TESTS tests/bin/test_server tests/bin/test_server_pressure tests/bin/test_sandbox"
+          make -j4 core $tests
+          for test in $tests; do
+            echo "Running $test"
+            "$test"
+          done
+
+      - name: Verify executable ZIP
+        run: make package && unzip -tq ./n2t
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew install make pkg-config lua lz4 zstd libsodium jsoncpp
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Build core and run portable tests
+        run: |
+          make -j4 core $PORTABLE_TESTS
+          for test in $PORTABLE_TESTS; do
+            echo "Running $test"
+            "$test"
+          done

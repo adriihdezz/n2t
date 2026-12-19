@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_shm.h"
+#include "n2t_fd_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,11 +21,21 @@ static int check_size(size_t size)
 static int anonymous_fd(void)
 {
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING)
-    int memfd = memfd_create("n2t-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int memfd = n2t_memfd_create("n2t-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (memfd >= 0 || (errno != ENOSYS && errno != EINVAL &&
                        errno != EPERM && errno != EACCES))
         return memfd;
 #endif
+#ifdef __ANDROID__
+    FILE *file = tmpfile();
+    if (!file)
+        return -1;
+    int fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 3);
+    int saved = errno;
+    fclose(file);
+    errno = saved;
+    return fd;
+#else
     /* O_EXCL handles concurrent creators, including threads in this process. */
     for (unsigned i = 0; i < 128; ++i) {
         char name[64];
@@ -44,6 +55,7 @@ static int anonymous_fd(void)
     }
     errno = EEXIST;
     return -1;
+#endif
 }
 
 int n2t_shm_seal_shrink(int fd)
@@ -132,7 +144,7 @@ int n2t_shm_snapshot_fd(size_t size)
 #ifdef SNAPSHOT_SEALS
     int rc = check_size(size);
     if (rc) return rc;
-    int fd = memfd_create("n2t-replay", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int fd = n2t_memfd_create("n2t-replay", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -errno;
     if (!ftruncate(fd, (off_t)size)) return fd;
     rc = -errno;

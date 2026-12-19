@@ -297,6 +297,47 @@ void exec_checked(int fd, char **argv, char **vars)
         fexecve(script, argv, vars);
 #endif
 }
+// Run after detaching stdio and before passing any sockets or locks to the daemon.
+static void capture_daemon_stderr()
+{
+    int pipe[2];
+    if (n2t_pipe(pipe, false) < 0)
+        return;
+    Fd reader(pipe[0]), writer(pipe[1]);
+    if (n2t_pipe(pipe, false) < 0)
+        return;
+    Fd result(pipe[0]), failure(pipe[1]);
+    pid_t pid = fork();
+    if (pid < 0)
+        return;
+    if (!pid) {
+        if (setsid() < 0 || dup2(reader, STDIN_FILENO) < 0)
+            _exit(127);
+        pid_t logger = fork();
+        if (logger)
+            _exit(logger < 0 ? 127 : 0);
+        execl(binary.c_str(), "n2t", "_log_stderr", nullptr);
+        while (write(failure, "!", 1) < 0 && errno == EINTR) {
+        }
+        _exit(127);
+    }
+    failure = Fd();
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            return;
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+        return;
+    // Successful exec closes the status pipe. Otherwise keep stderr on /dev/null.
+    char error;
+    ssize_t n;
+    do {
+        n = read(result, &error, 1);
+    } while (n < 0 && errno == EINTR);
+    if (!n)
+        dup2(writer, STDERR_FILENO);
+}
+
 pid_t Process::spawn(int io) const
 {
     vector<char *> argv;
@@ -304,10 +345,13 @@ pid_t Process::spawn(int io) const
         argv.push_back(const_cast<char *>(a.c_str()));
     argv.push_back(nullptr);
     // Snapshot sources above every target so cycles and identity mappings work.
+    bool capture_stderr = daemon;
     int first = 3, program = executable;
     for (auto [src, dst] : dup_fds) {
         if (dst < 0 || dst == INT_MAX || dst == pass || fcntl(src, F_GETFD) < 0)
             throw runtime_error("invalid child descriptor mapping");
+        if (dst == STDERR_FILENO)
+            capture_stderr = false;
         first = std::max(first, dst + 1);
     }
     vector<Fd> sources;
@@ -353,6 +397,8 @@ pid_t Process::spawn(int io) const
         }
         if (io >= 0 && (dup2(io, 0) < 0 || dup2(io, 1) < 0))
             fail();
+        if (capture_stderr)
+            capture_daemon_stderr();
         for (size_t i = 0; i < sources.size(); ++i)
             if (dup2(sources[i], dup_fds[i].second) < 0)
                 fail();

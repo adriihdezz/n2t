@@ -1,4 +1,5 @@
 #include "n2t_client.h"
+#include "n2t_log.h"
 #include "n2t_sandbox.h"
 #include "n2t_grid.h"
 #include "picker_core.h"
@@ -155,10 +156,22 @@ static int run(n2t_client *c, n2t_picker *p, uint32_t session, const char *promp
     return rc;
 }
 
+static void init_log(void)
+{
+    n2t_log_init("n2t-picker");
+    n2t_log_crash_init();
+    n2t_log_msg(N2T_LOG_INFO, "starting");
+}
+
 int main(int argc, char **argv)
 {
     n2t_picker_mode mode = argc == 3 ? n2t_picker_parse_mode(argv[1]) : PICKER_LINES;
-    if (mode != PICKER_LINES) return picker_desktop(mode, argv[2]);
+    if (mode != PICKER_LINES) {
+        init_log();
+        int rc = picker_desktop(mode, argv[2]);
+        if (rc) n2t_log_msg(N2T_LOG_ERROR, "desktop picker failed");
+        return rc;
+    }
 
     const char *uri, *session, *prompt, *topic, *path, *echo;
     flag_program(.help = "Filter lines from stdin or a file. Publish ACTION<TAB>ITEM (accept, "
@@ -173,12 +186,14 @@ int main(int argc, char **argv)
     flag_add(&path, "--file", .nargs = 1, .help = "Read candidates from this file");
     flag_add(&echo, "--stdout", .help = "Also print the result record");
     if (flag_parse(&argc, &argv)) return 1;
+    init_log();
     errno = 0;
     char *end;
     unsigned long id = session ? strtoul(session, &end, 10) : 0;
     if (argc != 1 || !*topic ||
         (session &&
          (errno || *end || !id || id > UINT32_MAX || *session < '0' || *session > '9'))) {
+        n2t_log_msg(N2T_LOG_ERROR, "invalid arguments");
         flag_show_help(STDERR_FILENO);
         flag_free();
         return 1;
@@ -200,7 +215,10 @@ int main(int argc, char **argv)
             n2t_client_destroy(c);
         }
     }
-    if (rc) fprintf(stderr, "n2t-picker: %s\n", strerror(-rc));
+    if (rc) {
+        n2t_log_msg(N2T_LOG_ERROR, "%s (%d)", strerror(-rc), rc);
+        fprintf(stderr, "n2t-picker: %s\n", strerror(-rc));
+    }
     n2t_picker_destroy(p);
     flag_free();
     return rc != 0;

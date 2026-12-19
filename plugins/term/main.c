@@ -1,4 +1,5 @@
 #include "term_input.h"
+#include "n2t_log.h"
 #include "n2t_grid.h"
 #include "n2t_paste.h"
 #include "n2t_io_internal.h"
@@ -148,6 +149,7 @@ static int dispatch(app *a, uint16_t op, const uint8_t *p, size_t n)
     case N2T_OP_TEXT_EDITING:
     case N2T_OP_TEXT_INPUT:
         rc = n2t_term_dispatch_keyboard(t, op, p, n);
+        a->frame.dirty |= n2t_term_needs_redraw(t);
         break;
     case N2T_OP_POINTER_EVENT: {
         DECODE(pointer_event, e);
@@ -294,6 +296,8 @@ static int run(app *a)
          * Drain final output even if only the process descriptor woke us. */
         bool exited = fds[3].revents & (POLLIN | POLLHUP);
         if ((fds[2].revents || exited) && (rc = output(a))) return rc;
+        /* PTY EOF can precede waitpid readiness, or the child can close its terminal and keep running. */
+        if (a->done && !exited) poll(&fds[3], 1, 100);
         if (exited) a->done = true;
     }
 }
@@ -301,7 +305,7 @@ static int run(app *a)
 int main(int argc, char **argv)
 {
     const char *uri, *session, *cwd, *shell, *width, *height, *cw, *ch, *lines;
-    const char *selection = NULL;
+    const char *selection = NULL, *copy = NULL, *no_copy = NULL;
     flag_program(.help = "Run a persistent n2t terminal.");
     flag_add(&uri, "--connect", .nargs = 1, .defaults = "unix://", .help = "Server URI");
     flag_add(&session, "--session", .nargs = 1, .help = "Session name or existing ID");
@@ -313,16 +317,30 @@ int main(int argc, char **argv)
     flag_add(&ch, "--cell-h", .nargs = 1, .help = "Cell height in pixels");
     flag_add(&lines, "--scrollback", .nargs = 1, .defaults = "10000", .help = "Scrollback lines");
     flag_add(&selection, "--selection", .nargs = 1, .help = "Selection foreground/background RRGGBB/RRGGBB");
+    flag_add(&copy, "--copy-on-select", .help = "Copy selections on release (default)");
+    flag_add(&no_copy, "--no-copy-on-select", .help = "Copy only on explicit request");
     if (flag_parse(&argc, &argv)) return 1;
+    n2t_log_init("n2t-term");
+    n2t_log_crash_init();
+    n2t_log_msg(N2T_LOG_INFO, "starting");
+    if (copy && no_copy) {
+        fprintf(stderr, "n2t-term: --copy-on-select and --no-copy-on-select conflict\n");
+        flag_free();
+        return 1;
+    }
+    const char *env = getenv("N2T_TERM_COPY_ON_SELECT");
+    bool disabled = no_copy || (!copy && env && (!strcmp(env, "0") || !strcmp(env, "false")));
     if (!selection) selection = getenv("N2T_TERM_SELECTION");
     uint32_t selection_fg, selection_bg;
     if (!n2t_term_parse_selection(selection, &selection_fg, &selection_bg)) {
+        n2t_log_msg(N2T_LOG_ERROR, "invalid --selection");
         fprintf(stderr, "n2t-term: --selection must be RRGGBB/RRGGBB\n");
         flag_free();
         return 1;
     }
     uint32_t scrollback;
     if (!parse_number(lines, &scrollback)) {
+        n2t_log_msg(N2T_LOG_ERROR, "invalid --scrollback");
         fprintf(stderr, "n2t-term: --scrollback must be a decimal integer from 0 to 4294967295\n");
         flag_free();
         return 1;
@@ -333,6 +351,7 @@ int main(int argc, char **argv)
     uint32_t y = ch ? number(ch) : (uint32_t)grid.ch;
     if (argc != 1 || !x || !y || x > UINT16_MAX || y > UINT16_MAX || w < x || h < y ||
         w/x > UINT16_MAX || h/y > UINT16_MAX || (session && !*session)) {
+        n2t_log_msg(N2T_LOG_ERROR, "invalid arguments");
         flag_show_help(STDERR_FILENO);
         flag_free();
         return 1;
@@ -354,6 +373,7 @@ int main(int argc, char **argv)
     if (!rc) {
         n2t_term_opts opts = {.cwd = cwd, .shell = shell, .cols = w/x, .rows = h/y,
                               .cell_w = x, .cell_h = y, .scrollback = scrollback, .surface_id = a.surface};
+        opts.no_copy_on_select = disabled;
         opts.selection_fg = selection_fg;
         opts.selection_bg = selection_bg;
         a.term = n2t_term_create(&opts);
@@ -361,7 +381,10 @@ int main(int argc, char **argv)
     }
     if (!rc) rc = n2t_draw_builder_init(&a.frame.draw);
     if (!rc) rc = run(&a);
-    if (rc) fprintf(stderr, "n2t-term: %s\n", strerror(-rc));
+    if (rc) {
+        n2t_log_msg(N2T_LOG_ERROR, "%s (%d)", strerror(-rc), rc);
+        fprintf(stderr, "n2t-term: %s\n", strerror(-rc));
+    }
     n2t_draw_builder_free(&a.frame.draw);
     n2t_term_destroy(a.term);
     n2t_client_destroy(a.client);

@@ -1,6 +1,7 @@
 #include "term_output.h"
 #include "pty.h"
 #include "n2t_keys.h"
+#include "n2t_io_internal.h"
 #include "n2t_paste.h"
 #include "vt_selection.h"
 #include "vt_render.h"
@@ -16,6 +17,11 @@
 #include <sys/syscall.h>
 #endif
 
+struct local_key {
+    uint32_t viewer;
+    uint8_t id, mods;
+};
+
 struct n2t_term {
     n2t_pty pty;
     int exit_fd;
@@ -25,7 +31,12 @@ struct n2t_term {
     uint32_t width, height;
     uint64_t frame_seq;
     n2t_buf pending, selection, last_frame;
-    bool dragging, selected, focused;
+    bool dragging, history_drag, local_left, highlight, selected, copy_on_select, focused;
+    unsigned clicks, click_pos;
+    int64_t click_ms;
+    /* shortcut: 64 outstanding local presses, grow if writers need more. */
+    struct local_key local_keys[64];
+    uint8_t app_buttons;
     n2t_input_source source, paste_source;
     enum { TYPING, PASTE_PENDING, PASTE_BLOCKED } input;
     uint32_t selection_fg, selection_bg;
@@ -166,6 +177,7 @@ n2t_term *n2t_term_create(const n2t_term_opts *o)
     t->width = (uint32_t)t->cols * t->cell_w;
     t->height = (uint32_t)t->rows * t->cell_h;
     t->theme = n2t_theme_env();
+    t->copy_on_select = !o->no_copy_on_select;
     t->selection_fg = o->selection_fg;
     t->selection_bg = o->selection_bg;
     t->redraw = true;
@@ -242,11 +254,30 @@ static int update(char **old, const char *value, bool *changed)
     return 0;
 }
 
+bool n2t_term_needs_redraw(const n2t_term *t) { return t->redraw; }
+
 void n2t_term_end_drag(n2t_term *t)
 {
-    if (!t->dragging) return;
-    t->dragging = false;
-    t->redraw |= n2t_vt_copy_end(t->vt) || t->anchor != t->endpoint;
+    if (t->dragging) t->redraw |= n2t_vt_copy_end(t->vt);
+    t->redraw |= t->highlight;
+    t->dragging = t->highlight = t->selected = false;
+    t->clicks = 0;
+    n2t_buf_clear(&t->selection);
+}
+
+static int scroll_edge(n2t_term *t, bool bottom)
+{
+    int rc = n2t_vt_scroll_edge(t->vt, bottom);
+    if (rc < 0) return rc;
+    t->redraw |= rc != 0;
+    return 0;
+}
+
+static int before_input(n2t_term *t)
+{
+    if (t->dragging && !t->history_drag) return 0;
+    n2t_term_end_drag(t);
+    return scroll_edge(t, true);
 }
 
 int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_bytes *clip)
@@ -268,7 +299,13 @@ int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_byte
         rc = n2t_vt_feed(t->vt, data, n);
         if (rc || t->reply_error) return rc ? rc : t->reply_error;
     }
-    if (*dirty && t->dragging && !n2t_vt_copy_hold(t->vt, 0, 0)) n2t_term_end_drag(t);
+    if (*dirty && t->dragging && t->clicks < 2) {
+        if (!n2t_vt_copy_hold(t->vt, 0, 0)) n2t_term_end_drag(t);
+    } else if (*dirty && (t->highlight || t->clicks)) {
+        rc = n2t_vt_draw_changed(t->vt);
+        if (rc < 0) return rc;
+        if (rc) n2t_term_end_drag(t);
+    }
     if ((rc = update(&t->title, n2t_vt_title(t->vt), title)) ||
         (rc = update(&t->cwd, n2t_vt_cwd(t->vt), cwd))) return rc;
     size_t len;
@@ -279,15 +316,20 @@ int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_byte
 
 int n2t_term_handle_text(n2t_term *t, const char *text, size_t len)
 {
-    return send_input(t, text, len);
+    int rc = len && text ? before_input(t) : 0;
+    return rc ? rc : send_input(t, text, len);
 }
 
 void n2t_term_cancel_input(n2t_term *t)
 {
     t->source = (n2t_input_source){0};
     if (t->input == PASTE_PENDING) t->input = PASTE_BLOCKED;
+    t->local_left = false;
+    t->app_buttons = 0;
     n2t_term_end_drag(t);
 }
+
+static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source source);
 
 int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_t n)
 {
@@ -299,6 +341,8 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
         if (n2t_decode_input_source(&next, p, n) != (int)n || !next.viewer_id || !next.epoch)
             return -EPROTO;
         if (!next.kind) {
+            for (size_t i = 0; i < sizeof t->local_keys / sizeof t->local_keys[0]; i++)
+                if (t->local_keys[i].viewer == next.viewer_id) t->local_keys[i].id = 0;
             n2t_term_cancel_input(t);
             return 0;
         }
@@ -312,16 +356,7 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
     if (op == N2T_OP_KEY_EVENT) {
         n2t_key_event key;
         if (n2t_decode_key_event(&key, p, n) != (int)n) return -EPROTO;
-        if (n2t_lookup(term_keys, key.hid_usage) == CMD_PASTE &&
-            key.modifiers == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT)) {
-            t->paste_source = source;
-            t->input = t->focused && key.action == N2T_KEY_ACTION_PRESS
-                     ? PASTE_PENDING : PASTE_BLOCKED;
-            return 0;
-        }
-        if (key.action != N2T_KEY_ACTION_RELEASE) t->input = TYPING;
-        else if (t->input == PASTE_PENDING) t->input = PASTE_BLOCKED;
-        return n2t_term_handle_key(t, &key);
+        return handle_key(t, &key, source);
     }
     if (op == N2T_OP_TEXT_EDITING) {
         n2t_text_editing edit;
@@ -375,7 +410,9 @@ int n2t_term_paste(n2t_term *t, const char *text, size_t len)
     size_t written;
     rc = ghostty_paste_encode(copy, len, bracketed, out, capacity, &written);
     free(copy);
-    return rc ? -EINVAL : commit_input(t, written);
+    if (rc) return -EINVAL;
+    rc = before_input(t);
+    return rc ? rc : commit_input(t, written);
 }
 
 static uint16_t coordinate(float px, uint16_t cell, uint16_t count)
@@ -449,59 +486,164 @@ n2t_bytes n2t_term_take_selection(n2t_term *t)
     return (n2t_bytes){t->selection.data, (uint32_t)t->selection.len};
 }
 
-static int copy_selection(n2t_term *t)
+static int copy_selection(n2t_term *t, bool publish)
 {
-    if (t->dragging) {
+    if (t->dragging && !t->highlight) {
+        n2t_buf_clear(&t->selection);
+        return 0;
+    }
+    if (t->dragging && t->clicks < 2) {
         uint32_t a = selection_start(t), b = selection_end(t);
-        if (a == b) {
-            n2t_buf_clear(&t->selection);
-            return 0;
-        }
         int rc = n2t_term_copy_range(t, a % t->cols, a / t->cols, b % t->cols, b / t->cols,
                                      &t->selection);
         if (rc) return rc;
     }
-    t->selected = t->selection.len != 0;
+    t->selected = publish && t->selection.len;
     return 0;
+}
+
+static int scroll_lines(n2t_term *t, int lines)
+{
+    int moved;
+    int rc = n2t_term_copy_scroll(t, lines, &moved);
+    if (!rc) t->redraw |= moved != 0;
+    return rc;
 }
 
 int n2t_term_handle_key(n2t_term *t, const n2t_key_event *key)
 {
-    if ((key->hid_usage == 6 || key->hid_usage == 0x70006) &&
-        key->modifiers == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT))
-        return key->action == N2T_KEY_ACTION_PRESS ? copy_selection(t) : 0;
+    return handle_key(t, key, (n2t_input_source){0});
+}
+
+static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source source)
+{
+    uint32_t id = key->hid_usage, mods = key->modifiers;
+    if (id >> 16 == 7) id &= 0xffff;
+    if (key->action > N2T_KEY_ACTION_REPEAT) return -EINVAL;
+    /* Only the press decides whether the shortcut belongs to us. */
+    struct local_key *slot = NULL;
+    if (key->action != N2T_KEY_ACTION_PRESS) mods = 0;
+    for (size_t i = 0; i < sizeof t->local_keys / sizeof t->local_keys[0]; i++) {
+        struct local_key *k = &t->local_keys[i];
+        if (!k->id) slot = k;
+        else if (k->viewer == source.viewer_id && k->id == id) {
+            if (key->action != N2T_KEY_ACTION_PRESS) mods = k->mods;
+            if (key->action != N2T_KEY_ACTION_REPEAT) k->id = 0;
+            slot = k;
+            break;
+        }
+    }
+    bool paste = n2t_lookup(term_keys, id) == CMD_PASTE &&
+                 mods == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT);
+    if (paste) {
+        if (key->action == N2T_KEY_ACTION_RELEASE) return 0;
+        t->paste_source = source;
+        t->input = t->focused && key->action == N2T_KEY_ACTION_PRESS
+                 ? PASTE_PENDING : PASTE_BLOCKED;
+    } else if (key->action != N2T_KEY_ACTION_RELEASE) t->input = TYPING;
+    else if (t->input == PASTE_PENDING) t->input = PASTE_BLOCKED;
+    bool copy = id == 6 && (mods == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT) ||
+                            mods == N2T_MODIFIER_SUPER);
+    int lines = 0;
+    if (mods == N2T_MODIFIER_SHIFT) {
+        switch (id) {
+        case 0x4b: lines = t->rows; break;
+        case 0x4e: lines = -t->rows; break;
+        case 0x52: lines = 1; break;
+        case 0x51: lines = -1; break;
+        }
+    }
+    bool edge = mods == N2T_MODIFIER_SHIFT && (id == 0x4a || id == 0x4d);
+    if (paste || copy || lines || edge) {
+        if (slot && key->action == N2T_KEY_ACTION_PRESS)
+            *slot = (struct local_key){source.viewer_id, id, mods};
+        if (paste || key->action == N2T_KEY_ACTION_RELEASE) return 0;
+        if (copy) return key->action == N2T_KEY_ACTION_PRESS ? copy_selection(t, true) : 0;
+        n2t_term_end_drag(t);
+        return lines ? scroll_lines(t, lines) : scroll_edge(t, id == 0x4d);
+    }
     uint8_t data[128];
     size_t len;
-    int rc = n2t_vt_encode_key(t->vt, key->hid_usage, key->modifiers, key->action,
-                               NULL, 0, data, sizeof data, &len);
+    int rc = n2t_vt_encode_key(t->vt, id, key->modifiers, key->action, NULL, 0, data, sizeof data, &len);
+    if (!rc && len && key->action != N2T_KEY_ACTION_RELEASE && id < 0xe0) rc = before_input(t);
     return rc ? rc : send_input(t, data, len);
+}
+
+static int begin_selection(n2t_term *t, uint32_t pos)
+{
+    int64_t now = now_ms();
+    unsigned count = pos == t->click_pos && now - t->click_ms <= 400 && t->clicks < 3
+                   ? t->clicks + 1 : 1;
+    n2t_term_end_drag(t);
+    int rc = n2t_vt_copy_begin(t->vt);
+    if (rc) return rc;
+    /* Probe the saved viewport before streaming output can move the live edge. */
+    int moved = n2t_vt_scroll_edge(t->vt, true);
+    if (moved < 0 || (moved && !n2t_vt_copy_hold(t->vt, 0, 0))) {
+        n2t_vt_copy_end(t->vt);
+        return moved < 0 ? moved : -EIO;
+    }
+    t->history_drag = moved != 0;
+    t->dragging = t->local_left = true;
+    t->click_ms = now;
+    t->click_pos = t->anchor = t->endpoint = pos;
+    t->clicks = count;
+    if (count > 1) {
+        rc = n2t_vt_select_at(t->vt, t->col, t->row, count == 3,
+                              &t->anchor, &t->endpoint, &t->selection);
+        /* A soft-wrapped line can exceed the entire clipboard budget. */
+        if (rc == -EMSGSIZE) return 0;
+        t->highlight = t->selection.len != 0;
+        t->redraw |= t->highlight;
+    }
+    return rc;
 }
 
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
 {
     t->col = coordinate(e->x, t->cell_w, t->cols);
     t->row = coordinate(e->y, t->cell_h, t->rows);
-    if (e->action > N2T_POINTER_ACTION_RELEASE || e->button > 5) return 0;
+    if (e->action > N2T_POINTER_ACTION_RELEASE || e->button > 5 ||
+        (!e->button && e->action != N2T_POINTER_ACTION_MOVE)) return 0;
     uint32_t pos = (uint32_t)t->row * t->cols + t->col;
-    if (t->dragging && (e->action == N2T_POINTER_ACTION_MOVE ||
-                        (e->button == 1 && e->action == N2T_POINTER_ACTION_RELEASE))) {
-        if (pos != t->endpoint) t->redraw = true;
-        t->endpoint = pos;
-        if (e->action == N2T_POINTER_ACTION_MOVE) return 0;
-        int rc = copy_selection(t);
-        n2t_term_end_drag(t);
+    /* Keep ownership through release even if resize or scroll cancels the drag. */
+    if (t->local_left && (e->action == N2T_POINTER_ACTION_MOVE ||
+                          (e->button == 1 && e->action == N2T_POINTER_ACTION_RELEASE))) {
+        t->local_left = e->action == N2T_POINTER_ACTION_MOVE;
+        if (!t->dragging) return 0;
+        if (t->clicks < 2 && pos != t->endpoint) {
+            t->clicks = 0;
+            t->endpoint = pos;
+            t->highlight = pos != t->anchor;
+            t->redraw = true;
+        }
+        if (t->local_left) return 0;
+        int rc = copy_selection(t, t->copy_on_select);
+        t->dragging = false;
+        if (n2t_vt_copy_end(t->vt)) {
+            t->highlight = false;
+            t->clicks = 0;
+            t->redraw = true;
+        }
         return rc;
     }
+    bool press = e->button == 1 && e->action == N2T_POINTER_ACTION_PRESS;
+    unsigned button = e->button;
+    if (e->action == N2T_POINTER_ACTION_MOVE) {
+        if (!t->app_buttons && (e->modifiers & N2T_MODIFIER_SHIFT)) return 0;
+        if (!button) button = __builtin_ffs(t->app_buttons);
+    }
+    if (press && (e->modifiers & N2T_MODIFIER_SHIFT)) return begin_selection(t, pos);
     bool sent;
-    int rc = mouse(t, e->button, e->action, e->modifiers, &sent);
-    if (!rc && !sent && e->button == 1 && e->action == N2T_POINTER_ACTION_PRESS) {
+    int rc = mouse(t, button, e->action, e->modifiers, &sent);
+    if (!rc && sent && e->action == N2T_POINTER_ACTION_PRESS)
+        t->app_buttons |= 1u << (button - 1);
+    if (!rc && e->action == N2T_POINTER_ACTION_RELEASE)
+        t->app_buttons &= ~(1u << (button - 1));
+    if (!rc && press) {
+        if (!sent) return begin_selection(t, pos);
+        t->local_left = false;
         n2t_term_end_drag(t);
-        rc = n2t_vt_copy_begin(t->vt);
-        if (rc) return rc;
-        t->anchor = t->endpoint = pos;
-        n2t_buf_clear(&t->selection);
-        t->dragging = true;
-        t->selected = false;
     }
     return rc;
 }
@@ -528,15 +670,16 @@ int n2t_term_dispatch_scroll(n2t_term *t, const n2t_scroll_event *e, bool *dirty
     *dirty |= t->redraw;
     int steps = (int)fminf(100, ceilf(fabsf(e->dy)));
     for (int i = 0; i < steps; i++) {
-        bool sent;
-        int rc = mouse(t, e->dy > 0 ? 4 : 5, N2T_POINTER_ACTION_PRESS, e->modifiers, &sent);
+        bool sent = false;
+        int rc = 0;
+        if (!(e->modifiers & N2T_MODIFIER_SHIFT))
+            rc = mouse(t, e->dy > 0 ? 4 : 5, N2T_POINTER_ACTION_PRESS, e->modifiers, &sent);
         if (rc) return rc;
         if (!sent) {
             /* Wheel reports only affect the display when the application
              * responds. Local scrolling can also stop at either boundary. */
-            int moved;
-            rc = n2t_term_copy_scroll(t, e->dy > 0 ? steps : -steps, &moved);
-            if (!rc) *dirty |= moved != 0;
+            rc = scroll_lines(t, e->dy > 0 ? steps : -steps);
+            *dirty |= t->redraw;
             return rc;
         }
     }
@@ -576,7 +719,7 @@ enum render_mode { INCREMENTAL, FULL_GRID, RETAINED_FRAME };
 static int render(n2t_term *t, n2t_draw_builder *b, enum render_mode mode)
 {
     size_t before = b->buf.len;
-    bool highlight = t->dragging && t->anchor != t->endpoint;
+    bool highlight = t->highlight;
     bool compact = mode == RETAINED_FRAME;
     if (mode == INCREMENTAL && highlight && !t->redraw) {
         /* A delta can leave selected cells untouched. Restore the base

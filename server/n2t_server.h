@@ -90,6 +90,8 @@ typedef struct {
     /* Return true to consume validated desktop input before app delivery. */
     bool (*desktop_input)(void *, uint64_t view_id, uint16_t opcode, const uint8_t *payload,
                           size_t len, n2t_string program, bool readonly);
+    /* Optional reuse policy for a selected index in the borrowed catalog snapshot. */
+    bool (*reuse)(void *, uint32_t index);
 } n2t_supervisor;
 void n2t_server_set_supervisor(n2t_server *, const n2t_supervisor *);
 

@@ -1,4 +1,5 @@
 #include "n2t_sandbox.h"
+#include "n2t_log.h"
 #include "tabs_core.h"
 #include "n2t_client.h"
 #include "launch_defaults.h"
@@ -29,6 +30,7 @@ static n2t_management_reply reply;
 static void check(bool ok, const char *what)
 {
     if (!ok) {
+        n2t_log_msg(N2T_LOG_ERROR, "%s", what);
         fprintf(stderr, "n2t-tabs: %s\n", what);
         exit(1);
     }
@@ -584,6 +586,9 @@ int main(int argc, char **argv)
              "\"arguments\":[]}");
         return 0;
     }
+    n2t_log_init("n2t-tabs");
+    n2t_log_crash_init();
+    n2t_log_msg(N2T_LOG_INFO, "starting");
     check(argc == 1, "expected inherited desktop channels or --n2t-describe");
     tabs.origin = n2t_origin_parse(getenv("N2T_DESKTOP_ORIGIN"), false);
     manager = connect_peer(MANAGER,

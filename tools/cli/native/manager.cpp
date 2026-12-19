@@ -243,6 +243,7 @@ Fd start_manager(string path, int lock)
                   "N2T_TERM_SHELL",
                   "N2T_TERM_CURSOR_STYLE",
                   "N2T_TERM_CURSOR_BLINK",
+                  "N2T_TERM_COPY_ON_SELECT",
                   "N2T_BACKGROUND_FPS"};
     auto pid = proc.spawn();
     double end = now() + 5;
@@ -266,6 +267,7 @@ pid_t spawn(string path, Args args, string cwd = "", J grid = {}, int report = -
     Process p(args);
     p.executable = executable;
     p.daemon = true;
+    p.dup_fds.emplace_back(STDERR_FILENO, STDERR_FILENO);
     p.cwd = cwd;
     p.unset = {"N2T_TERM_CELL_W", "N2T_TERM_CELL_H"};
     if (!grid.isNull())
@@ -498,7 +500,7 @@ struct Legacy {
         }
         return obj({{"session", app.row(info)}, {"token", token}});
     }
-    J launch(const Rooms &rooms, J kw)
+    J launch(const Rooms &rooms, J kw, bool allow_reuse = true)
     {
         J grid = kw["grid"];
         if (!grid.isNull() && (!grid.isArray() || grid.size() != 2 ||
@@ -548,11 +550,14 @@ struct Legacy {
         fs::path folder;
         if (program == "term")
             folder = term_folder(kw["args"], cwd, kw["folder"]);
+        bool reuse = allow_reuse && row["reuse"] == true && kw["name"].isNull() && tokens.empty();
         std::set<string> used;
         for (auto &r : rooms)
             if (r.clients) {
                 auto it = apps.find(r.id);
-                if (picking && it != apps.end() && it->second.folder == folder)
+                if (it != apps.end() && (!detached.asBool() || it->second.persistent) &&
+                    ((picking && it->second.folder == folder) ||
+                     (reuse && it->second.recipe["program"] == program)))
                     return view(r, detached.asBool());
                 used.insert(r.name);
             }
@@ -688,7 +693,7 @@ struct Legacy {
                 throw runtime_error("invalid continuation history");
             recipe["persistent"] = false;
             recipe["detached"] = false;
-            result = launch(rooms, recipe);
+            result = launch(rooms, recipe, false);
             record.removeMember("relaunch");
             record["launch_id"] = result["session"]["launch_id"];
             try {
@@ -1165,7 +1170,9 @@ struct Manager : Legacy {
             }
             if (result.isNull()) {
                 string name = kw["name"].asString();
-                if (kw["name"].isNull()) {
+                bool destination_names = kw["name"].isNull() && kw["args"].empty() &&
+                                         !has({"term", "wl", "x11"}, program);
+                if (kw["name"].isNull() && !destination_names) {
                     auto base = picking ? folder.filename().string() : program;
                     bool bridged = !picking && (program == "wl" || program == "x11");
                     if (bridged) {
@@ -1200,7 +1207,8 @@ struct Manager : Legacy {
                          ++i)
                         name = base + "-" + to_string(i);
                 }
-                check_name(name);
+                if (!destination_names)
+                    check_name(name);
                 result = p.launch(kw, name, access);
                 if (!folder.empty())
                     folders_by_launch[p.uuid] = folder;
@@ -1430,9 +1438,6 @@ esac)sh";
 
 int ssh_lease_worker(const string &host)
 {
-    // A transferred lease can outlive the sender's stdout/stderr capture.
-    check(setsid(), "lease worker");
-    std::freopen("/dev/null", "w", stderr);
     auto renewal = read_line(STDIN_FILENO);
     J path;
     if (renewal.removeMember("binary", &path))
@@ -1459,7 +1464,10 @@ static void hold_renewal(const string &host, const string &token, J renewal)
     int pair[2];
     check(n2t_socketpair(SOCK_STREAM, pair, false));
     Fd owner(pair[0]), worker(pair[1]);
-    lease_workers.insert(Process({binary, "_ssh_lease", host}).spawn(worker));
+    Process lease({binary, "_ssh_lease", host});
+    lease.daemon = true;
+    lease.dup_fds = {{worker, STDIN_FILENO}, {worker, STDOUT_FILENO}};
+    lease_workers.insert(lease.spawn());
     worker = Fd();
     timeout(owner, 5);
     if (remote_paths.count(host))

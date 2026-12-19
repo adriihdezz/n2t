@@ -1,4 +1,5 @@
 #include "n2t_server.h"
+#include "n2t_log.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,6 +20,8 @@ int n2t_server_main(int argc, char **argv)
     /* parse_args loads the detected or explicit Lua file before overrides. */
     if (!rc)
         rc = n2t_server_config_parse_args(&cfg, argc, argv);
+    n2t_log_init("n2t-server");
+    n2t_log_crash_init();
     if (!rc && !(server = n2t_server_create(&cfg)))
         rc = -errno;
     n2t_server_config_free(&cfg);
@@ -34,7 +37,9 @@ int n2t_server_main(int argc, char **argv)
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     n2t_server_destroy(server);
-    if (rc)
+    if (rc) {
+        n2t_log_msg(N2T_LOG_ERROR, "%s", strerror(-rc));
         fprintf(stderr, "n2t-server: %s\n", strerror(-rc));
+    }
     return rc ? 1 : 0;
 }

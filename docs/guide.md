@@ -70,12 +70,13 @@ return {
         -- shell = "/usr/bin/fish",
         cursor_style = "block",
         cursor_blink = false,
+        copy_on_select = true,
     },
 }
 ```
 
 - **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Changing `folder_roots` or `theme` restarts an open folder picker with the new settings. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
-- **New sessions** use the destination’s shell, cursor, scrollback, grid, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
+- **New sessions** use the destination’s shell, cursor, scrollback, grid, `term.copy_on_select`, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
 - **New windows** use the local viewer and initial SDL window dimensions in pixels. Explicit `n2t gui --width` and `--height` options win. App surface dimensions are independent. SSH windows keep their initial local viewer appearance.
 
 On the destination, set `tabs.position` to `"top"` or `"bottom"`. The strip is at least `tabs.height` pixels and always accommodates one text cell. The `desktop` entries select installed plugin IDs that provide the corresponding roles. The picker also handles Overview.
@@ -103,7 +104,7 @@ To add favorites, merge these fields into the table returned by `~/.config/n2t/c
 ```lua
 return {
   apps = {
-    helium = { "helium" },
+    helium = { cmd = { "helium" }, reuse = true },
     zathura = { "zathura" },
     vlc = { cmd = { "vlc" }, background_fps = false },
     xeyes = { backend = "x11", cmd = { "xeyes" }, background_fps = 0 },
@@ -133,6 +134,10 @@ build/n2t wl --no-throttle -- vlc
 
 Save to reload the launcher live. Press `<leader>Space` to find favorites in **All**, or run `n2t <app-id>` (for example, `n2t helium` or `n2t browser`). To bypass the matching favorite and run the executable directly, use `n2t wl -- helium`. A local favorite is temporary by default. Set `persistent = true` as in the `browser` example to keep it running after the last viewer closes.
 
+With `reuse = true`, running `n2t helium` or selecting Helium in **All** focuses or attaches to a live, accessible session for that favorite on the same destination. Its persistence stays unchanged. With `--detach`, only persistent sessions qualify for reuse. If none exists, n2t starts one. Reuse defaults to `false`. A custom `--name`, extra arguments such as `n2t helium https://example.org`, or a direct launch such as `n2t wl -- helium` starts a new provider.
+
+Chromium and Helium can forward new windows to an existing browser process. To run independent instances, give each favorite a separate profile, for example `cmd = { "helium", "--user-data-dir=/home/alex/.config/helium-work" }`. Use your own absolute path. Separate profiles have independent cookies, logins and extensions.
+
 Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default.
 
 The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
@@ -143,9 +148,23 @@ On Linux, `n2t-image`, `n2t-pdf`, the server-facing `n2t-picker`, `n2t-tabs` and
 
 Image and PDF prompts allow file reads until you select a file. PDF can retain read access to that file for live reload.
 
+### Logs and crash reports
+
+Check the host running the failing process. Server and plugin logs for remote sessions are on the remote host. The log is `$XDG_STATE_HOME/n2t/n2t.log`, defaulting to `~/.local/state/n2t/n2t.log`. Fatal signal reports go to `crash.log` in the same directory.
+
+```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}/n2t"
+tail -F "$state/n2t.log"  # Press Ctrl+C to stop following
+cat "$state/crash.log"
+```
+
+Check `n2t.log.1` for older entries. If neither state directory is usable, look in `${TMPDIR:-/tmp}/n2t-$(id -u)/`. Review `n2t.log` and any rotated logs before sharing them. Plugin and application stderr can contain private information.
+
 ### Private installations
 
 For a headless host, run `make core` and keep `n2t`, `n2t-server`, `n2t-bridge` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
+
+For a terminal too, use `make term` (alias `make headless-apps`). Keep `n2t-term` and `ghostty-vt/lib/` alongside the core files. This builds without SDL, PNG, Poppler or Cairo.
 
 For a relocated desktop, run `make programs`. Copy the core files, sibling `n2t-*` programs, staged `plugins/` directory and `ghostty-vt/lib/libghostty-vt.so*` together, preserving relative symlinks. Export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
 
@@ -267,6 +286,14 @@ Run `n2t -c` or `n2t --continue` for the last recorded writer exit on this host.
 
 #### SSH connections and recovery
 
+To display a shell from Termux or another host on your laptop, enable SSH on the laptop, put `n2t-bridge` on its noninteractive PATH and run `n2t server start` there. On the sending host, install OpenSSH (`pkg install openssh` on Termux) and run the following command.
+
+```sh
+n2t-term --connect ssh://user@host
+```
+
+Use `build/n2t-term` from a checkout or `./n2t --headless --connect ssh://user@host` with the executable ZIP. In an interactive terminal, SSH can prompt for a host key and password or passphrase without a preconfigured key or SSH profile. Verify the fingerprint before accepting. Keep the command running and attach to the session on the laptop. The shell runs on the sending host.
+
 Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect` next to `n2t` and install the OpenSSH client. The remote host needs a matching build with `n2t` and `n2t-bridge` on its noninteractive PATH. App paths refer to the remote host. Tabs share one host per window.
 
 1. Enter your SSH username, press Tab, enter the hostname or SSH alias and press Enter.
@@ -352,6 +379,12 @@ Set `term.shell` to an executable path. An explicit `--shell` wins. With neither
 
 New terminals use the configured grid, scrollback limit (zero disables history) and selection colors (foreground/background). Explicit terminal or Neovim cell flags override the grid for that app. The viewer controls the font and hides the pointer while typing when `hide_mouse` is enabled. New windows read the current profile. Removing a font or pointer setting restores its default in new windows. Running apps keep their cell dimensions on reattach. After a grid change, start new sessions to match the new window.
 
+Drag with the left mouse button to select text, double-click a word or triple-click a logical line, including wrapped rows. The highlight stays after release. Click once to clear it without changing the clipboard. If an app captures the mouse, hold **Shift** to select text or scroll terminal history with the wheel.
+
+New terminals copy selected text on release by default (`term.copy_on_select = true`). Set it to `false` on the destination to disable automatic copying. Launch with `n2t term --copy-on-select` or `n2t term --no-copy-on-select` to override that setting for one session. **Ctrl+Shift+C** and **Super+C** copy the selection even when automatic copying is off. **Ctrl+C** still interrupts the foreground job.
+
+Hold **Shift** and press **PageUp** or **PageDown** to scroll a page, **Up** or **Down** to scroll a line, **Home** to reach the oldest retained line or **End** to return to live output. Typing or pasting also returns to live output.
+
 Press **Ctrl+Shift+V** in a focused, writable terminal to paste once. The viewer rejects empty, malformed or NUL-containing UTF-8 and text too large for one input message. Changing focus, target surface, modal dialog or viewer cancels a pending paste. Key repeat cannot paste again. IME composition stays separate and the terminal honors bracketed paste mode.
 
 ### Interactive updates
@@ -388,6 +421,12 @@ private files. Globs can include ignored and untracked files.
     `GHOSTTY=/path/to/ghostty-vt`), builds into
     `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/<sha256>/`, and `exec`s the cached
     binary on subsequent runs.
+    Use `./n2t --headless` or `N2T_HEADLESS=1` for the core and terminal only.
+    Android and Termux select this mode automatically. It uses a separate
+    `<sha256>-term/` cache. Missing dependencies trigger a suggested install
+    command for the detected package manager before any cache is created.
+    Run it yourself after review. Some releases require a separate Zig or SDL3
+    installation.
   - `n2t-source.zip` is the plain archive without the launcher stub. Check
     either archive with `unzip -tq` and `unzip -Z1`. Both omit Ghostty and the
     paper. For manual builds from `n2t-source.zip`, follow the

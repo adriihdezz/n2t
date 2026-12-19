@@ -344,6 +344,40 @@ static int check_term_spawn(void *context, const n2t_session_launch *m, uint32_t
     return N2T_MGMT_CODE_INCOMPATIBLE;
 }
 
+static bool reuse_favorite(void *context, uint32_t index)
+{
+    (void)context;
+    CHECK(index == 0);
+    return true;
+}
+
+static void test_stderr_budget(void)
+{
+    int noisy[2], quiet[2];
+    CHECK(!n2t_socketpair(SOCK_STREAM, noisy, true) && !n2t_pipe(quiet, true));
+    char data[8193] = {0};
+    CHECK(write(noisy[1], data, sizeof data) == sizeof data);
+    CHECK(write(quiet[1], "ok", 2) == 2);
+    client producer = {0};
+    process a = {.pid = 1, .published = true, .producer = &producer,
+                 .check_at = INT64_MAX, .stderr_fd = noisy[0]};
+    process b = a;
+    b.stderr_fd = quiet[0];
+    room second = {.app = &b}, first = {.app = &a, .next = &second};
+    n2t_server server = {.rooms = &first};
+    service_management(&server, 0, false);
+    service_management(&server, 0, true);
+    int left;
+    CHECK(!ioctl(noisy[0], FIONREAD, &left) && left == 4097);
+    CHECK(!strcmp(b.stderr_buf, "ok"));
+    drain_stderr(&a, true);
+    CHECK(!ioctl(noisy[0], FIONREAD, &left) && !left);
+    close(noisy[0]);
+    close(noisy[1]);
+    close(quiet[0]);
+    close(quiet[1]);
+}
+
 static void test_launch_args(void)
 {
     uint8_t buf[128], picker[128];
@@ -364,7 +398,7 @@ static void test_launch_args(void)
     process app = {.published = true, .launch = m, .term_dir = dir};
     n2t_session session = {.session_id = 1, .name = "existing"};
     room r = {.session = &session, .app = &app};
-    n2t_server server = {.rooms = &r};
+    n2t_server server = {.rooms = &r, .supervisor.catalog = term_catalog};
     r.server = &server;
     admission auth = {.grant = {.folder_picker = true, .control_only = true, .view_id = 1}};
     client c = {.server = &server, .id = 1, .auth = &auth, .limit = 4096,
@@ -445,6 +479,58 @@ static void test_launch_args(void)
     app.launch.cwd = text("/");
     CHECK(!launch(&c, m, NULL) && r.leases && !c.dead);
     free(r.leases);
+    r.leases = NULL;
+
+    auth.grant.folder_picker = false;
+    m.plugin_id = text("helium");
+    m.name = text(NULL);
+    m.argv = (n2t_bytes){0};
+    app.launch.plugin_id = m.plugin_id;
+    app.launch.cwd = text("/tmp");
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    server.supervisor.reuse = reuse_favorite;
+    m.generation++;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_CATALOG_CHANGED);
+    m.generation--;
+    c.caps &= ~N2T_CAP_SESSION_VIEW;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    c.caps |= N2T_CAP_SESSION_VIEW;
+    r.private_id = 1;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    r.private_id = 0;
+    r.expires = 1;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    r.expires = 0;
+    m.name = text("custom");
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    m.name = text(NULL);
+    m.argv = launch_args(picker, (const char *[]){"--", "https://example.org", NULL});
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+    m.argv = (n2t_bytes){0};
+    auth.grant.pin_on_launch = auth.grant.detach = true;
+    m.mode = N2T_VIEW_MODE_NONE;
+    m.persistent = 1;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT && !r.pinned && !r.leases);
+    r.pinned = true;
+    CHECK(!launch(&c, m, NULL) && !r.leases && r.pinned);
+    m.mode = N2T_VIEW_MODE_WRITER;
+    m.persistent = 0;
+    CHECK(!launch(&c, m, NULL) && r.leases && r.pinned && !c.dead);
+    free(r.leases);
+
+    /* A picker reselecting an open tab must be able to reclaim its writer lease. */
+    n2t_desktop desktop = {.id = 2, .manager = c.id};
+    admission viewer = {.grant.view_id = 3};
+    client output = {.id = 4, .desktop = &desktop, .auth = &viewer, .ready = true, .server = &server};
+    server.clients = &output;
+    c.output_id = output.id;
+    c.desktop_id = desktop.id;
+    c.caps |= N2T_CAP_DESKTOP_LAYOUT;
+    auth.grant.desktop_view_id = viewer.grant.view_id;
+    lease writer = {.view_id = viewer.grant.view_id, .client_id = output.id, .desktop = true,
+                    .mode = N2T_VIEW_MODE_WRITER, .confirmed = true};
+    r.leases = &writer;
+    CHECK(!launch(&c, m, NULL) && r.leases == &writer && !writer.handoff && !writer.next);
     n2t_frame_writer_free(&c.writer);
 }
 
@@ -1012,6 +1098,7 @@ int main(void)
         test_snapshot_queue();
     }
     test_draw_limits();
+    test_stderr_budget();
     test_launch_args();
     test_desktop_limit();
     test_preview_visibility();

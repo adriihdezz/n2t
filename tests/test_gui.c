@@ -37,7 +37,7 @@
 enum { ROOT = 1, TILES, SHARED, BACK, FRONT, WIDTH = 160, HEIGHT = 96 };
 
 /* Observe the callback's wait choices without wall-clock timing assertions. */
-static int delays, waits, snapshot_fd;
+static int delays, waits, snapshot_fd, step_error, poll_error;
 static n2t_client *reply_peer;
 
 static void record_delay(Uint32 ms)
@@ -48,6 +48,7 @@ static void record_delay(Uint32 ms)
 
 static int viewer_step(n2t_client *c, int timeout)
 {
+    if (step_error) return step_error;
     if (timeout) {
         CHECK(timeout == 1);
         ++waits;
@@ -61,6 +62,7 @@ static int viewer_step(n2t_client *c, int timeout)
 
 static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *len, int *fd)
 {
+    if (poll_error) return poll_error;
     int rc = n2t_client_poll_frame(c, h, p, len, fd);
     if (rc == 1 && *fd >= 0) snapshot_fd = *fd;
     return rc;
@@ -668,10 +670,21 @@ static void test_detach(app *a, n2t_client *peer)
     CHECK(!n2t_client_frame_commit(peer, 10, 29));
     CHECK(!n2t_client_flush(peer, 0) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
     receive_event(peer, 10, N2T_OP_FRAME_ACK);
+    CHECK(n2t_gui_renderer_apply_raster_tile(a->renderer, 10, N2T_FLAG_COMPRESSED_ZSTD, &tile) == -EINVAL);
+    tile.x = m.width;
+    CHECK(n2t_gui_renderer_apply_raster_tile(a->renderer, 10, 0, &tile) == -EINVAL);
+    tile.x = 0;
+    tile.format = UINT16_MAX;
+    CHECK(n2t_gui_renderer_apply_raster_tile(a->renderer, 10, 0, &tile) == -EINVAL);
     test_dispatch_shm(a, peer, 10, m.width, true);
     m.width = 8;
     CHECK(!configure(a, 10, m) && SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    SDL_PropertiesID props = SDL_GetRendererProperties(a->sdl);
+    const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+    Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
+    CHECK(SDL_SetNumberProperty(props, key, 4));
     test_dispatch_shm(a, peer, 10, m.width, false);
+    CHECK(SDL_SetNumberProperty(props, key, limit));
     CHECK(!configure(a, 11, m));
     CHECK(!dispatch(a, (n2t_header){.opcode = N2T_OP_SURFACE_DESTROY, .target_id = 10},
                     NULL, 0, NULL));
@@ -822,6 +835,33 @@ static void test_viewer_wait(app *a, n2t_client *peer)
     CHECK(delays == 1 && waits == 2 && n2t_client_want_write(a->client));
 }
 
+static void test_transport_recovery(app *a)
+{
+    a->desktop = true;
+    step_error = -EPROTO;
+    CHECK(SDL_AppIterate(a) == SDL_APP_FAILURE);
+    CHECK(a->client && !a->retry && !a->attempts);
+    step_error = -EPIPE;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(!a->client && !a->ready && a->retry && a->attempts == 1);
+    step_error = 0;
+
+    n2t_transport *viewer, *server;
+    CHECK(!n2t_transport_socketpair(&viewer, &server));
+    a->client = n2t_client_from_transport(viewer);
+    n2t_client *peer = n2t_client_from_transport(server);
+    CHECK(a->client && peer);
+    a->retry = a->attempts = 0;
+    viewer_ready(a);
+    CHECK(!n2t_client_frame_commit(peer, ROOT, 42));
+    CHECK(!n2t_client_flush(peer, 0));
+    poll_error = -EPIPE;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+    CHECK(!a->client && !a->ready && a->retry && a->attempts == 1);
+    poll_error = 0;
+    n2t_client_destroy(peer);
+}
+
 static int upload_shm(n2t_gui_renderer *r)
 {
     n2t_shm_attach a = {.buffer_id = 17, .width = 8, .height = 8,
@@ -895,6 +935,7 @@ static void test_callbacks(void)
     a->pending_move = true;
     CHECK(!leave(a) && !a->pending_move && !a->root);
     check_closed(fd);
+    test_transport_recovery(a);
     SDL_AppQuit(a, SDL_APP_SUCCESS);
     CHECK(n2t_desktop_title_fd == -1);
     check_closed(title_fd);
@@ -985,6 +1026,12 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     tile.x = 2;
     CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
     CHECK(n2t_gui_renderer_commit_frame(r, BACK) == 0);
+    SDL_PropertiesID props = SDL_GetRendererProperties(out);
+    const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+    Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
+    CHECK(SDL_SetNumberProperty(props, key, limit));
     SDL_Surface *s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0x102030ff);
     expect_pixel(s, 2, 0, N2T_GOGH_BASE00);
@@ -1017,6 +1064,23 @@ static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
     expect_pixel(s, 0, 0, 0x402030ff);
     expect_pixel(s, 2, 0, N2T_GOGH_BASE00);
     expect_pixel(s, 3, 0, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+
+    CHECK(n2t_gui_renderer_configure(r, ROOT, 8, 4) == 0);
+    n2t_draw_builder b;
+    n2t_bytes list;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){1, 0, 1, 1, N2T_GOGH_BASE09}));
+    CHECK(!n2t_draw_builder_finish(&b, &list));
+    CHECK(!n2t_gui_renderer_stage_draw_list(r, ROOT, list.data, list.len));
+    n2t_draw_builder_free(&b);
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, 0x402030ff);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    s = snapshot(r, out);
+    expect_pixel(s, 0, 0, N2T_GOGH_BASE00);
+    expect_pixel(s, 1, 0, N2T_GOGH_BASE09);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_remove_surface(r, ROOT) == 0);
 }
@@ -1113,15 +1177,15 @@ static void test_blank_runs(n2t_gui_renderer *r, SDL_Renderer *out)
     n2t_draw_builder_free(&b);
 }
 
-static SDL_Surface *font_sample(SDL_Renderer *out, const char *path, uint16_t middle_style)
+static SDL_Surface *font_sample(n2t_gui_renderer *r, SDL_Renderer *out, bool styled)
 {
-    n2t_gui_renderer *r = n2t_gui_renderer_create(out, path, 29, NULL);
-    CHECK(r);
-    uint8_t bytes[128];
+    const uint16_t styles[] = {0, N2T_CELL_STYLE_BOLD, N2T_CELL_STYLE_ITALIC,
+                               N2T_CELL_STYLE_BOLD | N2T_CELL_STYLE_ITALIC};
+    uint8_t bytes[256];
     int len = 0;
-    for (int col = 0; col < 3; ++col) {
+    for (int col = 0; col < 4; ++col) {
         n2t_cell cell = {.col = col, .fg = N2T_GOGH_BASE07, .bg = N2T_GOGH_BASE00,
-                         .style = col == 1 ? middle_style : 0, .grapheme = {"M", 1}};
+                         .style = styled ? styles[col] : 0, .grapheme = {"M", 1}};
         int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cell);
         CHECK(n > 0);
         len += n;
@@ -1130,36 +1194,80 @@ static SDL_Surface *font_sample(SDL_Renderer *out, const char *path, uint16_t mi
     CHECK(n2t_draw_builder_init(&b) == 0);
     CHECK(n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
         0, 0, 15, 37, {bytes, (uint32_t)len}}) == 0);
+    CHECK(!n2t_draw_builder_text_run(&b, &(n2t_draw_text_run){
+        .y = 40, .size = 23, .color = N2T_GOGH_BASE07, .text = {"MMMM", 4}}));
     submit(r, ROOT, &b);
     n2t_draw_builder_free(&b);
     CHECK(n2t_gui_renderer_commit_frame(r, ROOT) == 0);
-    SDL_Surface *s = snapshot(r, out);
-    n2t_gui_renderer_destroy(r);
-    return s;
+    return snapshot(r, out);
 }
 
-static void test_bold_face(SDL_Renderer *out)
+static bool same_cell(SDL_Surface *a, int col, SDL_Surface *b, int other)
 {
-    const char *regular = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf";
-    const char *bold = "/usr/share/fonts/TTF/IosevkaNerdFontMono-Bold.ttf";
-    if (access(regular, R_OK) || access(bold, R_OK)) {
-        regular = "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Regular.ttf";
-        bold = "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Bold.ttf";
-        if (access(regular, R_OK) || access(bold, R_OK)) return;
+    for (int y = 0; y < 37; ++y)
+        for (int x = 0; x < 15; ++x)
+            if (pixel(a, x + 15 * col, y) != pixel(b, x + 15 * other, y)) return false;
+    return true;
+}
+
+static void test_font_faces(SDL_Renderer *out, const char *const paths[4])
+{
+    CHECK(!setenv("N2T_TERM_CELL_W", "15", 1));
+    CHECK(!setenv("N2T_TERM_CELL_H", "37", 1));
+    n2t_theme theme = n2t_theme_env();
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, paths[0], 29, &theme);
+    CHECK(r);
+    SDL_Surface *clean = font_sample(r, out, false);
+    SDL_Surface *mixed = font_sample(r, out, true);
+    for (int y = 40; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+            expect_pixel(mixed, x, y, pixel(clean, x, y));
+    SDL_DestroySurface(clean);
+    for (int i = 1; i < 4; ++i) {
+        for (int j = 0; j < i; ++j) CHECK(!same_cell(mixed, i, mixed, j));
+        if (!paths[i]) continue;
+        CHECK(!n2t_gui_renderer_reload_look(r, paths[i], 29, &theme));
+        SDL_Surface *reference = font_sample(r, out, false);
+        CHECK(same_cell(mixed, i, reference, i));
+        SDL_DestroySurface(reference);
     }
-    SDL_Surface *mixed = font_sample(out, regular, N2T_CELL_STYLE_BOLD);
-    SDL_Surface *reference = font_sample(out, bold, 0);
-    bool distinct = false;
-    for (int y = 0; y < 37; ++y) {
-        for (int x = 0; x < 15; ++x) {
-            CHECK(pixel(mixed, x + 15, y) == pixel(reference, x + 15, y));
-            CHECK(pixel(mixed, x, y) == pixel(mixed, x + 30, y));
-            distinct |= pixel(mixed, x, y) != pixel(mixed, x + 15, y);
-        }
-    }
-    CHECK(distinct);
-    SDL_DestroySurface(reference);
+    CHECK(!n2t_gui_renderer_reload_look(r, paths[0], 24, &theme));
+    CHECK(!n2t_gui_renderer_reload_look(r, paths[0], 29, &theme));
+    SDL_Surface *again = font_sample(r, out, true);
+    for (int i = 0; i < 4; ++i) CHECK(same_cell(mixed, i, again, i));
+    SDL_DestroySurface(again);
     SDL_DestroySurface(mixed);
+    n2t_gui_renderer_destroy(r);
+    unsetenv("N2T_TERM_CELL_W");
+    unsetenv("N2T_TERM_CELL_H");
+}
+
+static void test_terminal_styles(SDL_Renderer *out)
+{
+    const char *families[][4] = {
+        {"/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf",
+         "/usr/share/fonts/TTF/IosevkaNerdFontMono-Bold.ttf",
+         "/usr/share/fonts/TTF/IosevkaNerdFontMono-Italic.ttf",
+         "/usr/share/fonts/TTF/IosevkaNerdFontMono-BoldItalic.ttf"},
+        {"thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Regular.ttf",
+         "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Bold.ttf",
+         "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Italic.ttf",
+         "thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-BoldItalic.ttf"},
+        {"thirdparty/ghostty/src/font/res/GeistMono-Regular.ttf"},
+    };
+    for (size_t i = 0; i < SDL_arraysize(families); ++i) {
+        int j = 0;
+        while (j < 4 && (!families[i][j] || !access(families[i][j], R_OK))) ++j;
+        if (j == 4) test_font_faces(out, families[i]);
+    }
+#ifdef N2T_HAVE_FONTCONFIG
+    if (!access("/usr/share/fonts/TTF/Iosevka-Regular.ttc", R_OK) &&
+        !access("/usr/share/fonts/TTF/Iosevka-Bold.ttc", R_OK)) {
+        const char *collection[] = {"Iosevka Term:style=Regular", "Iosevka Term:style=Bold",
+                                    "Iosevka Term:style=Italic", "Iosevka Term:style=Bold Italic"};
+        test_font_faces(out, collection);
+    }
+#endif
 }
 
 static void test_cell_edges(SDL_Renderer *out)
@@ -1551,7 +1659,7 @@ static void test_render(void)
     CHECK(target);
     SDL_Renderer *out = SDL_CreateSoftwareRenderer(target);
     CHECK(out);
-    test_bold_face(out);
+    test_terminal_styles(out);
     test_shared_grid(out);
     test_font_replacement(out);
     test_cell_edges(out);

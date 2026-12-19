@@ -14,6 +14,17 @@ chmod +x n2t
 ./n2t
 ```
 
+### Termux and headless hosts
+
+Run `./n2t --headless` (or set `N2T_HEADLESS=1`) to build the core and terminal without desktop libraries. Termux and Android select this automatically. From source, run `make term` or `make headless-apps`.
+
+To show your phone’s shell on a laptop, start `n2t server start` on the laptop and put `n2t-bridge` on its SSH PATH. From Termux or another host with OpenSSH, run one of these in an interactive terminal. SSH can prompt for authentication without prior key setup.
+
+```sh
+./n2t --headless --connect ssh://user@host   # downloaded ZIP
+build/n2t-term --connect ssh://user@host     # source build
+```
+
 ### Common commands
 
 ```sh
@@ -25,13 +36,13 @@ chmod +x n2t
 
 ## Dependencies
 
-On first run, `./n2t` checks that the required build tools and libraries are installed. Wayland (`n2t-wl`) and X11 (`n2t-x11`) bridges are auto-detected.
+If dependencies are missing, `./n2t` prints an install command for the detected package manager before creating its cache. It never runs the command. Wayland (`n2t-wl`) and X11 (`n2t-x11`) bridges are auto-detected.
 
 <details>
 <summary>Arch Linux</summary>
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf zig lua jsoncpp lz4 zstd libsodium \
+sudo pacman -S --needed base-devel unzip git pkgconf zig lua jsoncpp lz4 zstd libsodium \
   sdl3 sdl3_ttf fontconfig libpng poppler-glib cairo \
   wayland wayland-protocols libxkbcommon pixman mesa libdrm \
   xorg-server-xvfb libx11 libxdamage libxtst libxrandr libxext
@@ -43,7 +54,7 @@ sudo pacman -S --needed base-devel pkgconf zig lua jsoncpp lz4 zstd libsodium \
 <summary>Debian / Ubuntu (SDL3 ≥ 3.2)</summary>
 
 ```sh
-sudo apt install build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
+sudo apt install unzip git build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
   liblz4-dev libzstd-dev libsodium-dev libsdl3-dev libsdl3-ttf-dev \
   libfontconfig-dev libpng-dev libpoppler-glib-dev libcairo2-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev \
@@ -57,7 +68,8 @@ sudo apt install build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
 <summary>Manual build &amp; dependency breakdown</summary>
 
 - **Core (`make core`)**: C11 & C++17 compiler, `pkg-config`, `lua` (5.3+), `jsoncpp`, `liblz4`, `libzstd`, `libsodium`.
-- **Desktop & built-in apps (`make programs`)**: `sdl3`, `sdl3-ttf`, `fontconfig`, `libpng`, `poppler-glib`, `cairo`, `zig`.
+- **Terminal (`make term`)** adds `n2t-term` and builds `libghostty-vt` with Zig from the pinned Ghostty source. The launcher fetches it with Git. Set `GHOSTTY` to an existing library prefix to skip both tools.
+- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `fontconfig`, `libpng`, `poppler-glib`, `cairo`.
 - **Optional bridges**:
   - `n2t-wl` (Wayland): `wayland`, `wayland-protocols`, `libxkbcommon`, `pixman` (+ `mesa`/`libdrm` for DMA-BUF).
   - `n2t-x11` (X11): `xorg-server-xvfb`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.

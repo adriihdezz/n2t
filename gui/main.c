@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include "n2t_fd_internal.h"
+#include "n2t_log.h"
 #include "../tools/cli/native/desktop_title.h"
 #include <unistd.h>
 #endif
@@ -64,7 +65,11 @@ static const char mime[] = "text/plain;charset=utf-8";
 
 static SDL_AppResult failure(const char *where, int rc)
 {
-    SDL_Log("n2t-gui: %s: %s", where, rc ? strerror(-rc) : SDL_GetError());
+    const char *error = rc ? strerror(-rc) : SDL_GetError();
+#ifndef __EMSCRIPTEN__
+    n2t_log_msg(N2T_LOG_ERROR, "%s: %s", where, error);
+#endif
+    fprintf(stderr, "n2t-gui: %s: %s\n", where, error);
     return SDL_APP_FAILURE;
 }
 
@@ -292,6 +297,9 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
                 a->desktop_closed = true;
                 return 0;
             }
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "Desktop error (%d)", m.code);
+#endif
             SDL_Log("Desktop error (%d): %.*s", m.code, (int)m.message.len, m.message.data);
             return 0;
         }
@@ -322,9 +330,13 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         }
         if (m.failed_opcode == N2T_OP_CLIPBOARD_GET)
             n2t_gui_clipboard_reply(&a->clipboard);
-        else
+        else {
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "Server rejected %s (%d)", n2t_opcode_name(m.failed_opcode), m.code);
+#endif
             SDL_Log("Server rejected %s (%d): %.*s", n2t_opcode_name(m.failed_opcode),
                     m.code, (int)m.message.len, m.message.data);
+        }
         return 0;
     }
     case N2T_OP_SHARE_POLICY: {
@@ -421,7 +433,12 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             !n2t_paste_valid((const char *)m.data.data, m.data.len)) return 0;
         char *text = SDL_strndup((const char *)m.data.data, m.data.len);
         if (!text) return -ENOMEM;
-        if (!SDL_SetClipboardText(text)) SDL_Log("Clipboard: %s", SDL_GetError());
+        if (!SDL_SetClipboardText(text)) {
+#ifndef __EMSCRIPTEN__
+            n2t_log_msg(N2T_LOG_WARN, "Clipboard: %s", SDL_GetError());
+#endif
+            SDL_Log("Clipboard: %s", SDL_GetError());
+        }
         SDL_free(text);
         return 0;
     }
@@ -657,6 +674,9 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         rc = send_event(a, &e);
     }
     if (rc == -EMSGSIZE) {
+#ifndef __EMSCRIPTEN__
+        n2t_log_msg(N2T_LOG_WARN, "Input exceeds the server payload limit");
+#endif
         SDL_Log("Input exceeds the server payload limit");
         return SDL_APP_CONTINUE;
     }
@@ -766,6 +786,7 @@ static SDL_AppResult transport_error(app *a, const char *where, int rc)
     if (!a->desktop || attempts >= 4 ||
         (rc != -EPIPE && rc != -ECONNRESET && rc != -ETIMEDOUT))
         return failure(where, rc);
+    n2t_log_msg(N2T_LOG_WARN, "%s: %s, reconnecting", where, strerror(-rc));
     reset_viewer(a);
     a->revision = a->input_epoch = 0;
     a->retry = SDL_GetTicks() + (250u << attempts);
@@ -825,6 +846,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         printf("%d %d\n", w, h);
         return SDL_APP_SUCCESS;
     }
+    n2t_log_init("n2t-gui");
+    n2t_log_crash_init();
     a->close_fd = desktop_fd("N2T_DESKTOP_CLOSE_FD", false);
     if (a->close_fd < -1 || (a->close_fd >= 0 && n2t_no_sigpipe(a->close_fd)))
         return failure("desktop close socket", -EINVAL);
@@ -848,6 +871,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     const char *path = cfg->font_path;
     float size = cfg->font_size;
 #else
+    /* Keep synchronous SSH config checks and prompts off the SDL event loop. */
+    if (setenv("N2T_SSH_AUTO", "0", 1)) return failure("SSH setup", -errno);
     int rc = connect_viewer(a);
     if (rc) return failure("connection setup", rc);
     a->live_path = getenv("N2T_LIVE_CONFIG");
@@ -876,8 +901,10 @@ static void reload_look(app *a)
     const char *path;
     float size;
     if (!n2t_gui_resolve_font(&a->cfg, &cfg, &path, &size)) size = 0;
-    if (n2t_gui_renderer_reload_look(a->renderer, path, size, &a->cfg.theme))
+    if (n2t_gui_renderer_reload_look(a->renderer, path, size, &a->cfg.theme)) {
+        n2t_log_msg(N2T_LOG_WARN, "keeping current font after failed reload");
         SDL_Log("n2t-gui: keeping current font after failed reload");
+    }
     a->dirty = true;
 }
 #endif
@@ -919,7 +946,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     }
 #endif
     if (a->retry && SDL_GetTicks() >= a->retry && (rc = request_target(a)))
-        return failure("session discovery", rc);
+        return transport_error(a, "session discovery", rc);
 
     /* A local stream may stop at every header/FD boundary. Step again
      * after draining, but yield to SDL even under continuous traffic. */
@@ -950,7 +977,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             size_t len;
             int fd;
             rc = n2t_client_poll_frame(c, &h, &p, &len, &fd);
-            if (rc < 0) return failure("frame", rc);
+            if (rc < 0) return transport_error(a, "frame", rc);
             if (!rc) break;
             ++received;
             rc = dispatch(a, h, p, len, &fd);
@@ -958,7 +985,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             if (fd >= 0) close(fd);
 #endif
             if (a->desktop_closed) return SDL_APP_SUCCESS;
-            if (rc) return failure(n2t_opcode_name(h.opcode), rc);
+            if (rc) return transport_error(a, n2t_opcode_name(h.opcode), rc);
         } while (received < 128);
     }
     rc = n2t_client_flush(c, 0);
