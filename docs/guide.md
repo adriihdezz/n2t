@@ -8,7 +8,7 @@ This guide covers the current build. See the [product vision](product.md) for de
 
 Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
-The full tarball and `git clone --recursive` include Ghostty (`thirdparty/ghostty`). You can also download the single-file executable ZIP `n2t` from [GitHub Releases](https://github.com/hugoocoto/n2t/releases/latest) (`chmod +x n2t && ./n2t`, or `unzip n2t` to inspect the source).
+The full tarball and `git clone --recursive` include Ghostty (`thirdparty/ghostty`). You can also download the single-file executable ZIP `n2t` from [the nightly release](https://github.com/hugoocoto/n2t/releases/tag/nightly) (`chmod +x n2t && ./n2t`, or `unzip n2t` to inspect the source).
 
 If you build manually from `n2t-source.zip`, extract it and download `libghostty-vt` 1.1.0 into `thirdparty/ghostty`:
 
@@ -409,9 +409,10 @@ private files. Globs can include ignored and untracked files.
   With Info-ZIP installed, `make package` creates or replaces `n2t`,
   `n2t.sha256`, `n2t-source.zip`, and `n2t-source.zip.sha256` in Make's working
   directory (after any `-C` option). Use `make package BUILD_DIR=build/candidate`
-  to write all four files under `build/candidate/`. GitHub Releases publishes
-  these four files automatically on `v*` tags via
-  [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+  to write all four files under `build/candidate/`. The [release workflow](../.github/workflows/release.yml)
+  updates the rolling `nightly` prerelease on every push to `main`. Release Please
+  opens a version PR based on Conventional Commits. Squash-merge it to publish
+  a versioned release with the same four files. GitHub Actions manages the tags.
   - `n2t` is a POSIX `#!/bin/sh` + ZIP polyglot adjusted with `zip -A` so
     `./n2t` runs it and `unzip n2t` extracts `n2t-source/` cleanly without
     warnings. On first run it checks all required tools (`unzip`, `make`,

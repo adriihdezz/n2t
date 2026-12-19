@@ -6,10 +6,10 @@ Run terminals, Wayland/X11 apps, and GPU-rendered games in persistent, shareable
 
 ## Quick start
 
-Download and run. It builds automatically on the first run and caches the binary.
+Download the nightly build from `main`. It builds automatically on the first run and caches the binary.
 
 ```sh
-curl -fLO https://github.com/hugoocoto/n2t/releases/latest/download/n2t
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t
 chmod +x n2t
 ./n2t
 ```
@@ -17,6 +17,13 @@ chmod +x n2t
 ### Termux and headless hosts
 
 Run `./n2t --headless` (or set `N2T_HEADLESS=1`) to build the core and terminal without desktop libraries. Termux and Android select this automatically. From source, run `make term` or `make headless-apps`.
+
+On Termux, install the packaged Ghostty library and point the launcher at it on the first run.
+
+```sh
+pkg install openssh unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libghostty-vt
+GHOSTTY="$PREFIX" ./n2t --headless
+```
 
 To show your phone’s shell on a laptop, start `n2t server start` on the laptop and put `n2t` on its SSH PATH. From Termux or another host with OpenSSH, run one of these in an interactive terminal. SSH can prompt for authentication without prior key setup.
 

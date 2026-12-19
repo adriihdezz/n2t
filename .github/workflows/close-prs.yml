@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   close-pr:
+    if: github.event.pull_request.user.login != 'github-actions[bot]' || !startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-latest
     steps:
       - name: Comment and close PR

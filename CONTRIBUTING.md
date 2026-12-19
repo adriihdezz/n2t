@@ -1,6 +1,6 @@
 # Contributing to n2t by email
 
-Hugo maintains n2t locally; GitHub is a public mirror and pull requests are closed automatically. Send patches by email / mailing list (`git format-patch` / `git send-email`). This workflow leaves the [GPLv3 license](LICENSE) unchanged.
+Hugo maintains n2t locally; GitHub is a public mirror and contributor pull requests are closed automatically. Release Please opens the version PRs. Send patches by email / mailing list (`git format-patch` / `git send-email`). This workflow leaves the [GPLv3 license](LICENSE) unchanged.
 
 ## Designing a change
 
@@ -37,6 +37,8 @@ See [Packaging](docs/guide.md#packaging) for release archive contents and manife
 For performance-sensitive work, run `make -j4 benchmarks` and compare the affected native workload on both versions with identical hardware, build flags and inputs. Report the command, environment, sample count and before/after numbers with units, such as median latency and peak memory. Investigate noise and fix regressions before submission.
 
 ## Send a patch
+
+Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit, for example `fix(term): restore the cursor after reconnect`. CI checks all commits in each push and pull request with commitlint’s conventional preset, including merge commits.
 
 Stage only intended files by name. Never force-add build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately on a linear branch off `main`. `git format-patch` skips merge commits and their conflict resolutions. Export only from a clean working tree:
 

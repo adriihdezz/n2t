@@ -279,7 +279,7 @@ Mem  [<span class="t-dir">||||||</span>             3.2G/16G]
       <div class="wrap">
         <div class="eyebrow">Quickstart &amp; docs</div>
         <h2 class="sec-title">Start your first session</h2>
-        <p class="sec-sub">Pre-alpha open-source release for developers. Download the single-file executable ZIP (<code>./n2t</code> to run, <code>unzip n2t</code> for source), or clone from GitHub and build with <code>make programs</code>.</p>
+        <p class="sec-sub">Pre-alpha nightly build from main. Download the single-file executable ZIP (<code>./n2t</code> to run, <code>unzip n2t</code> for source), or clone from GitHub and build with <code>make programs</code>.</p>
         <div class="start-grid">
           <div class="code-wrap">
             <div class="code-head">
@@ -287,7 +287,7 @@ Mem  [<span class="t-dir">||||||</span>             3.2G/16G]
               <button type="button" id="copy-btn" aria-live="polite">Copy</button>
             </div>
 <pre class="code-block" id="clone-cmd"><span class="t-dim"># Option 1: Single-file executable ZIP (checks deps, builds once, then runs)</span>
-curl -fLO https://github.com/hugoocoto/n2t/releases/latest/download/n2t &amp;&amp;
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t &amp;&amp;
 chmod +x n2t &amp;&amp; ./n2t term --name work
 <span class="t-dim"># Run `unzip n2t` anytime to extract the full source tree</span>
 
@@ -298,7 +298,7 @@ cd n2t &amp;&amp; make -j4 programs &amp;&amp; ./build/n2t term --name work
 <span class="t-dim"># Detach with Ctrl+Space, then d · Reconnect with: n2t attach work</span></pre>
           </div>
           <div class="doc-list">
-            <a class="doc-link" href="https://github.com/hugoocoto/n2t/releases/latest">Latest Release (Executable ZIP)</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/releases/tag/nightly">Nightly (Executable ZIP)</a>
             <a class="doc-link" href="https://github.com/hugoocoto/n2t#dependencies">Dependencies &amp; README</a>
             <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md">User &amp; Developer Guide</a>
             <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>

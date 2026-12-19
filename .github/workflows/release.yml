@@ -1,75 +1,52 @@
-name: Release Executable ZIP
+name: Release
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (defaults to latest v* tag)"
-        required: false
-        type: string
+    branches: [main]
+
+concurrency: release-main
 
 permissions:
   contents: write
+  pull-requests: write
+  issues: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve tag
-        id: tag
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            tag="$INPUT_TAG"
-            if [[ -z "$tag" ]]; then
-              tag=$(git describe --tags --abbrev=0 --match 'v*')
-            fi
-          else
-            tag="$REF_NAME"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout resolved tag
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
-
-      - name: Ensure Info-ZIP is installed
-        run: command -v zip >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y zip unzip)
-
-      - name: Build release packages
+      - name: Build and verify executable ZIP
         run: |
           make package
           sha256sum -c n2t.sha256 n2t-source.zip.sha256
           unzip -tq ./n2t
 
-      - name: Publish GitHub Release
+      - name: Publish rolling nightly
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
-            gh release edit "$TAG" --latest
+          assets=(n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256)
+          notes="Built from $GITHUB_SHA on main."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
+              -f sha="$GITHUB_SHA" -F force=true
+            gh release upload nightly --clobber "${assets[@]}"
+            gh release edit nightly --notes "$notes" --prerelease --latest=false
           else
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --latest \
-              --generate-notes \
-              n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
+            gh release create nightly --target "$GITHUB_SHA" --title Nightly \
+              --notes "$notes" --prerelease --latest=false "${assets[@]}"
           fi
+
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+
+      - name: Attach packages to the versioned release
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh release upload "$TAG" n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
