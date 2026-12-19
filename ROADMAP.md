@@ -37,6 +37,10 @@
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional
   Lua-controlled transitions for Overview, group switches and dialogs.
+- [ ] **Logging and crash reports.** Write bounded server, GUI and plugin logs
+  to `$XDG_STATE_HOME/n2t/` instead of discarding daemon `stderr` to
+  `/dev/null`, and record crash signals (`SIGSEGV`/`SIGABRT`) with backtraces
+  and exit reasons.
 
 ## Research-driven improvements (proposed)
 

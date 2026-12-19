@@ -2,7 +2,7 @@
 
 Run terminals, Wayland/X11 apps, and GPU-rendered games in persistent, shareable tabs — locally or over SSH.
 
-![n2t overview](site/assets/screenshot.png)
+[![n2t demo showing a terminal, PDF, Helium, VLC, and Balatro in live tabs](site/assets/demo.webp)](site/assets/demo.mp4)
 
 ## Quick start
 
