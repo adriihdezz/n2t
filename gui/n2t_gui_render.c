@@ -1496,7 +1496,7 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t id, int w, int h)
 }
 
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
-                            const char *status, const n2t_origin *origin)
+                            const char *status, const n2t_origin *origin, const n2t_gui_stats *stats)
 {
     if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
     SDL_Renderer *out = r->sdl;
@@ -1507,6 +1507,17 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
                  root ? render_fitted(r, root, w, content.h) : n2t_gui_renderer_desktop(r);
         if (!SDL_SetRenderViewport(out, NULL)) return -EIO;
         if (rc) return rc;
+    }
+    if (stats && *stats->fps && content.h) {
+        int scale = w >= 480 && content.h >= 120 ? 2 : 1;
+        int x = SDL_max(0, w / scale - 136), y = content.y / scale + 4;
+        bool ok = SDL_SetRenderScale(out, scale, scale) &&
+                  fill(out, (SDL_Rect){x, y, 132, 32}, 0x101820ff) &&
+                  color(out, 0xffffffff) &&
+                  SDL_RenderDebugText(out, x + 6, y + 4, stats->fps) &&
+                  SDL_RenderDebugText(out, x + 6, y + 12, stats->frame) &&
+                  SDL_RenderDebugText(out, x + 6, y + 20, stats->ping);
+        if (!SDL_SetRenderScale(out, 1, 1) || !ok) return -EIO;
     }
     /* Paint trusted pixels last, outside the destination viewport. */
     if (content.y) {

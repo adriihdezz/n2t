@@ -27,6 +27,15 @@
 #endif
 
 typedef struct {
+    bool enabled, pending;
+    Uint64 start, last, gap, sent, rtt;
+    unsigned frames;
+    n2t_gui_stats text;
+} viewer_stats;
+
+typedef struct {
+    viewer_stats stats;
+    bool stats_key;
     n2t_gui_config cfg;
     n2t_origin origin;
 #ifndef __EMSCRIPTEN__
@@ -74,6 +83,30 @@ static SDL_AppResult failure(const char *where, int rc)
     return SDL_APP_FAILURE;
 }
 
+static int update_stats(app *a, Uint64 now)
+{
+    viewer_stats *s = &a->stats;
+    Uint64 elapsed = now - s->start;
+    if (s->start && elapsed < SDL_NS_PER_SECOND) return 0;
+
+    n2t_gui_stats *text = &s->text;
+    snprintf(text->fps, sizeof text->fps, "FPS   %6.1f", elapsed ? s->frames * 1e9 / elapsed : 0);
+    if (s->frames && s->gap)
+        snprintf(text->frame, sizeof text->frame, "Frame %6.1f ms", s->gap / 1e6);
+    else strcpy(text->frame, "Frame     -- ms");
+    if (s->rtt)
+        snprintf(text->ping, sizeof text->ping, "Ping  %6.1f ms", s->rtt / 1e6);
+    else strcpy(text->ping, "Ping      -- ms");
+    s->frames = 0;
+    s->start = now;
+    s->rtt = 0;
+    a->dirty = true;
+    if (s->sent && now - s->sent < 5 * SDL_NS_PER_SECOND) return 0;
+    /* Count down from UINT64_MAX to stay separate from focus nonces. */
+    s->sent = now;
+    return n2t_client_ping(a->client, ~now);
+}
+
 static int present(app *a)
 {
     int w, h;
@@ -84,7 +117,17 @@ static int present(app *a)
         !a->ready ? "Connecting..." :
         a->desktop ? "Waiting for a desktop..." :
         a->session || a->cfg.surface_id ? "Waiting for a surface..." : "Waiting for a session...";
-    return n2t_gui_renderer_viewer(a->renderer, a->root, w, h, status, &a->origin);
+    viewer_stats *s = &a->stats;
+    int rc = n2t_gui_renderer_viewer(a->renderer, a->root, w, h, status, &a->origin,
+                                     s->enabled ? &s->text : NULL);
+    if (!rc && s->pending && !status && h > n2t_gui_origin_height(&a->origin)) {
+        Uint64 now = SDL_GetTicksNS();
+        if (s->last) s->gap = now - s->last;
+        s->last = now;
+        ++s->frames;
+    }
+    s->pending = false;
+    return rc;
 }
 
 static int desktop_event(app *a, n2t_gui_mapped_event *e)
@@ -291,17 +334,22 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
     if (a->shm_buffer && (id != a->shm_stream ||
         (h.opcode != N2T_OP_SHM_DAMAGE && h.opcode != N2T_OP_FRAME_COMMIT)))
         return -EPROTO;
+    if (h.opcode == N2T_OP_PONG) {
+        DECODE(pong);
+        if (id || h.flags) return -EPROTO;
+        if (a->stats.sent && m.nonce == ~a->stats.sent) {
+            a->stats.rtt = SDL_GetTicksNS() - a->stats.sent;
+            a->stats.sent = 0;
+            return 0;
+        }
+        if (!a->desktop || !a->focus_pending || m.nonce != a->focus_nonce) return 0;
+        a->focus_pending = false;
+        a->desktop_focused = true;
+        return a->clipboard.host_changed ? sync_clipboard(a) : 0;
+    }
     /* An output has no direct session or surface controls. */
     if (a->desktop) {
         switch (h.opcode) {
-        case N2T_OP_PONG: {
-            DECODE(pong);
-            if (id || h.flags) return -EPROTO;
-            if (!a->focus_pending || m.nonce != a->focus_nonce) return 0;
-            a->focus_pending = false;
-            a->desktop_focused = true;
-            return a->clipboard.host_changed ? sync_clipboard(a) : 0;
-        }
         case N2T_OP_DESKTOP_SCENE: {
             DECODE(desktop_scene);
             if (id || h.flags || m.revision < a->revision || m.input_epoch < a->input_epoch)
@@ -504,7 +552,10 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         }
 #endif
         if (!rc) rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
-        if (!rc && (a->desktop || a->root)) a->dirty = true;
+        if (!rc && (a->desktop || a->root)) {
+            a->dirty = true;
+            a->stats.pending = a->stats.enabled;
+        }
         return rc;
     }
     default:
@@ -679,6 +730,19 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 {
     app *a = appstate;
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return SDL_APP_SUCCESS;
+    if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) a->stats_key = false;
+    if ((event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) &&
+        event->key.scancode == SDL_SCANCODE_F) {
+        if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+            n2t_gui_map_mods(event->key.mod) == (N2T_MOD_CTRL | N2T_MOD_SHIFT)) {
+            a->stats = (viewer_stats){.enabled = !a->stats.enabled};
+            a->stats_key = a->dirty = true;
+        }
+        if (a->stats_key) {
+            if (event->type == SDL_EVENT_KEY_UP) a->stats_key = false;
+            return SDL_APP_CONTINUE;
+        }
+    }
     if (event->type == SDL_EVENT_WINDOW_EXPOSED) a->dirty = true;
 #ifndef __EMSCRIPTEN__
     if (a->hide_mouse) {
@@ -846,6 +910,7 @@ static void reset_viewer(app *a)
     a->clipboard.host_changed = false;
     cancel_handshake(a);
     a->deadline = a->stable = 0;
+    a->stats = (viewer_stats){.enabled = a->stats.enabled};
     n2t_client_destroy(a->client);
     a->client = NULL;
     a->shm_buffer = 0;
@@ -1073,6 +1138,8 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             if (rc) return transport_error(a, n2t_opcode_name(h.opcode), rc);
         } while (received < 128);
     }
+    if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS())))
+        return transport_error(a, "ping", rc);
     rc = n2t_client_flush(c, 0);
     if (rc && rc != -EAGAIN) return transport_error(a, "flush", rc);
     if (a->dirty) {

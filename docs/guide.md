@@ -182,6 +182,8 @@ The external examples require Python 3. To try the [counter](../examples/externa
 
 The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Click a tab to switch to it, or drag and drop it along the bar to reorder tabs. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
 
+Press **Ctrl+Shift+F** to toggle performance stats in the top-right corner of the SDL window. The viewer reserves this shortcut. Once per second, **FPS** shows how many times per second the window presented new app content, **Frame** shows the latest gap between those presentations, and **Ping** shows the round trip to the connected n2t server. Ping excludes app rendering and display time. Multiple updates presented together count as one frame. An idle window shows zero FPS and a dash for frame time.
+
 With SDL 3.4+, pinch on the touchpad to zoom in apps that support Ctrl+scroll.
 
 By default, **Leader** means **Ctrl+Space**. Press and release it, then press a command key within three seconds. Use `--prefix C-b` to change the prefix.

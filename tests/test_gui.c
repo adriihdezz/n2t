@@ -1018,6 +1018,43 @@ static void test_empty_release(app *a, n2t_client *peer)
     CHECK(pointer.action == N2T_POINTER_ACTION_LEAVE);
 }
 
+static void test_stats(app *a, n2t_client *peer)
+{
+    SDL_Event key = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_F,
+                             .mod = SDL_KMOD_CTRL | SDL_KMOD_SHIFT}};
+    CHECK(SDL_AppEvent(a, &key) == SDL_APP_CONTINUE && a->stats.enabled);
+    key.key.repeat = true;
+    CHECK(SDL_AppEvent(a, &key) == SDL_APP_CONTINUE && a->stats.enabled);
+    key.type = SDL_EVENT_KEY_UP;
+    key.key.mod = 0;
+    CHECK(SDL_AppEvent(a, &key) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE && !a->stats.frames);
+    n2t_bytes data = receive_event(peer, 0, N2T_OP_PING);
+    n2t_header pong = {.opcode = N2T_OP_PONG};
+    CHECK(!dispatch(a, pong, data.data, data.len, NULL) && !a->stats.sent);
+
+    CHECK(!n2t_client_frame_commit(peer, ROOT, 40));
+    CHECK(!n2t_client_frame_commit(peer, ROOT, 41));
+    CHECK(!n2t_client_flush(peer, 0));
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE && a->stats.frames == 1);
+    receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+    receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+    CHECK(!present(a) && a->stats.frames == 1);
+    a->stats.gap = 16500000;
+    a->stats.rtt = 2500000;
+    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND));
+    CHECK(strstr(a->stats.text.fps, "1.0") && strstr(a->stats.text.frame, "16.5 ms") &&
+          strstr(a->stats.text.ping, "2.5 ms"));
+    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND));
+    CHECK(strstr(a->stats.text.fps, "0.0") && !strstr(a->stats.text.frame, "16.5 ms"));
+    CHECK(!n2t_client_flush(a->client, 0));
+    receive_event(peer, 0, N2T_OP_PING);
+    key.type = SDL_EVENT_KEY_DOWN;
+    key.key.mod = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
+    key.key.repeat = false;
+    CHECK(SDL_AppEvent(a, &key) == SDL_APP_CONTINUE && !a->stats.enabled);
+}
+
 static void test_viewer_wait(app *a, n2t_client *peer)
 {
     delays = waits = 0;
@@ -1134,6 +1171,8 @@ static void test_callbacks(void)
     test_restore_write(a, peer);
     test_clipboard_wire(a, peer);
     int title_fd = test_titles(a);
+    a->origin = n2t_origin_parse("unix://", false);
+    test_stats(a, peer);
     test_empty_release(a, peer);
     test_viewer_wait(a, peer);
 
@@ -1842,7 +1881,7 @@ static void test_desktop(SDL_Renderer *out)
     for (size_t i = 0; i < SDL_arraysize(viewer_cases); ++i) {
         n2t_origin origin = n2t_origin_parse(viewer_cases[i].uri, viewer_cases[i].read_only);
         int top = viewer_cases[i].top;
-        CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &origin));
+        CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
         s = SDL_RenderReadPixels(out, NULL);
         CHECK(s);
         for (int y = 0; y < top; ++y)
@@ -1855,17 +1894,25 @@ static void test_desktop(SDL_Renderer *out)
     }
 
     n2t_origin origin = n2t_origin_parse("ssh://dev", false);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, NULL));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, WIDTH - 1, 0, origin.color);
     expect_pixel(s, WIDTH / 2, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE0A);
     expect_pixel(s, 0, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE00);
     SDL_DestroySurface(s);
-    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin,
+                                   &(n2t_gui_stats){"FPS", "Frame", "Ping"}));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, 0, 0, origin.color);
+    for (int row = 0; row < 3; row++) {
+        bool ink = false;
+        for (int y = 0; y < 8; y++)
+            for (int x = 30; x < 38; x++)
+                ink |= pixel(s, x, 12 + row * 8 + y) == 0xffffffff;
+        CHECK(ink);
+    }
     SDL_DestroySurface(s);
 
     root.generation++;

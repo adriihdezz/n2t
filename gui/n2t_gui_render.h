@@ -69,8 +69,12 @@ int n2t_gui_renderer_fixed(n2t_gui_renderer *r, uint32_t id, SDL_Rect rect, int 
 int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t root_surface_id, int viewport_w,
                              int viewport_h);
 
+typedef struct {
+    char fps[32], frame[32], ping[32];
+} n2t_gui_stats;
+
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
-                            const char *status, const n2t_origin *origin);
+                            const char *status, const n2t_origin *origin, const n2t_gui_stats *stats);
 
 #endif
