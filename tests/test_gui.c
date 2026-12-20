@@ -70,10 +70,43 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
 
 /* The socket pair has no handshake, and the hidden window has no system clipboard. */
 static SDL_Window *keyboard_focus;
-#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = N2T_MAX_PAYLOAD_LEN})
+static int clipboard_writes, desktop_copies;
+static bool has_text = true, write_ok = true;
+static uint64_t copy_revision, copy_epoch;
+static uint32_t payload_limit = N2T_MAX_PAYLOAD_LEN;
+static const char *host_text = "copied";
+
+static bool set_clipboard(const char *text)
+{
+    CHECK(!strcmp(text, "copied"));
+    ++clipboard_writes;
+    return write_ok;
+}
+
+static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
+{
+    if (input->kind == N2T_OP_FOCUS_EVENT) {
+        n2t_focus_event focus;
+        CHECK(n2t_decode_focus_event(&focus, input->body.data, input->body.len) == (int)input->body.len);
+        CHECK(focus.focused == (keyboard_focus != NULL));
+        return 0;
+    }
+    CHECK(client && input->kind == N2T_OP_CLIPBOARD_SET);
+    copy_revision = input->revision;
+    copy_epoch = input->input_epoch;
+    n2t_clipboard_set set;
+    CHECK(n2t_decode_clipboard_set(&set, input->body.data, input->body.len) == (int)input->body.len);
+    CHECK(set.data.len == 4 && !memcmp(set.data.data, "host", 4));
+    ++desktop_copies;
+    return 0;
+}
+
+#define n2t_client_desktop_input desktop_copy
+#define SDL_SetClipboardText set_clipboard
+#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = payload_limit})
 #define SDL_GetKeyboardFocus() keyboard_focus
-#define SDL_HasClipboardText() true
-#define SDL_GetClipboardText() SDL_strdup("copied")
+#define SDL_HasClipboardText() has_text
+#define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
 #define SDL_Delay record_delay
 #define n2t_client_step viewer_step
 #define n2t_client_poll_frame viewer_poll
@@ -89,6 +122,8 @@ static SDL_Window *keyboard_focus;
 #undef n2t_client_get_info
 #undef SDL_HasClipboardText
 #undef SDL_GetClipboardText
+#undef SDL_SetClipboardText
+#undef n2t_client_desktop_input
 
 static void check_theme(n2t_theme t)
 {
@@ -334,13 +369,15 @@ static void test_paste(void)
     clip.outstanding = 1;
     ++clip.generation;
     CHECK(!n2t_gui_take_paste(&clip, gesture, text, 128, true, &out));
-    CHECK(!n2t_gui_clipboard_reply(&clip));
+    CHECK(!n2t_gui_clipboard_reply(&clip, false));
     /* Refocus before the old GET completes. Only the latest reply may apply. */
     clip.outstanding = 2;
     clip.requested = ++clip.generation;
-    CHECK(!n2t_gui_clipboard_reply(&clip));
-    CHECK(n2t_gui_clipboard_reply(&clip));
-    CHECK(!n2t_gui_clipboard_reply(&clip));
+    CHECK(!n2t_gui_clipboard_reply(&clip, false));
+    CHECK(!n2t_gui_clipboard_reply(&clip, false));
+    CHECK(!clip.outstanding && !n2t_gui_clipboard_reply(&clip, true));
+    clip.outstanding = 1;
+    CHECK(n2t_gui_clipboard_reply(&clip, true));
 }
 
 static void test_input(void)
@@ -737,7 +774,23 @@ static void test_clipboard_wire(app *a, n2t_client *peer)
     keyboard_focus = a->window;
     CHECK(SDL_AppEvent(a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
     SDL_Event update = {.clipboard = {.type = SDL_EVENT_CLIPBOARD_UPDATE, .owner = false}};
+    uint8_t buf[128];
+    n2t_clipboard_set push = {{"text/plain", 10}, {(const uint8_t *)"copied", 6}};
+    int len = n2t_encode_clipboard_set(buf, sizeof buf, &push);
+    n2t_header h = {.opcode = N2T_OP_CLIPBOARD_SET, .target_id = ROOT};
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL) && clipboard_writes == 1);
+    CHECK(a->clipboard.outstanding == 1);
+    host_text = "newest";
+    payload_limit = 32 + 5;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && !a->clipboard.host_changed);
+    payload_limit = 32 + 6;
     CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE);
+    payload_limit = N2T_MAX_PAYLOAD_LEN;
+    h.opcode = N2T_OP_CLIPBOARD_DATA;
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 1);
+    CHECK(!a->clipboard.outstanding);
+    h.opcode = N2T_OP_CLIPBOARD_SET;
+    host_text = "copied";
     keyboard_focus = NULL;
     CHECK(!n2t_client_flush(a->client, 0));
     receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
@@ -750,7 +803,160 @@ static void test_clipboard_wire(app *a, n2t_client *peer)
     n2t_clipboard_set set;
     CHECK(n2t_decode_clipboard_set(&set, data.data, data.len) == (int)data.len);
     CHECK(set.mime.len == sizeof expected - 1 && !memcmp(set.mime.data, expected, set.mime.len));
-    CHECK(set.data.len == 6 && !memcmp(set.data.data, "copied", 6));
+    CHECK(set.data.len == 6 && !memcmp(set.data.data, "newest", 6));
+
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 1);
+    keyboard_focus = a->window;
+    buf[4] = 'X';
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 1);
+    buf[4] = 't';
+    buf[len - 1] = 0xff;
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 1);
+    buf[len - 1] = 'd';
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 2);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0) && !n2t_client_step(peer, 0));
+
+    write_ok = false;
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 3 && !a->clipboard.pushed);
+    write_ok = true;
+
+    a->desktop = true;
+    SDL_Event gained = {.type = SDL_EVENT_WINDOW_FOCUS_GAINED};
+    SDL_Event lost = {.type = SDL_EVENT_WINDOW_FOCUS_LOST};
+    CHECK(SDL_AppEvent(a, &gained) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0));
+    data = receive_event(peer, 0, N2T_OP_PING);
+    n2t_header pong = {.opcode = N2T_OP_PONG};
+    uint8_t previous[8];
+    CHECK(data.len == sizeof previous);
+    memcpy(previous, data.data, sizeof previous);
+    CHECK(!dispatch(a, pong, previous, sizeof previous, NULL));
+    a->revision = 1;
+    a->desktop_has_layers = true;
+    h.target_id = TILES;
+    CHECK(!dispatch(a, h, buf, len, NULL) && clipboard_writes == 4);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && !desktop_copies);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && !desktop_copies);
+    host_text = "host";
+    a->revision = 0;
+    a->desktop_has_layers = false;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && !desktop_copies);
+    CHECK(a->clipboard.host_changed);
+    n2t_desktop_scene scene = {.revision = 6, .input_epoch = 2, .width = 8, .height = 4, .scale = 1};
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    h = (n2t_header){.opcode = N2T_OP_DESKTOP_SCENE};
+    payload_limit = 54 + 4;
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(!desktop_copies && a->clipboard.host_changed && !a->clipboard_bound);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && !desktop_copies);
+    uint8_t layer[40], node[44];
+    CHECK(n2t_encode_desktop_layer(layer, sizeof layer,
+          &(n2t_desktop_layer){1, ROOT, 0, 0, 8, 4, 0, 0, 8, 4}) == 40);
+    CHECK(n2t_encode_desktop_node(node, sizeof node,
+          &(n2t_desktop_node){ROOT, 1, 0, 0, 0, 8, 4, 8, 4, 1}) == 44);
+    scene.revision = 7;
+    scene.input_epoch = 3;
+    scene.layers = (n2t_bytes){layer, sizeof layer};
+    scene.nodes = (n2t_bytes){node, sizeof node};
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(desktop_copies == 1 && !a->clipboard.host_changed);
+    CHECK(copy_revision == 7 && copy_epoch == 3);
+    payload_limit = 54 + 3;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && desktop_copies == 1);
+    CHECK(!a->clipboard.host_changed);
+    payload_limit = N2T_MAX_PAYLOAD_LEN;
+
+    /* Retry unavailable text and a failed read within the same epoch. */
+    has_text = false;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && a->clipboard.host_changed);
+    has_text = true;
+    host_text = NULL;
+    CHECK(!dispatch(a, h, buf, len, NULL) && a->clipboard.host_changed);
+    host_text = "host";
+    CHECK(!dispatch(a, h, buf, len, NULL) && !a->clipboard.host_changed);
+    CHECK(desktop_copies == 2 && copy_epoch == 3);
+
+    /* A failed focused read must not follow an application switch. */
+    host_text = NULL;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && a->clipboard.host_changed);
+    host_text = "host";
+    scene.revision = 8;
+    scene.input_epoch = 4;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(!a->clipboard.host_changed && desktop_copies == 2);
+
+    /* A delayed tab switch arrives before the blur and refocus scenes. */
+    keyboard_focus = NULL;
+    CHECK(SDL_AppEvent(a, &lost) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(a, &lost) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && a->clipboard.host_changed);
+    keyboard_focus = a->window;
+    CHECK(SDL_AppEvent(a, &gained) == SDL_APP_CONTINUE);
+    CHECK(!dispatch(a, h, buf, len, NULL) && a->clipboard.host_changed && desktop_copies == 2);
+    uint8_t delayed[64];
+    int push_len = n2t_encode_clipboard_set(delayed, sizeof delayed, &push);
+    n2t_header incoming = {.opcode = N2T_OP_CLIPBOARD_SET, .target_id = TILES};
+    CHECK(push_len > 0 && !dispatch(a, incoming, delayed, push_len, NULL));
+    CHECK(clipboard_writes == 4 && a->clipboard.host_changed);
+    scene.revision = 9;
+    scene.input_epoch = 5;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(a->clipboard.host_changed && desktop_copies == 2);
+    scene.revision = 10;
+    scene.input_epoch = 6;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    scene.revision = 11;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(!dispatch(a, pong, previous, sizeof previous, NULL));
+    CHECK(a->clipboard.host_changed && desktop_copies == 2);
+    CHECK(!n2t_client_flush(a->client, 0));
+    data = receive_event(peer, 0, N2T_OP_PING);
+    CHECK(!dispatch(a, pong, data.data, data.len, NULL));
+    CHECK(!a->clipboard.host_changed && desktop_copies == 3 && copy_revision == 11 && copy_epoch == 6);
+
+    /* A later tab switch must not replay the host copy. */
+    scene.revision = 12;
+    scene.input_epoch = 7;
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+    CHECK(desktop_copies == 3 && !a->clipboard.host_changed);
+    CHECK(!dispatch(a, incoming, delayed, push_len, NULL) && clipboard_writes == 5);
+
+    a->desktop = false;
+    a->revision = 0;
+    keyboard_focus = NULL;
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0) && !n2t_client_step(peer, 0));
+    keyboard_focus = a->window;
+    CHECK(SDL_AppEvent(a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0));
+    receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
+    data = receive_event(peer, ROOT, N2T_OP_CLIPBOARD_SET);
+    CHECK(n2t_decode_clipboard_set(&set, data.data, data.len) == (int)data.len);
+    CHECK(set.data.len == 4 && !memcmp(set.data.data, "host", 4));
+
+    /* A cleared or non-text clipboard must not block later focus requests. */
+    has_text = false;
+    keyboard_focus = NULL;
+    CHECK(SDL_AppEvent(a, &lost) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(a, &update) == SDL_APP_CONTINUE && a->clipboard.host_changed);
+    keyboard_focus = a->window;
+    CHECK(SDL_AppEvent(a, &gained) == SDL_APP_CONTINUE && !a->clipboard.host_changed);
+    keyboard_focus = NULL;
+    CHECK(SDL_AppEvent(a, &lost) == SDL_APP_CONTINUE);
+    keyboard_focus = a->window;
+    CHECK(SDL_AppEvent(a, &gained) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a->client, 0));
+    for (int i = 0; i < 4; ++i) receive_event(peer, ROOT, N2T_OP_FOCUS_EVENT);
+    receive_event(peer, ROOT, N2T_OP_CLIPBOARD_GET);
+    has_text = true;
+    keyboard_focus = NULL;
 }
 
 static void test_restore_write(app *a, n2t_client *peer)
@@ -965,6 +1171,36 @@ static SDL_Surface *snapshot(n2t_gui_renderer *r, SDL_Renderer *out)
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     return s;
+}
+
+static void test_partial_shm_damage(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    uint8_t rgba[WIDTH * HEIGHT * 4];
+    _Static_assert(sizeof rgba % 4096 == 0, "SHM must end on a page boundary");
+    memset(rgba, 0xff, sizeof rgba);
+    n2t_raster_tile tile = {.w = WIDTH, .h = HEIGHT, .stride = WIDTH * 4,
+                            .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {rgba, sizeof rgba}};
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, WIDTH, HEIGHT));
+    CHECK(!n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile));
+
+    n2t_shm_attach a = {.buffer_id = 1, .width = WIDTH, .height = HEIGHT,
+                        .stride = WIDTH * 4, .size = sizeof rgba, .format = N2T_PIXEL_FORMAT_RGBA8};
+    int fd = n2t_shm_snapshot_fd(a.size);
+    CHECK(fd >= 0);
+    for (size_t i = 0; i < sizeof rgba; i += 4)
+        rgba[i] = 0;
+    CHECK(pwrite(fd, rgba, sizeof rgba, 0) == sizeof rgba);
+    CHECK(!n2t_shm_publish(fd));
+    CHECK(!n2t_gui_renderer_apply_shm_attach(r, ROOT, &a, fd));
+    n2t_shm_damage d = {.buffer_id = 1, .x = 62, .w = WIDTH - 62, .h = HEIGHT, .sequence = 1};
+    CHECK(!n2t_gui_renderer_apply_shm_damage(r, ROOT, &d));
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    SDL_Surface *s = snapshot(r, out);
+    for (int y = 0; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+            expect_pixel(s, x, y, x < d.x ? 0xffffffff : 0x00ffffff);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
 }
 
 static void test_zstd_replay(n2t_gui_renderer *r, SDL_Renderer *out)
@@ -1760,6 +1996,7 @@ static void test_render(void)
     expect_pixel(s, 25, 5, N2T_GOGH_BASE00);
     SDL_DestroySurface(s);
     test_retained_raster(r, out);
+    test_partial_shm_damage(r, out);
     test_zstd_replay(r, out);
     test_retained_draw_lists(r, out);
     test_blank_runs(r, out);

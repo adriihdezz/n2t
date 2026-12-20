@@ -240,18 +240,30 @@ void picker_tests()
         tap(XK_Escape);
         f.terminal();
         CHECK(f.single() == original);
+        Rows prior{original};
         auto select_folder = [&] {
             open_folder();
             type("lilac");
             tap(XK_Return);
             wait_for([] { return !picker_selected() && pixels(orange) > 100; }, "folder tab");
             CHECK(only_window() == w);
+            auto rows = f.sessions();
+            CHECK(rows.size() == prior.size() + 1);
+            for (auto &old : prior) {
+                auto it = std::find_if(rows.begin(), rows.end(), [&](const Row &r) {
+                    return r["id"] == old["id"];
+                });
+                CHECK(it != rows.end() && (*it)["persistent"] == old["persistent"]);
+                rows.erase(it);
+            }
+            auto &term = rows.front();
+            CHECK(term["program"] == "term" && term["persistent"] == false);
+            CHECK(term["name"] != folder.filename().string());
+            for (auto &old : prior)
+                CHECK(term["id"] != old["id"]);
+            prior.push_back(term);
         };
         select_folder();
-        auto rows = f.sessions();
-        CHECK(rows.size() == 2);
-        auto &term = rows[0]["id"] == original["id"] ? rows[1] : rows[0];
-        CHECK(term["program"] == "term" && term["name"] == "lilac.dev" && term["persistent"] == false);
         shortcut('1');
         wait_for([] { return pixels(green) > 100; }, "original terminal frame");
         tap(XK_Return);
@@ -261,9 +273,8 @@ void picker_tests()
         select_folder();
         tap(XK_Return);
         wait_for([&] { return fs::exists(input) && lines(read_file(input)) == Args{f.cwd, folder}; },
-                 "input in original then reused tab");
-        CHECK(lines(read_file(f.root / "started")) == Args{f.cwd, folder});
-        CHECK(same(f.sessions(), rows));
+                 "input in original then second folder tab");
+        CHECK(lines(read_file(f.root / "started")) == Args{f.cwd, folder, folder});
     });
     test("Image without a path", [] {
         Picker f;

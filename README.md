@@ -21,7 +21,7 @@ Run `./n2t --headless` (or set `N2T_HEADLESS=1`) to build the core and terminal 
 On Termux, install the packaged Ghostty library and point the launcher at it on the first run.
 
 ```sh
-pkg install openssh unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libghostty-vt
+pkg install openssh unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
 GHOSTTY="$PREFIX" ./n2t --headless
 ```
 
@@ -75,8 +75,8 @@ sudo apt install unzip git build-essential pkg-config liblua5.4-dev libjsoncpp-d
 <summary>Manual build &amp; dependency breakdown</summary>
 
 - **Core (`make core`)**: C11 & C++17 compiler, `pkg-config`, `lua` (5.3+), `jsoncpp`, `liblz4`, `libzstd`, `libsodium`.
-- **Terminal (`make term`)** adds `n2t-term` and builds `libghostty-vt` with Zig from the pinned Ghostty source. The launcher fetches it with Git. Set `GHOSTTY` to an existing library prefix to skip both tools.
-- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `fontconfig`, `libpng`, `poppler-glib`, `cairo`.
+- **Terminal (`make term`)** requires `libpng` for [inline Kitty images](docs/guide.md#terminal-settings) and builds `libghostty-vt` with Zig from the pinned Ghostty source. The launcher fetches it with Git. To skip both tools, point the launcher’s `GHOSTTY` at a matching library prefix with Kitty graphics enabled. For [manual builds with a non-system prefix](docs/guide.md#private-installations), link the prefix into the build directory.
+- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `poppler-glib` and `cairo`. Install `fontconfig` for automatic font fallback.
 - **Optional bridges**:
   - `n2t-wl` (Wayland): `wayland`, `wayland-protocols`, `libxkbcommon`, `pixman` (+ `mesa`/`libdrm` for DMA-BUF).
   - `n2t-x11` (X11): `xorg-server-xvfb`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.

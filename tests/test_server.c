@@ -342,6 +342,8 @@ static void handshake_named(peer *p, uint8_t role, bool shm, uint32_t limit, uin
     CHECK(ack.caps == caps);
     EXPECT(p, CAPABILITIES, 0, capabilities, caps, N2T_MAX_PAYLOAD_LEN);
     SEND(p, CAPABILITIES, 0, capabilities, caps, limit);
+    if (caps & N2T_CAP_DESKTOP_LAYOUT)
+        receive(p, N2T_OP_DESKTOP_EVENT, 0);
     ping(p);
 }
 
@@ -997,8 +999,24 @@ static void multiplayer(peer *owner, peer *v, uint32_t id)
 
     SEND(a, FOCUS_EVENT, id, focus_event, 1);
     EXPECT(owner, FOCUS_EVENT, id, focus_event, 1);
+    const uint8_t copy[] = "live";
+    SEND(owner, CLIPBOARD_SET, id, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    EXPECT(a, CLIPBOARD_SET, id, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    quiet(b);
     SEND(b, FOCUS_EVENT, id, focus_event, 1);
+    /* A copies while B holds the most recent focus. The owner names no viewer. */
+    SEND(a, KEY_EVENT, id, key_event, 6, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    EXPECT(owner, KEY_EVENT, id, key_event, 6, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    const uint8_t shared[] = "both";
+    SEND(owner, CLIPBOARD_SET, id, clipboard_set, STR("text/plain;charset=utf-8"), {shared, 4});
+    quiet(a);
+    quiet(b);
+    SEND(a, CLIPBOARD_GET, id, clipboard_get, STR("text/plain;charset=utf-8"));
+    EXPECT(a, CLIPBOARD_DATA, id, clipboard_data, STR("text/plain;charset=utf-8"), {shared, 4});
     SEND(a, FOCUS_EVENT, id, focus_event, 0);
+    SEND(owner, CLIPBOARD_SET, id, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    EXPECT(b, CLIPBOARD_SET, id, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    quiet(a);
     quiet(owner);
     SEND(b, FOCUS_EVENT, id, focus_event, 0);
     EXPECT(owner, FOCUS_EVENT, id, focus_event, 0);
@@ -1249,6 +1267,364 @@ static void test_initial_policy(void)
     disconnect_peer(&v);
     disconnect_peer(&owner);
     n2t_server_destroy(server);
+}
+
+static void expect_resize(peer *owner, uint32_t id, unsigned size)
+{
+    EXPECT(owner, SURFACE_CONFIGURE, id, surface_configure, size, size, 1);
+    EXPECT(owner, RESIZE_EVENT, id, resize_event, size, size, 1);
+}
+
+static void test_resize_votes(void)
+{
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN), a = raw(N2T_CLIENT_ROLE_VIEWER),
+         b = raw(N2T_CLIENT_ROLE_VIEWER);
+    uint32_t room = create_session(&owner), id = create_surface(&owner, room, 8, 8);
+    SEND(&a, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&a, RESIZE_EVENT, id, resize_event, 12, 12, 1);
+    expect_resize(&owner, id, 12);
+    SEND(&b, FOCUS_EVENT, id, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, id, focus_event, 1);
+    SEND(&b, RESIZE_EVENT, id, resize_event, 6, 6, 1);
+    expect_resize(&owner, id, 6);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 1);
+    EXPECT(&owner, FOCUS_EVENT, id, focus_event, 0);
+    expect_resize(&owner, id, 12);
+
+    SEND(&owner, SHARE_POLICY, room, share_policy, 0, N2T_RESIZE_POLICY_MIN);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 0);
+    expect_resize(&owner, id, 6);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 1);
+    expect_resize(&owner, id, 12);
+    SEND(&owner, SHARE_POLICY, room, share_policy, 1, N2T_RESIZE_POLICY_MIN);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 0);
+    quiet(&owner);
+    SEND(&owner, SHARE_POLICY, room, share_policy, 0, N2T_RESIZE_POLICY_MIN);
+    expect_resize(&owner, id, 6);
+    disconnect_peer(&b);
+    expect_resize(&owner, id, 12);
+    SEND(&a, SESSION_ATTACH, room, session_attach, 1);
+    quiet(&owner);
+    disconnect_peer(&a);
+    disconnect_peer(&owner);
+}
+
+static void test_resize_composition(void)
+{
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN), a = raw(N2T_CLIENT_ROLE_VIEWER),
+         b = raw(N2T_CLIENT_ROLE_VIEWER);
+    uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
+    uint32_t parent = create_surface(&owner, room, 6, 6);
+    uint32_t child = create_surface(&owner, room, 4, 4);
+    uint32_t leaf = create_surface(&owner, room, 2, 2);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, parent, 0, 0, 6, 6, 1);
+    SEND(&owner, COMPOSE_EMBED, parent, compose_embed, child, 0, 0, 4, 4, 1);
+    SEND(&owner, COMPOSE_EMBED, child, compose_embed, leaf, 0, 0, 2, 2, 1);
+    SEND(&b, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&a, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&b, RESIZE_EVENT, child, resize_event, 5, 5, 1);
+    expect_resize(&owner, child, 5);
+    SEND(&a, RESIZE_EVENT, child, resize_event, 4, 4, 1);
+    expect_resize(&owner, child, 4);
+    SEND(&a, FOCUS_EVENT, root, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, root, focus_event, 1);
+    SEND(&a, RESIZE_EVENT, root, resize_event, 12, 12, 1);
+    expect_resize(&owner, root, 12);
+    SEND(&b, RESIZE_EVENT, root, resize_event, 8, 8, 1);
+    expect_resize(&owner, root, 12);
+    SEND(&b, FOCUS_EVENT, leaf, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, leaf, focus_event, 1);
+    expect_resize(&owner, root, 8);
+
+    SEND(&owner, COMPOSE_REMOVE, parent, compose_remove, child);
+    expect_resize(&owner, root, 12);
+    expect_resize(&owner, child, 5);
+    SEND(&owner, COMPOSE_EMBED, parent, compose_embed, child, 0, 0, 4, 4, 1);
+    expect_resize(&owner, root, 8);
+    /* Leaf focus now votes on the outer root, so the child returns to A's vote. */
+    expect_resize(&owner, child, 4);
+    uint8_t packet[N2T_HEADER_SIZE];
+    send_packet(&owner, N2T_OP_SURFACE_DESTROY, parent, 0, packet, 0);
+    expect_resize(&owner, child, 5);
+    expect_resize(&owner, root, 12);
+    disconnect_peer(&b);
+    disconnect_peer(&a);
+    disconnect_peer(&owner);
+}
+
+static void test_fixed_promotion(void)
+{
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
+    uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
+    uint32_t parent = create_surface(&owner, room, 6, 6);
+    uint32_t child = create_surface(&owner, room, 4, 4);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, parent, 0, 0, 6, 6, 1);
+    SEND(&owner, COMPOSE_EMBED, parent, compose_embed, child, 0, 0, 4, 4, 1);
+    SEND(&owner, SHARE_POLICY, room, share_policy, 0, N2T_RESIZE_POLICY_FIXED_SCALED);
+    quiet(&owner);
+    SEND(&owner, COMPOSE_REMOVE, parent, compose_remove, child);
+    expect_resize(&owner, child, 8);
+    uint8_t packet[N2T_HEADER_SIZE];
+    send_packet(&owner, N2T_OP_SURFACE_DESTROY, root, 0, packet, 0);
+    expect_resize(&owner, parent, 8);
+    disconnect_peer(&owner);
+}
+
+static peer desktop_peer(n2t_grant grant)
+{
+    peer p = {0};
+    n2t_transport *t;
+    CHECK(!n2t_transport_socketpair(&t, &p.io));
+    CHECK(!n2t_server_admit(server, t, &grant));
+    handshake_caps(&p, grant.role, true, N2T_MAX_PAYLOAD_LEN, grant.caps);
+    return p;
+}
+
+static void desktop_focus(peer *output, uint8_t focused)
+{
+    SEND(output, DESKTOP_INPUT, 0, desktop_input, 1, 1, N2T_OP_FOCUS_EVENT, {&focused, 1});
+}
+
+static void reject_desktop_copy(peer *output)
+{
+    uint8_t body[64];
+    int n = n2t_encode_clipboard_set(body, sizeof body,
+        &(n2t_clipboard_set){STR("text/plain;charset=utf-8"), {(const uint8_t *)"bad", 3}});
+    CHECK(n > 0);
+    /* Drain pending scenes so the rejection uses the current epoch. */
+    SEND(output, PING, 0, ping, 42);
+    n2t_desktop_scene scene = {0};
+    n2t_header h;
+    while ((h = receive_packet(output)).opcode == N2T_OP_DESKTOP_SCENE)
+        CHECK(n2t_decode_desktop_scene(&scene, output->body, h.payload_len) == (int)h.payload_len);
+    CHECK(h.opcode == N2T_OP_PONG && scene.input_epoch);
+    SEND(output, DESKTOP_INPUT, 0, desktop_input, scene.revision, scene.input_epoch,
+         N2T_OP_CLIPBOARD_SET, {body, n});
+    error_reply(output, N2T_OP_DESKTOP_INPUT, -EACCES);
+}
+
+static void test_readonly_desktop_copy(void)
+{
+    /* A private UI can hold writer focus even on a read-only output. */
+    peer reader = desktop_peer((n2t_grant){.view_id = 3, .role = N2T_CLIENT_ROLE_VIEWER,
+        .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT});
+    SEND(&reader, DESKTOP_OUTPUT_SIZE, 0, desktop_output_size, 12, 12, 1);
+    desktop_focus(&reader, 1);
+    peer manager = desktop_peer((n2t_grant){.view_id = 4, .desktop_view_id = 3,
+        .role = N2T_CLIENT_ROLE_PLUGIN, .raw = true, .caps = N2T_CAP_DESKTOP_LAYOUT});
+    peer ui = desktop_peer((n2t_grant){.view_id = 5, .desktop_view_id = 3, .desktop_ui = true,
+        .role = N2T_CLIENT_ROLE_PLUGIN, .writer = true, .raw = true});
+    uint32_t room = create_session(&ui), root = create_surface(&ui, room, 12, 12);
+    n2t_desktop_event e;
+    READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+    n2t_desktop_source src;
+    CHECK(n2t_decode_desktop_source(&src, e.sources.data, e.sources.len) > 0 && src.surface_id == root);
+    uint8_t stack[77];
+    int n = n2t_encode_desktop_placement(stack, sizeof stack, &(n2t_desktop_placement){
+        .id = 1, .session_id = room, .launch_id = src.launch_id, .surface_id = root,
+        .generation = src.generation, .dst_w = 12, .dst_h = 12, .clip_w = 12, .clip_h = 12,
+        .mode = N2T_VIEW_MODE_WRITER});
+    CHECK(n > 0);
+    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 1, e.revision, 0, 1, root,
+         src.generation, {stack, n});
+    receive(&manager, N2T_OP_DESKTOP_RESULT, 0);
+    READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+    CHECK(e.focused && e.read_only && e.surface_id == root);
+    EXPECT(&ui, FOCUS_EVENT, root, focus_event, 1);
+    reject_desktop_copy(&reader);
+    disconnect_peer(&ui);
+    disconnect_peer(&manager);
+    disconnect_peer(&reader);
+}
+
+enum desktop_case { RESIZE_FOCUS, LOCK_ROOM, SHORT_SET, LONG_SET };
+
+static void test_resize_focus(enum desktop_case scenario)
+{
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN), direct = raw(N2T_CLIENT_ROLE_VIEWER);
+    uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
+    uint32_t child = create_surface(&owner, room, 4, 4);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 0, 0, 4, 4, 1);
+    uint32_t popup = create_surface(&owner, room, 4, 4);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, popup, 4, 0, 4, 4, 2);
+
+    peer output = desktop_peer((n2t_grant){.view_id = 1, .role = N2T_CLIENT_ROLE_VIEWER,
+        .writer = true, .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT});
+    SEND(&output, DESKTOP_OUTPUT_SIZE, 0, desktop_output_size, 12, 12, 1);
+    desktop_focus(&output, 1);
+    reject_desktop_copy(&output); /* No focus target yet. */
+    peer manager = desktop_peer((n2t_grant){.view_id = 2, .desktop_view_id = 1,
+        .role = N2T_CLIENT_ROLE_PLUGIN, .writer = true, .raw = true,
+        .caps = N2T_CAP_DESKTOP_LAYOUT | N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_VIEW});
+    SEND(&manager, SESSION_LIST_MANAGED, 0, session_list_managed, 1);
+    n2t_session_snapshot list;
+    READ(&manager, SESSION_SNAPSHOT, 0, session_snapshot, list);
+    n2t_managed_info row;
+    CHECK(n2t_decode_managed_info(&row, list.sessions.data, list.sessions.len) > 0);
+    SEND(&manager, SESSION_ATTACH_MANAGED, 0, session_attach_managed, 2, room, row.launch_id,
+         N2T_VIEW_MODE_WRITER);
+    receive(&manager, N2T_OP_SESSION_VIEW_REPLY, 0);
+    n2t_desktop_event e;
+    READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+    n2t_desktop_source parent, leaf;
+    int n = n2t_decode_desktop_source(&parent, e.sources.data, e.sources.len);
+    CHECK(n > 0 && parent.surface_id == root);
+    CHECK(n2t_decode_desktop_source(&leaf, e.sources.data + n, e.sources.len - n) > 0);
+    CHECK(leaf.surface_id == child);
+    uint8_t stack[2 * 77];
+    n2t_desktop_placement placement = {
+        .id = 1, .session_id = room, .launch_id = parent.launch_id, .surface_id = root,
+        .generation = parent.generation, .dst_w = 12, .dst_h = 12, .clip_w = 12, .clip_h = 12,
+        .mode = N2T_VIEW_MODE_WRITER};
+    int first = n2t_encode_desktop_placement(stack, sizeof stack, &placement);
+    CHECK(first > 0);
+    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 3, e.revision, 0, 1, child,
+         leaf.generation, {stack, first});
+    receive(&manager, N2T_OP_DESKTOP_RESULT, 0);
+    EXPECT(&owner, FOCUS_EVENT, child, focus_event, 1);
+    expect_resize(&owner, root, 12);
+    const uint8_t copy[] = "copy", host[] = "host";
+    SEND(&owner, CLIPBOARD_SET, root, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    error_reply(&owner, N2T_OP_CLIPBOARD_SET, -EACCES);
+    SEND(&owner, CLIPBOARD_SET, child, clipboard_set, STR("text/plain;charset=utf-8"), {copy, 4});
+    n2t_header h;
+    do {
+        h = receive_packet(&output);
+    } while (h.opcode == N2T_OP_DESKTOP_SCENE);
+    CHECK(h.opcode == N2T_OP_CLIPBOARD_SET && h.target_id == child);
+    n2t_clipboard_set pushed;
+    CHECK(n2t_decode_clipboard_set(&pushed, output.body, h.payload_len) == (int)h.payload_len);
+    CHECK(pushed.data.len == 4 && !memcmp(pushed.data.data, copy, 4));
+    SEND(&output, CLIPBOARD_SET, root, clipboard_set, STR("text/plain;charset=utf-8"), {host, 4});
+    error_reply(&output, N2T_OP_CLIPBOARD_SET, -EACCES);
+    SEND(&output, CLIPBOARD_SET, 0, clipboard_set, STR("text/plain;charset=utf-8"), {host, 4});
+    error_reply(&output, N2T_OP_CLIPBOARD_SET, -EACCES);
+    READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+    uint8_t body[64];
+    n = n2t_encode_clipboard_set(body, sizeof body,
+        &(n2t_clipboard_set){STR("text/plain;charset=utf-8"), {host, 4}});
+    CHECK(n > 0 && (size_t)n < sizeof body && e.input_epoch > 1);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch - 1,
+         N2T_OP_CLIPBOARD_SET, {body, n});
+    SEND(&owner, CLIPBOARD_GET, child, clipboard_get, STR("text/plain;charset=utf-8"));
+    EXPECT(&owner, CLIPBOARD_DATA, child, clipboard_data, STR("text/plain;charset=utf-8"), {copy, 4});
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_CLIPBOARD_SET, {body, n});
+    SEND(&owner, CLIPBOARD_GET, child, clipboard_get, STR("text/plain;charset=utf-8"));
+    EXPECT(&owner, CLIPBOARD_DATA, child, clipboard_data, STR("text/plain;charset=utf-8"), {host, 4});
+    if (scenario != RESIZE_FOCUS) {
+        CHECK(e.focused && !e.read_only && e.surface_id == child);
+        SEND(&direct, SESSION_ATTACH, room, session_attach, 0);
+        if (scenario == LOCK_ROOM) {
+            SEND(&owner, SHARE_POLICY, room, share_policy, 1, N2T_RESIZE_POLICY_ACTIVE_CLIENT);
+            EXPECT(&owner, FOCUS_EVENT, child, focus_event, 0);
+            READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+            CHECK(e.focused && !e.surface_id && !e.stack.len);
+            reject_desktop_copy(&output);
+            SEND(&owner, SHARE_POLICY, room, share_policy, 0, N2T_RESIZE_POLICY_ACTIVE_CLIENT);
+        } else {
+            body[n - 1] = 'X';
+            body[n] = 0;
+            SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+                 N2T_OP_CLIPBOARD_SET, {body, scenario == SHORT_SET ? n - 1 : n + 1});
+            error_reply(&output, N2T_OP_DESKTOP_INPUT, -EPROTO);
+        }
+        goto check_stored;
+    }
+    n = n2t_encode_pointer_event(body, sizeof body,
+        &(n2t_pointer_event){5, 1, 0, N2T_POINTER_ACTION_MOVE, 0});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_POINTER_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+
+    SEND(&direct, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&direct, RESIZE_EVENT, root, resize_event, 8, 8, 1);
+    expect_resize(&owner, root, 12);
+    peer fixed = raw(N2T_CLIENT_ROLE_VIEWER);
+    SEND(&fixed, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&fixed, FOCUS_EVENT, root, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, root, focus_event, 1);
+    quiet(&owner);
+    SEND(&direct, FOCUS_EVENT, root, focus_event, 1);
+    expect_resize(&owner, root, 8);
+    SEND(&direct, FOCUS_EVENT, child, focus_event, 1);
+    quiet(&owner);
+    SEND(&direct, FOCUS_EVENT, child, focus_event, 0);
+    expect_resize(&owner, root, 12);
+    SEND(&direct, FOCUS_EVENT, child, focus_event, 1);
+    expect_resize(&owner, root, 8);
+    uint8_t packet[N2T_HEADER_SIZE];
+    send_packet(&direct, N2T_OP_SURFACE_DETACH, child, 0, packet, 0);
+    expect_resize(&owner, root, 12);
+    SEND(&direct, FOCUS_EVENT, root, focus_event, 1);
+    expect_resize(&owner, root, 8);
+    desktop_focus(&output, 1);
+    quiet(&owner);
+    send_packet(&owner, N2T_OP_SURFACE_DESTROY, popup, 0, packet, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    quiet(&owner);
+    desktop_focus(&output, 0);
+    EXPECT(&owner, FOCUS_EVENT, child, focus_event, 0);
+    desktop_focus(&output, 1);
+    EXPECT(&owner, FOCUS_EVENT, child, focus_event, 1);
+    expect_resize(&owner, root, 12);
+    SEND(&direct, FOCUS_EVENT, root, focus_event, 1);
+    quiet(&owner);
+    desktop_focus(&output, 0);
+    EXPECT(&owner, FOCUS_EVENT, child, focus_event, 0);
+    expect_resize(&owner, root, 8);
+
+    uint32_t other = create_surface(&owner, room, 6, 6);
+    SEND(&direct, RESIZE_EVENT, other, resize_event, 6, 6, 1);
+    expect_resize(&owner, other, 6);
+    do {
+        READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+        CHECK(n2t_decode_desktop_source(&leaf, e.sources.data, e.sources.len) > 0);
+    } while (leaf.surface_id != other);
+    placement.launch_id = leaf.launch_id;
+    placement.dst_w = 800;
+    placement.dst_h = 600;
+    first = n2t_encode_desktop_placement(stack, sizeof stack, &placement);
+    CHECK(first > 0);
+    n = n2t_encode_desktop_placement(stack + first, sizeof stack - first, &(n2t_desktop_placement){
+        .id = 2, .session_id = room, .launch_id = leaf.launch_id, .surface_id = other,
+        .generation = leaf.generation, .dst_w = 4, .dst_h = 4, .clip_w = 4, .clip_h = 4,
+        .mode = N2T_VIEW_MODE_WRITER});
+    CHECK(n > 0);
+    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 4, e.revision, 0, 2, other,
+         leaf.generation, {stack, first + n});
+    receive(&manager, N2T_OP_DESKTOP_RESULT, 0);
+    expect_resize(&owner, other, 4);
+    desktop_focus(&output, 1);
+    EXPECT(&owner, FOCUS_EVENT, other, focus_event, 1);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, other, 0, 0, 4, 4, 2);
+    EXPECT(&owner, FOCUS_EVENT, other, focus_event, 0);
+    expect_resize(&owner, other, 6);
+    quiet(&owner);
+
+    SEND(&direct, RESIZE_EVENT, root, resize_event, 1200, 800, 1);
+    EXPECT(&owner, SURFACE_CONFIGURE, root, surface_configure, 1200, 800, 1);
+    EXPECT(&owner, RESIZE_EVENT, root, resize_event, 1200, 800, 1);
+    SEND(&owner, SHARE_POLICY, room, share_policy, 1, N2T_RESIZE_POLICY_ACTIVE_CLIENT);
+    EXPECT(&owner, FOCUS_EVENT, root, focus_event, 0);
+    quiet(&owner);
+    SEND(&owner, SHARE_POLICY, room, share_policy, 0, N2T_RESIZE_POLICY_ACTIVE_CLIENT);
+    disconnect_peer(&fixed);
+check_stored:
+    SEND(&direct, CLIPBOARD_GET, root, clipboard_get, STR("text/plain;charset=utf-8"));
+    do {
+        h = receive_packet(&direct);
+        CHECK(h.opcode != N2T_OP_ERROR);
+    } while (h.opcode != N2T_OP_CLIPBOARD_DATA);
+    n2t_clipboard_data stored;
+    CHECK(n2t_decode_clipboard_data(&stored, direct.body, h.payload_len) == (int)h.payload_len);
+    CHECK(stored.data.len == 4 && !memcmp(stored.data.data, host, 4));
+    disconnect_peer(&manager);
+    disconnect_peer(&output);
+    disconnect_peer(&direct);
+    disconnect_peer(&owner);
 }
 
 static void test_policy_reconnect(void)
@@ -2319,7 +2695,17 @@ int main(void)
     isolated(test_coarse_tiles);
     test_initial_policy();
     isolated(test_policy_reconnect);
-    puts("PASS initial and reconnected viewer sharing policy");
+    isolated(test_resize_votes);
+    isolated(test_resize_composition);
+    isolated(test_fixed_promotion);
+    isolated(test_readonly_desktop_copy);
+    /* Malformed input closes the output, so each case needs a fresh desktop. */
+    for (enum desktop_case scenario = RESIZE_FOCUS; scenario <= LONG_SET; ++scenario) {
+        start(defaults());
+        test_resize_focus(scenario);
+        n2t_server_destroy(server);
+    }
+    puts("PASS sharing policy, resize votes and direct/desktop focus");
     isolated(test_pointer_source);
     puts("PASS negotiated pointer source forwarding and cleanup");
     isolated(test_replay);

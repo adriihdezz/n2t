@@ -15,6 +15,7 @@ typedef struct n2t_gui_mapped_event {
     uint16_t opcode; /* Zero for local signals. */
     bool quit, clipboard_sync, paste, outside_canvas;
     union {
+        n2t_clipboard_set clipboard;
         n2t_key_event key;
         n2t_text_input text;
         n2t_text_editing editing;
@@ -32,9 +33,11 @@ typedef struct n2t_gui_mapped_event {
 typedef struct {
     uint64_t generation, requested;
     unsigned outstanding;
+    bool host_changed;
+    char *pushed;
 } n2t_gui_clipboard;
 
-bool n2t_gui_clipboard_reply(n2t_gui_clipboard *clip);
+bool n2t_gui_clipboard_reply(n2t_gui_clipboard *clip, bool focused);
 bool n2t_gui_take_paste(n2t_gui_clipboard *clip, uint64_t gesture, const char *text,
                         uint32_t limit, bool desktop, n2t_gui_mapped_event *out);
 

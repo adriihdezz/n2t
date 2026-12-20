@@ -1,7 +1,10 @@
 #include "vt_selection.h"
 #include "vt_render.h"
+#include "vt_images.h"
 
 #include <errno.h>
+#include <png.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ghostty/vt.h>
@@ -32,6 +35,9 @@ struct n2t_vt {
     n2t_buf text, delta;
     GhosttyRenderStateCursor last_cursor;
     uint32_t last_fg, last_bg, last_cursor_color;
+    uint64_t image_storage, image_placements;
+    uint32_t image_width, image_height;
+    n2t_vt_image_cell *layers;
 };
 
 static int status(GhosttyResult r)
@@ -173,6 +179,58 @@ static void pwd_changed(GhosttyTerminal term, void *ctx)
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_##option, value_)); \
 } while (0)
 
+static bool decode_png(void *ctx, const GhosttyAllocator *allocator, const uint8_t *data,
+                       size_t len, GhosttySysImage *out)
+{
+    (void)ctx;
+    if (!len || len > N2T_MAX_PAYLOAD_LEN) return false;
+    png_image png = {.version = PNG_IMAGE_VERSION};
+    bool ok = false;
+    if (png_image_begin_read_from_memory(&png, data, len) &&
+        png.width <= 8192 && png.height <= 8192 &&
+        (uint64_t)png.width * png.height * 4 <= N2T_MAX_PAYLOAD_LEN) {
+        png.format = PNG_FORMAT_RGBA;
+        size_t bytes = PNG_IMAGE_SIZE(png);
+        uint8_t *pixels = ghostty_alloc(allocator, bytes);
+        if (pixels && png_image_finish_read(&png, NULL, pixels, 0, NULL)) {
+            *out = (GhosttySysImage){png.width, png.height, pixels, bytes};
+            ok = true;
+        } else if (pixels) ghostty_free(allocator, pixels, bytes);
+    }
+    png_image_free(&png);
+    return ok;
+}
+
+static pthread_once_t png_once = PTHREAD_ONCE_INIT;
+static GhosttyResult png_status;
+
+static void register_png(void)
+{
+    GhosttySysDecodePngFn callback = decode_png;
+    const void *value;
+    _Static_assert(sizeof(callback) == sizeof(value), "callback ABI");
+    memcpy(&value, &callback, sizeof(value));
+    png_status = ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, value);
+}
+
+void n2t_vt_invalidate_images(n2t_vt *vt)
+{
+    free(vt->layers);
+    vt->layers = NULL;
+    vt->image_width = 0;
+}
+
+int n2t_vt_resize_pixels(n2t_vt *vt, uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch)
+{
+    if (!vt || !cols || !rows || !cw || !ch) return -EINVAL;
+    CHECK(ghostty_terminal_resize(vt->term, cols, rows, cw, ch));
+    n2t_vt_invalidate_images(vt);
+    vt->width = cols;
+    vt->height = rows;
+    vt->stale = true;
+    return 0;
+}
+
 static int configure(n2t_vt *vt, size_t lines, const uint32_t *palette, const n2t_theme *theme)
 {
     static const uint8_t ansi[] = {3, 8, 11, 10, 13, 14, 12, 6};
@@ -190,6 +248,11 @@ static int configure(n2t_vt *vt, size_t lines, const uint32_t *palette, const n2
     for (int i = 0; i < 16; ++i)
         colors[i] = rgb(palette ? palette[i] : theme->base[ansi[i % 8]]);
     size_t bytes = lines ? SIZE_MAX : 0;
+    uint64_t limit = N2T_MAX_PAYLOAD_LEN;
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, NULL));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, NULL));
+    CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, NULL));
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes));
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines));
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &front));
@@ -210,6 +273,7 @@ n2t_vt *n2t_vt_create(uint16_t cols, uint16_t rows, uint32_t max_scrollback,
                       const uint32_t palette16[16], const n2t_theme *theme)
 {
     if (!cols || !rows || !theme) return NULL;
+    if (pthread_once(&png_once, register_png) || png_status != GHOSTTY_SUCCESS) return NULL;
     n2t_vt *vt = calloc(1, sizeof *vt);
     if (!vt) return NULL;
     vt->width = cols;
@@ -247,6 +311,7 @@ void n2t_vt_destroy(n2t_vt *vt)
     ghostty_terminal_free(vt->term);
     n2t_buf_free(&vt->text);
     n2t_buf_free(&vt->delta);
+    free(vt->layers);
     free(vt->title);
     free(vt->cwd);
     free(vt->clipboard);
@@ -289,12 +354,7 @@ bool n2t_vt_bracketed_paste(const n2t_vt *vt)
 
 int n2t_vt_resize(n2t_vt *vt, uint16_t cols, uint16_t rows)
 {
-    if (!vt || !cols || !rows) return -EINVAL;
-    CHECK(ghostty_terminal_resize(vt->term, cols, rows, 1, 1));
-    vt->width = cols;
-    vt->height = rows;
-    vt->stale = true;
-    return 0;
+    return n2t_vt_resize_pixels(vt, cols, rows, 1, 1);
 }
 
 int n2t_vt_scroll_viewport(n2t_vt *vt, int delta_lines)
@@ -714,6 +774,8 @@ static int grapheme(n2t_vt *vt, n2t_string *s)
         r = CELL(GRAPHEMES_UTF8, &buf);
     }
     CHECK(r);
+    /* Ghostty already resolves Kitty placeholder clusters into image placements. */
+    if (buf.len >= 4 && !memcmp(buf.ptr, "\U0010EEEE", 4)) buf.len = 0;
     *s = (n2t_string){(const char *)buf.ptr, (uint32_t)buf.len};
     return 0;
 }
@@ -745,7 +807,8 @@ static bool blank(n2t_string text)
 }
 
 static int read_cell(n2t_vt *vt, const GhosttyRenderStateColors *colors, n2t_cell *cell,
-                     const highlight *selected, bool *block)
+                     const highlight *selected, bool drawing, bool *block,
+                     n2t_vt_image_cell *layer)
 {
     GhosttyColorRgb fg, bg;
     GhosttyStyle style;
@@ -759,10 +822,19 @@ static int read_cell(n2t_vt *vt, const GhosttyRenderStateColors *colors, n2t_cel
     bool inverse = style.flags & GHOSTTY_STYLE_FLAG_INVERSE;
     cell->fg = rgba(inverse ? bg : fg);
     cell->bg = rgba(inverse ? fg : bg);
+    if (layer) {
+        bool painted = inverse || r != GHOSTTY_NO_VALUE;
+        if (layer->covered) return layer->bg != cell->bg || layer->painted != painted;
+        layer->bg = cell->bg;
+        layer->painted = painted;
+        return 0;
+    }
     if (selected) {
         cell->fg = selected->fg;
         cell->bg = selected->bg;
     }
+    /* Matching foreground and background fails when an image replaces the fill. */
+    if (drawing && (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) return 0;
     int rc = grapheme(vt, &cell->grapheme);
     if (rc) return rc;
     /* Plain blanks can use the clipped rectangle. Paint an occupied
@@ -837,6 +909,43 @@ int n2t_vt_background(n2t_vt *vt, uint32_t *background)
     return *background != vt->last_bg;
 }
 
+int n2t_vt_update_images(n2t_vt *vt, uint32_t w, uint32_t h, uint16_t cw, uint16_t ch,
+                         uint8_t **pixels)
+{
+    *pixels = NULL;
+    GhosttyKittyGraphics graphics = NULL;
+    uint64_t storage = 0, placements = 0;
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics));
+    if (graphics)
+        CHECK(ghostty_kitty_graphics_get(graphics, GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, &storage));
+    if (!storage && !vt->layers) return 0;
+    uint32_t bg;
+    int changed = n2t_vt_background(vt, &bg);
+    if (changed < 0) return changed;
+    CHECK(ghostty_render_state_get(vt->state, GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                                   &placements));
+    if (storage == vt->image_storage && placements == vt->image_placements &&
+        w == vt->image_width && h == vt->image_height && !changed) {
+        if (!vt->layers) return 0;
+        int rc = n2t_vt_image_backgrounds(vt, vt->layers, true);
+        if (rc <= 0) return rc;
+    }
+
+    n2t_vt_image_cell *layers = NULL;
+    if (storage && w / cw == vt->width && h / ch == vt->height) {
+        int rc = n2t_vt_images(vt, vt->term, vt->state, w, h, cw, ch, bg, pixels, &layers);
+        if (rc) return rc;
+    }
+    bool redraw = vt->layers || layers;
+    free(vt->layers);
+    vt->layers = layers;
+    vt->image_storage = storage;
+    vt->image_placements = placements;
+    vt->image_width = w;
+    vt->image_height = h;
+    return redraw;
+}
+
 static bool defaults_changed(const n2t_vt *vt, const GhosttyRenderStateColors *colors)
 {
     return rgba(colors->foreground) != vt->last_fg || rgba(colors->background) != vt->last_bg;
@@ -858,7 +967,8 @@ typedef struct {
 /* Cursor motion can leave both the old and new rows clean. Restore the
  * previous cell and visit the new block even on a cursor-only update. */
 static int walk(n2t_vt *vt, bool full, n2t_vt_cell_cb cb, void *ctx,
-                const GhosttyRenderStateColors *colors, const highlight *sel, cursor_update *cursor)
+                const GhosttyRenderStateColors *colors, const highlight *sel, cursor_update *cursor,
+                n2t_vt_image_cell *layers)
 {
     const GhosttyRenderStateCursor *restore = cursor ? cursor->restore : NULL;
     const GhosttyRenderStateCursor *block = cursor ? cursor->block : NULL;
@@ -892,14 +1002,22 @@ static int walk(n2t_vt *vt, bool full, n2t_vt_cell_cb cb, void *ctx,
             n2t_cell cell = {.col = x, .row = y};
             uint32_t pos = (uint32_t)y * vt->width + x;
             const highlight *selected = sel && pos >= sel->first && pos < sel->limit ? sel : NULL;
-            rc = read_cell(vt, colors, &cell, selected,
-                           current && x == block->viewport_x ? &cursor->painted : NULL);
-            if (rc) return rc;
-            rc = cb(ctx, &cell);
+            rc = read_cell(vt, colors, &cell, selected, cursor != NULL,
+                           current && x == block->viewport_x ? &cursor->painted : NULL,
+                           layers ? &layers[pos] : NULL);
+            if (!rc && cb) rc = cb(ctx, &cell);
             if (rc) return rc;
         }
     }
     return 0;
+}
+
+int n2t_vt_image_backgrounds(n2t_vt *vt, n2t_vt_image_cell *layers, bool check)
+{
+    GhosttyRenderStateColors colors;
+    int rc = render_colors(vt, &colors);
+    if (rc) return rc;
+    return walk(vt, !check, NULL, NULL, &colors, NULL, NULL, layers);
 }
 
 int n2t_vt_snapshot_cells(n2t_vt *vt, bool full_redraw, n2t_vt_cell_cb cb, void *ctx)
@@ -907,7 +1025,7 @@ int n2t_vt_snapshot_cells(n2t_vt *vt, bool full_redraw, n2t_vt_cell_cb cb, void 
     if (!vt || !cb) return -EINVAL;
     GhosttyRenderStateColors colors;
     int rc = render_colors(vt, &colors);
-    if (!rc) rc = walk(vt, full_redraw, cb, ctx, &colors, NULL, NULL);
+    if (!rc) rc = walk(vt, full_redraw, cb, ctx, &colors, NULL, NULL, NULL);
     if (rc) return rc;
     return clean_cells(vt, &colors);
 }
@@ -915,6 +1033,9 @@ int n2t_vt_snapshot_cells(n2t_vt *vt, bool full_redraw, n2t_vt_cell_cb cb, void 
 typedef struct {
     n2t_buf *buf;
     uint32_t clear_color;
+    const n2t_vt_image_cell *layers;
+    uint16_t cols;
+    const GhosttyRenderStateCursor *block;
 } cell_writer;
 
 static int append_cell(void *ctx, const n2t_cell *cell)
@@ -924,6 +1045,17 @@ static int append_cell(void *ctx, const n2t_cell *cell)
      * whole grapheme clusters. Zero never matches an opaque VT background,
      * so incremental updates still erase old glyphs explicitly. */
     if (cell->bg == writer->clear_color && !cell->style && blank(cell->grapheme)) return 0;
+    n2t_cell overlay;
+    if (writer->layers && !(writer->block && writer->block->viewport_x == cell->col &&
+                            writer->block->viewport_y == cell->row)) {
+        const n2t_vt_image_cell *layer = &writer->layers[cell->row * writer->cols + cell->col];
+        if (layer->hidden) return 0;
+        if (layer->covered && layer->bg == cell->bg) {
+            overlay = *cell;
+            overlay.bg = 0;
+            cell = &overlay;
+        }
+    }
     n2t_buf *buf = writer->buf;
     int rc = n2t_buf_reserve(buf, 18u + cell->grapheme.len);
     if (rc) return rc;
@@ -1016,12 +1148,12 @@ static int build_draw_list(n2t_vt *vt, n2t_draw_builder *builder, bool full_redr
         if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE) return 0;
     }
     n2t_buf_clear(&vt->delta);
-    cell_writer writer = {&vt->delta, clear_color};
     cursor_update update = {
         .restore = last->visible ? last : NULL,
         .block = cursor.visible && cursor.visual_style == GHOSTTY_CURSOR_STYLE_BLOCK ? &cursor : NULL,
     };
-    rc = walk(vt, full_redraw, append_cell, &writer, &colors, sel, &update);
+    cell_writer writer = {&vt->delta, clear_color, clear_color ? vt->layers : NULL, vt->width, update.block};
+    rc = walk(vt, full_redraw, append_cell, &writer, &colors, sel, &update, NULL);
     if (rc) return rc;
     size_t before = builder->buf.len;
     if (vt->delta.len) {

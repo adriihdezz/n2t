@@ -3,6 +3,9 @@
 #include "n2t_pixels.h"
 #include "n2t_server.h"
 #include "n2t_session.h"
+#define n2t_shm_attach unused_shm_attach
+#include "n2t_shm.h"
+#undef n2t_shm_attach
 
 #include <dirent.h>
 #include <errno.h>
@@ -129,8 +132,17 @@ static void test_persistence(void)
     CHECK(n2t_scene_commit(root, 7) == 0);
     stage_frame(child);
     CHECK(n2t_scene_commit(child, 8) == 0);
+
+    n2t_share_policy policy = {.resize_policy = N2T_RESIZE_POLICY_FIXED_SCALED};
+    CHECK(!n2t_session_set_policy(s, &policy, 1280, 720));
+    n2t_resize_event v;
+    CHECK(!n2t_session_effective_viewport(s, cid, 1, &v));
+    CHECK(v.width == small.width && v.height == small.height && v.scale == small.scale);
     CHECK(n2t_session_detach_client(s, 1, 0) == 0);
     CHECK(!n2t_session_attachment(s, 1, cid));
+    CHECK(!n2t_session_effective_viewport(s, cid, 0, &v));
+    CHECK(v.width == small.width && v.height == small.height && v.scale == small.scale);
+
     CHECK(n2t_session_detach_client(s, 2, 0) == 0);
     CHECK(n2t_session_find_by_name(&store, path) == s);
     CHECK(n2t_session_find_by_id(&store, sid) == s);
@@ -270,7 +282,10 @@ static void test_shm(void)
     CHECK(n2t_scene_commit(&s, 1) == 0);
     n2t_shm_attach info = {.buffer_id = 17, .offset = 4, .size = 32, .width = 3,
                            .height = 2, .stride = 16, .format = N2T_PIXEL_FORMAT_RGBA8};
-    int fd = make_buffer(), replacement = make_buffer();
+    n2t_shm producer;
+    CHECK(n2t_shm_create(info.offset + info.size, &producer) == 0);
+    int fd = make_buffer(), replacement = dup(producer.fd);
+    CHECK(replacement >= 0);
     n2t_shm_attach bad = info;
     bad.stride = 11;
     CHECK(n2t_scene_shm_attach(&s, &bad, fd) == -EINVAL);
@@ -311,14 +326,17 @@ static void test_shm(void)
     CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 17);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     CHECK(!n2t_scene_take_release(&s, &release));
-    CHECK(fd_count() == before + 1);
+    CHECK(fd_count() == before + 2);
 
     CHECK(n2t_scene_shm_attach(&s, &info, replacement) == 0);
     for (damage.sequence = 2; damage.sequence <= 3; ++damage.sequence) {
         CHECK(n2t_scene_shm_damage(&s, &damage) == -EINVAL);
         CHECK(!s.pending.rgba && !s.has_pending_damage && !s.buffers->in_use);
     }
+    memset(producer.data, 0x7f, producer.size);
     CHECK(n2t_scene_shm_damage(&s, &damage) == 0);
+    CHECK(s.pending.rgba[4] == 0x7f && s.pending.rgba[16] == 0x7f);
+    n2t_shm_destroy(&producer);
     n2t_scene_discard(&s);
     CHECK(n2t_scene_take_release(&s, &release) && release.buffer_id == 17);
     CHECK(fcntl(replacement, F_GETFD) == -1 && errno == EBADF);

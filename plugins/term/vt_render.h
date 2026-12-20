@@ -2,6 +2,12 @@
 #define N2T_VT_RENDER_H
 #include "vt_backend.h"
 
+void n2t_vt_invalidate_images(n2t_vt *vt);
+
+/* A changed image plane returns 1. The caller owns any new RGBA pixels. */
+int n2t_vt_update_images(n2t_vt *vt, uint32_t w, uint32_t h, uint16_t cw, uint16_t ch,
+                         uint8_t **pixels);
+
 int n2t_vt_update_blink(n2t_vt *vt, int64_t now, int64_t *deadline);
 
 /* Return 1 when the surface needs a new clear, 0 if unchanged, or negative errno. */

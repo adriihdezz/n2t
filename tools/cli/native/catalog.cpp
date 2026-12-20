@@ -32,11 +32,18 @@ string stamp(const struct stat &s)
     return to_string(s.st_dev) + ":" + to_string(s.st_ino) + ":" + to_string(s.st_ctim.tv_sec) +
            ":" + to_string(s.st_ctim.tv_nsec);
 }
-struct stat inspect(int fd, uid_t owner, bool ancestor = false)
+enum class Location { target, ancestor, termux_files };
+struct stat inspect(int fd, uid_t owner, Location location = Location::target)
 {
     struct stat st{};
     check(fstat(fd, &st));
-    if ((st.st_uid != owner && !(ancestor && st.st_uid == 0)) || (st.st_mode & 0022))
+    mode_t forbidden = 0022;
+#ifdef __ANDROID__
+    if (location == Location::termux_files && st.st_uid == geteuid() && st.st_gid == getegid())
+        forbidden = 0002;
+#endif
+    if ((st.st_uid != owner && !(location == Location::ancestor && st.st_uid == 0)) ||
+        (st.st_mode & forbidden))
         throw runtime_error("unsafe ownership or writable permissions");
     return st;
 }
@@ -45,18 +52,29 @@ void open_root(Root &root)
     fs::path path = root.path;
     if (!path.is_absolute())
         throw runtime_error("expected absolute plugin directory");
-    Fd dir(check(open("/", O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
-    inspect(dir, 0);
-    for (const auto &part : path.relative_path()) {
+    fs::path base = "/";
+    auto location = Location::target;
+#ifdef __ANDROID__
+    // Termux can traverse /data but cannot open it for reading.
+    const string files = "/data/data/com.termux/files";
+    if (root.path == files || root.path.rfind(files + "/", 0) == 0) {
+        base = files;
+        location = Location::termux_files;
+    }
+#endif
+    Fd dir(check(open(base.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)));
+    inspect(dir, base == "/" ? 0 : root.owner, location);
+    for (const auto &part : path.lexically_relative(base)) {
         if (part.empty() || part == ".")
             continue;
         if (part == "..")
             throw runtime_error("unsafe directory traversal");
         dir = Fd(check(openat(dir, part.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY),
                        part));
-        inspect(dir, root.owner, true);
+        location = Location::target;
+        inspect(dir, root.owner, Location::ancestor);
     }
-    root.st = inspect(dir, root.owner);
+    root.st = inspect(dir, root.owner, location);
     root.fd = std::move(dir);
 }
 Fd checked_file(const Root &root, string name, bool executable, string &identity)
@@ -73,7 +91,11 @@ Fd checked_file(const Root &root, string name, bool executable, string &identity
     identity += "/" + stamp(st);
 #ifdef __linux__
     if (executable) {
+#ifdef __ANDROID__
+        check(access(("/proc/self/fd/" + to_string(fd)).c_str(), X_OK), "not executable");
+#else
         check(faccessat(fd, "", X_OK, AT_EMPTY_PATH | AT_EACCESS), "not executable");
+#endif
         return fd;
     }
     return Fd(check(open(("/proc/self/fd/" + to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC)));

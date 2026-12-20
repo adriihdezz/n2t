@@ -13,7 +13,7 @@ env:
   PORTABLE_TESTS: >-
     tests/bin/test_protocol tests/bin/test_framing tests/bin/test_commands
     tests/bin/test_pubsub_sharing tests/bin/test_scene_session tests/bin/test_client_sdk
-    tests/bin/test_crypto_ws tests/bin/test_transport tests/bin/test_thirdparty
+    tests/bin/test_crypto_ws tests/bin/test_transport tests/bin/test_log tests/bin/test_thirdparty
 
 jobs:
   linux:
@@ -39,6 +39,23 @@ jobs:
 
       - name: Verify executable ZIP
         run: make package && unzip -tq ./n2t
+
+  termux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile headless apps and portable tests
+        run: |
+          docker run --rm --security-opt seccomp:unconfined \
+            -v "$GITHUB_WORKSPACE:/src:ro" termux/termux-docker:x86_64 \
+            /data/data/com.termux/files/usr/bin/bash -lec '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                clang make pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
+              cp -R /src/* .
+              make -j4 CC=clang CXX=clang++ GHOSTTY="$PREFIX" headless-apps "$@"
+            ' bash $PORTABLE_TESTS
 
   macos:
     runs-on: macos-latest

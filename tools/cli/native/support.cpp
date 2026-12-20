@@ -279,14 +279,25 @@ bool cloexec_from_three()
 
 void exec_checked(int fd, char **argv, char **vars)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
+    auto exec_fd = [&](int descriptor) {
+        char path[32];
+#ifdef __ANDROID__
+        snprintf(path, sizeof path, "/proc/self/fd/%d", descriptor);
+#else
+        snprintf(path, sizeof path, "/dev/fd/%d", descriptor);
+#endif
+        execve(path, argv, vars);
+    };
+#if defined(__ANDROID__) && defined(SYS_execveat) && defined(AT_EMPTY_PATH)
+    syscall(SYS_execveat, fd, "", argv, vars, AT_EMPTY_PATH);
+    if (errno != ENOSYS && errno != ENOENT && errno != ENOEXEC)
+        return;
+#endif
     // Keep the verified descriptor open for shebang interpreters.
     int script = fcntl(fd, F_DUPFD, 3);
-    if (script >= 0) {
-        char path[32];
-        snprintf(path, sizeof path, "/dev/fd/%d", script);
-        execve(path, argv, vars);
-    }
+    if (script >= 0)
+        exec_fd(script);
 #else
     fexecve(fd, argv, vars);
     // A shebang interpreter must inherit the verified fd to read the script.

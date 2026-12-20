@@ -10,12 +10,12 @@ Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.1
 
 The full tarball and `git clone --recursive` include Ghostty (`thirdparty/ghostty`). You can also download the single-file executable ZIP `n2t` from [the nightly release](https://github.com/hugoocoto/n2t/releases/tag/nightly) (`chmod +x n2t && ./n2t`, or `unzip n2t` to inspect the source).
 
-If you build manually from `n2t-source.zip`, extract it and download `libghostty-vt` 1.1.0 into `thirdparty/ghostty`:
+If you build manually from `n2t-source.zip`, extract it and fetch the pinned Ghostty source into `thirdparty/ghostty`:
 
 ```sh
-mkdir -p thirdparty/ghostty
-curl -fL https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz \
-  | tar -xz --strip-components=1 -C thirdparty/ghostty
+git init -q thirdparty/ghostty
+git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git ebb232093749521599599e4f9455b6cad84d7ac8
+git -C thirdparty/ghostty checkout -q FETCH_HEAD
 ```
 
 The CLI uses the `lua` executable for optional configuration. The native picker reuses the SDL3 viewer libraries. Install Neovim to use the `nvim` app. Keep the programs, `n2t_config.lua` and Ghostty shared library in place after building.
@@ -40,7 +40,7 @@ With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **We
 
 The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default is `$XDG_RUNTIME_DIR/n2t.sock`. If that directory variable is unset or empty, macOS tries `$TMPDIR/n2t.sock` next. The fallback is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
 
-For local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. Smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles.
+On Linux, for local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. Smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles.
 
 ### Configuration
 
@@ -95,7 +95,9 @@ build/n2t wl --width 1280 --height 720 -- chromium --ozone-platform=wayland
 
 The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYLAND_DISPLAY`, unsets `DISPLAY` to prevent fallback to X11 on `:0`, and sets `LIBGL_ALWAYS_SOFTWARE=1` in software mode. For X11-only apps, use `n2t x11` or set `backend = "x11"` in a favorite.
 
-The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. A focused writable viewer can exchange UTF-8 text with the session clipboard. Stopping the session terminates the child process group.
+The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. Stopping the session terminates the child process group.
+
+A focused writable viewer exchanges UTF-8 text with Wayland apps through the session clipboard. Clearing the app’s selection or replacing it with an image cancels a pending text copy. Image data stays local.
 
 `n2t-x11` switches RandR modes as you resize the tab, up to the [Xvfb virtual screen limit](../plugins/x11/README.md) (normally 4096 × 4096). If VLC shows solid green video, try software decoding for that launch with `n2t-x11 -- vlc --avcodec-hw=none`.
 
@@ -162,9 +164,15 @@ Check `n2t.log.1` for older entries. If neither state directory is usable, look 
 
 ### Private installations
 
-For a headless host, run `make core` and keep `n2t`, `n2t-server` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
+For a headless host, `make core` builds without `libpng`. Keep `n2t`, `n2t-server` and `n2t_config.lua` together. Check the service with `n2t server start`, `n2t server status` and `n2t server stop`. Install a viewer on the machine displaying the session.
 
-For a terminal too, use `make term` (alias `make headless-apps`). Keep `n2t-term` and `ghostty-vt/lib/` alongside the core files. This builds without SDL, PNG, Poppler or Cairo.
+For a terminal too, use `make term` (alias `make headless-apps`). Keep `n2t-term` and `ghostty-vt/lib/` alongside the core files. The terminal requires `libpng` for inline images and builds without SDL, Poppler or Cairo.
+
+For a manual Linux build with a matching Ghostty installation outside the system library path, link its prefix before running Make so the terminal can find the library at runtime. Replace the example path with an absolute path. GNU `ln -sT` leaves an existing `build/ghostty-vt` untouched.
+
+```sh
+mkdir -p build && ln -sT /absolute/path/to/ghostty-vt build/ghostty-vt && make term
+```
 
 For a relocated desktop, run `make programs`. Copy the core files, sibling `n2t-*` programs, staged `plugins/` directory and `ghostty-vt/lib/libghostty-vt.so*` together, preserving relative symlinks. Export `N2T_PLUGIN_PATH="$prefix/plugins"` with the absolute installation prefix before starting the service. Run `"$prefix/n2t" plugins` to check the selected paths. The verified bundle also works without web and PDF.
 
@@ -337,17 +345,17 @@ Closing the window or detaching cancels retries. Releasing remote tabs can take 
 
 Start `build/n2t-server --resize-policy fixed` to keep the session canvas at its original size for everyone. Each viewer fits the canvas into its own window, preserves its aspect ratio and centers it between any unused margins. Clicks and scrolling in the margins do not reach the app.
 
-To fit one viewer without asking the app to resize, run `build/n2t-gui --session NAME --resize-policy fixed` for a session accessible on the direct listener. For managed sessions use `n2t attach NAME` to obtain a scoped connection. Other viewers can still change the canvas size if the server allows it. The server's default `active` policy follows the active viewer. Its `min` policy uses the smallest reported width and height independently.
+To fit one viewer without asking the app to resize, run `build/n2t-gui --session NAME --resize-policy fixed` for a session accessible on the direct listener. For managed sessions use `n2t attach NAME` to obtain a scoped connection. Other viewers can still change the canvas size if the server allows it. The server's default `active` policy follows the most recently focused writer that reported a size, including when focus is on a child surface. Its `min` policy uses the smallest reported width and height independently.
 
 ### Folder terminals
 
 Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter, use ↑/↓ to select, then press Enter. Esc cancels. The picker searches the active host’s home directory, Documents, code, .config, Downloads and uni, including one level of subdirectories. To replace the roots, add `folder_roots = {"~/code", "~/projects", "/srv/work"}` to the table returned by the destination’s `cli.lua`. The SSH host expands `~` for remote sessions.
 
-Selecting a folder reuses a managed terminal launched there without changing its pin state, even if the shell has since changed directory. New folder terminals use the usual `term` settings. By default they are temporary locally and persistent over SSH.
+In the default desktop, each folder selection starts a separate terminal session, even when you select the same directory through a symlink. Existing shells keep their working directory and pin state. New folder terminals use the usual `term` settings. By default they are temporary locally and persistent over SSH.
 
 **To keep shell jobs running in a temporary local folder terminal**, pin it (prefix then **p**) or detach (prefix then **d**) before closing the last viewer.
 
-New folder terminals keep the folder name, including dots. Collisions and numeric names get a suffix such as `-2`. Symlinks to the same directory share a terminal.
+On Linux the tab label follows the foreground program. Renaming the session fixes its label. **Ctrl+Space**, then **c**, opens a new tab in the current shell directory on Linux. If the shell directory is unavailable, n2t falls back to the terminal’s launch directory.
 
 ### Files
 
@@ -373,17 +381,33 @@ Change `base00` through `base0f` to update related colors together, including th
 
 The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The local viewer defaults to a 29 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
 
-[This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for the same family’s `-Bold` file alongside it and otherwise uses synthetic bold. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
+[This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for matching `-Bold`, `-Italic` and `-BoldItalic` files alongside it. It can also find matching faces through Fontconfig and synthesize missing styles. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
 
 Set `term.shell` to an executable path. An explicit `--shell` wins. With neither set, the terminal uses `$SHELL`, then `/bin/sh`. Set `term.cursor_style` to `"block"`, `"bar"` or `"underline"` and `term.cursor_blink` to `true` or `false`. Programs can change the cursor while running.
 
 New terminals use the configured grid, scrollback limit (zero disables history) and selection colors (foreground/background). Explicit terminal or Neovim cell flags override the grid for that app. The viewer controls the font and hides the pointer while typing when `hide_mouse` is enabled. New windows read the current profile. Removing a font or pointer setting restores its default in new windows. Running apps keep their cell dimensions on reattach. After a grid change, start new sessions to match the new window.
+
+**Inline images.** Programs can send static RGB, RGBA and PNG images with the Kitty graphics protocol. Choose direct transfer (`t=d`) so the image bytes travel through the PTY, including over SSH. File paths, temporary files and shared memory are disabled. Inline images require raster tile support. Image storage and the RGBA viewport each have a 16 MiB limit. If the terminal exceeds 4,194,304 pixels, shrink the window or use `n2t image FILE`.
+
+The renderer considers up to 4,096 image placements per frame. It gives topmost placements priority and skips any that exceed the remaining 16,777,216-pixel budget. Overlapping pixels count once per placement. An image above text hides a glyph only when opaque pixels cover the entire cell. In partially covered cells, the glyph appears on top of the image.
+
+With Kitty’s `kitten` installed, run `kitten icat image.png`. Use `kitten icat --fit=both image.png` to fit a tall image in the window. If detection fails, try `kitten icat --transfer-mode=stream image.png`. Use `kitten icat --clear` for ordinary images. For Unicode placeholders, `kitten icat --clear-all` also removes images from scrollback.
+
+To check a newly launched terminal without installing Kitten, run this command. It draws four colored squares.
+
+```sh
+printf '\033_Ga=T,f=24,s=2,v=2,c=16,r=6,q=2;/wAAAP8AAAD///8A\033\\\n'
+```
 
 Drag with the left mouse button to select text, double-click a word or triple-click a logical line, including wrapped rows. The highlight stays after release. Click once to clear it without changing the clipboard. If an app captures the mouse, hold **Shift** to select text or scroll terminal history with the wheel.
 
 New terminals copy selected text on release by default (`term.copy_on_select = true`). Set it to `false` on the destination to disable automatic copying. Launch with `n2t term --copy-on-select` or `n2t term --no-copy-on-select` to override that setting for one session. **Ctrl+Shift+C** and **Super+C** copy the selection even when automatic copying is off. **Ctrl+C** still interrupts the foreground job.
 
 Hold **Shift** and press **PageUp** or **PageDown** to scroll a page, **Up** or **Down** to scroll a line, **Home** to reach the oldest retained line or **End** to return to live output. Typing or pasting also returns to live output.
+
+A focused, writable viewer syncs plain text with the session clipboard, including over SSH. A terminal program can copy text to your local clipboard with OSC 52. Read-only viewers cannot access the session clipboard.
+
+When several writers focus the same surface, an app copy updates the session clipboard without automatically replacing anyone’s local clipboard. The app supplies no viewer ID. If focus changes while a copy is in progress, the sole focused writer at delivery can receive it.
 
 Press **Ctrl+Shift+V** in a focused, writable terminal to paste once. The viewer rejects empty, malformed or NUL-containing UTF-8 and text too large for one input message. Changing focus, target surface, modal dialog or viewer cancels a pending paste. Key repeat cannot paste again. IME composition stays separate and the terminal honors bracketed paste mode.
 

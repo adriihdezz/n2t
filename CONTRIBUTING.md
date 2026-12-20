@@ -23,14 +23,16 @@ If you start from `n2t-source.zip` (which omits Ghostty, the roadmap, paper and 
 
 ```sh
 unzip n2t-source.zip && cd n2t-source
-mkdir -p thirdparty/ghostty
-curl -fL https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz \
-  | tar -xz --strip-components=1 -C thirdparty/ghostty
+git init -q thirdparty/ghostty
+git -C thirdparty/ghostty fetch --depth 1 https://github.com/ghostty-org/ghostty.git ebb232093749521599599e4f9455b6cad84d7ac8
+git -C thirdparty/ghostty checkout -q FETCH_HEAD
 make -j4 programs
 make -j4 test
 ```
 
 Run the baseline tests, add a focused regression test and rerun the suites after your change. Use native C or C++ for the core, first-party plugins and benchmarks. Examples in `examples/` and optional sidecars in `contrib/` may use any language.
+
+Linux CI builds the core, runs the headless tests and checks the executable ZIP. macOS CI builds the core and runs the portable tests. The Termux job compiles the headless apps and portable tests in an x86_64 container without running them. Run `make test` locally for desktop coverage and `make smoke-picker smoke-ssh-cli` for local and SSH folder launches.
 
 See [Packaging](docs/guide.md#packaging) for release archive contents and manifest requirements. Use the full Git tree for `make docs`, `make smoke`, `make test-bench-native`, the archived codec comparison and `make dist`.
 

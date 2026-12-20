@@ -7,7 +7,7 @@
   "roles": ["app"],
   "protocol_version": "1.0",
   "min_protocol": "1.0",
-  "capabilities": {"required": ["DRAW_LIST"], "optional": ["PUBSUB"]},
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["PUBSUB", "RASTER_TILE", "LZ4"]},
   "arguments": [
     {"name": "cwd", "type": "dir", "required": false, "positional": true, "prompt": "Working directory", "option": true},
     {"name": "shell", "type": "string", "required": false, "option": true},

@@ -284,8 +284,17 @@ static void test_effects(void)
     n2t_buf b;
     assert(!n2t_buf_init(&b, 128));
     n2t_vt_set_reply_cb(vt, reply, &b);
+    feed(vt, "\033_Ga=q,i=31,s=1,v=1,f=24,t=d;AAAA\033\\");
+    const char kitty[] = "\033_Gi=31;OK\033\\";
+    assert(b.len == sizeof kitty - 1 && !memcmp(b.data, kitty, b.len));
+    b.len = 0;
     feed(vt, "\033[2;4H\033[6n\033[c");
     assert(b.len > 9 && !memcmp(b.data, "\033[2;4R\033[?", 9) && b.data[b.len-1] == 'c');
+    feed(vt, "\033[H\033[KL\U0010EEEE\u0305\u0305R");
+    grid g = {0};
+    snapshot(vt, &g, true);
+    assert(!g.cells[0][1].grapheme.len && !strcmp(g.text[0][2], "R"));
+    line(vt, 0, "L R");
     n2t_buf_free(&b);
     n2t_vt_destroy(vt);
 }
@@ -384,6 +393,89 @@ static void test_retained_blanks(void)
         assert(!cells.len && !n2t_draw_iter_next(&it, &cmd));
     }
     n2t_draw_builder_free(&b);
+    n2t_vt_destroy(vt);
+}
+
+static void test_image_cells(void)
+{
+    n2t_vt *vt = create();
+    assert(!n2t_vt_resize_pixels(vt, 12, 3, 8, 16));
+    n2t_draw_builder b;
+    assert(!n2t_draw_builder_init(&b));
+    feed(vt, "\033[48;2;0;0;255mXYZW\r"
+             "\033_Ga=T,i=1,c=1,r=1,z=-1,q=2,f=32,s=1,v=1;/wAAgA==\033\\"
+             "\033[2G\033_Ga=T,i=2,c=1,r=1,z=1,q=2,f=32,s=2,v=1;/wAA//8AAAA=\033\\"
+             "\033[3G\033_Ga=T,i=3,c=1,r=1,z=1,q=2,f=32,s=1,v=1;/wAA/w==\033\\"
+             "\033[4G\033_Ga=T,i=4,c=1,r=1,z=1,q=2,f=32,s=1,v=1;/wAAgA==\033\\\r");
+    for (unsigned pass = 0; pass < 3; pass++) {
+        if (pass == 1) feed(vt, "\033[?25l");
+        if (pass == 2) feed(vt, "\033[0;7;38;2;0;255;0mX\033[0;8;4;9;48;2;0;0;255mY");
+        uint8_t *pixels;
+        assert(n2t_vt_update_images(vt, 96, 48, 8, 16, &pixels) == (pass != 1));
+        if (pass == 1) assert(!pixels);
+        else {
+            assert(pixels);
+            assert(!memcmp(pixels, pass == 2 ? "\x80\x7f\0\xff" : "\x80\0\x7f\xff", 4));
+            assert(!memcmp(pixels + 8 * 4, "\xff\0\0\xff", 4));
+            assert(!memcmp(pixels + 15 * 4, "\0\0\xff\xff", 4));
+            assert(!memcmp(pixels + 24 * 4, "\x80\0\x7f\xff", 4));
+            free(pixels);
+        }
+        n2t_draw_builder_reset(&b);
+        assert(!n2t_vt_build_frame(vt, &b, 0x141617ff, 8, 16, 96, 48));
+        n2t_bytes payload;
+        n2t_draw_iter it;
+        n2t_draw_command cmd;
+        assert(!n2t_draw_builder_finish(&b, &payload));
+        assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
+        assert(n2t_draw_iter_next(&it, &cmd) == 1 && cmd.header.opcode == N2T_DRAW_CELL_GRID_DELTA);
+        n2t_bytes cells = cmd.body.cell_grid_delta.cells;
+        for (unsigned x = 0; x < 4; x++) {
+            if (x == 2) continue; /* Only Z is completely obscured. */
+            n2t_cell c;
+            int n = n2t_decode_cell(&c, cells.data, cells.len);
+            assert(n > 0 && c.col == x && !c.row);
+            if (pass == 2 && x == 1) assert(!c.grapheme.len && !c.style);
+            else assert(c.grapheme.len == 1 && *c.grapheme.data == "XYZW"[x]);
+            assert(c.bg == (!pass && !x ? N2T_GOGH_BASE06 : 0));
+            cells.data += n;
+            cells.len -= n;
+        }
+        assert(!cells.len && !n2t_draw_iter_next(&it, &cmd));
+    }
+    /* Only an unset background lets the below-background image through. */
+    feed(vt, "\033[5G\033[0mX\033[5G\033_Ga=T,i=5,c=1,r=1,z=-1073741825,q=2,f=24,s=1,v=1;/wAA\033\\");
+    for (unsigned pass = 0; pass < 3; pass++) {
+        if (pass == 1) feed(vt, "\033[5G\033[48;2;20;22;23mX");
+        if (pass == 2) feed(vt, "\033[5G\033[49mX");
+        uint8_t *pixels;
+        assert(n2t_vt_update_images(vt, 96, 48, 8, 16, &pixels) == 1);
+        assert(pixels && !memcmp(pixels + 32 * 4, pass == 1 ? "\x14\x16\x17\xff" : "\xff\0\0\xff", 4));
+        free(pixels);
+        n2t_draw_builder_reset(&b);
+        assert(!n2t_vt_build_frame(vt, &b, 0x141617ff, 8, 16, 96, 48));
+    }
+    n2t_draw_builder_free(&b);
+    n2t_vt_destroy(vt);
+}
+
+static void test_image_budget(void)
+{
+    n2t_vt *vt = create();
+    assert(!n2t_vt_resize_pixels(vt, 320, 90, 8, 16));
+    /* Only four of these full-screen placements fit the pixel budget. */
+    const char *colors[] = {"/wAA", "AP8A", "//8A", "AP//", "AAD/"};
+    for (int i = 0; i < 5; i++) {
+        char command[128];
+        snprintf(command, sizeof command,
+                 "\033[H\033_Ga=T,i=%d,c=320,r=90,C=1,z=%d,q=2,f=24,s=1,v=1;%s\033\\",
+                 5 - i, i + 1, colors[i]);
+        feed(vt, command);
+    }
+    uint8_t *pixels;
+    assert(n2t_vt_update_images(vt, 2560, 1440, 8, 16, &pixels) == 1);
+    assert(pixels && !memcmp(pixels, "\0\0\xff\xff", 4));
+    free(pixels);
     n2t_vt_destroy(vt);
 }
 
@@ -584,6 +676,8 @@ int main(void)
     test_effects();
     test_input();
     test_retained_blanks();
+    test_image_cells();
+    test_image_budget();
     test_block_cursor();
     test_color_only_draw();
     test_draw();

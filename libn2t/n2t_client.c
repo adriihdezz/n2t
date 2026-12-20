@@ -341,8 +341,8 @@ static int queue(n2t_client *c, uint16_t op, uint16_t flags, uint32_t id, const 
     if (!c) return -EINVAL;
     if (len < 0) return len;
     if ((unsigned)len > c->info.max_payload_len) return -EMSGSIZE;
-    bool global = op == N2T_OP_HELLO || op == N2T_OP_CAPABILITIES || op == N2T_OP_SESSION_CREATE ||
-                  op == N2T_OP_SESSION_LIST || op >= N2T_OP_MGMT_ERROR;
+    bool global = op == N2T_OP_HELLO || op == N2T_OP_CAPABILITIES || op == N2T_OP_PING ||
+                  op == N2T_OP_SESSION_CREATE || op == N2T_OP_SESSION_LIST || op >= N2T_OP_MGMT_ERROR;
     if (global != (id == 0)) return -EINVAL;
     if (!c->ws && !c->encrypted)
         return n2t_frame_writer_append(&c->tx, op, flags, id, payload, len);
@@ -1134,6 +1134,11 @@ int n2t_client_session_history_get(n2t_client *c, const n2t_session_history_get 
 int n2t_client_session_continue(n2t_client *c, const n2t_session_continue *request)
 {
     SEND(session_continue, SESSION_CONTINUE, 0, 0, request);
+}
+
+int n2t_client_ping(n2t_client *c, uint64_t nonce)
+{
+    SEND(ping, PING, 0, 0, &(n2t_ping){nonce});
 }
 
 int n2t_client_session_create(n2t_client *c, const char *name)

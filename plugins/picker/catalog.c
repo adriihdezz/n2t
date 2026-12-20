@@ -258,7 +258,7 @@ static int extra_args(n2t_bytes *args, const char *s)
 int picker_arguments(picker_ui *p, n2t_bytes *args)
 {
     if (p->folders) {
-        /* Keep the canonical --cwd for manager-side reuse across symlinks. */
+        /* An explicit directory distinguishes folder launches from new tabs. */
         int rc = token(args, "--cwd");
         return rc ? rc : token(args, p->current->value[KEY]);
     }

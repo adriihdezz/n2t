@@ -76,7 +76,8 @@ static int setup(app *a, const char *name, uint32_t w, uint32_t h)
 {
     n2t_client *c = a->client;
     int rc = n2t_client_handshake(c, N2T_CLIENT_ROLE_PLUGIN,
-                                  N2T_CAP_DRAW_LIST | N2T_CAP_PUBSUB | N2T_CAP_INPUT_CONTEXT |
+                                  N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_LZ4 |
+                                      N2T_CAP_PUBSUB | N2T_CAP_INPUT_CONTEXT |
                                       N2T_CAP_SHARING,
                                   "n2t-term");
     if (rc) return rc;

@@ -32,6 +32,9 @@ endif
 N2T_PACKAGES := liblz4 libzstd libsodium
 N2T_LIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(N2T_PACKAGES) 2>/dev/null) -pthread
 N2T_LIB_LIBS := $(shell $(PKG_CONFIG) --libs $(N2T_PACKAGES) 2>/dev/null) -pthread
+ifneq ($(ANDROID_HOST),)
+N2T_LIB_LIBS += -landroid-spawn
+endif
 
 WARNINGS := -Wall -Wextra -Wpedantic
 INCLUDES := -Iserver -Iprotocol -Ilibn2t -isystem thirdparty $(LUA_CFLAGS)
@@ -167,8 +170,9 @@ VT_LIB := $(GHOSTTY)/lib/libghostty-vt.$(SHLIB_EXT)
 $(VT_LIB):
 	cd thirdparty/ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$(abspath $(GHOSTTY))"
 
-$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: $(VT_LIB)
-$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/n2t_term.o: private DEP_CFLAGS += -I$(GHOSTTY)/include
+$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o $(OBJ_DIR)/plugins/term/n2t_term.o: $(VT_LIB)
+$(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o $(OBJ_DIR)/plugins/term/n2t_term.o: private DEP_CFLAGS += -I$(GHOSTTY)/include
+$(OBJ_DIR)/plugins/term/vt_backend.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags libpng)
 $(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test_image.o: private DEP_CFLAGS += -DN2T_HAVE_LIBPNG $(shell $(PKG_CONFIG) --cflags libpng)
 $(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
 
@@ -182,7 +186,8 @@ $(FONTCONFIG_STAMP): FORCE
 RENDER_OBJS := $(OBJ_DIR)/gui/n2t_gui_render.o $(OBJ_DIR)/tests/test_gui.o
 $(RENDER_OBJS): $(FONTCONFIG_STAMP)
 $(RENDER_OBJS): private DEP_CFLAGS += $(if $(FONTCONFIG_LIBS),-DN2T_HAVE_FONTCONFIG $(shell $(PKG_CONFIG) --cflags fontconfig))
-VT_LIBS := -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib -lghostty-vt $(PTY_LIBS)
+VT_DEPS = -lghostty-vt $(PTY_LIBS) $(shell $(PKG_CONFIG) --libs libpng)
+VT_LIBS = -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib $(VT_DEPS)
 $(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing replay_zstd): $(SERVER_CORE)
 ifeq ($(SYSTEM),Linux)
 $(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt
@@ -200,7 +205,7 @@ endif
 $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += -DN2T_GUI_PATH=\"$(abspath $(BUILD_DIR)/n2t-gui)\"
 $(TEST_DIR)/test_gui: $(GUI_CORE) | $(BUILD_DIR)/n2t-gui
 $(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-gui: private DEP_LIBS += $(SDL_LIBS)
-$(TEST_DIR)/test_vt_backend: $(OBJ_DIR)/plugins/term/vt_backend.o
+$(TEST_DIR)/test_vt_backend: $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o
 $(TEST_DIR)/test_vt_backend: private DEP_LIBS += $(VT_LIBS)
 $(BUILD_DIR)/n2t-server: $(SERVER_OBJS)
 $(BUILD_DIR)/n2t-gui: $(GUI_OBJS)
@@ -314,7 +319,7 @@ PROGRAMS += $(BUILD_DIR)/n2t-picker
 $(eval $(call plugin,term))
 $(TEST_DIR)/test_term: private DEP_LIBS += $(VT_LIBS)
 # The CLI stages the same binary one directory below the standalone program.
-$(BUILD_DIR)/n2t-term: private DEP_LIBS += -L$(GHOSTTY)/lib $(VT_RPATH) -lghostty-vt $(PTY_LIBS)
+$(BUILD_DIR)/n2t-term: private DEP_LIBS += -L$(GHOSTTY)/lib $(VT_RPATH) $(VT_DEPS)
 
 PLUGIN_STAGE := $(BUILD_DIR)/plugins
 PLUGIN_MANIFESTS := $(wildcard plugins/*/*.n2t.json gui/*.n2t.json)

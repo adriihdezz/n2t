@@ -40,7 +40,7 @@ struct Surface {
     pixman_image_t *image, *next;
     int x, y, dx, dy, w, h, scale, gx, gy, dw, dh, nw, nh;
     double sx, sy, sw, sh;
-    pixman_transform_t transform;
+    pixman_transform_t transform, staged_transform;
     int orientation;
     bool constant;
     bool attached, changed, sync, below, popup, configured, mapped, has_input;
@@ -92,8 +92,14 @@ static void enter(Resource *r, Surface *s) {
 
 static void offer_text(Resource *device);
 
+static void cancel_copy(void) {
+    if (copy_fd >= 0) close(copy_fd);
+    copy_fd = -1;
+}
+
 static void activate(Surface *s) {
     if (focus == s) return;
+    cancel_copy();
     Resource *r;
     wl_resource_for_each(r, &keyboards) {
         if (owns(r, focus)) wl_keyboard_send_leave(r, serial(), focus->wl);
@@ -343,8 +349,14 @@ static void paint(Surface *s, pixman_box32_t b) {
     int bottom = b.y2 < s->y + s->h ? b.y2 : s->y + s->h;
     if (x < right && y < bottom) {
         acquire_pixels(s->image);
-        pixman_image_composite32(PIXMAN_OP_OVER, s->image, NULL, canvas, x - s->x, y - s->y, 0, 0, x, y, right - x,
-                                 bottom - y);
+        /* Pixman can skip composites whose source extent reaches 32767. */
+        pixman_transform_t transform = s->transform;
+        for (int i = 0; i < 2; i++) {
+            pixman_fixed_t *row = transform.matrix[i];
+            row[2] += row[0] * (x - s->x) + row[1] * (y - s->y);
+        }
+        pixman_image_set_transform(s->image, &transform);
+        pixman_image_composite32(PIXMAN_OP_OVER, s->image, NULL, canvas, 0, 0, 0, 0, x, y, right - x, bottom - y);
     }
     wl_list_for_each(c, &s->children, link) if (c->mapped && !c->below) paint(c, b);
 }
@@ -473,7 +485,7 @@ static void apply(Surface *s, bool update) {
         s->w = s->nw;
         s->h = s->nh;
         pixman_image_set_repeat(s->image, s->constant ? PIXMAN_REPEAT_PAD : PIXMAN_REPEAT_NONE);
-        pixman_image_set_transform(s->image, &s->transform);
+        s->transform = s->staged_transform;
     }
     if (mapped && !s->mapped) {
         Resource *r;
@@ -612,14 +624,14 @@ static void commit(Surface *s) {
         s->constant = !sx || !sy;
         pixman_fixed_t tx = pixman_double_to_fixed(sx ? x : x + sw * 0.5);
         pixman_fixed_t ty = pixman_double_to_fixed(sy ? y : y + sh * 0.5);
-        pixman_transform_t previous = s->transform;
-        s->transform = (pixman_transform_t){0};
-        s->transform.matrix[swap][0] = flip_x ? -sx : sx;
-        s->transform.matrix[swap][2] = flip_x ? pixman_int_to_fixed(w) - tx : tx;
-        s->transform.matrix[!swap][1] = flip_y ? -sy : sy;
-        s->transform.matrix[!swap][2] = flip_y ? pixman_int_to_fixed(h) - ty : ty;
-        s->transform.matrix[2][2] = pixman_fixed_1;
-        if (s->image && memcmp(&previous, &s->transform, sizeof previous))
+        pixman_transform_t previous = s->staged_transform;
+        s->staged_transform = (pixman_transform_t){0};
+        s->staged_transform.matrix[swap][0] = flip_x ? -sx : sx;
+        s->staged_transform.matrix[swap][2] = flip_x ? pixman_int_to_fixed(w) - tx : tx;
+        s->staged_transform.matrix[!swap][1] = flip_y ? -sy : sy;
+        s->staged_transform.matrix[!swap][2] = flip_y ? pixman_int_to_fixed(h) - ty : ty;
+        s->staged_transform.matrix[2][2] = pixman_fixed_1;
+        if (s->image && memcmp(&previous, &s->staged_transform, sizeof previous))
             pixman_region32_union_rect(&s->damage, &s->damage, 0, 0, s->nw, s->nh);
 
         /* Clip in raw buffer space before taking extents, then undo the orientation. */
@@ -736,11 +748,13 @@ static void offer_text(Resource *device) {
     wl_data_device_send_selection(device, offer);
 }
 
-static void selection(Resource *source) {
-    if (!source || !owns(source, focus) || !data(source)) return;
+static void selection(Resource *device, Resource *source) {
+    if (!focused || !owns(device, focus)) return;
+    if (source && !owns(source, focus)) return;
+    cancel_copy();
+    if (!source || !data(source)) return;
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) return;
-    if (copy_fd >= 0) close(copy_fd);
     copy_fd = fds[0];
     copied = 0;
     fcntl(copy_fd, F_SETFL, O_NONBLOCK);
@@ -762,8 +776,7 @@ static void copy(void) {
     size_t overhead = 8 + sizeof mime - 1;
     if (!copy_data && payload >= overhead) copy_data = malloc(payload - overhead + 1);
     if (payload < overhead || !copy_data) {
-        close(copy_fd);
-        copy_fd = -1;
+        cancel_copy();
         return;
     }
     size_t limit = payload - overhead;
@@ -772,8 +785,7 @@ static void copy(void) {
     if (n > 0 && (copied += n) <= limit) return;
     if (!n) optional_error(N2T_OP_CLIPBOARD_SET,
                            n2t_client_clipboard_set(client, target, mime, (n2t_bytes){copy_data, copied}));
-    close(copy_fd);
-    copy_fd = -1;
+    cancel_copy();
 }
 
 static void paste(void) {
@@ -975,7 +987,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
     } else if (IS(wl_data_source) && REQ(offer)) {
         if (!strcmp(a[0].s, mime)) wl_resource_set_user_data(r, (void *)mime);
         else if (!s && !strcmp(a[0].s, "text/plain")) wl_resource_set_user_data(r, "text/plain");
-    } else if (REQ(set_selection)) selection((Resource *)a[0].o);
+    } else if (REQ(set_selection)) selection(r, (Resource *)a[0].o);
     else if (REQ(receive)) {
         if (paste_fd >= 0 || !owns(r, focus) || strcmp(a[0].s, mime)) close(a[1].h);
         else {
@@ -1037,7 +1049,10 @@ static int receive(int timeout) {
         EVENT(SCROLL_EVENT, scroll_event, pointer((n2t_pointer_event){0}, &m))
         EVENT(FOCUS_EVENT, focus_event, {
             focused = m.focused != 0;
-            if (!focused) input_pending = early_frame = false;
+            if (!focused) {
+                cancel_copy();
+                input_pending = early_frame = false;
+            }
             configure_roots();
         })
         EVENT(VISIBILITY_EVENT, visibility_event, {
@@ -1106,11 +1121,15 @@ static int wait_child(pid_t pid, int options) {
 static int loop(int signals, pid_t pid) {
     struct wl_event_loop *events = wl_display_get_event_loop(display);
     uint32_t last = 0;
+    bool copy_ready = false;
     while (!failure && !quit) {
         int rc;
         while ((rc = receive(0)) > 0 && !quit && !failure) {}
         if (rc < 0) return fatal("server receive", rc);
         if (quit || failure) break;
+        /* Process queued focus changes before accepting copy EOF. */
+        if (copy_ready && copy_fd >= 0) copy();
+        copy_ready = false;
         int delay = -1;
         bool background = !focused && throttle;
         bool paused = hidden || (background && !bg_fps && sequence);
@@ -1149,9 +1168,9 @@ static int loop(int signals, pid_t pid) {
             rc = wait_child(pid, WNOHANG);
             if (rc >= 0) return rc;
         }
-        if (fds[4].revents) copy();
         if (fds[5].revents) paste();
         if (fds[0].revents && wl_event_loop_dispatch(events, 0) < 0) return fatal("Wayland dispatch", -errno);
+        copy_ready = fds[4].revents && copy_fd == fds[4].fd;
     }
     return failure;
 }

@@ -45,7 +45,8 @@ typedef struct {
     n2t_gui_renderer *renderer;
     n2t_client *client;
     bool desktop, desktop_closed, detached;
-    uint64_t revision, input_epoch;
+    bool desktop_focused, focus_pending, desktop_has_layers, clipboard_bound;
+    uint64_t revision, input_epoch, focus_nonce;
     uint32_t session, root;
     uint32_t *sessions;
     size_t count, next;
@@ -103,6 +104,13 @@ static int desktop_event(app *a, n2t_gui_mapped_event *e)
     case N2T_OP_KEY_EVENT:
         n = n2t_encode_key_event(small, sizeof small, &e->key);
         break;
+    case N2T_OP_CLIPBOARD_SET: {
+        size_t size = 8 + e->clipboard.mime.len + e->clipboard.data.len;
+        if (size + 22 > n2t_client_get_info(a->client)->max_payload_len) return -EMSGSIZE;
+        if (!(body = malloc(size))) return -ENOMEM;
+        n = n2t_encode_clipboard_set(body, size, &e->clipboard);
+        break;
+    }
     case N2T_OP_TEXT_INPUT:
     case N2T_OP_TEXT_EDITING: {
         bool editing = e->opcode == N2T_OP_TEXT_EDITING;
@@ -133,7 +141,15 @@ static int desktop_event(app *a, n2t_gui_mapped_event *e)
     }
     n2t_desktop_input input = {a->revision, a->input_epoch, e->opcode, {body, n}};
     int rc = n < 0 ? n : n2t_client_desktop_input(a->client, &input);
-    if (!rc && e->opcode != N2T_OP_FOCUS_EVENT) a->submitted_input = true;
+    if (!rc && e->opcode == N2T_OP_FOCUS_EVENT) {
+        if (!e->focus.focused) {
+            a->desktop_focused = a->focus_pending = false;
+        } else if (!a->desktop_focused && !a->focus_pending) {
+            /* A delayed tab switch can advance the epoch before the blur scene. */
+            rc = n2t_client_ping(a->client, ++a->focus_nonce);
+            a->focus_pending = !rc;
+        }
+    } else if (!rc) a->submitted_input = true;
     if (body != small) free(body);
     return rc;
 }
@@ -143,6 +159,7 @@ static int request_target(app *a)
     a->retry = 0;
     a->desktop = (n2t_client_get_info(a->client)->caps & N2T_CAP_DESKTOP_OUTPUT) != 0;
     if (a->desktop) {
+        a->desktop_focused = a->focus_pending = false;
 #ifndef __EMSCRIPTEN__
         a->deadline = 0;
         a->stable = SDL_GetTicks() + 2000;
@@ -206,10 +223,18 @@ static int select_session(app *a, n2t_bytes records)
     return join_next(a);
 }
 
+static void invalidate_clipboard(app *a)
+{
+    ++a->clipboard.generation;
+    SDL_free(a->clipboard.pushed);
+    a->clipboard.pushed = NULL;
+}
+
 static int leave(app *a)
 {
     int rc = a->session ? n2t_client_session_detach(a->client, a->session) : 0;
-    ++a->clipboard.generation;
+    invalidate_clipboard(a);
+    a->clipboard.host_changed = false;
     n2t_gui_renderer_reset(a->renderer);
     a->pending_move = false;
     a->root = a->session = 0;
@@ -247,7 +272,7 @@ static int configure(app *a, uint32_t id, n2t_surface_configure m)
     a->dirty = true;
     if (id != a->root && (a->root || (a->cfg.surface_id && id != a->cfg.surface_id))) return 0;
     bool first = !a->root;
-    if (first) ++a->clipboard.generation;
+    if (first) invalidate_clipboard(a);
     a->root = id;
     a->geometry = m;
     return first && writable(a) ? sync_viewer(a) : 0;
@@ -257,6 +282,8 @@ static int configure(app *a, uint32_t id, n2t_surface_configure m)
     n2t_##type m; \
     if (n2t_decode_##type(&m, p, len) != (int)len) return -EPROTO
 
+static int sync_clipboard(app *a);
+
 static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 {
     uint32_t id = h.target_id;
@@ -264,9 +291,17 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
     if (a->shm_buffer && (id != a->shm_stream ||
         (h.opcode != N2T_OP_SHM_DAMAGE && h.opcode != N2T_OP_FRAME_COMMIT)))
         return -EPROTO;
-    /* An output has no direct session, clipboard or surface controls. */
+    /* An output has no direct session or surface controls. */
     if (a->desktop) {
         switch (h.opcode) {
+        case N2T_OP_PONG: {
+            DECODE(pong);
+            if (id || h.flags) return -EPROTO;
+            if (!a->focus_pending || m.nonce != a->focus_nonce) return 0;
+            a->focus_pending = false;
+            a->desktop_focused = true;
+            return a->clipboard.host_changed ? sync_clipboard(a) : 0;
+        }
         case N2T_OP_DESKTOP_SCENE: {
             DECODE(desktop_scene);
             if (id || h.flags || m.revision < a->revision || m.input_epoch < a->input_epoch)
@@ -274,15 +309,19 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             int rc = n2t_gui_renderer_scene(r, m);
             if (rc) return rc;
             if (a->input_epoch != m.input_epoch) {
-                ++a->clipboard.generation;
+                invalidate_clipboard(a);
+                if (a->clipboard_bound) a->clipboard.host_changed = false;
                 a->pending_move = false;
                 if (a->input_epoch) SDL_ClearComposition(a->window);
             }
             a->revision = m.revision;
             a->input_epoch = m.input_epoch;
+            a->desktop_has_layers = m.layers.len != 0;
             a->dirty = true;
-            return 0;
+            return a->clipboard.host_changed ? sync_clipboard(a) : 0;
         }
+        case N2T_OP_CLIPBOARD_SET:
+            break;
         case N2T_OP_DRAW_LIST:
         case N2T_OP_SHM_ATTACH:
         case N2T_OP_SHM_DAMAGE:
@@ -329,7 +368,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             return join_next(a);
         }
         if (m.failed_opcode == N2T_OP_CLIPBOARD_GET)
-            n2t_gui_clipboard_reply(&a->clipboard);
+            n2t_gui_clipboard_reply(&a->clipboard, false);
         else {
 #ifndef __EMSCRIPTEN__
             n2t_log_msg(N2T_LOG_WARN, "Server rejected %s (%d)", n2t_opcode_name(m.failed_opcode), m.code);
@@ -344,7 +383,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         if (id == a->session) {
             bool read_only = a->cfg.read_only || m.read_only;
             if (a->origin.read_only == read_only) return 0;
-            ++a->clipboard.generation;
+            invalidate_clipboard(a);
             a->origin.read_only = read_only;
             a->dirty = true;
             if (writable(a)) return sync_viewer(a);
@@ -425,21 +464,30 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         a->dirty = true;
         return n2t_gui_renderer_apply_cursor_presence(r, id, &m);
     }
+    case N2T_OP_CLIPBOARD_SET:
     case N2T_OP_CLIPBOARD_DATA: {
         DECODE(clipboard_data);
-        if (!n2t_gui_clipboard_reply(&a->clipboard) || !writable(a) || id != a->root ||
-            SDL_GetKeyboardFocus() != a->window || m.mime.len != sizeof mime - 1 ||
+        bool focused = SDL_GetKeyboardFocus() == a->window;
+        if (h.opcode == N2T_OP_CLIPBOARD_DATA && !n2t_gui_clipboard_reply(&a->clipboard, focused))
+            return 0;
+        if (!focused || a->origin.read_only ||
+            (a->desktop && !a->desktop_focused) ||
+            (!a->desktop && (!a->root || id != a->root)) ||
+            (m.mime.len != sizeof mime - 1 && m.mime.len != sizeof "text/plain" - 1) ||
             memcmp(m.mime.data, mime, m.mime.len) ||
             !n2t_paste_valid((const char *)m.data.data, m.data.len)) return 0;
         char *text = SDL_strndup((const char *)m.data.data, m.data.len);
         if (!text) return -ENOMEM;
+        invalidate_clipboard(a);
+        a->clipboard.pushed = text;
         if (!SDL_SetClipboardText(text)) {
 #ifndef __EMSCRIPTEN__
             n2t_log_msg(N2T_LOG_WARN, "Clipboard: %s", SDL_GetError());
 #endif
             SDL_Log("Clipboard: %s", SDL_GetError());
+            SDL_free(a->clipboard.pushed);
+            a->clipboard.pushed = NULL;
         }
-        SDL_free(text);
         return 0;
     }
     case N2T_OP_FRAME_COMMIT: {
@@ -560,7 +608,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
             a->hovering = false;
         }
         int rc = n2t_client_send_focus(c, id, e->focus.focused);
-        if (!rc && e->focus.focused) {
+        if (!rc && e->focus.focused && !a->clipboard.host_changed) {
             rc = n2t_client_clipboard_get(c, id, mime);
             if (!rc) {
                 a->clipboard.requested = a->clipboard.generation;
@@ -586,6 +634,47 @@ static int flush_pending_move(app *a)
     return send_event(a, &a->move_event);
 }
 
+static int sync_clipboard(app *a)
+{
+    if (a->origin.read_only || SDL_GetKeyboardFocus() != a->window) return 0;
+    if (a->desktop) {
+        if (!a->desktop_focused || !a->desktop_has_layers) return 0;
+        a->clipboard_bound = true;
+    }
+    uint64_t generation = ++a->clipboard.generation;
+    if (!SDL_HasClipboardText()) {
+        if (!a->desktop && generation == a->clipboard.generation && SDL_GetKeyboardFocus() == a->window)
+            a->clipboard.host_changed = false;
+        return 0;
+    }
+    char *text = SDL_GetClipboardText();
+    int rc = 0;
+    if (!text || !*text || generation != a->clipboard.generation || SDL_GetKeyboardFocus() != a->window) {
+        SDL_free(text);
+        return 0;
+    }
+    if (!a->clipboard.pushed || strcmp(text, a->clipboard.pushed)) {
+        size_t n = SDL_strnlen(text, N2T_PASTE_MAX + 1);
+        size_t overhead = 8 + sizeof mime - 1 + (a->desktop ? 22 : 0);
+        if (n + overhead <= n2t_client_get_info(a->client)->max_payload_len &&
+            n2t_paste_valid(text, n)) {
+            n2t_bytes data = {(const uint8_t *)text, (uint32_t)n};
+            if (a->desktop) {
+                n2t_gui_mapped_event e = {.opcode = N2T_OP_CLIPBOARD_SET,
+                                          .clipboard = {{mime, sizeof mime - 1}, data}};
+                rc = desktop_event(a, &e);
+            } else {
+                rc = n2t_client_clipboard_set(a->client, a->root, mime, data);
+            }
+        }
+        SDL_free(a->clipboard.pushed);
+        a->clipboard.pushed = NULL;
+    }
+    if (!rc) a->clipboard.host_changed = false;
+    SDL_free(text);
+    return rc;
+}
+
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 {
     app *a = appstate;
@@ -604,7 +693,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
     if (!n2t_gui_translate_event(event, SDL_GetWindowPixelDensity(a->window), &e))
         return SDL_APP_CONTINUE;
     if (e.quit) return SDL_APP_SUCCESS;
-    if (e.opcode == N2T_OP_FOCUS_EVENT) ++a->clipboard.generation;
+    if (e.opcode == N2T_OP_FOCUS_EVENT) invalidate_clipboard(a);
     if (e.opcode == N2T_OP_RESIZE_EVENT) {
         a->dirty = true;
         e.resize.height -= SDL_min(e.resize.height, (uint32_t)n2t_gui_origin_height(&a->origin));
@@ -642,20 +731,12 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 #endif
         return failure("input", rc);
     }
-    if (!a->desktop && e.clipboard_sync) {
-        /* Ignore our own SDL_SetClipboardText and unrelated background copies. */
-        if (event->clipboard.owner || SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
-        uint64_t generation = ++a->clipboard.generation;
-        if (!SDL_HasClipboardText()) return SDL_APP_CONTINUE;
-        char *text = SDL_GetClipboardText();
-        if (text && generation == a->clipboard.generation && SDL_GetKeyboardFocus() == a->window) {
-            size_t n = SDL_strnlen(text, N2T_PASTE_MAX + 1);
-            if (n + 8 + sizeof mime - 1 <= n2t_client_get_info(a->client)->max_payload_len &&
-                n2t_paste_valid(text, n))
-                rc = n2t_client_clipboard_set(a->client, a->root, mime,
-                                               (n2t_bytes){(const uint8_t *)text, (uint32_t)n});
-        }
-        SDL_free(text);
+    if (e.clipboard_sync) {
+        if (a->origin.read_only || event->clipboard.owner) return SDL_APP_CONTINUE;
+        /* Other windows can receive the change before they regain focus. */
+        a->clipboard_bound = false;
+        a->clipboard.host_changed = true;
+        rc = sync_clipboard(a);
     } else if (e.paste) {
         if (a->origin.read_only ||
             SDL_GetKeyboardFocus() != a->window) return SDL_APP_CONTINUE;
@@ -672,6 +753,8 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         SDL_free(text);
     } else {
         rc = send_event(a, &e);
+        if (!rc && e.opcode == N2T_OP_FOCUS_EVENT && e.focus.focused && a->clipboard.host_changed)
+            rc = sync_clipboard(a);
     }
     if (rc == -EMSGSIZE) {
 #ifndef __EMSCRIPTEN__
@@ -758,8 +841,9 @@ static int connect_viewer(app *a)
  * are reused. */
 static void reset_viewer(app *a)
 {
-    ++a->clipboard.generation;
+    invalidate_clipboard(a);
     a->clipboard.outstanding = 0;
+    a->clipboard.host_changed = false;
     cancel_handshake(a);
     a->deadline = a->stable = 0;
     n2t_client_destroy(a->client);
@@ -789,6 +873,7 @@ static SDL_AppResult transport_error(app *a, const char *where, int rc)
     n2t_log_msg(N2T_LOG_WARN, "%s: %s, reconnecting", where, strerror(-rc));
     reset_viewer(a);
     a->revision = a->input_epoch = 0;
+    a->desktop_has_layers = false;
     a->retry = SDL_GetTicks() + (250u << attempts);
     a->attempts = attempts + 1;
     return SDL_APP_CONTINUE;
@@ -1032,5 +1117,6 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 #ifndef __EMSCRIPTEN__
     n2t_gui_config_free(&a->cfg);
 #endif
+    SDL_free(a->clipboard.pushed);
     free(a);
 }

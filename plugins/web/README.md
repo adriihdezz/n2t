@@ -85,9 +85,12 @@ bridge. The off-screen browser uses device scale 1 and supports viewports up to
 surface. The plugin has no address bar, IME preedit, or multiple-click tracking.
 
 `web_core.c` builds independently of CEF and libn2t for tests of clipping,
-dirty tiles, resize, BGRA popup compositing and URL validation. Until the next
-commit the server can discard stale damage that fits a recent pre-resize
-viewport.
+dirty tiles, resize, BGRA popup compositing and URL validation. The server
+remembers up to 64 prior surface extents to recognize and discard stale
+damage after a resize. This history survives stale-only commits until a
+commit publishes raster pixels for the current geometry or the server
+explicitly discards pending updates. Retired SHM buffer metadata expires
+on every successful commit or explicit discard.
 
 ## Scroll updates
 

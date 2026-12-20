@@ -4,12 +4,12 @@
 #include <math.h>
 #include <string.h>
 
-bool n2t_gui_clipboard_reply(n2t_gui_clipboard *clip)
+bool n2t_gui_clipboard_reply(n2t_gui_clipboard *clip, bool focused)
 {
     /* GET replies (including errors) are ordered but have no request ID. */
     if (!clip->outstanding) return false;
     --clip->outstanding;
-    return !clip->outstanding && clip->requested == clip->generation;
+    return focused && !clip->outstanding && clip->requested == clip->generation;
 }
 
 bool n2t_gui_take_paste(n2t_gui_clipboard *clip, uint64_t gesture, const char *text,

@@ -228,7 +228,11 @@ static void local_pair(n2t_transport *a, n2t_transport *b)
     CHECK(fd >= 0 && fd != sent.fd);
     int flags = fcntl(fd, F_GETFD);
     CHECK(flags >= 0 && (flags & FD_CLOEXEC));
+#ifdef __linux__
     CHECK(n2t_shm_seal_shrink(fd) == 0);
+#else
+    CHECK(n2t_shm_seal_shrink(fd) == -ENOTSUP);
+#endif
     CHECK(n2t_shm_attach(fd, sent.size, 1, &received) == 0);
     CHECK(memcmp(sent.data, received.data, sent.size) == 0);
     memset(received.data, 0x72, received.size);

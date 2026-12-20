@@ -3,6 +3,7 @@
 #include "n2t_client.h"
 #include "n2t_commands.h"
 #include "n2t_server.h"
+#include "n2t_scene.h"
 #include "n2t_utf8.h"
 #include <assert.h>
 #include <fcntl.h>
@@ -81,6 +82,33 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, const char *
     n2t_draw_builder_free(&draw);
 }
 
+static void verify_layout(const tabs_state *s)
+{
+    uint8_t sources[80], stack[154];
+    n2t_desktop_source src = {.session_id = s->active.session, .launch_id = {s->active.launch, 16},
+                              .surface_id = 1, .generation = 1};
+    int n = n2t_encode_desktop_source(sources, sizeof sources, &src);
+    assert(n > 0);
+    src.surface_id = 2;
+    int m = n2t_encode_desktop_source(sources + n, sizeof sources - n, &src);
+    assert(m > 0);
+    n2t_desktop_event event = {.width = 800, .height = 800 + tabs_strip_height(),
+                               .sources = {sources, n + m}};
+    n2t_desktop_set_layout layout;
+    assert(!tabs_layout(s, &event, 2, stack, &layout));
+    n2t_desktop_placement app, strip;
+    n = n2t_decode_desktop_placement(&app, stack, layout.stack.len);
+    assert(n > 0 && app.surface_id == 1 && app.fit == 1);
+    m = n2t_decode_desktop_placement(&strip, stack + n, layout.stack.len - n);
+    assert(m > 0 && strip.surface_id == 2 && strip.fit == 0);
+
+    n2t_surface canvas = {.width = 1200, .height = 800};
+    n2t_desktop_layer layer;
+    assert(n2t_scene_layer(&canvas, &app, false, event.width, event.height, &layer));
+    assert(layer.content_x == 0 && layer.content_y == app.dst_y + 133);
+    assert(layer.content_w == 800 && layer.content_h == 533);
+}
+
 static void unit(void)
 {
     static tabs_state s;
@@ -103,6 +131,7 @@ static void unit(void)
     s.active = s.rows[0].member.id;
     n2t_bytes snapshot = {rows, len};
     assert(tabs_snapshot(&s, snapshot) && tabs_window(&s) == 3);
+    verify_layout(&s);
     assert(tabs_switch(&s, "prev") && s.active.session == 3);
     assert(tabs_switch(&s, "next") && s.active.session == 1);
     assert(!tabs_switch(&s, "4") && tabs_switch(&s, "2"));

@@ -199,6 +199,28 @@ int pressure_send_fd(n2t_transport *transport, int fd)
     return ++calls == 1 ? -EAGAIN : 1;
 }
 
+static void test_desktop_ping(void)
+{
+    n2t_desktop desktop = {.size = {12, 8, 1}, .epoch = 6};
+    client c = {.desktop = &desktop, .limit = 4096};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    n2t_buf *box = outbox(&c);
+    CHECK(!n2t_buf_reserve(box, HIGH_WATER));
+    box->len = HIGH_WATER;
+    desktop_scene(&c);
+    CHECK(c.desktop_pending);
+    uint8_t ping[8] = {42};
+    CHECK(!control(&c, N2T_OP_PING, ping, sizeof ping));
+    CHECK(!c.desktop_pending && !n2t_buf_consume(box, HIGH_WATER));
+    n2t_header h;
+    CHECK(n2t_decode_header(&h, n2t_buf_peek(box), box->len) == N2T_HEADER_SIZE);
+    CHECK(h.opcode == N2T_OP_DESKTOP_SCENE);
+    CHECK(!n2t_buf_consume(box, N2T_HEADER_SIZE + h.payload_len));
+    CHECK(n2t_decode_header(&h, n2t_buf_peek(box), box->len) == N2T_HEADER_SIZE);
+    CHECK(h.opcode == N2T_OP_PONG);
+    n2t_frame_writer_free(&c.writer);
+}
+
 static void test_snapshot_queue(void)
 {
     n2t_server s = {0};
@@ -531,6 +553,49 @@ static void test_launch_args(void)
                     .mode = N2T_VIEW_MODE_WRITER, .confirmed = true};
     r.leases = &writer;
     CHECK(!launch(&c, m, NULL) && r.leases == &writer && !writer.handoff && !writer.next);
+
+    /* Same unnamed request from the tabs manager must reach the new-room limit. */
+    m.plugin_id = app.launch.plugin_id = text("term");
+    m.cwd = app.launch.cwd = text("/");
+    app.term_dir = "/";
+    auth.grant.control_only = false;
+    CHECK(!launch(&c, m, NULL));
+    auth.grant.history_id = 1;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_LIMIT);
+#ifdef __linux__
+    n2t_surface surface = {.surface_id = 1, .generation = 1, .width = 8, .height = 8};
+    view leaf = {.surface = &surface, .room = &r};
+    output.views = &leaf;
+    desktop.size = (n2t_desktop_output_size){8, 8, 1};
+    desktop.current = (layout){.count = 1, .focus = {1, 1, 1}, .stack = {{
+        .id = 1, .surface_id = 1, .mode = N2T_VIEW_MODE_WRITER,
+        .dst_w = 8, .dst_h = 8, .clip_w = 8, .clip_h = 8}}};
+    CHECK(!n2t_sharing_set_client(&r.sharing, output.id, N2T_CLIENT_ROLE_VIEWER, 0, 0));
+    CHECK(!n2t_sharing_attach(&r.sharing, 1, output.id));
+    app.pid = getpid();
+    pid_t shell = fork();
+    CHECK(shell >= 0);
+    if (!shell) {
+        CHECK(setsid() > 0);
+        execl("/bin/sh", "sh", "-c", "cd /tmp && kill -STOP $$", (char *)NULL);
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(shell, &status, WUNTRACED) == shell && WIFSTOPPED(status));
+    server.cfg.max_clients = server.cfg.max_sessions = 2;
+    server.supervisor.spawn = check_term_spawn;
+    expected = (struct term_expectation){.dir = "/tmp", .args = (const char *[]){NULL}};
+    server.supervisor.context = &expected;
+    CHECK(launch(&c, m, NULL) == N2T_MGMT_CODE_INCOMPATIBLE);
+    CHECK(server.clients != &output && server.clients->dead);
+    writer.confirmed = false;
+    CHECK(!focused_term_directory(&c, dir));
+    server.rooms = NULL;
+    free_client(server.clients);
+    n2t_session_store_destroy(&server.store);
+    CHECK(!kill(shell, SIGCONT) && waitpid(shell, &status, 0) == shell);
+    n2t_sharing_free(&r.sharing);
+#endif
     n2t_frame_writer_free(&c.writer);
 }
 
@@ -1101,6 +1166,7 @@ int main(void)
     test_stderr_budget();
     test_launch_args();
     test_desktop_limit();
+    test_desktop_ping();
     test_preview_visibility();
     test_desktop_resize_visibility();
     test_preview_pacing();

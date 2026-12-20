@@ -11,10 +11,18 @@
 #include <time.h>
 #include <unistd.h>
 
-int n2t_pty_resize(n2t_pty *p, uint16_t cols, uint16_t rows)
+static struct winsize window_size(uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch)
+{
+    uint32_t width = (uint32_t)cols * cw, height = (uint32_t)rows * ch;
+    return (struct winsize){.ws_col = cols, .ws_row = rows,
+                            .ws_xpixel = width <= UINT16_MAX ? width : 0,
+                            .ws_ypixel = height <= UINT16_MAX ? height : 0};
+}
+
+int n2t_pty_resize(n2t_pty *p, uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch)
 {
     if (!p || !cols || !rows) return -EINVAL;
-    struct winsize size = {.ws_col = cols, .ws_row = rows};
+    struct winsize size = window_size(cols, rows, cw, ch);
     return ioctl(p->master_fd, TIOCSWINSZ, &size) < 0 ? -errno : 0;
 }
 
@@ -51,7 +59,8 @@ void n2t_pty_close(n2t_pty *p)
 }
 
 int n2t_pty_spawn_surface(const char *cwd, const char *shell, char *const argv[],
-                          uint16_t cols, uint16_t rows, uint32_t surface, n2t_pty *out)
+                          uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch,
+                          uint32_t surface, n2t_pty *out)
 {
     if (!out || !cols || !rows) return -EINVAL;
     *out = (n2t_pty){.master_fd = -1};
@@ -70,7 +79,7 @@ int n2t_pty_spawn_surface(const char *cwd, const char *shell, char *const argv[]
     if (!path) goto fail;
     slave = open(path, O_RDWR | O_NOCTTY);
     if (slave < 0) goto fail;
-    struct winsize size = {.ws_col = cols, .ws_row = rows};
+    struct winsize size = window_size(cols, rows, cw, ch);
     if (ioctl(slave, TIOCSWINSZ, &size) < 0 || pipe(errpipe)) goto fail;
     /* EOF on this pipe confirms exec, including completion of chdir. */
     if (fcntl(errpipe[1], F_SETFD, FD_CLOEXEC) < 0) goto fail_pipe;
@@ -119,7 +128,7 @@ fail:
 int n2t_pty_spawn(const char *cwd, const char *shell, char *const argv[],
                   uint16_t cols, uint16_t rows, n2t_pty *out)
 {
-    return n2t_pty_spawn_surface(cwd, shell, argv, cols, rows, 0, out);
+    return n2t_pty_spawn_surface(cwd, shell, argv, cols, rows, 0, 0, 0, out);
 }
 
 ssize_t n2t_pty_read(n2t_pty *p, void *data, size_t len)

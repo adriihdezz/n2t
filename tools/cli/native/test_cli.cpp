@@ -794,7 +794,7 @@ int gui(Args args)
                 tap(41);
                 wait_scene(false);
                 REQUIRE(active() == board);
-                auto pick = [&](string path, string name, unsigned count) {
+                auto pick = [&](string path, unsigned count) {
                     auto previous = active();
                     tap(5, N2T_MODIFIER_CTRL);
                     tap(9); // Folder picker
@@ -812,7 +812,8 @@ int gui(Args args)
                     auto rows = observer.list();
                     REQUIRE(rows.size() == count);
                     REQUIRE(std::any_of(rows.begin(), rows.end(), [&](const J &row) {
-                        return row["name"] == name && row["program"] == "term";
+                        return row["id"].asUInt() == active() && row["program"] == "term" &&
+                               row["name"] != fs::path(path).filename().string();
                     }));
                     return active();
                 };
@@ -821,16 +822,16 @@ int gui(Args args)
                 auto existing = request("", "launch", obj({{"program", "term"}, {"name", "project"},
                                                             {"args", arr({"--cwd=" + link.string()})},
                                                             {"detached", true}}));
-                auto first = pick("extra/project", "project", 2);
-                REQUIRE(first == existing["session"]["id"].asUInt());
-                REQUIRE(pick("uni/project", "project-2", 3) != first);
-                REQUIRE(pick("extra/project", "project", 3) == first);
-                pick("2026", "2026-2", 4);
-                pick("taken", "taken-2", 5);
-                for (unsigned count : {6u, 7u}) {
+                auto first = pick("extra/project", 3);
+                REQUIRE(first != existing["session"]["id"].asUInt());
+                REQUIRE(pick("uni/project", 4) != first);
+                REQUIRE(pick("extra/project", 5) != first);
+                pick("2026", 6);
+                pick("taken", 7);
+                for (unsigned count : {8u, 9u}) {
                     // Overview previews can show other existing tabs before the new terminal gains focus.
                     auto before = observer.list();
-                    if (count == 6)
+                    if (count == 8)
                         overview();
                     tap(5, N2T_MODIFIER_CTRL);
                     tap(6, 0, 'c'); // Ordinary terminals in the same cwd stay distinct.

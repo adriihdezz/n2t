@@ -20,14 +20,19 @@
 ### Known issues
 
 - [x] **Terminal italics.** The [renderer](gui/n2t_gui_render.c) uses matching italic and bold-italic faces from the configured family and synthesizes missing styles.
-- [ ] **Multi-viewer shared tab resizing.** Fixed the fallback for `fixed`. The active viewer still controls sizing by default. To change the policy from `active`, set `Config.server.default_resize_policy` to `"min"` or `"fixed"` in `config.lua`.
+- [x] **Multi-viewer shared tab resizing.** Fixed the fallback for `fixed`. The active viewer still controls sizing by default. To change the policy from `active`, set `Config.server.default_resize_policy` to `"min"` or `"fixed"` in `config.lua`.
 - [x] **Multi-viewer mismatched font sizes.** Startup preserves the grid measured from the font, and shared surfaces now scale per viewer with aspect-preserving nearest-neighbor rendering and mapped pointer/scroll coordinates.
 - [x] **Local web scrolling and hover latency.** Raised CEF to 60 fps, fixed the event pump stall on hover and key input, coalesced GUI pointer moves, and added negotiated immutable shared-memory raster replay between `n2t-server` and local Unix `n2t-gui` viewers.
 - [x] **Firefox inside and outside n2t.** Both bridges disable Firefox D-Bus remote control by default. The [Firefox examples](docs/guide.md#wayland-apps-and-favorites) use a dedicated profile to avoid lock conflicts.
-- [ ] **Helium / Chromium web pages killing `n2t`.** Fixed verified DMA-BUF modifier negotiation, non-linear plane checks, fractional viewport validation/damage, nonfatal metadata/clipboard errors, popup configure ordering, and GUI texture upload recovery; added file logging and crash reports to capture any remaining live crash.
+- [x] **Helium / Chromium web pages killing `n2t`.** Copy partial-width RGBA damage row by row to avoid SDL 3.4.22 reading past SHM and overwriting margins.
 - [x] **Single-instance desktop apps stacking in one tab.** Added opt-in `reuse = true` on `apps.<name>` favorites in `cli.lua` so launching an already-open favorite focuses/reuses its live managed session instead of spawning a second overlapping window, plus documented `--user-data-dir` profile isolation in [docs/guide.md](docs/guide.md).
 
 ### Desktop features
+
+- [ ] **Terminal activity.** When tools support OSC 7501, show status badges in tabs and let users filter the overview to jobs that need attention.
+- [ ] **Terminal automation.** Let authorized scripts read terminal output with `n2t capture`, wait for a condition with `n2t wait`, get a command’s exit status with `n2t run --wait`, and follow session changes with `n2t events --json`.
+- [ ] **Remote file drop and image paste.** On an explicit drop or paste, confirm the SSH destination, upload the file or screenshot to a private temporary directory and insert its shell-quoted path. Limit transfer size and clean up temporary files.
+- [ ] **Cross-host session search.** Show local sessions immediately and search only SSH hosts the user opts into. Label results by host and keep the picker responsive when a host is offline.
 
 - [x] **Wayland app bridge (`n2t-wl`).** Run `wl_shm` apps in persistent tabs with exact damage forwarding to `RASTER_TILE`.
 - [x] **Wayland GPU / DMA-BUF support (`n2t-wl`).** `zwp_linux_dmabuf_v1` v4 + headless GBM/EGL/GLESv2 readback with automatic `wl_shm` / `--software` fallback (verified with real GBM buffers and Alacritty on Mesa Intel OpenGL 4.6).
@@ -54,6 +59,8 @@ Follow the [research proposals and comparison protocol](docs/research.md). Start
 
 ### Visibility-Aware Background Pacing & Occluded Surface Suspension
 
+- [ ] **Benchmark** — Measure focused typing latency (p50/p95/p99) over bandwidth-limited SSH with a quiet background tab, then with continuous redraws and rapid title changes. Record background frame delivery and queue depth.
+- [ ] **Proposal** — If the benchmark shows contention, prioritize focused updates and coalesce redundant title changes. Repeat the benchmark and verify that background tabs still make progress and deliver their final titles.
 - [x] **Check** — Research how Wayland compositors (`xdg_toplevel` `suspended` state, `wl_surface.frame` backpressure, `wp_presentation` feedback) and remote desktop servers pace occluded, preview-only and unfocused-but-visible GPU/X11 apps. Measure host GPU/CPU load and DMA-BUF readback overhead with multiple background games/apps running while only one tab is visible (with and without Overview open).
 - [x] **Proposal** — Distinguish three surface visibility states from `n2t-server` to producers (`n2t-wl`, `n2t-x11`, `n2t-web`): **visible & focused** (full rate), **visible / preview-only** (throttled `bg_fps`, e.g. 2 fps), and **hidden / 0 viewers** (0 fps paused + Wayland `xdg_toplevel` `suspended` hint where supported), eliminating idle GPU readbacks without stalling visible unfocused tabs.
 
@@ -117,6 +124,11 @@ Follow the [research proposals and comparison protocol](docs/research.md). Start
 - [ ] **Check** — Capture `wp_presentation` scanout timestamps on physical Hyprland to close the after-`SDL_RenderPresent` blind spot, and compare scroll bandwidth on `n2t-pdf`/`n2t-web` with and without `CopyRect`.
 - [ ] **Proposal** — If scroll bandwidth dominates WAN traffic, add bounded `CopyRect` blits for raster surfaces with full-tile fallback on resize.
 
+### [Runara](https://github.com/cococry/runara) and Other [cococry](https://github.com/cococry) Performance Projects
+
+- [ ] **Check** — Research [Runara](https://github.com/cococry/runara) and other performance-focused repositories by [cococry](https://github.com/cococry) to study their 2D UI rendering, batching, glyph/atlas management, damage/redraw efficiency, GPU submission, and low-overhead C/systems techniques.
+- [ ] **Proposal** — Apply the highest-leverage 2D UI and rendering optimizations to [gui/n2t_gui_render.c](gui/n2t_gui_render.c) and [plugins/imgui/](plugins/imgui/), validating frame time and CPU/GPU gains with paired before/after benchmarks.
+
 ## Cross-platform support and packaging
 
 ### macOS and BSD
@@ -139,4 +151,4 @@ Follow the [research proposals and comparison protocol](docs/research.md). Start
 - [ ] **Prebuilt `libghostty-vt` release artifacts.** Cross-compile `libghostty-vt` in [.github/workflows/release.yml](.github/workflows/release.yml) for common targets (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-linux-android`, macOS) and publish tarballs with `.sha256` checksums. Teach the launcher in [tools/dist.sh](tools/dist.sh) to detect the host platform, fetch and verify the matching prebuilt `libghostty-vt` (or use a system `libghostty-vt` package when present), and pass `GHOSTTY=...` to skip Zig compilation—falling back to building from source only when no prebuilt matches.
 - [ ] **Reduce source-build dependencies.** Investigate ways to cut down the external packages required to build `n2t` from source—comparing vendoring/bundling lightweight dependencies alongside the source (while keeping archive size and compile times reasonable), making heavy plugin dependencies optional, and shipping prebuilt artifacts for large ones.
 - [ ] **Packaging and distribution.** Verify library relocation across platforms, including macOS `@rpath`. Vendor or statically link dependencies that distros rarely ship (Zig 0.17.x, SDL3, CEF). Add macOS app bundles, codesigning and notarization, and a Windows build without GNU Make or pkg-config.
-- [ ] **Architectures and CI.** Add FreeBSD, macOS and native arm64 CI jobs. Test an x86_64 client against an arm64 server over SSH. Check `stdatomic` memory orders and plain-`char` signedness on aarch64.
+- [ ] **Architectures and CI.** Extend the [macOS core and portable tests](.github/workflows/ci.yml) to the terminal and desktop. Add FreeBSD and native arm64 coverage. Run the tests currently compiled in the Termux container. Test an x86_64 client against an arm64 server over SSH. Check `stdatomic` memory orders and plain-`char` signedness on aarch64.

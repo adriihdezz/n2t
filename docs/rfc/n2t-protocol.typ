@@ -149,6 +149,11 @@ Unlisted opcodes are reserved.
 The server replies to PING with PONG containing the same nonce.
 It accepts PONG without a reply and closes on incoming ERROR.
 
+For a desktop output, the reference server queues any deferred
+DESKTOP_SCENE before PONG. After sending native focus gain, the
+viewer waits for its matching PONG before sending pending clipboard
+text with the latest input epoch.
+
 == Lifecycle
 
 ```
@@ -277,8 +282,17 @@ DMA-BUF readbacks or X11 captures. Wayland signals suspended to
 xdg_toplevel version 6 or later. Returning to visible triggers an
 immediate full refresh. Disabling throttling bypasses the pause.
 
-The server handles CLIPBOARD_SET and CLIPBOARD_GET locally and returns
-CLIPBOARD_DATA for an authorized read matching the stored MIME.
+CLIPBOARD_SET replaces the session clipboard. A surface owner with
+N2T_CAP_SHARING may publish text/plain;charset=utf-8. The server
+forwards SET unchanged only to a sole focused writer authorized to
+read when the payload fits. With multiple focused writers, the
+value remains available through GET. SET carries no viewer ID,
+so focus at delivery determines the recipient even if focus
+changed during the copy. This unsolicited SET does not answer
+CLIPBOARD_GET. Only an authorized GET matching the stored MIME
+receives CLIPBOARD_DATA. A surface owner using N2T_CAP_SHARING
+may request text/plain;charset=utf-8 on behalf of the focused
+viewer only when the last SET targeted that surface.
 
 == Composition
 
@@ -659,9 +673,11 @@ The receiver needs read authority for the full delivered image.
 
 Only visible WRITER roots vote for a viewport, using unclipped
 destination size and output scale. ACTIVE_CLIENT follows the most
-recent focused writer, including focus in a descendant. MIN takes
-component minima. FIXED_SCALED forces contain. Without votes retain
-geometry. SPECTATOR has a full lease without a vote. PREVIEW has
+recently focused writer with a vote, including focus in a descendant.
+MIN takes component minima. Both retain geometry without votes.
+FIXED_SCALED forces contain and applies the fixed dimensions to
+roots, including newly promoted roots. Embedded surfaces keep their
+own dimensions. SPECTATOR has a full lease without a vote. PREVIEW has
 delivery credit only and MUST NOT affect focus, resizing, membership,
 viewer counts, grace or lifetime.
 
@@ -679,12 +695,17 @@ An output may send control traffic, size, ACKs and DESKTOP_INPUT.
 It MUST NOT use direct lifecycle, clipboard, policy or input requests.
 Read-only outputs and spectators may report native window focus
 but cannot select app focus or inject input. Use the exact payload
-of KEY_EVENT, TEXT_INPUT, POINTER_EVENT, FOCUS_EVENT or TEXT_EDITING
-as the body, with its opcode as kind. For SCROLL_EVENT prefix the
-payload with x:f32 and y:f32 in output pixels. Validate finite
-coordinates and deltas, modifiers, UTF-8 and Unicode scalar selection
-bounds. Pointer buttons are 1 through 32 on transitions and zero
-otherwise.
+of KEY_EVENT, TEXT_INPUT, POINTER_EVENT, FOCUS_EVENT, TEXT_EDITING
+or CLIPBOARD_SET as the body, with its opcode as kind. For
+SCROLL_EVENT prefix the payload with x:f32 and y:f32 in output
+pixels. Validate finite coordinates and deltas, modifiers, UTF-8
+and Unicode scalar selection bounds. Pointer buttons are 1 through
+32 on transitions and zero otherwise.
+
+Route CLIPBOARD_SET to the focused leaf only while the output has
+native focus and write permission on both root and leaf. Ignore SET
+with a stale input epoch. The same focus and permission checks apply
+to pushes from the leaf to the output.
 
 Apply native focus changes even with stale state. Require native
 focus and the current epoch for input. New hit tests require the
@@ -1165,6 +1186,7 @@ and row by row otherwise. It retries short positive reads.
 Premature EOF or an unrecoverable I/O failure leaves staging
 unchanged for that rectangle. This path does not require
 file seals and cannot enforce a stable producer image.
+On macOS the SDK uses a temporary regular file to support pread.
 
 Keep the submitted storage unchanged until SHM_RELEASE. The
 server closes and retires each used buffer at commit and sends
@@ -1174,12 +1196,15 @@ the affected buffers. Destruction or disconnect closes any
 remaining descriptors. The server never forwards producer
 descriptors to viewers.
 
-A resize can cross a producer frame already in transit. Until
-the next successful commit the server remembers up to 64 prior
-surface extents. It discards an otherwise valid tile or damage
+A resize can cross a producer frame already in transit. The
+server remembers up to 64 prior surface extents across stale-only
+commits. It clears this history when a commit publishes raster
+pixels for the current geometry or pending updates are explicitly
+discarded. It discards an otherwise valid tile or damage
 rectangle outside the new bounds if it fits a remembered
 extent. Damage still requires valid buffer bounds and sequence.
-The server retains only metadata for recently retired buffers.
+The server retains only metadata for retired SHM buffers. This
+metadata expires on every successful commit or explicit discard.
 Producers SHOULD repaint at the new size on RESIZE_EVENT.
 
 === Server-to-viewer replay

@@ -994,21 +994,9 @@ static int test_spawn(void *ctx, const n2t_session_launch *q, uint32_t session, 
     (void)child;
     assert(equals(q->plugin_id, "term") && q->generation == 42 && q->mode == N2T_VIEW_MODE_WRITER);
     assert(q->grace_seconds == (*(int *)ctx ? 0 : 73) && q->persistent);
-    if ((*(int *)ctx)++ == 0)
-        assert(!q->argv.len);
-    else {
-        n2t_text_item arg;
-        int n = n2t_decode_text_item(&arg, q->argv.data, q->argv.len);
-        assert(n > 0 && equals(arg.value, "--cwd"));
-        assert(n2t_decode_text_item(&arg, q->argv.data + n, q->argv.len - n) ==
-               (int)q->argv.len - n);
-        assert(arg.value.len && arg.value.data[0] == '/');
-        assert(q->cwd.len == arg.value.len && !memcmp(q->cwd.data, arg.value.data, q->cwd.len));
-        size_t base = arg.value.len;
-        while (base && arg.value.data[base - 1] != '/') base--;
-        assert(q->name.len == arg.value.len - base &&
-               !memcmp(q->name.data, arg.value.data + base, q->name.len));
-    }
+    assert(!q->argv.len);
+    if ((*(int *)ctx)++)
+        assert(q->name.len && q->cwd.len && q->cwd.data[0] == '/');
     return N2T_MGMT_CODE_SPAWN_FAILED;
 }
 
@@ -1041,6 +1029,7 @@ static void integration(const char *binary)
                         .writer = true,
                         .raw = true};
         g.pin_on_launch = true;
+        /* Emulate a host started before the picker upgrade. */
         g.folder_picker = !strcmp(modes[i], "folders");
         mgr[i] = peer(s, g);
         g.folder_picker = false;

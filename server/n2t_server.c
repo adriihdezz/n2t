@@ -97,7 +97,7 @@ typedef struct view {
     n2t_attachment *attachment;
     uint64_t sent[WINDOW];
     unsigned count;
-    uint64_t replay_seq, resume_after, draw_seq;
+    uint64_t replay_seq, resume_after, draw_seq, focus_order;
     uint32_t offset;
     n2t_scene_extent replay_size;
     n2t_surface_configure deferred_resize;
@@ -326,8 +326,10 @@ void n2t_server_desktop_overlay(n2t_server *s, uint64_t ui_view_id, bool visible
 static bool source_room(client *, room *);
 static uint16_t stream_mode(client *, view *);
 static bool stream_visible(client *, view *);
-static void cancel_desktop(client *);
+static view *eligible(client *, layout *, target);
+static void cancel_desktop(client *, bool);
 static void refresh_desktops(n2t_server *);
+static void send_desktop_scene(client *);
 static void invalidate(room *r)
 {
     for (client *v = r->server->clients; v; v = v->next)
@@ -1305,6 +1307,8 @@ static int attach_roots(room *r, client *c)
     return rc;
 }
 
+static int resize(room *, n2t_surface *, uint32_t, bool);
+
 static int join(room *r, client *c, bool ro)
 {
     n2t_session *s = r->session;
@@ -1320,10 +1324,15 @@ static int join(room *r, client *c, bool ro)
     if (!viewer(c))
         return 0;
     /* Keep the requested permission separate from the room-wide policy. */
+    bool was_locked = a->read_only || s->default_read_only;
     a->read_only = ro || c->role == N2T_CLIENT_ROLE_SPECTATOR;
     int rc = update_permissions(r, c, a->read_only);
     if (rc)
         return rc;
+    if (!joining && was_locked != (a->read_only || s->default_read_only))
+        for (view *v = c->views; v; v = v->next)
+            if (v->room == r)
+                resize(r, v->surface, 0, false);
     /* A viewer can send focus and resize on its first configure. Replay
      * non-default room policy first, even if the room is still empty. */
     if (joining && (c->caps & N2T_CAP_SHARING) &&
@@ -1395,20 +1404,46 @@ static int configure(room *r, n2t_surface *f, n2t_surface_configure *m)
 
 static bool resize_dimensions_ok(uint32_t w, uint32_t h) { return w <= 16384 && h <= 16384; }
 
-static int resize(room *r, n2t_surface *f, uint32_t fallback, bool notify)
+static uint32_t active_voter(room *r, n2t_surface *f)
 {
-    uint32_t id = f->surface_id, active = n2t_sharing_active_viewer(&r->sharing, id);
+    uint32_t id = f->surface_id, active = 0;
     uint64_t latest = 0;
-    for (client *c = r->server->clients; c; c = c->next) {
-        n2t_desktop *d = c->desktop;
-        if (!d || !d->focused || d->focus_order <= latest)
+    for (n2t_attachment *a = r->session->attachments; a; a = a->next) {
+        if (a->surface_id != id || !n2t_session_vote(r->session, a))
             continue;
-        n2t_surface *leaf = n2t_session_find_surface(r->session, d->current.focus.surface);
-        if (leaf && tree_root(leaf) == f) {
-            latest = d->focus_order;
+        client *c = lookup(r->server, a->attached_client_id);
+        if (!c)
+            continue;
+        uint64_t order;
+        if (c->desktop) {
+            n2t_desktop *d = c->desktop;
+            view *leaf = d->focused ? eligible(c, &d->current, d->current.focus) : NULL;
+            if (!leaf || tree_root(leaf->surface) != f)
+                continue;
+            order = d->focus_order;
+        } else {
+            uint32_t focus = n2t_sharing_focused_surface(&r->sharing, c->id);
+            n2t_surface *leaf = n2t_session_find_surface(r->session, focus);
+            if (!leaf || (leaf != f && tree_root(leaf) != f))
+                continue;
+            view *v = find_view(c, leaf);
+            if (!v)
+                continue;
+            order = v->focus_order;
+        }
+        if (order > latest) {
+            latest = order;
             active = c->id;
         }
     }
+    return active;
+}
+
+static int resize(room *r, n2t_surface *f, uint32_t fallback, bool notify)
+{
+    uint32_t id = f->surface_id;
+    uint32_t active = r->session->resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT
+                          ? active_voter(r, f) : 0;
     n2t_resize_event m;
     int rc = n2t_session_effective_viewport(r->session, id, active ? active : fallback, &m);
     if (rc)
@@ -1452,10 +1487,14 @@ static void detach(room *r, client *c, n2t_surface *f, bool destroying)
                 if (!destroying && !v->surface->parent) resize(r, v->surface, 0, false);
             }
         } else if (v->attachment != &v->credit) {
+            bool focused = !destroying && f && f->parent &&
+                           n2t_sharing_focused_surface(&r->sharing, c->id) == id;
             n2t_sharing_detach(&r->sharing, id, c->id);
             n2t_session_detach_client(r->session, c->id, id);
             if (!destroying)
                 resize(r, v->surface, 0, false);
+            if (focused)
+                resize(r, tree_root(f), 0, false);
         }
         if (!destroying)
             update_visibility(r, v->surface);
@@ -1481,10 +1520,10 @@ static void destroy_surface(room *r, n2t_surface *f)
             n2t_desktop *d = c->desktop;
             if (d->overlay_session == f->session_id)
                 d->overlay_session = 0;
-            if (d->current.focus.surface == f->surface_id || d->capture.surface == f->surface_id ||
-                d->hover.surface == f->surface_id) {
-                cancel_desktop(c);
-                if (d->current.focus.surface == f->surface_id)
+            bool focused = d->current.focus.surface == f->surface_id;
+            if (focused || d->capture.surface == f->surface_id || d->hover.surface == f->surface_id) {
+                cancel_desktop(c, focused);
+                if (focused)
                     d->current.focus = (target){0};
             }
             detach(r, c, f, true);
@@ -1504,9 +1543,19 @@ static void destroy_surface(room *r, n2t_surface *f)
     owned *old = *it;
     *it = old->next;
     free(old);
+    bool active = r->session->resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT;
+    n2t_surface *root = active && f->parent ? tree_root(f) : NULL;
+    bool promote = active || r->session->resize_policy == N2T_RESIZE_POLICY_FIXED_SCALED;
+    while (promote && f->first_child) {
+        n2t_surface *child = f->first_child;
+        n2t_scene_remove(f, child->surface_id);
+        resize(r, child, 0, false);
+    }
     n2t_sharing_remove_surface(&r->sharing, f->surface_id);
     n2t_session_remove_surface(r->session, f->surface_id);
     --r->server->num_surfaces;
+    if (root)
+        resize(r, root, 0, false);
 }
 
 #define DECODE(type)                                                                               \
@@ -1738,6 +1787,9 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
     }
     case N2T_OP_PING: {
         DECODE(ping);
+        /* A focus barrier must not overtake a scene deferred by backpressure. */
+        if (c->desktop && c->desktop_pending)
+            send_desktop_scene(c);
         send_payload(c, N2T_OP_PONG, 0, p, len);
         return 0;
     }
@@ -2174,6 +2226,7 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
         n2t_surface *child = n2t_session_find_surface(r->session, m.child_id);
         if (!child)
             return -EACCES;
+        bool newly_embedded = !child->parent;
         int rc = n2t_scene_embed(f, child, &m);
         if (rc)
             return rc;
@@ -2184,6 +2237,10 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
             send_payload(v, h.opcode, f->surface_id, p, len);
             if (attach_tree(r, v, child))
                 v->dead = true;
+        }
+        if (newly_embedded && r->session->resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT) {
+            resize(r, tree_root(f), 0, false);
+            resize(r, child, 0, false);
         }
         return 0;
     }
@@ -2196,6 +2253,11 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
         for (client *v = c->server->clients; v; v = v->next)
             if (!v->desktop && find_view(v, f))
                 send_payload(v, h.opcode, f->surface_id, p, len);
+        bool active = r->session->resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT;
+        if (active)
+            resize(r, tree_root(f), 0, false);
+        if (active || r->session->resize_policy == N2T_RESIZE_POLICY_FIXED_SCALED)
+            resize(r, n2t_session_find_surface(r->session, m.child_id), 0, false);
         return 0;
     }
     default:
@@ -2203,16 +2265,27 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
     }
 }
 
+static view *desktop_clipboard(client *v, uint32_t id)
+{
+    n2t_desktop *d = v->desktop;
+    if (!d->focused || v->auth->readonly || (id && id != d->current.focus.surface))
+        return NULL;
+    return eligible(v, &d->current, d->current.focus);
+}
+
 static int clipboard(room *r, client *c, n2t_surface *f, uint16_t op, const uint8_t *p, size_t len)
 {
     n2t_sharing_state *sh = &r->sharing;
     uint32_t id = f->surface_id, viewer_id = c->id;
+    client *recipient = NULL;
     if (c->id == f->owner_client_id && (c->caps & N2T_CAP_SHARING)) {
         /* Only bridge the focused viewer's grant and values targeting this surface. */
         static const char mime[] = "text/plain;charset=utf-8";
         n2t_clipboard_get prefix;
         viewer_id = n2t_sharing_active_viewer(sh, id);
-        if (!viewer_id || (op == N2T_OP_CLIPBOARD_GET && r->clipboard_surface != id) ||
+        recipient = lookup(r->server, viewer_id);
+        if (!recipient || (recipient->desktop && !desktop_clipboard(recipient, id)) ||
+            (op == N2T_OP_CLIPBOARD_GET && r->clipboard_surface != id) ||
             n2t_decode_clipboard_get(&prefix, p, len) < 0 || prefix.mime.len != sizeof mime - 1 ||
             memcmp(prefix.mime.data, mime, sizeof mime - 1))
             return -EACCES;
@@ -2223,9 +2296,13 @@ static int clipboard(room *r, client *c, n2t_surface *f, uint16_t op, const uint
         if (!n2t_valid_text(m.mime))
             return -EPROTO;
         int rc = n2t_sharing_clipboard_set(sh, id, viewer_id, &m);
-        if (!rc)
-            r->clipboard_surface = id;
-        return rc;
+        if (rc)
+            return rc;
+        r->clipboard_surface = id;
+        /* Forward SET unchanged so only GET replies use DATA. */
+        if (recipient && len <= recipient->limit && n2t_sharing_can_push_clipboard(sh, id, viewer_id))
+            send_payload(recipient, N2T_OP_CLIPBOARD_SET, id, p, len);
+        return 0;
     }
     DECODE(clipboard_get);
     if (!n2t_valid_text(m.mime))
@@ -2264,10 +2341,19 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
         int rc = n2t_sharing_set_focus(sh, id, c->id, m.focused);
         if (rc)
             return rc;
-        if (old && old != n2t_sharing_focused_surface(sh, c->id))
-            cancel_pointer_subtree(r, c, n2t_session_find_surface(r->session, old), true);
-        if (old && old != id)
-            resize(r, n2t_session_find_surface(r->session, old), 0, false);
+        if (m.focused && old != id)
+            v->focus_order = ++c->server->focus_order;
+        n2t_surface *prev = n2t_session_find_surface(r->session, old);
+        n2t_surface *root = tree_root(f);
+        if (prev && old != n2t_sharing_focused_surface(sh, c->id))
+            cancel_pointer_subtree(r, c, prev, true);
+        if (prev && prev != f) {
+            resize(r, prev, 0, false);
+            if (prev->parent && tree_root(prev) != root)
+                resize(r, tree_root(prev), 0, false);
+        }
+        if (root != f && root != prev)
+            resize(r, root, 0, false);
         return resize(r, f, 0, false);
     }
     case N2T_OP_RESIZE_EVENT: {
@@ -3009,7 +3095,7 @@ void n2t_server_revoke(n2t_server *s, uint64_t id)
     for (client *c = s->clients; c; c = c->next)
         if (c->auth && (c->auth->revoked || c->auth->grant.desktop_view_id == id)) {
             if (c->desktop)
-                cancel_desktop(c);
+                cancel_desktop(c, true);
             for (room *r = s->rooms; r; r = r->next)
                 detach(r, c, NULL, false);
             if (c->desktop && !outbox(c)->len)
@@ -3503,6 +3589,39 @@ static n2t_string launch_base(n2t_session_launch m)
     return m.plugin_id;
 }
 
+static bool focused_term_directory(client *c, char dir[PATH_MAX])
+{
+    client *v = output(c);
+    if (!v || v->desktop->manager != c->id || !(c->caps & N2T_CAP_SESSION_VIEW))
+        return false;
+    layout *l = &v->desktop->current;
+    view *leaf = eligible(v, l, l->focus);
+    if (!leaf || !visible(c, leaf->room))
+        return false;
+    process *app = leaf->room->app;
+    if (!app || app->launch.plugin_id.len != 4 || memcmp(app->launch.plugin_id.data, "term", 4))
+        return false;
+#ifdef __linux__
+    /* The supervisor execs n2t-term, whose direct child starts the PTY session. */
+    if (app->pid > 0) {
+        char path[80];
+        snprintf(path, sizeof path, "/proc/%ld/task/%ld/children", (long)app->pid, (long)app->pid);
+        FILE *children = fopen(path, "re");
+        if (children) {
+            int pid;
+            int count = fscanf(children, "%d", &pid);
+            fclose(children);
+            if (count == 1 && getsid(pid) == pid) {
+                snprintf(path, sizeof path, "/proc/%d/cwd", pid);
+                if (realpath(path, dir) && n2t_valid_text(text(dir)))
+                    return true;
+            }
+        }
+    }
+#endif
+    return app->term_dir && realpath(app->term_dir, dir);
+}
+
 static int launch(client *c, n2t_session_launch m, history *slot)
 {
     n2t_server *s = c->server;
@@ -3521,8 +3640,12 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     if (g->folder_picker && !(c->caps & N2T_CAP_SESSION_VIEW))
         return N2T_MGMT_CODE_DENIED;
     char wanted[PATH_MAX];
-    n2t_bytes override;
-    bool resolved = term && term_directory(&m, wanted, &override);
+    /* Only the tabs manager has desktop history. Pickers supply their own cwd. */
+    bool new_tab = auto_named && !slot && !m.argv.len && m.mode == N2T_VIEW_MODE_WRITER &&
+                   g->desktop_view_id && g->history_id && !g->folder_picker;
+    n2t_bytes override = {0};
+    bool resolved = (new_tab && focused_term_directory(c, wanted)) ||
+                    (term && term_directory(&m, wanted, &override));
     uint64_t generation;
     uint32_t count;
     const n2t_catalog_item *items;
@@ -3555,8 +3678,9 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     }
     if (selection)
         return selection;
-    bool reuse = !slot && !m.name.len && !m.argv.len && (c->caps & N2T_CAP_SESSION_VIEW) &&
-                 s->supervisor.reuse && s->supervisor.reuse(s->supervisor.context, selected);
+    bool reuse = !new_tab && !slot && !m.name.len && !m.argv.len &&
+                 (c->caps & N2T_CAP_SESSION_VIEW) && s->supervisor.reuse &&
+                 s->supervisor.reuse(s->supervisor.context, selected);
     if (g->folder_picker || reuse) {
         if (term && !resolved)
             return N2T_MGMT_CODE_INVALID_ARGUMENT;
@@ -4211,7 +4335,7 @@ static void leave(client *v, bool cancel)
     d->hover = (target){0};
 }
 
-static void cancel_desktop(client *v)
+static void cancel_desktop(client *v, bool clear_focus)
 {
     n2t_desktop *d = v->desktop;
     view *s = by_target(v, d->current.focus);
@@ -4224,12 +4348,15 @@ static void cancel_desktop(client *v)
                 SEND_WITH(send_input, owner, KEY_EVENT, d->current.focus.surface, key_event, &m);
             }
         }
-        n2t_sharing_set_focus(&s->room->sharing, d->current.focus.surface, v->id, 0);
+        if (clear_focus)
+            n2t_sharing_set_focus(&s->room->sharing, d->current.focus.surface, v->id, 0);
     }
     leave(v, true);
     d->key_count = d->buttons = 0;
     d->capture = d->hover = (target){0};
-    d->capture_epoch = d->focus_order = 0;
+    d->capture_epoch = 0;
+    if (clear_focus)
+        d->focus_order = 0;
     if (!++d->epoch)
         v->dead = true;
 }
@@ -4291,12 +4418,17 @@ static void desktop_event(client *v)
 
 static void desktop_scene(client *v)
 {
-    n2t_desktop *d = v->desktop;
-    if (!d->size.width)
+    if (!v->desktop->size.width)
         return;
     v->desktop_pending = outbox(v)->len >= HIGH_WATER;
-    if (v->desktop_pending)
-        return;
+    if (!v->desktop_pending)
+        send_desktop_scene(v);
+}
+
+static void send_desktop_scene(client *v)
+{
+    n2t_desktop *d = v->desktop;
+    v->desktop_pending = false;
     uint8_t layers[MAX_STACK * 40], nodes[MAX_NODES * 44];
     size_t a = 0, b = 0;
     for (view *s = v->views; s; s = s->next)
@@ -4422,7 +4554,7 @@ static int reserve_node(client *v, room *r, n2t_surface *f, bool writer)
         return 0;
     if (!n2t_session_attachment(r->session, v->id, 0)) {
         if (n2t_session_attach_client(r->session, v->id, N2T_CLIENT_ROLE_VIEWER, false) ||
-            n2t_sharing_set_client(&r->sharing, v->id, N2T_CLIENT_ROLE_VIEWER, 0, 0))
+            n2t_sharing_set_client(&r->sharing, v->id, N2T_CLIENT_ROLE_VIEWER, 0, !v->auth->readonly))
             return N2T_MGMT_CODE_INTERNAL;
     }
     if (n2t_session_attach_surface(r->session, v->id, f->surface_id))
@@ -4551,9 +4683,9 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
         rc = N2T_MGMT_CODE_DENIED;
         goto rollback;
     }
-    target old = d->current.focus;
-    if (!same(next->focus, old) || (d->capture.surface && !eligible(v, next, d->capture)))
-        cancel_desktop(v);
+    bool focus_changed = !same(next->focus, d->current.focus);
+    if (focus_changed || (d->capture.surface && !eligible(v, next, d->capture)))
+        cancel_desktop(v, focus_changed);
     else if (d->hover.surface && !eligible(v, next, d->hover))
         leave(v, false);
     layout previous = d->current;
@@ -4592,7 +4724,7 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
         }
         room *r = room_by_id(v, p->session_id);
         n2t_surface *f = r ? n2t_session_find_surface(r->session, p->surface_id) : NULL;
-        if (f && !f->parent)
+        if (f)
             resize(r, f, 0, false);
     }
     /* Resizing roots can invalidate BLIT sources after finish_nodes(). */
@@ -4689,6 +4821,11 @@ static int desktop_input(client *v, n2t_desktop_input input)
     n2t_key_event key = {0};
     bool down = false, up = false;
     switch (op) {
+    case N2T_OP_CLIPBOARD_SET: {
+        if (input.input_epoch != d->epoch) return 0;
+        view *leaf = desktop_clipboard(v, 0);
+        return leaf ? clipboard(leaf->room, v, leaf->surface, op, p, len) : -EACCES;
+    }
     case N2T_OP_FOCUS_EVENT: {
         DECODE(focus_event);
         if (m.focused > 1)
@@ -4697,7 +4834,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
             return 0;
         if (d->focused != m.focused) {
             if (!m.focused)
-                cancel_desktop(v);
+                cancel_desktop(v, true);
             d->focused = m.focused;
             d->dirty = true;
         }
@@ -4831,7 +4968,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
             if (i < d->key_count)
                 return 0;
             if (i == 256) {
-                cancel_desktop(v);
+                cancel_desktop(v, false);
                 d->dirty = true;
                 return 0;
             }
@@ -5577,7 +5714,7 @@ static void destroy_room(room **link)
 static void free_client(client *c)
 {
     if (c->desktop) {
-        cancel_desktop(c);
+        cancel_desktop(c, true);
         c->desktop->focused = false;
         for (client *p = c->server->clients; p; p = p->next)
             if (p->desktop_id == c->desktop->id)

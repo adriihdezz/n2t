@@ -1,6 +1,7 @@
 #include "../plugins/term/term_input.h"
 #include "../plugins/term/term_output.h"
 #include "../plugins/term/pty.h"
+#include "n2t_frame.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -565,6 +566,124 @@ static void repeated_frame_test(void)
     n2t_term_destroy(t);
 }
 
+static n2t_bytes term_message(n2t_client *peer, uint32_t target, uint16_t *op)
+{
+    n2t_header h;
+    const uint8_t *p;
+    size_t len;
+    int fd;
+    assert(n2t_client_step(peer, 1000) == 1);
+    assert(n2t_client_poll_frame(peer, &h, &p, &len, &fd) == 1);
+    assert(h.target_id == target && fd == -1);
+    *op = h.opcode;
+    return (n2t_bytes){p, len};
+}
+
+static void kitty_graphics_test(void)
+{
+    n2t_transport *a, *b;
+    assert(!n2t_transport_socketpair(&a, &b));
+    n2t_client *sender = n2t_client_from_transport(a), *peer = n2t_client_from_transport(b);
+    assert(sender && peer);
+    uint64_t caps = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE;
+    n2t_frame_writer reply;
+    assert(!n2t_frame_writer_init(&reply, 128));
+    uint8_t bytes[32];
+    n2t_hello_ack ack = {N2T_MAGIC_U32, N2T_VERSION_MAJOR, N2T_VERSION_MINOR, caps,
+                         N2T_CLIENT_ROLE_PLUGIN, 1};
+    int n = n2t_encode_hello_ack(bytes, sizeof bytes, &ack);
+    assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_HELLO_ACK, 0, 0, bytes, n));
+    n = n2t_encode_capabilities(bytes, sizeof bytes, &(n2t_capabilities){caps, 65536});
+    assert(n > 0 && !n2t_frame_writer_append(&reply, N2T_OP_CAPABILITIES, 0, 0, bytes, n));
+    assert(write(n2t_client_fd(peer), reply.buf.data, reply.buf.len) == (ssize_t)reply.buf.len);
+    n2t_frame_writer_free(&reply);
+    assert(!n2t_client_handshake(sender, N2T_CLIENT_ROLE_PLUGIN, caps, "term"));
+    uint16_t op;
+    term_message(peer, 0, &op);
+    assert(op == N2T_OP_HELLO);
+    term_message(peer, 0, &op);
+    assert(op == N2T_OP_CAPABILITIES);
+
+    n2t_term *t = start("stty -echo; printf '\\033[?25l\\033]0;ready\\007'; "
+                        "read x; printf '\\033[Htext\\033[2;3HX'; for img in '24,s=1,v=1;AAD/' '32,s=1,v=1;AP8A/w==' "
+                        "'100;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAA"
+                        "DUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==' ''; do "
+                        "printf '\\033[2;3H\\033_Ga=d,d=A,q=2\\033\\\\'; "
+                        "if [ -n \"$img\" ]; then printf '\\033_Ga=T,i=2,c=1,r=1,q=2,f=%s\\033\\\\' \"$img\"; fi; "
+                        "printf '\\033[H\\033]0;%s\\007' \"$x\"; read x; done");
+    wait_title(t, "ready");
+    assert(!n2t_term_handle_resize(t, 64, 48));
+    struct winsize size;
+    assert(!ioctl(n2t_term_fd(t), TIOCGWINSZ, &size));
+    assert(size.ws_xpixel == 64 && size.ws_ypixel == 48);
+    n2t_term_frame f = {0};
+    assert(!n2t_draw_builder_init(&f.draw));
+    const uint8_t colors[][4] = {{0, 0, 255, 255}, {0, 255, 0, 255}, {255, 0, 0, 255}};
+    for (int frame = 0; frame < 6; frame++) {
+        int i = frame > 2 ? frame - 2 : 0;
+        if (frame == 1 || frame == 2) {
+            /* The server drops the raster even if the grid never changes. */
+            if (frame == 1) assert(!n2t_term_handle_resize(t, 65, 48));
+            else {
+                assert(!n2t_term_handle_resize(t, 3840, 2160));
+                f.dirty = true;
+                assert(!n2t_term_submit_frame(sender, 42, t, &f, 100 + frame, false, false));
+                screen s = {0};
+                n2t_bytes data = term_message(peer, 42, &op);
+                assert(op == N2T_OP_DRAW_LIST);
+                decode_screen(data, &s);
+                assert(s.starts_with_clear && (s.clear_color & 255) == 255);
+                assert(s.rows[1][2] == 'X');
+                term_message(peer, 42, &op);
+                assert(op == N2T_OP_FRAME_COMMIT);
+            }
+            assert(!n2t_term_handle_resize(t, 64, 48));
+        } else {
+            char title[] = {'a' + i, 0};
+            assert(!n2t_term_handle_text(t, title, 1));
+            assert(!n2t_term_handle_text(t, "\n", 1));
+            wait_title(t, title);
+        }
+        f.dirty = true;
+        assert(!n2t_term_submit_frame(sender, 42, t, &f, 100 + frame, false, false));
+        bool seen = false;
+        n2t_bytes data = term_message(peer, 42, &op);
+        while (op == N2T_OP_RASTER_TILE) {
+            n2t_raster_tile tile;
+            assert(n2t_decode_raster_tile(&tile, data.data, data.len) == (int)data.len);
+            assert(tile.format == N2T_PIXEL_FORMAT_RGBA8);
+            assert(tile.stride >= 4ull * tile.w && (uint64_t)tile.stride * tile.h == tile.pixels.len);
+            for (uint32_t y = 0; y < tile.h; y++) {
+                for (uint32_t x = 0; x < tile.w; x++) {
+                    const uint8_t *pixel = tile.pixels.data + y * tile.stride + x * 4;
+                    if (i == 3) {
+                        assert(!memcmp(pixel, (uint8_t[4]){0}, 4));
+                        seen = true;
+                        continue;
+                    }
+                    if (memcmp(pixel, colors[i], 4)) continue;
+                    assert(tile.x + x >= 16 && tile.x + x < 24);
+                    assert(tile.y + y >= 16 && tile.y + y < 32);
+                    seen = true;
+                }
+            }
+            data = term_message(peer, 42, &op);
+        }
+        assert(seen && op == N2T_OP_DRAW_LIST);
+        screen s = {0};
+        decode_screen(data, &s);
+        assert(!memcmp(s.rows[0], "text", 4));
+        assert(s.rows[1][2] == (i == 3 ? 'X' : ' '));
+        assert(s.starts_with_clear && (s.clear_color & 255) == (i == 3 ? 255 : 0));
+        term_message(peer, 42, &op);
+        assert(op == N2T_OP_FRAME_COMMIT);
+    }
+    n2t_draw_builder_free(&f.draw);
+    n2t_client_destroy(peer);
+    n2t_client_destroy(sender);
+    n2t_term_destroy(t);
+}
+
 static void sync_output_test(bool timeout, bool blocked)
 {
     n2t_term *t = start("stty raw -echo; "
@@ -590,6 +709,8 @@ static void sync_output_test(bool timeout, bool blocked)
     assert(n2t_term_sync_output(t));
     assert(!n2t_term_submit_frame(sender, 42, t, &f, 100, false, false));
     assert(f.sync_deadline == 132 && !n2t_client_want_write(sender));
+    assert(!n2t_term_handle_resize(t, 641, 384));
+    assert(n2t_term_sync_output(t));
 
     assert(!n2t_term_handle_text(t, "x", 1));
     wait_title(t, "second");
@@ -786,6 +907,26 @@ static void scroll_test(void)
     screen s = {0};
     render_frame(t, &s);
     assert(!strncmp(s.rows[0], "37", 2));
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = 0.75f}));
+    assert(!n2t_term_handle_focus(t, false));
+    assert(!n2t_term_handle_focus(t, true));
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = 0.25f}));
+    assert(!n2t_term_needs_redraw(t));
+    n2t_term_cancel_input(t);
+    const struct { float dy; const char *top; } wheel[] = {
+        {0.25f, NULL}, {0.25f, NULL}, {0.25f, NULL}, {0.25f, "36"},
+        {0.75f, NULL}, {-0.5f, NULL}, {-0.5f, "37"},
+        {0.75f, NULL}, {-0.0f, NULL}, {0.25f, "36"}, {-1.0f, "37"},
+        {1.0f, "36"}, {-1.0f, "37"},
+    };
+    for (size_t i = 0; i < sizeof wheel / sizeof *wheel; i++) {
+        assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = wheel[i].dy}));
+        assert(n2t_term_needs_redraw(t) == (wheel[i].top != NULL));
+        if (wheel[i].top) {
+            render_frame(t, &s);
+            assert(!strncmp(s.rows[0], wheel[i].top, 2));
+        }
+    }
     for (int paste = 0; paste <= 1; paste++) {
         send_key(t, 0x4a, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
         n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS};
@@ -828,7 +969,7 @@ static void capture_test(void)
     n2t_term *t = start("stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY'; "
                         "want=$(printf '\\033[<65;1;1M\\033[<65;1;1m"
                         "\\033[<0;1;1M\\033[<36;3;1M\\033[<0;3;1m"
-                        "\\033[<35;4;1M\\033[<64;2;1M\\033[<1;1;1M'); "
+                        "\\033[<35;4;1M|\\033[<64;2;1M|\\033[<1;1;1M'); "
                         "got=$(head -c ${#want}); [ \"$got\" = \"$want\" ] "
                         "&& printf '\\rMATCH' ");
     screen s = {0};
@@ -860,10 +1001,14 @@ static void capture_test(void)
     hover.x = 8;
     hover.modifiers = N2T_MODIFIER_SHIFT;
     assert(!n2t_term_handle_pointer(t, &hover));
-    n2t_scroll_event scroll = {.dy = 1, .modifiers = N2T_MODIFIER_SHIFT};
+    n2t_scroll_event scroll = {.dy = 0.75f, .modifiers = N2T_MODIFIER_SHIFT};
     assert(!n2t_term_handle_scroll(t, &scroll));
-    scroll.modifiers = 0;
-    assert(!n2t_term_handle_scroll(t, &scroll));
+    /* Five quarter steps must send one SGR report, ignoring the local remainder. */
+    scroll = (n2t_scroll_event){.dy = 0.25f};
+    for (int i = 0; i < 5; i++) {
+        if (i == 3 || i == 4) assert(!n2t_term_handle_text(t, "|", 1));
+        assert(!n2t_term_handle_scroll(t, &scroll));
+    }
     for (int cancel = 1; cancel >= 0; --cancel) {
         n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS,
                                .modifiers = N2T_MODIFIER_SHIFT};
@@ -910,6 +1055,66 @@ static void interrupt_test(void)
 } while (0)
 #define SOURCE(viewer, epoch, kind) EVENT(INPUT_SOURCE, input_source, viewer, epoch, kind)
 #define PASTE(action) EVENT(KEY_EVENT, key_event, 25, N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT, action)
+#define TEXT(str) EVENT(TEXT_INPUT, text_input, {str, sizeof(str) - 1})
+
+static void scroll_report_test(void)
+{
+    n2t_term *t = start("stty raw -echo; printf '%30s' '' | tr ' ' '\\n'; "
+                        "printf '\\033[?1003h\\033[?1006hREADY'; "
+                        "want=$(printf '|\\033[<65;1;1M|\\033[<80;1;1M|\\033[<64;1;1M'; "
+                        "printf '\\033[<64;1;1M\\033[<64;1;1M'; "
+                        "for b in 64 65; do i=0; while [ $i -lt 100 ]; do "
+                        "printf '\\033[<%s;1;1M' $b; i=$((i+1)); done; done); "
+                        "IFS= read -r got; [ \"$got\" = \"$want\" ] && printf MATCH");
+    screen s = {0};
+    until(t, &s, "READY");
+#define WHEEL(d, mods) assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = d, .modifiers = mods}))
+    WHEEL(0.75f, 0);
+    WHEEL(0.25f, N2T_MODIFIER_SHIFT);
+    assert(!n2t_term_needs_redraw(t));
+
+    for (int i = 0; i < 3; i++) WHEEL(-0.25f, 0);
+    TEXT("|");
+    WHEEL(-0.25f, 0);
+    WHEEL(0.75f, 0);
+    WHEEL(0.25f, N2T_MODIFIER_CTRL);
+    TEXT("|");
+    WHEEL(0.75f, N2T_MODIFIER_CTRL);
+
+    SOURCE(1, 1, N2T_OP_SCROLL_EVENT);
+    WHEEL(0.75f, 0);
+    SOURCE(2, 1, N2T_OP_SCROLL_EVENT);
+    WHEEL(0.25f, 0);
+    SOURCE(2, 1, 0);
+    SOURCE(2, 2, N2T_OP_SCROLL_EVENT);
+    WHEEL(0.75f, 0);
+    TEXT("|");
+    SOURCE(1, 1, N2T_OP_SCROLL_EVENT);
+    WHEEL(0.25f, 0);
+    assert(!n2t_term_handle_focus(t, false));
+    assert(!n2t_term_handle_focus(t, true));
+    SOURCE(2, 2, N2T_OP_SCROLL_EVENT);
+    WHEEL(0.25f, 0);
+
+    n2t_term_cancel_input(t);
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 1, N2T_OP_SCROLL_EVENT);
+        WHEEL(0.5f, 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        SOURCE(65, 1, N2T_OP_SCROLL_EVENT);
+        WHEEL(0.5f, 0);
+        SOURCE(64, 1, N2T_OP_SCROLL_EVENT);
+        WHEEL(0.5f, 0);
+    }
+    WHEEL(150, 0);
+    WHEEL(-150, 0);
+#undef WHEEL
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    n2t_term_destroy(t);
+}
 
 static void keyboard_test(void)
 {
@@ -918,7 +1123,7 @@ static void keyboard_test(void)
     n2t_term *t = start("export LC_ALL=C; stty raw -echo; printf '\\033[>3uREADY'; "
                         "want=$(printf '\\033[1;1:1A\\033[1;2:2A\\033[1;2:3A"
                         ":q!aa\\033[113;1:3ué雪界\\033[99;5u"
-                        "\\033[99;5:2u\\033[99;5:3u\\r'); "
+                        "\\033[99;5:2u\\033[99;5:3u\\033[97;1:3u\\r'); "
                         "got=$(head -c ${#want}); "
                         "if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
     pid_t pid = n2t_term_pid(t);
@@ -995,6 +1200,13 @@ static void keyboard_test(void)
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS);
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_REPEAT);
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_RELEASE);
+    /* Replace blocked slots, then cycle through all typing slots. */
+    for (unsigned i = 1; i <= 129; i++) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+    }
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_RELEASE);
     send_key(t, 0x28, 0, N2T_KEY_ACTION_PRESS);
     until(t, &s, NULL);
     assert(contains(&s, "MATCH"));
@@ -1024,7 +1236,8 @@ static void mode_test(void)
 static void paste_gesture_test(void)
 {
     n2t_term *t = start("export LC_ALL=C; stty raw -echo; printf '\\033[?2004hREADY'; "
-                        "want=$(printf '\\033[200~é\\n界🙂\\033[201~\\033[200~ok\\033[201~雪!'); "
+                        "want=$(printf '\\033[200~é\\n界🙂\\033[201~\\033[200~ok\\033[201~雪<_¥=,=()!"
+                        "\\033[200~one\\ntwo\\033[201~b'); "
                         "got=$(head -c ${#want}); "
                         "if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
     pid_t pid = n2t_term_pid(t);
@@ -1035,8 +1248,6 @@ static void paste_gesture_test(void)
     assert(n2t_term_paste(t, "a\0b", 3) == -EINVAL);
     assert(n2t_term_paste(t, "\xf4\x90\x80\x80", 4) == -EINVAL);
 
-#define TEXT(str) EVENT(TEXT_INPUT, text_input, {str, sizeof(str) - 1})
-
     PASTE(N2T_KEY_ACTION_PRESS);
     assert(!n2t_term_handle_focus(t, false));
     assert(!n2t_term_handle_focus(t, true));
@@ -1045,11 +1256,23 @@ static void paste_gesture_test(void)
     PASTE(N2T_KEY_ACTION_PRESS);
     n2t_term_cancel_input(t); /* Surface detach/reattach. */
     TEXT("detached");
+    PASTE(N2T_KEY_ACTION_PRESS);
+    n2t_term_cancel_input(t);
+    EVENT(KEY_EVENT, key_event, 0xe1, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    TEXT("late");
+    SOURCE(11, 1, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(11, 1, 0);
+    SOURCE(11, 2, 0);
+    SOURCE(11, 3, N2T_OP_TEXT_INPUT);
+    TEXT("late");
     SOURCE(1, 2, N2T_OP_KEY_EVENT);
     PASTE(N2T_KEY_ACTION_PRESS);
     SOURCE(1, 2, 0); /* Modal cancellation, even with another viewer focused. */
     SOURCE(1, 2, N2T_OP_TEXT_INPUT);
     TEXT("modal");
+    SOURCE(1, 3, N2T_OP_TEXT_INPUT);
+    TEXT("late");
     SOURCE(1, 3, N2T_OP_KEY_EVENT);
     PASTE(N2T_KEY_ACTION_PRESS);
     SOURCE(1, 4, N2T_OP_TEXT_INPUT);
@@ -1081,12 +1304,257 @@ static void paste_gesture_test(void)
     TEXT("雪");
     SOURCE(1, 5, N2T_OP_KEY_EVENT);
     PASTE(N2T_KEY_ACTION_PRESS);
+    /* Each deferred key needs a fresh viewer while viewer 1's paste is pending. */
+    static const struct {
+        unsigned id, mods;
+        const char *text;
+    } keys[] = {
+        {0x64, 0, "<"}, {0x87, N2T_MODIFIER_SHIFT, "_"}, {0x89, 0, "¥"},
+        {0x67, 0, "="}, {0x85, 0, ","}, {0x86, 0, "="},
+        {0xb6, 0, "("}, {0xb7, 0, ")"},
+    };
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        SOURCE(3 + i, 5, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, keys[i].id, keys[i].mods, N2T_KEY_ACTION_PRESS);
+        SOURCE(3 + i, 5, N2T_OP_TEXT_INPUT);
+        EVENT(TEXT_INPUT, text_input, {keys[i].text, strlen(keys[i].text)});
+    }
     SOURCE(2, 4, N2T_OP_KEY_EVENT);
     EVENT(KEY_EVENT, key_event, 0x1e, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
     SOURCE(1, 5, N2T_OP_KEY_EVENT);
     PASTE(N2T_KEY_ACTION_RELEASE);
     SOURCE(2, 4, N2T_OP_TEXT_INPUT);
     TEXT("!");
+    SOURCE(1, 5, N2T_OP_TEXT_INPUT);
+    TEXT("one\ntwo"); /* Viewer 2's typing must leave viewer 1's paste bracketed. */
+
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(2, 4, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 5, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 5, 0);
+    SOURCE(1, 5, N2T_OP_TEXT_INPUT);
+    TEXT("cancelled");
+    SOURCE(2, 4, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    finish(t, pid);
+}
+
+static void viewer_input_test(void)
+{
+    n2t_term *t = start("stty raw -echo; printf '\\033[?2004hREADY'; "
+                        "want=$(printf 'aaabc雪\\033[200~b\\033[201~'; "
+                        "i=0; while [ $i -lt 64 ]; do "
+                        "printf '\\033[200~x\\033[201~'; i=$((i+1)); done); "
+                        "IFS= read -r got; if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
+    pid_t pid = n2t_term_pid(t);
+    screen s = {0};
+    until(t, &s, "READY");
+    assert(!n2t_term_handle_focus(t, true));
+
+    /* Viewer 64 occupies the first eviction candidate. */
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+    }
+    SOURCE(65, 1, N2T_OP_POINTER_EVENT);
+    SOURCE(66, 1, N2T_OP_SCROLL_EVENT);
+    assert(!n2t_term_handle_scroll(t, &(n2t_scroll_event){.dy = 0.5f}));
+    SOURCE(66, 1, 0);
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("bare");
+    SOURCE(65, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"", 0}, 0, 0);
+    SOURCE(65, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"\xed\xa0\x80", 3}, 0, 0);
+    SOURCE(64, 1, N2T_OP_TEXT_INPUT);
+    TEXT("a");
+    SOURCE(1, 1, 0);
+    SOURCE(67, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(64, 1, N2T_OP_TEXT_INPUT);
+    TEXT("a");
+
+    /* A missing release must preserve both the next candidate (63) and viewer 65. */
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 5, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(64, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_RELEASE);
+    SOURCE(63, 1, N2T_OP_TEXT_INPUT);
+    TEXT("a");
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    SOURCE(66, 1, N2T_OP_TEXT_INPUT);
+    TEXT("c");
+
+    SOURCE(64, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    for (unsigned i = 68; i < 132; i++) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+    }
+    SOURCE(64, 1, N2T_OP_TEXT_INPUT);
+    TEXT("雪");
+
+    for (unsigned i = 1; i <= 2; i++) {
+        SOURCE(i, 2, N2T_OP_KEY_EVENT);
+        PASTE(N2T_KEY_ACTION_PRESS);
+    }
+    SOURCE(1, 2, 0);
+    SOURCE(1, 2, N2T_OP_TEXT_INPUT);
+    TEXT("cancelled");
+    SOURCE(2, 2, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    SOURCE(2, 2, N2T_OP_TEXT_INPUT);
+    TEXT("duplicate");
+
+    /* Clearing the preedit frees the only slot left beside 63 pending pastes. */
+    SOURCE(66, 3, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    for (unsigned i = 1; i <= 65; i++) {
+        if (i == 64) {
+            SOURCE(66, 3, N2T_OP_TEXT_EDITING);
+            EVENT(TEXT_EDITING, text_editing, {"", 0}, 0, 0);
+        }
+        SOURCE(i, 3, N2T_OP_KEY_EVENT);
+        PASTE(N2T_KEY_ACTION_PRESS);
+    }
+    SOURCE(65, 3, N2T_OP_TEXT_INPUT);
+    TEXT("overflow");
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 3, N2T_OP_TEXT_INPUT);
+        TEXT("x");
+    }
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    finish(t, pid);
+
+    t = start("stty raw -echo; printf READY; want=$(printf '%063d' 0 | tr 0 a; printf 'bc\\r'); "
+              "IFS= read -r got; if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
+    pid = n2t_term_pid(t);
+    s = (screen){0};
+    until(t, &s, "READY");
+    for (unsigned i = 1; i <= 63; i++) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+        SOURCE(i, 1, N2T_OP_TEXT_INPUT);
+        TEXT("a");
+    }
+    SOURCE(64, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 5, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 6, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(64, 1, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("c");
+
+    /* Enter needs no commit slot, even when every viewer is composing. */
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 1, N2T_OP_TEXT_EDITING);
+        EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    }
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x28, 0, N2T_KEY_ACTION_PRESS);
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    finish(t, pid);
+
+    t = start("stty raw -echo; printf READY; want=$(printf '%064d' 0 | tr 0 x; printf abc); "
+              "IFS= read -r got; if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
+    pid = n2t_term_pid(t);
+    s = (screen){0};
+    until(t, &s, "READY");
+    assert(!n2t_term_handle_focus(t, true));
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 1, N2T_OP_TEXT_INPUT);
+        TEXT("x");
+        SOURCE(i, 1, 0);
+    }
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("a");
+    SOURCE(65, 1, 0);
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("stale");
+    assert(!n2t_term_handle_focus(t, false));
+    assert(!n2t_term_handle_focus(t, true));
+    SOURCE(65, 2, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    SOURCE(65, 2, N2T_OP_TEXT_INPUT);
+    TEXT("c");
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    finish(t, pid);
+
+    t = start("stty raw -echo; printf READY; IFS= read -r got; "
+              "if [ \"$got\" = abc ]; then printf MATCH; fi");
+    pid = n2t_term_pid(t);
+    s = (screen){0};
+    until(t, &s, "READY");
+    assert(!n2t_term_handle_focus(t, true));
+    for (unsigned i = 1; i <= 64; i++) {
+        SOURCE(i, 1, N2T_OP_KEY_EVENT);
+        PASTE(N2T_KEY_ACTION_PRESS);
+        SOURCE(i, 1, 0);
+    }
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("");
+    SOURCE(66, 1, N2T_OP_TEXT_INPUT);
+    TEXT("abc");
+    SOURCE(1, 2, N2T_OP_TEXT_INPUT);
+    TEXT("late");
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    finish(t, pid);
+
+    t = start("stty raw -echo; printf '\\033[>3uREADY'; want=$(printf '\\rb||'); "
+              "IFS= read -r got; if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
+    pid = n2t_term_pid(t);
+    s = (screen){0};
+    until(t, &s, "READY");
+    assert(!n2t_term_handle_focus(t, true));
+
+    /* Silent controls and encoded Enter must leave the waiting commit intact. */
+    for (unsigned i = 1; i <= 63; i++) {
+        SOURCE(i, 1, N2T_OP_TEXT_EDITING);
+        EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    }
+    SOURCE(64, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 5, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x39, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x88, 0, N2T_KEY_ACTION_PRESS); /* Kana */
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x90, 0, N2T_KEY_ACTION_PRESS); /* Hangul */
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x9a, 0, N2T_KEY_ACTION_PRESS); /* SysReq */
+    SOURCE(66, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0xbb, 0, N2T_KEY_ACTION_PRESS); /* Keypad Backspace */
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 0x28, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(64, 1, N2T_OP_TEXT_INPUT);
+    TEXT("b");
+    TEXT("|");
+
+    /* With all 64 composing, Kitty must see neither paste text nor release. */
+    SOURCE(64, 1, N2T_OP_TEXT_EDITING);
+    EVENT(TEXT_EDITING, text_editing, {"preedit", 7}, 0, 7);
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_PRESS);
+    SOURCE(65, 1, N2T_OP_TEXT_INPUT);
+    TEXT("blocked");
+    SOURCE(65, 1, N2T_OP_KEY_EVENT);
+    PASTE(N2T_KEY_ACTION_RELEASE);
+    TEXT("|\n");
 #undef TEXT
 #undef PASTE
 #undef SOURCE
@@ -1274,6 +1742,12 @@ static void foreground_test(void)
     screen s = {0};
     char name[33];
     until(t, &s, "CHILD");
+    /* The managed launch lookup needs the shell, even with a foreground job. */
+    FILE *children = fopen("/proc/thread-self/children", "re");
+    int shell;
+    assert(children && fscanf(children, "%d", &shell) == 1);
+    fclose(children);
+    assert(shell == n2t_term_pid(t) && getsid(shell) == shell);
     assert(n2t_term_fg_program(t, name, sizeof name) && !strcmp(name, "sh"));
     assert(!n2t_term_handle_text(t, "\n", 1));
     until(t, &s, "PARENT");
@@ -1448,6 +1922,7 @@ int main(int argc, char **argv)
     theme_frame_test();
     background_frame_test();
     repeated_frame_test();
+    kitty_graphics_test();
     sync_output_test(false, false);
     sync_output_test(true, false);
     sync_output_test(false, true);
@@ -1457,11 +1932,13 @@ int main(int argc, char **argv)
     click_test(true);
     held_click_test();
     scroll_test();
+    scroll_report_test();
     capture_test();
     interrupt_test();
     keyboard_test();
     mode_test();
     paste_gesture_test();
+    viewer_input_test();
     blocked_paste_test();
     input_pressure_test();
     concurrent_test();

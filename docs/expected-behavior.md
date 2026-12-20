@@ -33,14 +33,15 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 | W20 | Recorded live launch explicitly stopped | Reuse its name or ID, then run `n2t --continue` | Reject the replacement. Never resurrect the stopped process or attach by label alone. |
 | W21 | Server has active and detached pinned sessions | Run `n2t shutdown`, then `n2t server status` | Server and managed apps stop, viewers disconnect and status reports no running service. |
 | W22 | Different viewer sizes | Resize under `active`, `min` and `fixed` policies | Use active size, independent minima of width and height, or unchanged centered aspect-fit canvas respectively. Fixed margins absorb clicks and scrolling. |
+| W23 | Focused Wayland app with a pending text copy | Clear the selection or replace it with an image before the text transfer finishes | The cancelled copy leaves the viewer clipboard unchanged. |
 
 ## Tab strip and leader commands · n2t-tabs and n2t-commands
 
 | ID | State | Action | Expected Result |
 | --- | --- | --- | --- |
-| T01 | Default 10 × 20 px cells | Open a tab and resize | Bottom strip reserves 32 px. App fills the remainder. Strip height is max(32, cell height), capped at window height. No negative app area. |
+| T01 | Configure 10 × 20 px cells | Open a tab and resize | Bottom strip reserves 32 px. App fills the remainder. Strip height is max(32, cell height), capped at window height. No negative app area. |
 | T02 | Several tabs including pinned work | Narrow the window and switch tabs | Show one-based `1:work`, green ◆ only for pins, and highlight the active slot. Slots use max(160 px, 16 cells). Keep active visible and truncate names at a UTF-8 boundary within 12 bytes. |
-| T03 | Focused writable app | Press `<leader>c` | Append and focus a terminal in this window. Background processes keep running. |
+| T03 | Focused writable app | Press `<leader>c` | Append and focus a terminal in this window. On Linux, check that it inherits the active shell’s directory after `cd`. Background processes keep running. |
 | T04 | Three tabs | Try `<leader>Tab`, `<leader>Shift+Tab` and `<leader>1` through `<leader>9` | Next and previous wrap. Valid numbers focus that position. Missing positions leave focus unchanged. |
 | T05 | Active writer | Press `<leader>p` twice | Toggle persistence and ◆ for this session on each press. |
 | T06 | Active writer with siblings | Press `<leader>D` | Pin and release only this tab. Preserve siblings’ order and pins. On pin failure retain the tab. Detaching the last tab exits the GUI. |
@@ -103,8 +104,8 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 | P06 | Live session selected in All or Running | Press Enter | Attach or focus the existing launch, including a hidden tab, without starting another process or parking the window. |
 | P07 | Writable session row | Press Ctrl+Shift+P or Ctrl+Delete | Toggle persistence or request confirmed stop. F5 reloads All and Running. App rows cannot be stopped as sessions. |
 | P08 | App focused locally or remotely | Press `<leader>f` or run `n2t picker --folders` | Search the destination home, Documents, code, .config, Downloads and uni roots and their immediate subdirectories. Esc follows P03. |
-| P09 | Folder selected | Press Enter and run `pwd` | Start a terminal in the chosen host directory. Keep dots in its name and suffix collisions or numeric names. Check local temporary and SSH persistent defaults. |
-| P10 | Managed folder terminal has since run `cd` | Pick its original path or a symlink to it | Reuse that process by canonical launch directory. Preserve its current shell directory and pin. |
+| P09 | Folder selected | Press Enter and run `pwd` | Start a terminal in the chosen host directory. On Linux, run `sleep 10` and check that the tab follows the foreground command unless manually renamed. Check local temporary and SSH persistent defaults. |
+| P10 | Managed folder terminal has since run `cd` | Pick its original path or a symlink to it | Check that the default desktop opens a distinct session ID in the selected directory. Preserve the original shell directory and pin. |
 | P11 | Set local font and destination cell dimensions in the term profile | Open new windows, pickers, dialogs and apps, then resize and click rows | Use local glyphs and the configured grid for drawing and hit testing. New term and nvim cell flags override app defaults. Reattaching preserves running app dimensions. |
 | P12 | An optional app is absent or two plugins conflict | Run `n2t plugins` and open All | Report discovery problems, keep healthy choices usable and avoid silently choosing a conflicting executable. SSH choices come from the destination. |
 | P13 | App focused | Press `<leader>s` | Open the text tree session picker. Esc returns to the app. Use `<leader>o` for graphical Overview. |
@@ -119,8 +120,10 @@ Use standard SDL and a writable local desktop unless stated otherwise. `<leader>
 | TE04 | Clipboard writes permitted | Drag in either direction, double-click a word and triple-click a wrapped line. Hold Shift to override app mouse capture | Highlight the range, word or entire logical line. Release keeps the highlight and copies by default (`term.copy_on_select = true`). A single click clears the highlight without changing the clipboard. |
 | TE05 | Start new terminals with `term.copy_on_select = false`, then override each boolean setting with the opposite flag | Select text and release. Press Ctrl+Shift+C or Super+C | With automatic copying disabled, release preserves the clipboard and highlight. `--copy-on-select` enables automatic copying and `--no-copy-on-select` disables it. Both shortcuts copy in either mode without sending keys to the PTY. Ctrl+C still interrupts. |
 | TE06 | Focused writable terminal, local clipboard contains multiline text | Press Ctrl+Shift+V with bracketed paste enabled and disabled | Deliver one paste, using bracket delimiters only when requested. Empty clipboard, spectator or unfocused window sends no clipboard text. |
-| TE07 | Configured `-Regular.ttf` or `-Regular.otf` | Print normal and bold text beside wide glyphs | Use sibling `-Bold` when available, otherwise synthetic bold. Preserve grid alignment. Defaults are 16 px monospace and 10 × 20 px cells. |
+| TE07 | Configured `-Regular.ttf` or `-Regular.otf` | Print normal, bold, italic and bold italic text beside wide glyphs | Use matching faces when available and synthesize missing styles. Preserve grid alignment. The native viewer defaults to 29 px monospace and measures the grid unless overridden. |
 | TE08 | PTY shell running | Run `exit` | Remove the tab when the child exits. Apply W05–W06 even for a pinned terminal. |
+| TE09 | New terminal with raster support | Print text, send the [Kitty graphics example](guide.md#terminal-settings), print more text, resize the window by one pixel and back, then delete the image | Keep the image visible between the lines through both resizes. Deletion removes the pixels and preserves the surrounding text. |
+| TE10 | Direct writable viewer | Clear the local clipboard or copy an image, then refocus the viewer twice | The viewer can fetch session text again. No image bytes reach the session clipboard. |
 | NV01 | Neovim installed | Run `n2t nvim README.md` | Start Neovim with `--embed` and display the requested buffer in its own pinned grid. |
 | NV02 | Editor focused | Use i, type accented text, Esc, then move with arrows and hjkl | Insert committed text once. Forward mode changes, motion and modified keys. Desktop leader commands never insert their suffix. |
 | NV03 | Buffer open | Resize, then run `:q` | Redraw to the new grid and preserve buffer state. Unsaved changes can block quit. A successful quit removes the tab and follows W05–W06. |

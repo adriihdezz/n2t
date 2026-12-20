@@ -697,6 +697,19 @@ static bool valid_layout(uint32_t w, uint32_t h, uint32_t stride, SDL_PixelForma
            stride >= w * SDL_BYTESPERPIXEL(fmt) && stride <= INT_MAX;
 }
 
+/* SDL 3.4.22 copies whole pitches even for partial-width rectangles. */
+static void copy_rgba_rect(uint8_t *dst, int dst_pitch, const uint8_t *src, int src_pitch,
+                           int w, int h)
+{
+    if (w * 4 == src_pitch && src_pitch == dst_pitch) {
+        memcpy(dst, src, (size_t)h * (size_t)src_pitch);
+        return;
+    }
+    for (int y = 0; y < h; ++y)
+        memcpy(dst + (size_t)y * (size_t)dst_pitch, src + (size_t)y * (size_t)src_pitch,
+               (size_t)w * 4);
+}
+
 static int grow(surface *s, int w, int h)
 {
     SDL_Surface *old = s->pixels;
@@ -709,11 +722,8 @@ static int grow(surface *s, int w, int h)
     SDL_PixelFormat fmt = SDL_PIXELFORMAT_RGBA32;
     SDL_Surface *pixels = SDL_CreateSurface(w, h, fmt);
     if (!pixels) return -ENOMEM;
-    if (old && !SDL_ConvertPixels(old->w, old->h, fmt, old->pixels, old->pitch,
-                                  fmt, pixels->pixels, pixels->pitch)) {
-        SDL_DestroySurface(pixels);
-        return -EIO;
-    }
+    if (old)
+        copy_rgba_rect(pixels->pixels, pixels->pitch, old->pixels, old->pitch, old->w, old->h);
     SDL_DestroySurface(old);
     s->pixels = pixels;
     /* After resize the previous texture may match the new staging size. */
@@ -724,8 +734,11 @@ static int grow(surface *s, int w, int h)
 static int stage_pixels(surface *s, SDL_Rect rect, SDL_PixelFormat fmt, const void *src, int pitch)
 {
     SDL_Surface *p = s->pixels;
-    uint8_t *dst = (uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
-    if (!SDL_ConvertPixels(rect.w, rect.h, fmt, src, pitch, p->format, dst, p->pitch)) return -EIO;
+    uint8_t *dst = (uint8_t *)p->pixels + (size_t)rect.y * p->pitch + (size_t)rect.x * 4;
+    if (fmt == p->format)
+        copy_rgba_rect(dst, p->pitch, src, pitch, rect.w, rect.h);
+    else if (!SDL_ConvertPixels(rect.w, rect.h, fmt, src, pitch, p->format, dst, p->pitch))
+        return -EIO;
     SDL_GetRectUnion(&s->raster_dirty, &rect, &s->raster_dirty);
     return 0;
 }

@@ -26,7 +26,10 @@ static int anonymous_fd(void)
                        errno != EPERM && errno != EACCES))
         return memfd;
 #endif
-#ifdef __ANDROID__
+#ifdef __APPLE__
+    /* The scene reads damage with pread, which needs a regular file on Darwin. */
+    return n2t_tmpfd("n2t-shm");
+#elif defined(__ANDROID__)
     FILE *file = tmpfile();
     if (!file)
         return -1;
@@ -38,8 +41,8 @@ static int anonymous_fd(void)
 #else
     /* O_EXCL handles concurrent creators, including threads in this process. */
     for (unsigned i = 0; i < 128; ++i) {
-        char name[64];
-        snprintf(name, sizeof name, "/n2t-%ld-%u", (long)getpid(), i);
+        char name[25];
+        snprintf(name, sizeof name, "/n2t-%u-%u", (unsigned)getpid(), i);
         int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0) {
             if (errno == EEXIST)

@@ -299,6 +299,15 @@ int n2t_attachment_ack(n2t_attachment *a, const n2t_frame_ack *ack)
     return 0;
 }
 
+const n2t_resize_event *n2t_session_vote(const n2t_session *s, const n2t_attachment *a)
+{
+    if (s->default_read_only || a->role == N2T_CLIENT_ROLE_PLUGIN || !can_resize(a))
+        return NULL;
+    if (!a->viewport.width)
+        a = n2t_session_attachment(s, a->attached_client_id, 0);
+    return a && can_resize(a) && a->viewport.width ? &a->viewport : NULL;
+}
+
 int n2t_session_effective_viewport(const n2t_session *s, uint32_t surface,
                                    uint32_t active_client, n2t_resize_event *out)
 {
@@ -309,7 +318,7 @@ int n2t_session_effective_viewport(const n2t_session *s, uint32_t surface,
         return -ENOENT;
     n2t_resize_event result = {target->width, target->height, target->scale};
     if (s->resize_policy == N2T_RESIZE_POLICY_FIXED_SCALED) {
-        if (s->fixed_w && s->fixed_h) {
+        if (!target->parent && s->fixed_w && s->fixed_h) {
             result.width = s->fixed_w;
             result.height = s->fixed_h;
         }
@@ -318,17 +327,12 @@ int n2t_session_effective_viewport(const n2t_session *s, uint32_t surface,
     }
     bool found = false;
     for (n2t_attachment *a = s->attachments; a; a = a->next) {
-        if (a->surface_id != surface || a->role == N2T_CLIENT_ROLE_PLUGIN || !can_resize(a))
+        if (a->surface_id != surface)
             continue;
-        n2t_resize_event v = a->viewport;
-        if (!v.width) {
-            const n2t_attachment *member = n2t_session_attachment(s, a->attached_client_id, 0);
-            if (!member || !can_resize(member))
-                continue;
-            v = member->viewport;
-        }
-        if (!v.width)
+        const n2t_resize_event *vote = n2t_session_vote(s, a);
+        if (!vote)
             continue;
+        n2t_resize_event v = *vote;
         if (s->resize_policy == N2T_RESIZE_POLICY_ACTIVE_CLIENT) {
             if (a->attached_client_id == active_client) {
                 result = v;

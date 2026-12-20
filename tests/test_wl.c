@@ -61,7 +61,8 @@ static unsigned version = 2;
 static bool suspended, capabilities, repositioned;
 static bool configured, resized, key, button, motion, frame, entered, keymap;
 static uint32_t frame_time;
-static bool oversized, stall;
+static bool oversized, stall, hold_copy;
+static int held_fd = -1;
 static const int orientations[] = {0, 2, 4, 6, 1, 3, 5, 7, 0, 1};
 static const char mime[] = "text/plain;charset=utf-8";
 
@@ -150,6 +151,11 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
         offer = (void *)a[0].o;
     } else if (iface == &wl_data_source_interface && !strcmp(name, "send")) {
         assert(!strcmp(a[0].s, mime));
+        if (hold_copy) {
+            held_fd = a[1].h;
+            hold_copy = false;
+            return 0;
+        }
         if (oversized) {
             static const char bytes[32768 - 8 - (sizeof mime - 1) + 1];
             assert(write(a[1].h, bytes, sizeof bytes) == sizeof bytes);
@@ -224,6 +230,13 @@ static void send_selection(struct wl_display *d, struct wl_data_device *device) 
     wl_data_source_offer(source, mime);
     wl_data_device_set_selection(device, source, 1);
     assert(wl_display_roundtrip(d) >= 0 && !oversized);
+}
+
+static void expect_cancelled_copy(void) {
+    struct pollfd pending = {held_fd, POLLOUT, 0};
+    assert(poll(&pending, 1, 0) == 1 && (pending.revents & POLLERR));
+    close(held_fd);
+    held_fd = -1;
 }
 
 static int app(const char *mode) {
@@ -362,8 +375,12 @@ static int app(const char *mode) {
     while (!(frame && key)) assert(wl_display_dispatch(d) >= 0);
     if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
         assert(repaint(d, buffer, pixels, 0xff0000) < 16);
+        hold_copy = true;
+        send_selection(d, device);
+        assert(held_fd >= 0);
         assert(repaint(d, buffer, pixels, 0x00ff00) >= 16);
         while (key) assert(wl_display_dispatch(d) >= 0);
+        expect_cancelled_copy();
         xdg_toplevel_set_title(top, "background");
         uint32_t elapsed = repaint(d, buffer, pixels, 0x0000ff);
         if (!strcmp(mode, "software")) assert(elapsed >= 600);
@@ -430,6 +447,38 @@ static int app(const char *mode) {
     send_selection(d, device);
     xdg_toplevel_set_title(top, "copied");
     while (key) assert(wl_display_dispatch(d) >= 0);
+    if (!strcmp(mode, "shm")) {
+        struct wl_data_source *image = wl_data_device_manager_create_data_source(manager);
+        LISTEN(image, wl_data_source);
+        wl_data_source_offer(image, "image/png");
+        struct wl_data_source *replacements[] = {NULL, image};
+        for (int i = 0; i < 2; i++) {
+            hold_copy = true;
+            send_selection(d, device);
+            assert(held_fd >= 0 && entered);
+            assert(write(held_fd, "stale", 5) == 5);
+            wl_data_device_set_selection(device, replacements[i], 1);
+            assert(wl_display_roundtrip(d) >= 0);
+            expect_cancelled_copy();
+        }
+
+        hold_copy = true;
+        send_selection(d, device);
+        assert(held_fd >= 0 && entered);
+        surface = wl_compositor_create_surface(compositor);
+        struct xdg_surface *second = xdg_wm_base_get_xdg_surface(wm, surface);
+        LISTEN(second, xdg_surface);
+        LISTEN(xdg_surface_get_toplevel(second), xdg_toplevel);
+        wl_surface_commit(surface);
+        assert(wl_display_roundtrip(d) >= 0);
+        struct pollfd pending = {held_fd, POLLOUT, 0};
+        assert(poll(&pending, 1, 0) == 1 && pending.revents == POLLOUT);
+        entered = false;
+        wl_surface_attach(surface, green, 0, 0);
+        wl_surface_commit(surface);
+        assert(wl_display_roundtrip(d) >= 0 && entered);
+        expect_cancelled_copy();
+    }
     unsigned before = popup_configures;
     wl_surface_attach(popup, NULL, 0, 0);
     wl_surface_commit(popup);
@@ -476,6 +525,20 @@ static int app(const char *mode) {
                 while (!frame) assert(wl_display_dispatch(d) >= 0);
             }
             wl_surface_set_buffer_transform(popup, WL_OUTPUT_TRANSFORM_NORMAL);
+
+            /* Only the last two columns of the maximum-width viewport are visible. */
+            struct wl_proxy *edge = wl_proxy_marshal_constructor(viewporter, 1, &wp_viewport_interface, NULL, sub);
+            wl_subsurface_set_position(role, -32765, 5);
+            wl_proxy_marshal(edge, 2, 32767, 1);
+            wl_surface_attach(sub, grid, 0, 0);
+            for (int i = 0; i < 2; i++) {
+                if (i) wl_proxy_marshal(edge, 1, 0, 0, 1, 1); /* Zero fixed-point scale. */
+                wl_surface_commit(sub);
+                frame = false;
+                LISTEN(wl_surface_frame(surface), wl_callback);
+                wl_surface_commit(surface);
+                while (!frame) assert(wl_display_dispatch(d) >= 0);
+            }
         }
         wl_surface_attach(popup, wide, 0, 0);
         wl_proxy_marshal(viewport, 1, 0, 0, 1, 1); /* 1/256 pixel on each axis */
@@ -760,6 +823,15 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
         assert(tile.x == 5 && tile.y == 5 && tile.w == 1 && tile.h == 1);
         assert(!memcmp(tile.pixels.data, "\0\0\x09\xff", 4));
+
+        for (int i = 0; i < 2; i++) {
+            b = next(N2T_OP_RASTER_TILE);
+            assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
+            assert(tile.x == 0 && tile.y == 5 && tile.w >= 2);
+            const uint8_t rgba[] = {0, 0, i ? 9 : 3, 255};
+            assert(!memcmp(tile.pixels.data, rgba, 4));
+            assert(!memcmp(tile.pixels.data + 4, rgba, 4));
+        }
     }
 done:
     assert(waitpid(plugin, &status, 0) == plugin && status == 0);

@@ -21,6 +21,12 @@ trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 export HOME=$root TMPDIR=$root XDG_RUNTIME_DIR=$root
 unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME LD_LIBRARY_PATH N2T_TAB_FD N2T_TAB_SOCKET N2T_TABS
 make -s package BUILD_DIR="$root/pkg"
+# Simulate a Termux host with all pkg-config dependencies but no spawn library.
+if TERMUX_VERSION=test CC=false PKG_CONFIG=true GHOSTTY="$ghostty" XDG_CACHE_HOME="$root/cache" \
+    "$root/pkg/n2t" --headless 2>"$root/missing-spawn"; then exit 1; fi
+grep -x 'n2t: missing required packages: libandroid-spawn' "$root/missing-spawn"
+grep '^pkg install .*libandroid-spawn' "$root/missing-spawn"
+[[ ! -e $root/cache ]]
 unzip -q "$root/pkg/n2t-source.zip" -d "$root"
 src=$root/n2t-source
 for file in LICENSE thirdparty/{README.md,fstr.LICENSE,utf8proc/LICENSE.md} \

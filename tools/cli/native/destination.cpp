@@ -679,7 +679,6 @@ struct Host {
             g.caps = N2T_CAP_DRAW_LIST;
         } else {
             w.manager = g.view_id;
-            g.folder_picker = w.picker_mode == "folders";
             g.caps |= N2T_CAP_DESKTOP_LAYOUT;
             g.raw = true;
             g.detach = !w.readonly;

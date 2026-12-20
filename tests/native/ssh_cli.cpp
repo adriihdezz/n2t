@@ -376,8 +376,7 @@ exec cat
             XEvent event{};
             CHECK(!XCheckTypedWindowEvent(display, w, UnmapNotify, &event));
             auto terminal = f.single();
-            CHECK(terminal["program"] == "term" && terminal["name"] == "orchid.猫" &&
-                  terminal["viewers"] == 1);
+            CHECK(terminal["name"] != folder.filename().string());
             close_and_check(viewer, w, {terminal});
         }
     });

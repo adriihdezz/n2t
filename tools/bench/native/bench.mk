@@ -57,7 +57,7 @@ $(bench_bin)/echo-zstd: $(bench_obj)/echo.o $(bench_obj)/child.o $(N2T_LIB)
 bench-prefix: $(bench_bin)/prefix_replay
 $(bench_obj)/prefix.o: private CPPFLAGS += -Ilibn2t -Iplugins/picker
 -include $(bench_obj)/prefix.d $(bench_obj)/prefix_vt.d
-$(bench_bin)/prefix_replay: $(bench_obj)/prefix.o $(bench_obj)/prefix_vt.o $(OBJ_DIR)/plugins/term/vt_backend.o \
+$(bench_bin)/prefix_replay: $(bench_obj)/prefix.o $(bench_obj)/prefix_vt.o $(OBJ_DIR)/plugins/term/vt_backend.o $(OBJ_DIR)/plugins/term/vt_images.o \
                            $(OBJ_DIR)/plugins/picker/picker_core.o $(N2T_LIB)
 	@mkdir -p $(@D)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(VT_LIBS) $(N2T_LIB_LIBS) \

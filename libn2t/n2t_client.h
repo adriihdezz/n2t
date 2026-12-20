@@ -94,6 +94,7 @@ int n2t_client_desktop_input(n2t_client *c, const n2t_desktop_input *msg);
 /* Requests queue copies and return 0 or negative errno. Read create/list
  * replies with poll_frame and n2t_decode_* to obtain assigned IDs and records.
  * Strings are NUL-terminated UTF-8. Binary fields use n2t_bytes. */
+int n2t_client_ping(n2t_client *c, uint64_t nonce);
 int n2t_client_session_create(n2t_client *c, const char *name);
 int n2t_client_session_list(n2t_client *c);
 int n2t_client_session_attach(n2t_client *c, uint32_t session, bool read_only);

@@ -185,6 +185,12 @@ const n2t_client_info *n2t_client_get_info(const n2t_client *c)
     return &c->info;
 }
 
+int n2t_client_ping(n2t_client *c, uint64_t nonce)
+{
+    uint32_t id = 0;
+    SEND(PING, ping, &(n2t_ping){nonce});
+}
+
 int n2t_client_desktop_output_size(n2t_client *c, const n2t_desktop_output_size *m)
 {
     uint32_t id = 0;

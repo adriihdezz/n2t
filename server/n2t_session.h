@@ -60,6 +60,7 @@ n2t_attachment *n2t_session_attachment(const n2t_session *, uint32_t client, uin
 int n2t_session_detach_client(n2t_session *, uint32_t client, uint32_t surface_id);
 int n2t_attachment_resize(n2t_attachment *, const n2t_resize_event *);
 int n2t_attachment_ack(n2t_attachment *, const n2t_frame_ack *);
+const n2t_resize_event *n2t_session_vote(const n2t_session *, const n2t_attachment *);
 /* Only writable non-plugin, non-spectator attachments contribute.
  * Surface viewport overrides membership viewport. Active falls back to the
  * newest configured attachment, then surface geometry. MIN takes component

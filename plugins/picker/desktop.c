@@ -542,15 +542,22 @@ static int launch(desktop *d)
                             .mode = N2T_VIEW_MODE_WRITER,
                             .cwd = str(cwd)};
     q.persistent = q.name.len || r->persistent;
-    if (p->folders) {
+    int rc = picker_arguments(p, &q.argv);
+    if (!rc) rc = acquired(d, n2t_client_session_launch(d->manager, &q), q.mode, &d->chosen);
+    /* A running pre-upgrade host requires a folder label on new launches. */
+    if (p->folders && rc == -EREMOTEIO && !q.name.len &&
+        d->reply.mgmt_error.request_id == q.request_id &&
+        d->reply.mgmt_error.failed_opcode == N2T_OP_SESSION_LAUNCH &&
+        d->reply.mgmt_error.code == N2T_MGMT_CODE_INVALID_ARGUMENT) {
         const char *base = strrchr(cwd, '/');
         q.name = str(base && base[1] ? base + 1 : cwd);
+        q.request_id = ++d->request;
+        d->error[0] = 0;
+        rc = acquired(d, n2t_client_session_launch(d->manager, &q), q.mode, &d->chosen);
     }
-    int rc = picker_arguments(p, &q.argv);
-    if (!rc) rc = n2t_client_session_launch(d->manager, &q);
     free((void *)q.argv.data);
     if (!p->folders) free(cwd);
-    return acquired(d, rc, q.mode, &d->chosen);
+    return rc;
 }
 
 /* Only the owning tab manager can delegate a writer lease for detach. */

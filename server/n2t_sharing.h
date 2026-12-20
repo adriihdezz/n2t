@@ -36,6 +36,8 @@ int n2t_sharing_can_write_clipboard(const n2t_sharing_state *state, uint32_t sur
                                     uint32_t client_id);
 int n2t_sharing_can_read_clipboard(const n2t_sharing_state *state, uint32_t surface_id,
                                    uint32_t client_id);
+int n2t_sharing_can_push_clipboard(const n2t_sharing_state *state, uint32_t surface_id,
+                                   uint32_t client_id);
 int n2t_sharing_clipboard_set(n2t_sharing_state *state, uint32_t surface_id,
                               uint32_t client_id, const n2t_clipboard_set *msg);
 /* Exact MIME match. The reply borrows storage until the next successful SET or free. */

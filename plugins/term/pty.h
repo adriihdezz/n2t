@@ -14,8 +14,9 @@ typedef struct {
 int n2t_pty_spawn(const char *cwd, const char *shell, char *const argv[],
                   uint16_t cols, uint16_t rows, n2t_pty *out);
 int n2t_pty_spawn_surface(const char *cwd, const char *shell, char *const argv[],
-                          uint16_t cols, uint16_t rows, uint32_t surface, n2t_pty *out);
-int n2t_pty_resize(n2t_pty *p, uint16_t cols, uint16_t rows);
+                          uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch,
+                          uint32_t surface, n2t_pty *out);
+int n2t_pty_resize(n2t_pty *p, uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch);
 ssize_t n2t_pty_read(n2t_pty *p, void *data, size_t len);
 ssize_t n2t_pty_write(n2t_pty *p, const void *data, size_t len);
 bool n2t_pty_alive(n2t_pty *p);

@@ -161,6 +161,24 @@ int n2t_sharing_can_read_clipboard(const n2t_sharing_state *state, uint32_t sid,
     return a && a->viewer->clipboard_read;
 }
 
+int n2t_sharing_can_push_clipboard(const n2t_sharing_state *state, uint32_t sid, uint32_t id)
+{
+    surface *s = find_surface(state, sid);
+    if (!s || s->read_only)
+        return 0;
+    /* A producer SET carries no viewer ID and can arrive long after the input. */
+    int allowed = 0;
+    for (attachment *a = s->members; a; a = a->next) {
+        client *c = a->viewer;
+        if (c->focused_surface_id != sid || c->read_only)
+            continue;
+        if (c->id != id)
+            return 0;
+        allowed = c->clipboard_read;
+    }
+    return allowed;
+}
+
 int n2t_sharing_clipboard_set(n2t_sharing_state *state, uint32_t sid, uint32_t id,
                               const n2t_clipboard_set *msg)
 {

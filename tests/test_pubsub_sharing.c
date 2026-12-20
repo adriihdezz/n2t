@@ -163,6 +163,14 @@ static void test_permissions(void)
     CHECK(n2t_sharing_set_surface_read_only(&s, MAIN, 0) == 0);
     permissions(&s, MAIN, 1, 1, 0);
     permissions(&s, MAIN, 2, 0, 1);
+    CHECK(!n2t_sharing_set_focus(&s, MAIN, 2, 1));
+    CHECK(!n2t_sharing_can_push_clipboard(&s, MAIN, 2));
+    CHECK(!n2t_sharing_set_focus(&s, MAIN, 1, 1));
+    CHECK(!n2t_sharing_can_push_clipboard(&s, MAIN, 1));
+    CHECK(!n2t_sharing_set_client(&s, 1, N2T_CLIENT_ROLE_VIEWER, 0, 1));
+    CHECK(n2t_sharing_can_push_clipboard(&s, MAIN, 1));
+    CHECK(!n2t_sharing_set_client(&s, 2, N2T_CLIENT_ROLE_VIEWER, 0, 0));
+    CHECK(!n2t_sharing_can_push_clipboard(&s, MAIN, 1));
     n2t_sharing_free(&s);
 }
 

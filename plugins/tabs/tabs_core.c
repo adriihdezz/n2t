@@ -533,7 +533,7 @@ int tabs_layout(const tabs_state *s, const n2t_desktop_event *e, uint32_t strip,
                                    e->width,
                                    height,
                                    mode,
-                                   0,
+                                   !i,
                                    i,
                                    modal};
         int n = n2t_encode_desktop_placement(stack + out->stack.len, 154 - out->stack.len, &p);

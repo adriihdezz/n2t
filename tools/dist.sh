@@ -161,14 +161,19 @@ if command -v "$PC_BIN" >/dev/null 2>&1; then
             "$PC_BIN" --exists "$p" 2>/dev/null || missing_pkgs="$missing_pkgs $p"
         done
     }
-    check_packages liblz4 libzstd libsodium jsoncpp
+    check_packages liblz4 libzstd libsodium jsoncpp libpng
     if [ "$target" = programs ]; then
-        check_packages sdl3 sdl3-ttf libpng poppler-glib cairo
+        check_packages sdl3 sdl3-ttf poppler-glib cairo
     fi
+fi
+if [ "$os" = Android ] && command -v "$CC_BIN" >/dev/null 2>&1; then
+    printf '%s\n' '#include <spawn.h>' \
+        'int main(void) { posix_spawn_file_actions_t a; return posix_spawn_file_actions_init(&a); }' |
+        "$CC_BIN" -x c - -landroid-spawn -o /dev/null 2>/dev/null || missing_pkgs="$missing_pkgs libandroid-spawn"
 fi
 if [ -n "$missing_tools$missing_pkgs" ]; then
     [ -n "$missing_tools" ] && printf 'n2t: missing required tools:%s\n' "$missing_tools" >&2
-    [ -n "$missing_pkgs" ] && printf 'n2t: missing required pkg-config packages:%s\n' "$missing_pkgs" >&2
+    [ -n "$missing_pkgs" ] && printf 'n2t: missing required packages:%s\n' "$missing_pkgs" >&2
     case "$os" in
         Android) manager=termux ;;
         Darwin) manager=brew ;;
@@ -188,35 +193,35 @@ if [ -n "$missing_tools$missing_pkgs" ]; then
     desktop=
     case "$manager" in
         termux)
-            install="pkg install unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp" ;;
+            install="pkg install unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libandroid-spawn" ;;
         pacman)
-            install="sudo pacman -S base-devel unzip pkgconf lua lz4 zstd libsodium jsoncpp"
-            desktop=" sdl3 sdl3_ttf libpng poppler-glib cairo fontconfig" ;;
+            install="sudo pacman -S base-devel unzip pkgconf lua lz4 zstd libsodium jsoncpp libpng"
+            desktop=" sdl3 sdl3_ttf poppler-glib cairo fontconfig" ;;
         apt-get)
-            install="sudo apt-get update && sudo apt-get install -y unzip build-essential pkg-config liblua5.4-dev liblz4-dev libzstd-dev libsodium-dev libjsoncpp-dev"
-            desktop=" libsdl3-dev libsdl3-ttf-dev libpng-dev libpoppler-glib-dev libcairo2-dev libfontconfig-dev"
+            install="sudo apt-get update && sudo apt-get install -y unzip build-essential pkg-config liblua5.4-dev liblz4-dev libzstd-dev libsodium-dev libjsoncpp-dev libpng-dev"
+            desktop=" libsdl3-dev libsdl3-ttf-dev libpoppler-glib-dev libcairo2-dev libfontconfig-dev"
             if [ "$HAVE_GHOSTTY" -eq 0 ] && ! apt-cache show zig >/dev/null 2>&1; then
                 extra=" git"
                 command -v zig >/dev/null 2>&1 || echo "n2t: install Zig separately or set GHOSTTY to a libghostty-vt prefix." >&2
             fi ;;
         dnf)
-            install="sudo dnf install unzip make gcc gcc-c++ pkgconf-pkg-config lua-devel lz4-devel libzstd-devel libsodium-devel jsoncpp-devel"
-            desktop=" SDL3-devel SDL3_ttf-devel libpng-devel poppler-glib-devel cairo-devel fontconfig-devel" ;;
+            install="sudo dnf install unzip make gcc gcc-c++ pkgconf-pkg-config lua-devel lz4-devel libzstd-devel libsodium-devel jsoncpp-devel libpng-devel"
+            desktop=" SDL3-devel SDL3_ttf-devel poppler-glib-devel cairo-devel fontconfig-devel" ;;
         zypper)
-            install="sudo zypper install unzip make gcc gcc-c++ pkg-config lua54-devel liblz4-devel libzstd-devel libsodium-devel jsoncpp-devel"
-            desktop=" SDL3-devel SDL3_ttf-devel libpng16-devel libpoppler-glib-devel cairo-devel fontconfig-devel" ;;
+            install="sudo zypper install unzip make gcc gcc-c++ pkg-config lua54-devel liblz4-devel libzstd-devel libsodium-devel jsoncpp-devel libpng16-devel"
+            desktop=" SDL3-devel SDL3_ttf-devel libpoppler-glib-devel cairo-devel fontconfig-devel" ;;
         apk)
-            install="sudo apk add unzip build-base pkgconf lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev"
-            desktop=" sdl3-dev sdl3_ttf-dev libpng-dev poppler-dev cairo-dev fontconfig-dev" ;;
+            install="sudo apk add unzip build-base pkgconf lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev libpng-dev"
+            desktop=" sdl3-dev sdl3_ttf-dev poppler-dev cairo-dev fontconfig-dev" ;;
         brew)
-            install="brew install unzip make pkgconf lua lz4 zstd libsodium jsoncpp"
-            desktop=" sdl3 sdl3_ttf libpng poppler cairo fontconfig" ;;
+            install="brew install unzip make pkgconf lua lz4 zstd libsodium jsoncpp libpng"
+            desktop=" sdl3 sdl3_ttf poppler cairo fontconfig" ;;
         pkg)
-            install="sudo pkg install unzip gmake pkgconf lua54 liblz4 zstd libsodium jsoncpp"
-            desktop=" sdl3 sdl3_ttf png poppler-glib cairo fontconfig" ;;
+            install="sudo pkg install unzip gmake pkgconf lua54 liblz4 zstd libsodium jsoncpp png"
+            desktop=" sdl3 sdl3_ttf poppler-glib cairo fontconfig" ;;
         pkg_add)
-            install="doas pkg_add unzip gmake lua%5.4 lz4 zstd libsodium jsoncpp"
-            desktop=" sdl3 png poppler cairo"
+            install="doas pkg_add unzip gmake lua%5.4 lz4 zstd libsodium jsoncpp png"
+            desktop=" sdl3 poppler cairo"
             if [ "$target" = programs ]; then
                 echo "n2t: install SDL3_ttf separately if missing, or use --headless." >&2
             fi ;;

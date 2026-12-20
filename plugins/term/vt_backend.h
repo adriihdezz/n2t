@@ -23,6 +23,7 @@ void n2t_vt_destroy(n2t_vt *vt);
 /* Forward these borrowed bytes to the PTY. Called synchronously during feed/resize. */
 void n2t_vt_set_reply_cb(n2t_vt *vt, n2t_vt_reply_cb cb, void *ctx);
 int n2t_vt_feed(n2t_vt *vt, const uint8_t *bytes, size_t len);
+int n2t_vt_resize_pixels(n2t_vt *vt, uint16_t cols, uint16_t rows, uint16_t cw, uint16_t ch);
 int n2t_vt_resize(n2t_vt *vt, uint16_t cols, uint16_t rows);
 bool n2t_vt_focus_reporting(const n2t_vt *vt);
 bool n2t_vt_take_sync_release(n2t_vt *vt);
