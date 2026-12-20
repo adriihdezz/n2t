@@ -434,7 +434,8 @@ private files. Globs can include ignored and untracked files.
   `n2t.sha256`, `n2t-source.zip`, and `n2t-source.zip.sha256` in Make's working
   directory (after any `-C` option). Use `make package BUILD_DIR=build/candidate`
   to write all four files under `build/candidate/`. The [release workflow](../.github/workflows/release.yml)
-  updates the rolling `nightly` prerelease on every push to `main`. Release Please
+  updates the rolling `nightly` release on every push to `main` and keeps it
+  marked as Latest. Release Please
   opens a version PR based on Conventional Commits. Squash-merge it to publish
   a versioned release with the same four files. GitHub Actions manages the tags.
   - `n2t` is a POSIX `#!/bin/sh` + ZIP polyglot adjusted with `zip -A` so

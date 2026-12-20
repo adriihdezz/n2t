@@ -35,10 +35,10 @@ jobs:
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
               -f sha="$GITHUB_SHA" -F force=true
             gh release upload nightly --clobber "${assets[@]}"
-            gh release edit nightly --notes "$notes" --prerelease --latest=false
+            gh release edit nightly --notes "$notes" --prerelease=false --latest
           else
             gh release create nightly --target "$GITHUB_SHA" --title Nightly \
-              --notes "$notes" --prerelease --latest=false "${assets[@]}"
+              --notes "$notes" --latest "${assets[@]}"
           fi
 
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -49,4 +49,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag_name }}
-        run: gh release upload "$TAG" n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
+        run: |
+          gh release edit nightly --latest
+          gh release upload "$TAG" n2t n2t.sha256 n2t-source.zip n2t-source.zip.sha256
