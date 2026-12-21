@@ -1,18 +1,6 @@
 // Adapted from native/gpu-marker.c. Build twice, as the game and the GUI probe.
 #define _GNU_SOURCE
-#include <SDL3/SDL.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-enum { W = 1920, H = 1080 };
-
-static void check(bool ok)
-{
-    if (!ok) {
-        fprintf(stderr, "game benchmark failed: %s\n", SDL_GetError());
-        exit(1);
-    }
-}
+#include "game-scene.h"
 
 #ifndef PROBE
 static void record(FILE *trace, const char *event, unsigned tick, unsigned marker)
@@ -31,16 +19,7 @@ int main(void)
     check(window != NULL);
     SDL_Surface *screen = SDL_GetWindowSurface(window);
     check(screen && screen->w == W && screen->h == H);
-    // Scroll a periodic textured height field. Copy the wraparound once.
-    SDL_Surface *map = SDL_CreateSurface(W * 2, H, screen->format);
-    check(map && SDL_BYTESPERPIXEL(map->format) == 4);
-    for (int y = 0; y < H; ++y) {
-        Uint32 *row = (Uint32 *)((char *)map->pixels + y * map->pitch);
-        for (int x = 0; x < W; ++x) {
-            unsigned z = ((x * y >> 7) ^ (x + 3 * y) ^ (x >> 3)) & 255;
-            row[x] = row[x + W] = SDL_MapSurfaceRGB(map, z, (z + y) & 255, (x + y) & 255);
-        }
-    }
+    SDL_Surface *map = game_map(screen->format);
     FILE *trace = NULL;
     const char *path = getenv("N2T_BENCH_GAME_TRACE");
     if (path) {
@@ -66,8 +45,7 @@ int main(void)
                 record(trace, "key", id, input);
             }
         }
-        SDL_Rect src = {(id * 13) % W, 0, W, H};
-        check(SDL_BlitSurface(map, &src, screen, NULL));
+        game_pan(map, screen, id);
         for (int i = 0; i < 2; ++i) {
             SDL_Rect patch = {W / 2 - 24, (1 + 2 * i) * H / 4 - 24, 48, 48};
             unsigned mask = i ? 255 : 0;

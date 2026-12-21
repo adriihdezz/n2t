@@ -18,7 +18,15 @@ One of two additional same-machine host/viewer runs missed marker 5. It remains 
 
 **Model only.** At 40 ms RTT and 20 Mbit/s, the same encoded sizes yielded 2/180 on-time receipts with two slots and 180/180 with three. With six slots a single simulated 40 ms hold raised the maximum gap from 18.86 to 56.10 ms while p95 age moved only from 30.32 to 30.39 ms. Neither the model nor the pipe test establishes a live credit setting.
 
-**Next trial.** Follow the [host and viewer commands](remote-game-benchmark.md#reproduce) on a wired LAN, then repeat at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Compare identical motion over tiles and H.264 before testing alternative transports. The current marker requires exact RGB values. Validate a compression-tolerant marker against known IDs before timing lossy video. Two-host gameplay and optical response remain unmeasured.
+## Two-machine raster baseline
+
+With a wired Debian host and a Wi-Fi viewer, the [1080p60 SSH baseline](remote-game-benchmark.md#two-machine-lan-baseline) delivered 3.2–4.4 distinct fps. Across three runs, 50 of 60 inputs matched within one second. Matched responses took 580 ms p50 and 694 ms p95. In two additional traced runs, the game received all 40 inputs and updated every marker, yet four markers never appeared at the viewer probe. The next measurement needs to follow each tick from the game surface through the bridge, server and viewer.
+
+The [standalone H.264 prototype](remote-game-benchmark.md#h264-over-ssh-prototype) delivered 53.8–59.4 distinct fps at about 10 Mbit/s over SSH with CPU encoding and VA-API decode. It matched 59/60 synthetic inputs at 42.5 ms p50 and 70.5 ms p95. A 366 ms hold and visible-marker skip remain. The probe bypasses the application and compositor path through n2t. It establishes feasibility for the media loop alone.
+
+With the [n2t-backed SSH source](remote-game-benchmark.md#n2t-backed-ssh-results), both three-run batches matched 60/60 at 112.5/141.8 and 111.0/136.6 ms p50/p95. The adapter adds n2t input, game, Wayland and SHM replay while retaining the private video viewer. These historical batches cannot isolate integration cost or establish production performance.
+
+**Next trial.** Compare identical motion and compression-tolerant markers over tiles and H.264 through the full n2t path. Repeat on wired LAN and at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Optical response remains unmeasured.
 
 ## What counts as a win
 
