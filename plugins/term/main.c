@@ -221,7 +221,7 @@ static int run(app *a)
     struct stat last = {0};
     int64_t next_check = path ? 0 : -1;
 #ifdef __linux__
-    char program[33] = "";
+    char label[33] = "";
     next_check = 0;
 #endif
     for (;;) {
@@ -255,16 +255,16 @@ static int run(app *a)
                 a->frame.force = true;
             }
 #ifdef __linux__
-            char name[sizeof program];
-            if (n2t_term_fg_program(a->term, name, sizeof name) && strcmp(name, program)) {
-                strcpy(program, name);
+            char name[sizeof label];
+            if (n2t_term_tab_label(a->term, name, sizeof name) && strcmp(name, label)) {
+                strcpy(label, name);
                 a->title_pending = true;
             }
 #endif
             next_check = now + 250;
         }
 #ifdef __linux__
-        const char *title = program;
+        const char *title = label;
 #else
         const char *title = n2t_term_title(a->term);
 #endif

@@ -20,7 +20,7 @@ export SHELL=$HOME/shell
 cat > shell <<'SH'
 #!/bin/sh
 printf '\033[41m \033[42m \033[0m\r\n'
-cat
+exec bash --norc
 SH
 chmod +x shell
 cat > test.lua <<'LUA'
@@ -64,7 +64,7 @@ red_pixels() {
         magick frame.png -gravity center -crop 600x400+0+0 +repage -fill black +opaque '#ea6962' -fill white -opaque '#ea6962' \
             -format '%[fx:round(mean*w*h)]' info: | jq -e "$1" >/dev/null
 }
-tabs='n2t  1 work ◆ | 2 term-1'
+tabs='n2t  1 work ◆ | 2 test'
 leader c
 wait_for focused "$tabs"
 # Count the prompt border in the center, away from the terminal swatches.
@@ -73,7 +73,7 @@ wait_for red_pixels '. > 2000'
 wtype -s 400 -k Return -s 500
 wait_for red_pixels '. == 0'
 wait_for focused "$tabs"
-wait_for sessions '["term-1","work"]'
+wait_for sessions '["test","work"]'
 leader x
 wait_for red_pixels '. > 2000'
 wtype -s 400 -k y -s 500

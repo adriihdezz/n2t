@@ -80,7 +80,17 @@ uint64_t n2t_term_frame_seq(const n2t_term *t) { return t->frame_seq; }
 const char *n2t_term_title(const n2t_term *t) { return n2t_vt_title(t->vt); }
 
 #ifdef __linux__
-bool n2t_term_fg_program(const n2t_term *t, char *out, size_t cap)
+static bool process_cwd(pid_t pid, char *cwd, size_t cap)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/cwd", (long)pid);
+    ssize_t n = readlink(path, cwd, cap - 1);
+    if (n < 0) return false;
+    cwd[n] = 0;
+    return true;
+}
+
+bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap)
 {
     pid_t pgid = tcgetpgrp(n2t_term_fd(t));
     if (pgid <= 0 || cap < 2) return false;
@@ -94,7 +104,28 @@ bool n2t_term_fg_program(const n2t_term *t, char *out, size_t cap)
     out[n] = 0;
     for (size_t i = 0; i < n; ++i)
         if ((unsigned char)out[i] < 32 || out[i] == 127) out[i] = ' ';
-    return n && n2t_valid_text((n2t_string){out, n});
+    if (!n || !n2t_valid_text((n2t_string){out, n})) return false;
+
+    if (pgid != t->pty.pid) return true;
+    static const char *const shells[] = {"sh", "bash", "zsh", "fish", "dash", "ash", "ksh",
+                                         "mksh", "tcsh", "csh", "nu", "xonsh", "yash"};
+    for (size_t i = 0; i < sizeof shells / sizeof *shells; ++i) {
+        if (strcmp(out, shells[i])) continue;
+        char cwd[PATH_MAX];
+        if (!process_cwd(pgid, cwd, sizeof cwd)) break;
+        const char *base = strrchr(cwd, '/');
+        if (!base) break;
+        base = base[1] ? base + 1 : "root";
+        size_t len = strnlen(base, cap - 1);
+        while (len && !n2t_valid_text((n2t_string){base, len})) --len;
+        if (!len || strspn(base, " 0123456789") >= len) break;
+        for (size_t j = 0; j < len; ++j)
+            if ((unsigned char)base[j] < 32 || base[j] == 127) return true;
+        memcpy(out, base, len);
+        out[len] = 0;
+        break;
+    }
+    return true;
 }
 #endif
 
@@ -103,12 +134,7 @@ const char *n2t_term_cwd(n2t_term *t)
     const char *cwd = n2t_vt_cwd(t->vt);
     if (*cwd) return cwd;
 #ifdef __linux__
-    if (t->pty.pid > 0) {
-        char path[64];
-        snprintf(path, sizeof path, "/proc/%ld/cwd", (long)t->pty.pid);
-        ssize_t n = readlink(path, t->live_cwd, sizeof t->live_cwd - 1);
-        if (n >= 0) t->live_cwd[n] = 0;
-    }
+    if (t->pty.pid > 0) process_cwd(t->pty.pid, t->live_cwd, sizeof t->live_cwd);
 #endif
     return t->live_cwd;
 }

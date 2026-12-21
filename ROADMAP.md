@@ -4,13 +4,25 @@
 
 Managed Linux desktops now try GPU delivery for the standard Wayland bridge and a compatible local writer. Keep raster fallback, the `N2T_GPU_LINK=0` override and explicit opt-in for standalone peers. Prioritize recovery over further performance tuning.
 
-See the [recovery audit](docs/recovery-audit.md) for reproduction steps, reruns and remaining gaps. Keep these checks open until repeated fault and reconnect tests cover each case.
+### Stabilization checkpoint — 21 December 2026
 
-- [ ] **Frame integrity.** Compare actual pixels against the expected image on the first repaired frame, partial updates and paused spectator joins. Reject torn, blank, stale or mixed frames.
-- [x] **Immediate input and application state.** [Reconnect a direct viewer](tools/bench/smoke-refocus.sh) 1,000 times with a stopped spectator. Check the original Neovim process, unsaved edits, first Return, resulting pixels and spectator catch-up.
-- [x] **Managed GPU default.** [Check automatic activation, opt-out and software fallback](tools/bench/smoke-gpu-default.sh) on Intel and NVIDIA. Back off rapid failures.
-- [ ] **Session progress.** Repeat with a managed desktop, input during GPU import and release faults, a stalled spectator and reconnects. Verify the app state after each fault.
-- [ ] **Release coverage.** Check AMD, older drivers, missing GPU access, device loss, suspend and resume, and sustained hybrid use. Verify that forced raster works on each setup.
+Keep the feature freeze in place. The [recovery audit](docs/recovery-audit.md) records the test setup, failures and fixes.
+
+- [x] **Frame recovery.** A joining viewer waits for the matching GPU link to retire after repair. The first marker matched the paused image after a one-second bridge stall and a failed read. A permanently stalled producer can still delay the first frame indefinitely.
+- [x] **Reconnects.** Two [direct viewer runs](tools/bench/smoke-refocus.sh) of 1,000 reconnects each preserved the Neovim process, unsaved edits, first Return and expected pixels. The stopped spectator caught up on resume.
+- [x] **Repeated suites.** The native CLI, 29 test executables and generator checks passed three consecutive times. Fixed races in the terminal interrupt and CLI exit fixtures. The terminal test also passed 100 consecutive runs.
+- [x] **Sanitizers.** The native CLI and 29 executables passed twice under ASan and UBSan. Leak detection was disabled because the sandbox blocked process inspection.
+- [x] **GPU fallback.** Intel and NVIDIA passed [managed default, opt-out and software checks](tools/bench/smoke-gpu-default.sh) and [injected allocation, import and release failures](tools/bench/smoke-gpu.sh). Also verified descriptor exhaustion, cross-device rejection and a build without DMA-BUF. Physical VRAM exhaustion remains untested.
+- [x] **Physical suspend and resume.** One hybrid laptop sleep cycle passed. The desktop and terminal processes survived, and the Intel offscreen session resumed changing frames.
+
+### Remaining stabilization work
+
+- [ ] **Overnight endurance — paused.** The terminal run reached 47 of 1,000 reconnects. The Intel GPU run entered round 4 of 96 with 79 frames and one activation. Resume both, exclude paused time from the eight-hour target and check spectator catch-up, frame progress, memory growth and open descriptors.
+- [ ] **Managed desktop recovery.** Combine immediate input, GPU import and release failures, a stalled spectator and reconnects. Verify application state after each fault.
+- [ ] **Frame integrity.** Extend marker checks to full-image comparisons on the first repaired frame, partial updates and paused joins. Check for torn, blank, stale or mixed frames.
+- [ ] **Hardware coverage.** Test AMD, older drivers, missing GPU access, device loss, suspend with the discrete GPU unavailable and sustained hybrid use. Verify forced raster on each setup.
+
+Review these results before lifting the freeze or tagging a release candidate.
 
 ## Active work
 
@@ -23,6 +35,12 @@ See the [recovery audit](docs/recovery-audit.md) for reproduction steps, reruns 
 - [x] Implement dynamic desktop window titles in
   [destination.cpp](tools/cli/native/destination.cpp). Check title changes
   when switching tabs and renaming the focused session.
+
+### Code size and simplification reviews
+
+- [ ] **Lines of code (LOC).** Record a reproducible count by component, separating handwritten production code, tests, benchmarks, examples, generated files and dependencies.
+- [ ] **Reduce LOC while preserving functionality.** Review how the server, CLI, GUI and plugins could simplify control flow, consolidate duplicated logic into shared functions and move common functionality into libraries such as [libn2t](libn2t/). Look for existing library APIs that can replace custom implementations. For each proposal, estimate net LOC saved across the library and all callers, and identify tests to verify that current behavior, error handling and coverage are preserved.
+- [ ] **Compare languages on the [picker plugin](plugins/picker/).** Use the current implementation as a baseline. Compare refactored C with shared utilities, C++17 with standard containers and RAII, and either Odin or Zig. Keep the public C ABI, behavior and error handling intact. Run the same [unit](tests/test_picker.c) and [integration](tests/native/picker.cpp) tests for each version. Count net handwritten LOC including bindings and shared helpers, treating `picker_ui.inc` as C. Compare readability, maintenance effort, build time, binary size and runtime performance before recommending any selective migration.
 
 ### Local games and mixed viewers
 

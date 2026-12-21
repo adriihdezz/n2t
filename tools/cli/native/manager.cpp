@@ -1170,8 +1170,9 @@ struct Manager : Legacy {
             }
             if (result.isNull()) {
                 string name = kw["name"].asString();
-                bool destination_names = kw["name"].isNull() && kw["args"].empty() &&
-                                         !has({"term", "wl", "x11"}, program);
+                bool destination_names = kw["name"].isNull() && !picking &&
+                                         (program == "term" || (kw["args"].empty() &&
+                                                                !has({"wl", "x11"}, program)));
                 if (kw["name"].isNull() && !destination_names) {
                     auto base = picking ? folder.filename().string() : program;
                     bool bridged = !picking && (program == "wl" || program == "x11");

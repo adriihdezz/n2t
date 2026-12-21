@@ -1749,10 +1749,23 @@ static void foreground_test(void)
     assert(children && fscanf(children, "%d", &shell) == 1);
     fclose(children);
     assert(shell == n2t_term_pid(t) && getsid(shell) == shell);
-    assert(n2t_term_fg_program(t, name, sizeof name) && !strcmp(name, "sh"));
+    assert(n2t_term_tab_label(t, name, sizeof name) && !strcmp(name, "sh"));
     assert(!n2t_term_handle_text(t, "\n", 1));
     until(t, &s, "PARENT");
-    assert(n2t_term_fg_program(t, name, sizeof name) && !strcmp(name, "shell name"));
+    assert(n2t_term_tab_label(t, name, sizeof name) && !strcmp(name, "shell name"));
+    n2t_term_destroy(t);
+
+    t = start("set -m; printf ROOT; read line; sh -c 'printf JOB; read line'; "
+              "cd /tmp; printf MOVED; read line");
+    s = (screen){0};
+    until(t, &s, "ROOT");
+    assert(n2t_term_tab_label(t, name, sizeof name) && !strcmp(name, "root"));
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    until(t, &s, "JOB");
+    assert(n2t_term_tab_label(t, name, sizeof name) && !strcmp(name, "sh"));
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    until(t, &s, "MOVED");
+    assert(n2t_term_tab_label(t, name, sizeof name) && !strcmp(name, "tmp"));
     n2t_term_destroy(t);
 }
 #endif

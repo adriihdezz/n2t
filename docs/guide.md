@@ -367,7 +367,7 @@ In the default desktop, each folder selection starts a separate terminal session
 
 **To keep shell jobs running in a temporary local folder terminal**, pin it (prefix then **p**) or detach (prefix then **d**) before closing the last viewer.
 
-On Linux the tab label follows the foreground program. Renaming the session fixes its label. **Ctrl+Space**, then **c**, opens a new tab in the current shell directory on Linux. If the shell directory is unavailable, n2t falls back to the terminal’s launch directory.
+On Linux, unnamed terminal tabs show the current folder at the shell prompt and the foreground program while it runs. If the folder is unavailable, the tab shows the shell name. Use `--name` or rename the session to keep a fixed label. **Ctrl+Space**, then **c**, opens a new tab in the current shell directory on Linux. If the shell directory is unavailable, n2t falls back to the terminal’s launch directory.
 
 ### Files
 
