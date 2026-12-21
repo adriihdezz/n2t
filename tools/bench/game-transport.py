@@ -114,7 +114,7 @@ def model(frames, window, loss):
 def report(label, rows, start=None):
     ages = sorted(end - i * 1000 / 60 for i, (_, end) in enumerate(rows))
     gaps = [b[1] - a[1] for a, b in zip(rows, rows[1:])]
-    print(json.dumps(dict(case=label, start_ns=start, within40=sum(a <= 40 for a in ages),
+    print(json.dumps(dict(case=label, start_ns=start, within40=sum(round(a, 6) <= 40 for a in ages),
                           p95_ms=ages[ceil(.95 * len(rows)) - 1], max_gap_ms=max(gaps),
                           last_ms=rows[-1][1], send_receive_ms=rows)), flush=True)
 
