@@ -97,9 +97,10 @@ on every successful commit or explicit discard.
 After the first full paint, the plugin compares repainted pixels with the
 retained view in 64 × 64 tiles. It skips unchanged tiles and combines adjacent
 dirty tiles into larger regions. Damage accumulates while an upload is pending.
-For 250 ms after a wheel event, the plugin limits its network wait to 2 ms
-instead of 10 ms so it can service CEF sooner. The browser still requests
-up to 30 frames per second.
+For 250 ms after input or a successful focused frame, the plugin caps the
+network wait at 2 ms to service CEF during animation and video. It returns
+to the 10 ms wait when activity stops. The focused browser requests up to
+60 frames per second. Background throttling still applies.
 
 Run `make smoke-web` to check painting, clicking and scrolling on a loopback
 page under Xvfb with both shared memory and tile uploads. The test also

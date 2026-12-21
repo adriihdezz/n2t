@@ -48,6 +48,7 @@ struct n2t_client {
     n2t_frame_reader rx;
     n2t_frame_writer tx;
     n2t_buf wire, fragments, draw, prefix;
+    uint32_t gpu_target, gpu_id;
     uint32_t prefix_stream;
     uint64_t prefix_seq;
     /* Bound uncommitted stream IDs to the default server surface limit. */
@@ -488,6 +489,9 @@ static int ready(n2t_client *c, size_t *need)
     if (c->info.client_id && (h.opcode == N2T_OP_SHM_ATTACH || h.opcode == N2T_OP_SHM_DAMAGE) &&
         (!(c->info.caps & N2T_CAP_SHM_REPLAY) || !h.target_id))
         return -EPROTO;
+    if ((h.opcode == N2T_OP_GPU_LINK || h.opcode == N2T_OP_GPU_READY) &&
+        (!(c->info.caps & N2T_CAP_GPU_LINK) || !h.target_id || h.payload_len != 4))
+        return -EPROTO;
     if (h.payload_len > c->info.max_payload_len) return -EMSGSIZE;
     if (h.opcode == N2T_OP_DRAW_LIST && (h.flags & N2T_FLAG_COMPRESSED_ZSTD)) {
         const uint64_t required = N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD | N2T_CAP_DRAW_ZSTD;
@@ -784,6 +788,19 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **payload,
     if (rc <= 0) return rc;
     rc = n2t_frame_reader_pop(&c->rx, h, payload, len);
     if (rc != 1) return rc;
+    if (c->gpu_id || h->opcode == N2T_OP_GPU_READY) {
+        n2t_gpu_ready ready;
+        if (h->opcode != N2T_OP_GPU_READY || h->target_id != c->gpu_target ||
+            n2t_decode_gpu_ready(&ready, *payload, *len) != (int)*len || ready.link_id != c->gpu_id)
+            return -EPROTO;
+        c->gpu_id = c->gpu_target = 0;
+    } else if (h->opcode == N2T_OP_GPU_LINK) {
+        n2t_gpu_link link;
+        if (c->received < 0 || n2t_decode_gpu_link(&link, *payload, *len) != (int)*len || !link.link_id)
+            return -EPROTO;
+        c->gpu_target = h->target_id;
+        c->gpu_id = link.link_id;
+    }
     if (h->opcode == N2T_OP_VISIBILITY_EVENT &&
         (!(c->info.caps & N2T_CAP_VISIBILITY) || h->flags || !h->target_id ||
          *len != 1 || **payload > 1))
@@ -1017,6 +1034,14 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
          (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
          !n2t_transport_same_user(c->transport)))
         caps &= ~(uint64_t)N2T_CAP_SHM_REPLAY;
+    uint64_t gpu_base = N2T_CAP_SHM | (role == N2T_CLIENT_ROLE_PLUGIN ? N2T_CAP_VISIBILITY : N2T_CAP_SHM_REPLAY);
+    if ((caps & N2T_CAP_GPU_LINK) &&
+        ((caps & gpu_base) != gpu_base || (caps & N2T_CAP_REMOTE_REPLAY) ||
+         (role != N2T_CLIENT_ROLE_PLUGIN && role != N2T_CLIENT_ROLE_VIEWER) ||
+         !n2t_transport_same_user(c->transport)))
+        caps &= ~(uint64_t)N2T_CAP_GPU_LINK;
+    if (role != N2T_CLIENT_ROLE_PLUGIN || !(caps & N2T_CAP_GPU_LINK))
+        caps &= ~(uint64_t)N2T_CAP_GPU_REPAIR;
     if (role == N2T_CLIENT_ROLE_SPECTATOR)
         caps &= ~(uint64_t)(N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_LAUNCH | N2T_CAP_CATALOG);
     int64_t end = deadline(SETUP_MS);
@@ -1029,6 +1054,8 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
     uint64_t render = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
     uint64_t draw_zstd = N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD | N2T_CAP_DRAW_ZSTD;
     if (n2t_decode_hello_ack(&ack, data, len) != (int)len || !ack.client_id ||
+        ((ack.caps & N2T_CAP_GPU_REPAIR) && !(ack.caps & N2T_CAP_GPU_LINK)) ||
+        ((ack.caps & N2T_CAP_GPU_LINK) && (ack.caps & gpu_base) != gpu_base) ||
         ((ack.caps & N2T_CAP_SHM_REPLAY) && !(ack.caps & N2T_CAP_SHM)) ||
         ((ack.caps & N2T_CAP_ZSTD_PREFIX) &&
          ((ack.caps & draw_zstd) != draw_zstd ||
@@ -1039,7 +1066,7 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
         ((ack.caps & (N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY | N2T_CAP_DESKTOP_LAYOUT)) &&
          role != N2T_CLIENT_ROLE_PLUGIN) ||
         (ack.minor < 2 && (ack.caps & (N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DESKTOP_LAYOUT |
-                                      N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY))) ||
+                                      N2T_CAP_INPUT_CONTEXT | N2T_CAP_VISIBILITY | N2T_CAP_GPU_LINK))) ||
         (!ack.minor && (ack.caps & N2T_MANAGEMENT_CAPS)) ||
         ((ack.caps & N2T_CAP_SESSION_WATCH) && !(ack.caps & N2T_CAP_SESSION_LIST)) ||
         ((ack.caps & N2T_CAP_SESSION_LAUNCH) && !(ack.caps & N2T_CAP_SESSION_VIEW)) ||
@@ -1272,6 +1299,13 @@ int n2t_client_send_shm_release(n2t_client *c, uint32_t id, uint32_t buffer_id)
 {
     n2t_shm_release m = {buffer_id};
     SEND(shm_release, SHM_RELEASE, id, 0, &m);
+}
+
+int n2t_client_gpu_retired(n2t_client *c, uint32_t id, uint32_t link_id)
+{
+    if (!c || !id || !link_id || !(c->info.caps & N2T_CAP_GPU_REPAIR)) return -EINVAL;
+    n2t_gpu_retired m = {link_id};
+    SEND(gpu_retired, GPU_RETIRED, id, 0, &m);
 }
 
 int n2t_client_frame_commit(n2t_client *c, uint32_t id, uint64_t seq)

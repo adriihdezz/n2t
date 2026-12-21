@@ -11,6 +11,7 @@ void *pressure_calloc(size_t, size_t);
 #undef n2t_transport_write
 #undef clock_gettime
 #undef calloc
+#include <sys/resource.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); \
@@ -192,11 +193,15 @@ static void expect_commit(uint32_t stream, uint64_t seq)
     CHECK(n2t_decode_frame_commit(&m, data, len) == (int)len && m.sequence == seq);
 }
 
+static bool block_fd;
+
 int pressure_send_fd(n2t_transport *transport, int fd)
 {
-    static unsigned calls;
-    CHECK(!transport && fd >= 0 && calls < 2);
-    return ++calls == 1 ? -EAGAIN : 1;
+    CHECK(!transport && fd >= 0);
+    if (!block_fd)
+        return 1;
+    block_fd = false;
+    return -EAGAIN;
 }
 
 static void test_desktop_ping(void)
@@ -255,6 +260,7 @@ static void test_snapshot_queue(void)
         } else if (seq == 2) {
             CHECK(flush(c, true) && c->desktop->partial && !p->marker);
             prune_preview(c, NULL);
+            block_fd = true;
             CHECK(!flush(c, true) && !c->dead && p->fd == fd);
             CHECK(flush(c, true) && !c->desktop->partial && !outbox(c)->len);
             CHECK(p->fd < 0 && s.shm_bytes == SIZE);
@@ -268,6 +274,184 @@ static void test_snapshot_queue(void)
     n2t_frame_reader_free(&received);
     puts("PASS snapshot pruning, blocked marker, sparse damage and pending disconnect");
 }
+
+#ifdef __linux__
+static void flush_gpu_link(client *c)
+{
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    CHECK(flush(c, true) && outbox(c)->len);
+    CHECK(flush(c, true) && !outbox(c)->len);
+    n2t_frame_reader_free(&received);
+}
+
+static void expect_gpu_snapshot(client *guest, bool configure, uint64_t seq, const char *pixels)
+{
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    CHECK(flush(guest, true) && !outbox(guest)->len);
+    n2t_header h;
+    n2t_raster_tile tile;
+    const uint8_t *data;
+    size_t len;
+    if (configure)
+        CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1 && h.opcode == N2T_OP_SURFACE_CONFIGURE);
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1 && h.opcode == N2T_OP_SURFACE_TITLE);
+    CHECK(n2t_frame_reader_pop(&received, &h, &data, &len) == 1 && h.opcode == N2T_OP_RASTER_TILE);
+    CHECK(n2t_decode_raster_tile(&tile, data, len) == (int)len);
+    CHECK(tile.pixels.len == 4 && !memcmp(tile.pixels.data, pixels, 4));
+    expect_commit(7, seq);
+    CHECK(!received.buf.len);
+    n2t_frame_reader_free(&received);
+}
+
+static void gpu_retired(room *r, client *owner, n2t_surface *f, uint32_t link)
+{
+    uint8_t bytes[4];
+    CHECK(n2t_encode_gpu_retired(bytes, sizeof bytes, &(n2t_gpu_retired){link}) == 4);
+    CHECK(!produce(r, owner, f, (n2t_header){.opcode = N2T_OP_GPU_RETIRED}, bytes, sizeof bytes));
+}
+
+static void test_gpu_join(void)
+{
+    n2t_surface f = {.surface_id = 7, .owner_client_id = 1, .width = 1, .height = 1};
+    owned node = {.surface = &f, .visibility = 1};
+    n2t_server server = {0};
+    room r = {.server = &server, .surfaces = &node};
+    n2t_attachment writer = {.max_in_flight = 1}, reader = {.max_in_flight = 1, .read_only = true};
+    view active = {.room = &r, .surface = &f, .stream = 7, .attachment = &writer, .acked = true};
+    view late = {.room = &r, .surface = &f, .stream = 7, .attachment = &reader, .initial = true};
+    client owner = {.server = &server, .id = 1, .caps = N2T_CAP_GPU_LINK | N2T_CAP_VISIBILITY | N2T_CAP_GPU_REPAIR};
+    client player = {.server = &server, .id = 2, .views = &active, .caps = N2T_CAP_GPU_LINK};
+    client guest = {.server = &server, .id = 3, .views = &late, .role = N2T_CLIENT_ROLE_SPECTATOR};
+    server.clients = &owner;
+    owner.next = &player;
+    player.next = &guest;
+    for (client *c = server.clients; c; c = c->next) {
+        c->limit = 4096;
+        CHECK(!n2t_frame_writer_init(&c->writer, OUTPUT_LIMIT));
+    }
+    n2t_raster_tile tile = {0, 0, 1, 1, N2T_PIXEL_FORMAT_RGBA8, 4, {(uint8_t *)"old!", 4}};
+    CHECK(!raster(&owner, &f, 0, &tile) && !n2t_scene_commit(&f, 1));
+    player.next = NULL;
+    /* Exhaust descriptors only in this test process, then retry the same offer. */
+    struct rlimit saved;
+    CHECK(!getrlimit(RLIMIT_NOFILE, &saved));
+    CHECK(!setrlimit(RLIMIT_NOFILE, &(struct rlimit){0, saved.rlim_max}));
+    offer_gpu(&player, &active);
+    CHECK(!setrlimit(RLIMIT_NOFILE, &saved));
+    CHECK(!active.gpu_fd && !node.gpu_wait && !outbox(&owner)->len && !outbox(&player)->len);
+    offer_gpu(&player, &active);
+    CHECK(active.gpu_fd);
+    /* A blocked producer descriptor cannot have carried a frame. */
+    CHECK(!n2t_frame_reader_init(&received, OUTPUT_LIMIT));
+    CHECK(flush(&owner, true) && outbox(&owner)->len);
+    block_fd = true;
+    CHECK(!flush(&owner, true) && !owner.dead);
+    n2t_frame_reader_free(&received);
+    player.next = &guest;
+    update_visibility(&r, &f);
+    deliver(&guest, &late, SNAPSHOT, NULL);
+    CHECK(!active.gpu_fd && !node.gpu_wait && late.count == 1);
+    expect_gpu_snapshot(&guest, false, 1, "old!");
+    reset_delivery(&guest, &late);
+    late.initial = true;
+    flush_gpu_link(&player);
+
+    player.next = NULL;
+    offer_gpu(&player, &active);
+    CHECK(active.gpu_fd);
+    flush_gpu_link(&owner);
+    player.next = &guest;
+    update_visibility(&r, &f);
+    CHECK(!active.gpu_fd);
+    /* A delayed retirement from the first link cannot release the new barrier. */
+    gpu_retired(&r, &owner, &f, active.gpu_offer - 1);
+    CHECK(node.gpu_wait);
+    flush_gpu_link(&player);
+    player.next = NULL;
+    offer_gpu(&player, &active);
+    CHECK(!active.gpu_fd);
+    player.next = &guest;
+    deliver(&guest, &late, SNAPSHOT, NULL);
+    refill(&guest);
+    CHECK(late.dirty && !late.count && !outbox(&guest)->len);
+
+    uint8_t bytes[8];
+    n2t_header h = {.opcode = N2T_OP_FRAME_COMMIT};
+    for (unsigned seq = 2; seq <= 3; ++seq) {
+        if (seq == 3) {
+            tile.pixels.data = (uint8_t *)"new!";
+            CHECK(!raster(&owner, &f, 0, &tile));
+        }
+        CHECK(n2t_encode_frame_commit(bytes, sizeof bytes, &(n2t_frame_commit){seq}) == 8);
+        CHECK(!produce(&r, &owner, &f, h, bytes, sizeof bytes));
+        if (seq == 2) CHECK(late.dirty && !outbox(&guest)->len);
+    }
+    CHECK(late.dirty && !outbox(&guest)->len);
+    gpu_retired(&r, &owner, &f, active.gpu_offer);
+    refill(&guest);
+    CHECK(late.count == 1 && late.sent[0] == 3 && !late.dirty);
+    expect_gpu_snapshot(&guest, false, 3, "new!");
+
+    /* With the spectator gone, the link must still wait for the queued repair. */
+    player.next = NULL;
+    reset_delivery(&guest, &late);
+    CHECK(!acknowledge(&player, &active, &(n2t_frame_ack){2, 1}));
+    CHECK(!active.gpu_fd && active.count == 1 && active.sent[0] == 3);
+    CHECK(!acknowledge(&player, &active, &(n2t_frame_ack){3, 1}));
+    CHECK(active.gpu_fd);
+    flush_gpu_link(&owner);
+    for (unsigned i = 0; i < SHM_SLOTS; ++i)
+        retire_snapshot(&player, &player.snapshots[i]);
+    /* The spectator rejoins after the writer disconnects but before client cleanup. */
+    player.dead = true;
+    player.next = &guest;
+    late.initial = true;
+    update_visibility(&r, &f);
+    deliver(&guest, &late, SNAPSHOT, NULL);
+    CHECK(!active.gpu_fd && late.dirty && !late.count && !outbox(&guest)->len);
+    CHECK(node.gpu_wait);
+    reset_delivery(&player, &active);
+    owner.next = &guest;
+    test_ms += 5000;
+    refill(&guest);
+    CHECK(late.dirty && !outbox(&guest)->len);
+    tile.pixels.data = (uint8_t *)"late";
+    CHECK(!raster(&owner, &f, 0, &tile));
+    CHECK(n2t_encode_frame_commit(bytes, sizeof bytes, &(n2t_frame_commit){4}) == 8);
+    CHECK(!produce(&r, &owner, &f, h, bytes, sizeof bytes));
+    CHECK(node.gpu_wait && late.dirty && !outbox(&guest)->len);
+    gpu_retired(&r, &owner, &f, active.gpu_offer);
+    refill(&guest);
+    CHECK(late.count == 1 && late.sent[0] == 4 && !late.dirty);
+    expect_gpu_snapshot(&guest, false, 4, "late");
+    test_ms -= 5000;
+    owner.next = &player;
+    player.dead = false;
+    player.next = NULL;
+    int64_t start = test_ms;
+    for (unsigned i = 0; i < 4; ++i) {
+        offer_gpu(&player, &active);
+        CHECK(active.gpu_fd);
+        flush_gpu_link(&owner);
+        flush_gpu_link(&player);
+        /* Unused links retire immediately, even before the server observes HUP. */
+        gpu_retired(&r, &owner, &f, active.gpu_offer);
+        if (i == 3) test_ms += 1000;
+        offer_gpu(&player, &active);
+        CHECK(!active.gpu_fd && active.gpu_retry == test_ms + (i == 2 ? 30000 : 1000));
+        test_ms = active.gpu_retry;
+    }
+    test_ms = start;
+    player.next = &guest;
+    for (client *c = server.clients; c; c = c->next) {
+        for (unsigned i = 0; i < SHM_SLOTS; ++i)
+            retire_snapshot(c, &c->snapshots[i]);
+        n2t_frame_writer_free(&c->writer);
+    }
+    n2t_scene_destroy(&f);
+    puts("PASS GPU spectator blocked offer, repair, writer disconnect and late recovery");
+}
+#endif
 
 static void test_draw_limits(void)
 {
@@ -1153,8 +1337,26 @@ static void test_stalled_viewers(enum stall_outcome outcome)
     n2t_server_destroy(budget_server);
 }
 
+static void test_replay_budget(void)
+{
+    client c = {.role = N2T_CLIENT_ROLE_SPECTATOR, .limit = N2T_MAX_PAYLOAD_LEN,
+                .caps = N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD};
+    CHECK(tile_pixels(&c) == (256 * 1024 - RASTER_TILE_OVERHEAD) / 4);
+    c.limit = RASTER_TILE_OVERHEAD + 4;
+    CHECK(tile_pixels(&c) == 1);
+    c.limit = N2T_MAX_PAYLOAD_LEN;
+    c.role = N2T_CLIENT_ROLE_VIEWER;
+    CHECK(replay_budget(&c) == HIGH_WATER);
+    c.role = N2T_CLIENT_ROLE_SPECTATOR;
+    c.caps = N2T_CAP_ZSTD;
+    CHECK(replay_budget(&c) == HIGH_WATER);
+    c.caps = N2T_CAP_REMOTE_REPLAY;
+    CHECK(replay_budget(&c) == HIGH_WATER);
+}
+
 int main(void)
 {
+    test_replay_budget();
     test_drained_buffers();
     int fd = n2t_shm_snapshot_fd(1);
     if (fd != -ENOTSUP) {
@@ -1162,6 +1364,9 @@ int main(void)
         close(fd);
         test_snapshot_queue();
     }
+#ifdef __linux__
+    test_gpu_join();
+#endif
     test_draw_limits();
     test_stderr_budget();
     test_launch_args();

@@ -530,6 +530,9 @@ static void test_opcode_names(void)
     OP(0x0205, FRAME_ACK);
     OP(0x0206, SHM_DAMAGE);
     OP(0x0207, SHM_RELEASE);
+    OP(0x0208, GPU_LINK);
+    OP(0x0209, GPU_READY);
+    OP(0x020a, GPU_RETIRED);
     OP(0x0301, KEY_EVENT);
     OP(0x0302, TEXT_INPUT);
     OP(0x0303, POINTER_EVENT);

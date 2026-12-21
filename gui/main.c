@@ -28,7 +28,7 @@
 
 typedef struct {
     bool enabled, pending;
-    Uint64 start, last, gap, sent, rtt;
+    Uint64 start, last, gap, sent, rtt, input, response;
     unsigned frames;
     n2t_gui_stats text;
 } viewer_stats;
@@ -44,10 +44,13 @@ typedef struct {
     pthread_t worker;
     atomic_int handshake;
     unsigned attempts;
-    Uint64 deadline, stable, next_check;
+    Uint64 deadline, stable, next_check, show_by;
     const char *live_path;
     struct stat last;
     bool hide_mouse;
+#ifdef N2T_GUI_GPU_LINK
+    bool gpu;
+#endif
 #endif
     SDL_Window *window;
     SDL_Renderer *sdl;
@@ -59,7 +62,7 @@ typedef struct {
     uint32_t session, root;
     uint32_t *sessions;
     size_t count, next;
-    Uint64 retry;
+    Uint64 retry, next_upload;
     n2t_surface_configure geometry;
     uint32_t shm_stream, shm_buffer;
     uint64_t shm_sequence;
@@ -97,6 +100,10 @@ static int update_stats(app *a, Uint64 now)
     if (s->rtt)
         snprintf(text->ping, sizeof text->ping, "Ping  %6.1f ms", s->rtt / 1e6);
     else strcpy(text->ping, "Ping      -- ms");
+    if (s->response)
+        snprintf(text->input, sizeof text->input, "Input %6.1f ms", s->response / 1e6);
+    else strcpy(text->input, "Input     -- ms");
+    s->response = 0;
     s->frames = 0;
     s->start = now;
     s->rtt = 0;
@@ -125,9 +132,23 @@ static int present(app *a)
         if (s->last) s->gap = now - s->last;
         s->last = now;
         ++s->frames;
+        if (s->input && now - s->input <= SDL_NS_PER_SECOND)
+            s->response = now - s->input;
+        s->input = 0;
     }
     s->pending = false;
     return rc;
+}
+
+static void submitted(app *a, const n2t_gui_mapped_event *e)
+{
+    a->submitted_input = true;
+    if (!a->stats.enabled) return;
+    if ((e->opcode == N2T_OP_KEY_EVENT && e->key.action != N2T_KEY_ACTION_RELEASE &&
+         (e->scancode < SDL_SCANCODE_LCTRL || e->scancode > SDL_SCANCODE_RGUI)) ||
+        e->opcode == N2T_OP_TEXT_INPUT || e->opcode == N2T_OP_SCROLL_EVENT ||
+        (e->opcode == N2T_OP_POINTER_EVENT && e->pointer.action == N2T_POINTER_ACTION_PRESS))
+        a->stats.input = e->timestamp ? e->timestamp : SDL_GetTicksNS();
 }
 
 static int desktop_event(app *a, n2t_gui_mapped_event *e)
@@ -192,7 +213,7 @@ static int desktop_event(app *a, n2t_gui_mapped_event *e)
             rc = n2t_client_ping(a->client, ++a->focus_nonce);
             a->focus_pending = !rc;
         }
-    } else if (!rc) a->submitted_input = true;
+    } else if (!rc) submitted(a, e);
     if (body != small) free(body);
     return rc;
 }
@@ -280,6 +301,7 @@ static int leave(app *a)
     a->clipboard.host_changed = false;
     n2t_gui_renderer_reset(a->renderer);
     a->pending_move = false;
+    a->stats.input = 0;
     a->root = a->session = 0;
     a->detached = true;
     a->pressed = 0;
@@ -334,6 +356,21 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
     if (a->shm_buffer && (id != a->shm_stream ||
         (h.opcode != N2T_OP_SHM_DAMAGE && h.opcode != N2T_OP_FRAME_COMMIT)))
         return -EPROTO;
+#ifdef N2T_GUI_GPU_LINK
+    if (h.opcode == N2T_OP_GPU_LINK) {
+        DECODE(gpu_link);
+        if (!id || !m.link_id || *fd < 0 || !a->gpu ||
+            !(n2t_client_get_info(a->client)->caps & N2T_CAP_GPU_LINK)) return -EPROTO;
+        if (!a->detached && (!a->desktop || n2t_gui_renderer_has_stream(r, id)) &&
+            n2t_gui_renderer_gpu_link(r, id, *fd)) *fd = -1;
+        return 0;
+    }
+    if (h.opcode == N2T_OP_GPU_READY) {
+        DECODE(gpu_ready);
+        return !id || !m.link_id || !(n2t_client_get_info(a->client)->caps & N2T_CAP_GPU_LINK)
+               ? -EPROTO : 0;
+    }
+#endif
     if (h.opcode == N2T_OP_PONG) {
         DECODE(pong);
         if (id || h.flags) return -EPROTO;
@@ -544,6 +581,9 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         if (a->shm_buffer && (!a->shm_sequence || m.sequence != a->shm_sequence))
             return -EPROTO;
         int rc = a->detached ? 0 : n2t_gui_renderer_commit_frame(r, id);
+#ifdef N2T_GUI_GPU_LINK
+        if (!rc && a->gpu && !a->detached) n2t_gui_renderer_gpu_base(r, id, m.sequence);
+#endif
 #ifndef __EMSCRIPTEN__
         if (!rc && a->shm_buffer) {
             if (!a->shm_skip) rc = n2t_gui_renderer_release_shm(r, id, a->shm_buffer);
@@ -592,10 +632,11 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
                                      .modifiers = n2t_gui_map_mods(SDL_GetModState())};
             int rc = n2t_client_send_pointer(c, id, &pos);
             if (rc) return rc;
-            a->submitted_input = true;
             a->pointer = (SDL_FPoint){pos.x, pos.y};
             a->hovering = true;
-            return n2t_client_send_scroll(c, id, &e->scroll);
+            rc = n2t_client_send_scroll(c, id, &e->scroll);
+            if (!rc) submitted(a, e);
+            return rc;
         }
         uint16_t button = e->pointer.button;
         if (button > 32) return 0;
@@ -611,7 +652,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
         a->hovering = e->pointer.action != N2T_POINTER_ACTION_LEAVE;
         if (a->hovering) a->pointer = (SDL_FPoint){e->pointer.x, e->pointer.y};
         int rc = a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
-        if (!rc && !a->desktop) a->submitted_input = true;
+        if (!rc && !a->desktop) submitted(a, e);
         if (rc || !a->hovering || !e->outside_canvas || a->pressed) return rc;
         a->hovering = false;
         e->pointer.action = N2T_POINTER_ACTION_LEAVE;
@@ -630,7 +671,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
     case N2T_OP_TEXT_INPUT: {
         int rc = e->opcode == N2T_OP_KEY_EVENT ? n2t_client_send_key(c, id, &e->key) :
                                                  n2t_client_send_text(c, id, e->text.text.data);
-        if (!rc) a->submitted_input = true;
+        if (!rc) submitted(a, e);
         return rc;
     }
     case N2T_OP_RESIZE_EVENT:
@@ -730,7 +771,10 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 {
     app *a = appstate;
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return SDL_APP_SUCCESS;
-    if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) a->stats_key = false;
+    if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        a->stats_key = false;
+        a->stats.input = 0;
+    }
     if ((event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) &&
         event->key.scancode == SDL_SCANCODE_F) {
         if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
@@ -853,6 +897,9 @@ static int handshake(app *a)
     n2t_gui_config *cfg = &a->cfg;
     enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
     uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri);
+#ifdef N2T_GUI_GPU_LINK
+    if (a->gpu) caps |= N2T_CAP_GPU_LINK;
+#endif
     const char *prefix = getenv("N2T_ZSTD_PREFIX");
     if ((caps & N2T_CAP_DRAW_ZSTD) && prefix && !strcmp(prefix, "1"))
         caps |= N2T_CAP_ZSTD_PREFIX;
@@ -1011,10 +1058,24 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     if (!SDL_Init(SDL_INIT_VIDEO)) return failure("SDL startup", 0);
     /* Avoid initializing a second, accelerated framebuffer for X11 software rendering. */
     const char *driver = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+#ifdef N2T_GUI_GPU_LINK
+    const char *gpu = getenv("N2T_GPU_LINK");
+    a->gpu = (gpu ? !strcmp(gpu, "1") : a->close_fd >= 0) && !cfg->read_only &&
+             (n2t_gui_viewer_caps(cfg->connect_uri) & N2T_CAP_SHM_REPLAY);
+    if (a->gpu && !driver)
+        SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "opengles2,opengl,software", SDL_HINT_DEFAULT);
+#endif
     if (driver && !strcmp(driver, "software") && !strcmp(SDL_GetCurrentVideoDriver(), "x11"))
         SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_DEFAULT);
-    if (!SDL_CreateWindowAndRenderer(cfg->title, cfg->width, cfg->height,
-                                     SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifndef __EMSCRIPTEN__
+    /* A direct viewer cannot route keys until the first surface is configured. */
+    if (a->close_fd < 0 && !cfg->read_only && !strncmp(cfg->connect_uri, "unix://", 7)) {
+        flags |= SDL_WINDOW_HIDDEN;
+        a->show_by = SDL_GetTicks() + 1000;
+    }
+#endif
+    if (!SDL_CreateWindowAndRenderer(cfg->title, cfg->width, cfg->height, flags,
                                      &a->window, &a->sdl) ||
         !SDL_StartTextInput(a->window)) return failure("SDL startup", 0);
 #ifdef __EMSCRIPTEN__
@@ -1023,6 +1084,12 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 #else
     /* Keep synchronous SSH config checks and prompts off the SDL event loop. */
     if (setenv("N2T_SSH_AUTO", "0", 1)) return failure("SSH setup", -errno);
+#ifdef N2T_GUI_GPU_LINK
+    if (a->gpu && !n2t_gui_gpu_supported(a->sdl)) {
+        n2t_log_msg(N2T_LOG_INFO, "GPU link unavailable on %s, using raster replay", SDL_GetRendererName(a->sdl));
+        a->gpu = false;
+    }
+#endif
     int rc = connect_viewer(a);
     if (rc) return failure("connection setup", rc);
     a->live_path = getenv("N2T_LIVE_CONFIG");
@@ -1138,10 +1205,28 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             if (rc) return transport_error(a, n2t_opcode_name(h.opcode), rc);
         } while (received < 128);
     }
+#ifdef N2T_GUI_GPU_LINK
+    if (a->gpu && n2t_gui_renderer_gpu_poll(a->renderer)) {
+        a->dirty = true;
+        a->stats.pending = a->stats.enabled;
+        ++received;
+    }
+#endif
+    if (SDL_GetTicks() >= a->next_upload) {
+        a->next_upload = SDL_GetTicks() + 250;
+        if (n2t_gui_renderer_retry_uploads(a->renderer)) a->dirty = true;
+    }
     if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS())))
         return transport_error(a, "ping", rc);
     rc = n2t_client_flush(c, 0);
     if (rc && rc != -EAGAIN) return transport_error(a, "flush", rc);
+#ifndef __EMSCRIPTEN__
+    if (a->show_by && (a->root || a->desktop || a->retry || SDL_GetTicks() >= a->show_by)) {
+        a->show_by = 0;
+        if (!SDL_ShowWindow(a->window)) return failure("show viewer", 0);
+        a->dirty = true;
+    }
+#endif
     if (a->dirty) {
         if (present(a)) return failure("present", 0);
     }

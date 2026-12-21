@@ -26,6 +26,15 @@ extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef N2T_GUI_GPU_LINK
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <drm_fourcc.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 enum {
     GLYPHS = 1024,
@@ -56,14 +65,22 @@ typedef struct n2t_gui_surface {
     uint32_t id, tree;
     uint64_t generation;
     uint32_t width, height;
-    n2t_buf list, pending_list;
+    n2t_buf list, pending_list, retry_list;
     SDL_Texture *texture, *scaled;
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
+    SDL_Surface *retry_pixels; /* Committed and immutable until uploaded or superseded. */
     SDL_Rect raster_dirty;
     buffer snapshot;
+#ifdef N2T_GUI_GPU_LINK
+    SDL_Texture *gpu_back;
+    int gpu_socket, gpu_fd;
+    n2t_gpu_frame gpu_frame;
+    uint64_t cpu_sequence;
+    bool gpu_visible, gpu_trace;
+#endif
     child *children;
     cursor *cursors;
-    bool drawing, has_pending_list;
+    bool drawing, has_pending_list, has_retry_list;
     struct n2t_gui_surface *next;
 } surface;
 
@@ -77,6 +94,9 @@ typedef struct {
 
 struct n2t_gui_renderer {
     SDL_Renderer *sdl;
+#ifdef N2T_GUI_GPU_LINK
+    bool trace_present;
+#endif
     SDL_Texture *canvas;
     n2t_theme theme;
     bool ttf;
@@ -104,7 +124,11 @@ static surface *lookup(n2t_gui_renderer *r, uint32_t id, bool create)
     surface *s = calloc(1, sizeof *s);
     if (s) {
         s->id = id;
+#ifdef N2T_GUI_GPU_LINK
+        s->gpu_socket = s->gpu_fd = -1;
+#endif
         n2t_buf_init(&s->pending_list, N2T_MAX_PAYLOAD_LEN - sizeof(uint32_t));
+        n2t_buf_init(&s->retry_list, s->pending_list.limit);
         n2t_buf_init(&s->list, s->pending_list.limit);
         s->next = r->surfaces;
         r->surfaces = s;
@@ -206,12 +230,35 @@ static void drop_child(surface *s, uint32_t id)
     }
 }
 
+#ifdef N2T_GUI_GPU_LINK
+static void close_gpu(surface *s)
+{
+    if (s->gpu_back) SDL_DestroyTexture(s->gpu_back);
+    s->gpu_back = NULL;
+    if (s->gpu_fd >= 0) close(s->gpu_fd);
+    if (s->gpu_socket >= 0) {
+        shutdown(s->gpu_socket, SHUT_RDWR);
+        close(s->gpu_socket);
+    }
+    s->gpu_socket = s->gpu_fd = -1;
+}
+#endif
+
 static void clear_staging(surface *s)
 {
+#ifdef N2T_GUI_GPU_LINK
+    close_gpu(s);
+    s->cpu_sequence = 0;
+    s->gpu_visible = false;
+#endif
     SDL_DestroyTexture(s->scaled);
     s->scaled = NULL;
     SDL_DestroySurface(s->pixels);
     s->pixels = NULL;
+    SDL_DestroySurface(s->retry_pixels);
+    s->retry_pixels = NULL;
+    n2t_buf_clear(&s->retry_list);
+    s->has_retry_list = false;
     s->raster_dirty = (SDL_Rect){0};
 }
 
@@ -241,6 +288,7 @@ static void destroy_surface(surface *s)
     }
     clear_staging(s);
     SDL_DestroyTexture(s->texture);
+    n2t_buf_free(&s->retry_list);
     n2t_buf_free(&s->list);
     n2t_buf_free(&s->pending_list);
     free(s);
@@ -653,13 +701,18 @@ int n2t_gui_renderer_stage_draw_list(n2t_gui_renderer *r, uint32_t id, const voi
     return rc;
 }
 
+static void replace_list(n2t_buf *dst, n2t_buf *src)
+{
+    n2t_buf previous = *dst;
+    *dst = *src;
+    *src = previous;
+    n2t_buf_clear(src);
+}
+
 static void commit_draw_lists(surface *s)
 {
     if (!s->has_pending_list) return;
-    n2t_buf previous = s->list;
-    s->list = s->pending_list;
-    s->pending_list = previous;
-    n2t_buf_clear(&s->pending_list);
+    replace_list(&s->list, &s->pending_list);
     s->has_pending_list = false;
 }
 
@@ -691,6 +744,190 @@ static bool fits(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t width, u
            (uint32_t)y <= height - h;
 }
 
+#ifdef N2T_GUI_GPU_LINK
+bool n2t_gui_gpu_supported(SDL_Renderer *sdl)
+{
+    const char *driver = SDL_GetRendererName(sdl);
+    if (!driver || strcmp(driver, "opengles2") || !SDL_FlushRenderer(sdl) ||
+        !eglGetCurrentContext()) return false;
+    const char *extensions = eglQueryString(eglGetCurrentDisplay(), EGL_EXTENSIONS);
+    return extensions && strstr(extensions, "EGL_EXT_image_dma_buf_import_modifiers") &&
+           SDL_GL_ExtensionSupported("GL_OES_EGL_image") &&
+           eglGetProcAddress("eglCreateImageKHR") && eglGetProcAddress("eglDestroyImageKHR") &&
+           eglGetProcAddress("glEGLImageTargetTexture2DOES");
+}
+
+bool n2t_gui_renderer_gpu_link(n2t_gui_renderer *r, uint32_t id, int fd)
+{
+    surface *s = lookup(r, id, false);
+    int type = 0;
+    struct sockaddr addr;
+    socklen_t addrlen = sizeof addr;
+    socklen_t len = sizeof type;
+    if (!s || !s->cpu_sequence || s->retry_pixels || !s->pixels || !s->texture || fd < 0 ||
+        getpeername(fd, &addr, &addrlen) || addr.sa_family != AF_UNIX ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
+        n2t_log_msg(N2T_LOG_WARN, "GPU link unavailable for stream %u, using raster replay", id);
+        return false;
+    }
+    close_gpu(s);
+    const char *trace = getenv("N2T_GPU_TRACE");
+    s->gpu_trace = trace && !strcmp(trace, "1");
+    s->gpu_frame = (n2t_gpu_frame){0};
+    s->gpu_socket = fd;
+    return true;
+}
+
+void n2t_gui_renderer_gpu_base(n2t_gui_renderer *r, uint32_t id, uint64_t sequence)
+{
+    surface *s = lookup(r, id, false);
+    if (!s) return;
+    s->cpu_sequence = s->raster_dirty.w ? 0 : sequence;
+    if (!s->cpu_sequence || s->retry_pixels) close_gpu(s);
+}
+
+static bool gpu_import(SDL_Renderer *sdl, SDL_Texture *dst, const n2t_gpu_frame *f,
+                        int fd, unsigned long long *finish_ns)
+{
+    if (!SDL_FlushRenderer(sdl)) return false;
+    SDL_PropertiesID props = SDL_GetTextureProperties(dst);
+    GLuint target = SDL_GetNumberProperty(props, SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_NUMBER, 0);
+    if (!target || !eglGetCurrentContext() ||
+        SDL_GetNumberProperty(props, SDL_PROP_TEXTURE_OPENGLES2_TEXTURE_TARGET_NUMBER, 0) != GL_TEXTURE_2D)
+        return false;
+    EGLDisplay display = eglGetCurrentDisplay();
+    const EGLint attrs[] = {
+        EGL_WIDTH, f->width, EGL_HEIGHT, f->height, EGL_LINUX_DRM_FOURCC_EXT, f->format,
+        EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, f->offset,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT, f->stride,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)f->modifier,
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(f->modifier >> 32), EGL_NONE
+    };
+    PFNEGLCREATEIMAGEKHRPROC create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    PFNEGLDESTROYIMAGEKHRPROC destroy = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    EGLImageKHR image = create(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    if (!image) return false;
+
+    GLint old_texture, old_fbo;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_texture);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
+    GLuint source = 0, fbo = 0;
+    glGenTextures(1, &source);
+    glGenFramebuffers(1, &fbo);
+    if (source && fbo) {
+        glBindTexture(GL_TEXTURE_2D, source);
+        bind(GL_TEXTURE_2D, image);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+        glBindTexture(GL_TEXTURE_2D, target);
+    }
+    bool ok = glGetError() == GL_NO_ERROR && source && fbo &&
+              glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (ok) {
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, f->x, f->y, 0, 0, f->width, f->height);
+        unsigned long long start = finish_ns ? n2t_gpu_now_ns() : 0;
+        glFinish(); /* The bridge can reuse the slot immediately after release. */
+        if (finish_ns) *finish_ns = n2t_gpu_now_ns() - start;
+        ok = glGetError() == GL_NO_ERROR;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
+    glBindTexture(GL_TEXTURE_2D, old_texture);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &source);
+    destroy(display, image);
+    return ok;
+}
+
+static bool copy_gpu_frame(SDL_Renderer *sdl, surface *s, n2t_gui_gpu_copy *copy,
+                           unsigned long long *finish_ns)
+{
+    const n2t_gpu_frame *f = &s->gpu_frame;
+    SDL_Texture *dst = s->texture;
+    if (!dst || dst->format != SDL_PIXELFORMAT_RGBA32 || dst->w != (int)s->width ||
+        dst->h != (int)s->height || !fits(f->x, f->y, f->width, f->height, s->width, s->height) ||
+        f->format != DRM_FORMAT_ABGR8888 || f->modifier == DRM_FORMAT_MOD_INVALID)
+        return false;
+    if (!s->gpu_back) {
+        SDL_Surface *p = s->pixels;
+        s->gpu_back = SDL_CreateTexture(sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
+        if (!s->gpu_back || !SDL_SetTextureBlendMode(s->gpu_back, SDL_BLENDMODE_BLEND))
+            return false;
+        if ((f->width != s->width || f->height != s->height) &&
+            !SDL_UpdateTexture(s->gpu_back, NULL, p->pixels, p->pitch)) return false;
+    }
+    if (!copy(sdl, s->gpu_back, f, s->gpu_fd, finish_ns)) return false;
+    s->texture = s->gpu_back;
+    /* Only a single link guarantees a fixed rectangle over the same base. */
+    if (f->sequence == 1 && s->gpu_visible) {
+        SDL_DestroyTexture(dst);
+        dst = NULL;
+    }
+    s->gpu_back = dst;
+    return true;
+}
+
+bool n2t_gui_renderer_gpu_poll(n2t_gui_renderer *r)
+{
+    return n2t_gui_renderer_gpu_poll_with_copy(r, gpu_import);
+}
+
+bool n2t_gui_renderer_gpu_poll_with_copy(n2t_gui_renderer *r, n2t_gui_gpu_copy *copy)
+{
+    bool changed = false;
+    for (surface *s = r->surfaces; s; s = s->next) {
+        if (s->gpu_socket < 0) continue;
+        struct pollfd p = {s->gpu_socket, POLLIN, 0};
+        int ready = poll(&p, 1, 0);
+        if (ready > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            /* Keep the last complete image until the bridge commits its repair. */
+            close_gpu(s);
+            continue;
+        }
+        n2t_gpu_frame *f = &s->gpu_frame;
+        if (s->gpu_fd < 0) {
+            if (ready <= 0) continue;
+            int rc = n2t_gpu_receive(s->gpu_socket, f, &s->gpu_fd);
+            if (!rc) continue;
+            if (rc < 0) {
+                n2t_log_msg(N2T_LOG_WARN, "GPU frame receive failed for stream %u (%d)", s->id, rc);
+                close_gpu(s);
+                continue;
+            }
+        }
+        /* The base commit and the GPU slot arrive on independent sockets. */
+        if (s->retry_pixels || f->base_sequence > s->cpu_sequence ||
+            (f->base_sequence == s->cpu_sequence && s->raster_dirty.w)) continue;
+        unsigned long long start = s->gpu_trace ? n2t_gpu_now_ns() : 0, finish_ns = 0;
+        if (f->base_sequence != s->cpu_sequence ||
+            !copy_gpu_frame(r->sdl, s, copy, s->gpu_trace ? &finish_ns : NULL)) {
+            n2t_log_msg(N2T_LOG_WARN, "GPU frame rejected for stream %u, using raster replay", s->id);
+            close_gpu(s);
+            continue;
+        }
+        unsigned long long copied = s->gpu_trace ? n2t_gpu_now_ns() : 0;
+        if (f->sequence == 1)
+            n2t_log_msg(N2T_LOG_INFO, "GPU link active for stream %u (%ux%u)", s->id, f->width, f->height);
+        s->gpu_visible = changed = true;
+        close(s->gpu_fd);
+        s->gpu_fd = -1;
+        unsigned long long release = s->gpu_trace ? n2t_gpu_now_ns() : 0;
+        if (n2t_gpu_release(s->gpu_socket, f->sequence)) {
+            n2t_log_msg(N2T_LOG_WARN, "GPU frame release failed for stream %u", s->id);
+            close_gpu(s);
+        } else if (s->gpu_trace) {
+            r->trace_present = true;
+            fprintf(stderr, "N2T_GPU_TRACE side=gui stream=%u seq=%u base=%llu start_ns=%llu "
+                    "copy_ns=%llu finish_ns=%llu release_ns=%llu release_call_ns=%llu\n",
+                    s->id, f->sequence, (unsigned long long)f->base_sequence, start,
+                    copied - start, finish_ns, release, n2t_gpu_now_ns() - release);
+        }
+    }
+    return changed;
+}
+#endif
+
 static bool valid_layout(uint32_t w, uint32_t h, uint32_t stride, SDL_PixelFormat fmt)
 {
     return fmt && fits(0, 0, w, h, MAX_SIDE, MAX_SIDE) && w * h <= MAX_PIXELS &&
@@ -712,11 +949,12 @@ static void copy_rgba_rect(uint8_t *dst, int dst_pitch, const uint8_t *src, int 
 
 static int grow(surface *s, int w, int h)
 {
-    SDL_Surface *old = s->pixels;
+    /* Keep a failed commit immutable if another frame starts before retry. */
+    SDL_Surface *old = s->pixels ? s->pixels : s->retry_pixels;
     if (old) {
         w = SDL_max(w, old->w);
         h = SDL_max(h, old->h);
-        if (w == old->w && h == old->h) return 0;
+        if (s->pixels && w == old->w && h == old->h) return 0;
     }
     if (w * h > MAX_PIXELS) return -E2BIG;
     SDL_PixelFormat fmt = SDL_PIXELFORMAT_RGBA32;
@@ -724,7 +962,7 @@ static int grow(surface *s, int w, int h)
     if (!pixels) return -ENOMEM;
     if (old)
         copy_rgba_rect(pixels->pixels, pixels->pitch, old->pixels, old->pitch, old->w, old->h);
-    SDL_DestroySurface(old);
+    SDL_DestroySurface(s->pixels);
     s->pixels = pixels;
     /* After resize the previous texture may match the new staging size. */
     s->raster_dirty = (SDL_Rect){0, 0, w, h};
@@ -750,37 +988,57 @@ static bool exceeds_texture_limit(SDL_Renderer *sdl, uint32_t w, uint32_t h)
     return SDL_max(w, h) > SDL_clamp(limit, 1, MAX_SIDE);
 }
 
-static void upload_raster(SDL_Renderer *sdl, surface *s)
+static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool report)
 {
-    SDL_Surface *p = s->pixels;
-    if (exceeds_texture_limit(sdl, p->w, p->h)) return;
+    SDL_Surface *p = s->retry_pixels;
+    if (!rect.w) rect = (SDL_Rect){0, 0, p->w, p->h};
+    if (exceeds_texture_limit(sdl, p->w, p->h)) return false;
 
     SDL_Texture *texture = s->texture;
+#ifdef N2T_GUI_GPU_LINK
+    if (s->gpu_visible) texture = NULL; /* Keep the last GPU frame intact through repair. */
+#endif
     if (!texture || texture->w != p->w || texture->h != p->h) {
         texture = SDL_CreateTexture(sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
         if (!texture || !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
             !SDL_UpdateTexture(texture, NULL, p->pixels, p->pitch)) {
-#ifndef __EMSCRIPTEN__
-            n2t_log_msg(N2T_LOG_WARN, "raster texture %dx%d: %s", p->w, p->h, SDL_GetError());
-#endif
-            fprintf(stderr, "n2t-gui: raster texture %dx%d: %s\n", p->w, p->h, SDL_GetError());
-            SDL_DestroyTexture(texture);
-            return;
+            if (texture) SDL_DestroyTexture(texture);
+            goto failed;
         }
         SDL_DestroyTexture(s->texture);
         s->texture = texture;
-    } else {
-        SDL_Rect rect = s->raster_dirty;
-        const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
-        if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) {
-#ifndef __EMSCRIPTEN__
-            n2t_log_msg(N2T_LOG_WARN, "SDL_UpdateTexture: %s", SDL_GetError());
+#ifdef N2T_GUI_GPU_LINK
+        s->gpu_visible = false;
 #endif
-            fprintf(stderr, "n2t-gui: SDL_UpdateTexture: %s\n", SDL_GetError());
-            return;
-        }
+    } else {
+        const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
+        if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) goto failed;
     }
-    s->raster_dirty = (SDL_Rect){0};
+    if (s->pixels) SDL_DestroySurface(p);
+    else s->pixels = p;
+    s->retry_pixels = NULL;
+    if (s->has_retry_list) {
+        replace_list(&s->list, &s->retry_list);
+        s->has_retry_list = false;
+    }
+    return true;
+
+failed:
+    if (report) {
+#ifndef __EMSCRIPTEN__
+        n2t_log_msg(N2T_LOG_WARN, "raster texture %dx%d: %s", p->w, p->h, SDL_GetError());
+#endif
+        fprintf(stderr, "n2t-gui: raster texture %dx%d: %s\n", p->w, p->h, SDL_GetError());
+    }
+    return false;
+}
+
+bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r)
+{
+    bool changed = false;
+    for (surface *s = r->surfaces; s; s = s->next)
+        if (s->retry_pixels && upload_raster(r->sdl, s, (SDL_Rect){0}, false)) changed = true;
+    return changed;
 }
 
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
@@ -788,8 +1046,30 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
     if (!r || !id) return -EINVAL;
     surface *s = lookup(r, id, false);
     if (!s) return 0;
-    if (s->raster_dirty.w) upload_raster(r->sdl, s);
-    else if (!s->pixels && s->texture) {
+#ifdef N2T_GUI_GPU_LINK
+    if (s->gpu_visible) {
+        if (s->pixels) s->raster_dirty = (SDL_Rect){0, 0, s->pixels->w, s->pixels->h};
+        close_gpu(s);
+    }
+#endif
+    if (s->raster_dirty.w || s->retry_pixels) {
+        bool first = !s->retry_pixels;
+        if (s->pixels) {
+            SDL_DestroySurface(s->retry_pixels);
+            s->retry_pixels = s->pixels;
+            s->pixels = NULL;
+        }
+        SDL_Rect rect = s->raster_dirty;
+        s->raster_dirty = (SDL_Rect){0};
+        if (!upload_raster(r->sdl, s, rect, first)) {
+            if (s->has_pending_list) {
+                replace_list(&s->retry_list, &s->pending_list);
+                s->has_retry_list = true;
+                s->has_pending_list = false;
+            }
+            return 0;
+        }
+    } else if (!s->pixels && s->texture) {
         SDL_DestroyTexture(s->texture);
         s->texture = NULL;
     }
@@ -894,7 +1174,17 @@ static bool fill(SDL_Renderer *s, SDL_Rect rect, uint32_t c)
     if (!rect.w || !rect.h) return true;
     SDL_FRect f;
     SDL_RectToFRect(&rect, &f);
-    return color(s, c) && SDL_RenderFillRect(s, &f);
+    if (!color(s, c)) return false;
+    /* SDL software blends even opaque spans unless blending is explicitly disabled. */
+    const char *driver = n2t_rgba_a(c) == 255 ? SDL_GetRendererName(s) : NULL;
+    if (!driver || strcmp(driver, SDL_SOFTWARE_RENDERER))
+        return SDL_RenderFillRect(s, &f);
+    SDL_BlendMode mode;
+    if (!SDL_GetRenderDrawBlendMode(s, &mode)) return false;
+    if (mode != SDL_BLENDMODE_BLEND) return SDL_RenderFillRect(s, &f);
+    if (!SDL_SetRenderDrawBlendMode(s, SDL_BLENDMODE_NONE)) return false;
+    bool ok = SDL_RenderFillRect(s, &f);
+    return SDL_SetRenderDrawBlendMode(s, mode) && ok;
 }
 
 /* Intersect before narrowing translated wire coordinates to SDL ints. */
@@ -1512,11 +1802,12 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
         int scale = w >= 480 && content.h >= 120 ? 2 : 1;
         int x = SDL_max(0, w / scale - 136), y = content.y / scale + 4;
         bool ok = SDL_SetRenderScale(out, scale, scale) &&
-                  fill(out, (SDL_Rect){x, y, 132, 32}, 0x101820ff) &&
+                  fill(out, (SDL_Rect){x, y, 132, 40}, 0x101820ff) &&
                   color(out, 0xffffffff) &&
                   SDL_RenderDebugText(out, x + 6, y + 4, stats->fps) &&
                   SDL_RenderDebugText(out, x + 6, y + 12, stats->frame) &&
-                  SDL_RenderDebugText(out, x + 6, y + 20, stats->ping);
+                  SDL_RenderDebugText(out, x + 6, y + 20, stats->ping) &&
+                  SDL_RenderDebugText(out, x + 6, y + 28, stats->input);
         if (!SDL_SetRenderScale(out, 1, 1) || !ok) return -EIO;
     }
     /* Paint trusted pixels last, outside the destination viewport. */
@@ -1527,5 +1818,15 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
             (ro && !fill(out, (SDL_Rect){w - ro, 0, ro, content.y}, N2T_ORIGIN_RO_COLOR)))
             return -EIO;
     }
+#ifdef N2T_GUI_GPU_LINK
+    if (r->trace_present) {
+        r->trace_present = false;
+        unsigned long long start = n2t_gpu_now_ns();
+        if (!SDL_RenderPresent(out)) return -EIO;
+        fprintf(stderr, "N2T_GPU_TRACE side=present start_ns=%llu return_ns=%llu\n",
+                start, n2t_gpu_now_ns());
+        return 0;
+    }
+#endif
     return SDL_RenderPresent(out) ? 0 : -EIO;
 }

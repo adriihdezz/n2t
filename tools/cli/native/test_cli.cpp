@@ -441,7 +441,8 @@ int failed_term(Args args)
         std::cerr << marker + " diagnostic one\n" + marker + " diagnostic two\n";
         if (has(args, "log-signal"))
             raise(SIGKILL);
-        return 128 + SIGKILL;
+        // Keep the producer socket open until exit so disconnect cleanup cannot send SIGTERM first.
+        _exit(128 + SIGKILL);
     }
     if (has(args, "race")) {
         REQUIRE(!n2t_client_frame_commit(client.get(), own.surface_id, 1));
@@ -1490,9 +1491,10 @@ void favorite_apps(const fs::path &plugins)
     }
     auto dir = box.root / ".local/share/applications";
     fs::create_directories(dir);
-    for (string id : {"myalias", "fixture", "nodisplay", "terminal", "hidden"}) {
+    for (string id : {"myalias", "fixture", "gpu-fixture", "nodisplay", "terminal", "hidden"}) {
         std::ofstream file(dir / (id + ".desktop"));
         file << "[Desktop Entry]\nType=Application\nName=Fixture\nExec=demo \"two words\" %U %f\n";
+        if (id == "gpu-fixture" || id == "myalias") file << "PrefersNonDefaultGPU=true\n";
         if (id == "nodisplay") file << "NoDisplay=true\n";
         if (id == "terminal") file << "Terminal=true\n";
         if (id == "hidden") file << "Hidden=true\n";
@@ -1531,6 +1533,32 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
                  persistent=true,reuse=true,width=1440,height=900},
         board={"ignored"},list={"ignored"}
     }})";
+    {
+        auto old_path = env("PATH");
+        auto cfg = defaults();
+        set("PATH", box.root);
+        auto direct = arr({"demo", "two words"});
+        auto helper = box.root / "prime-run";
+        REQUIRE(application(discover_apps("", cfg), "gpu-fixture")["recipe"]["cmd"] == direct);
+        std::ofstream(helper) << "#!/bin/sh\n";
+        REQUIRE(application(discover_apps("", cfg), "gpu-fixture")["recipe"]["cmd"] == direct);
+        fs::remove(helper);
+        fs::create_symlink("/bin/sh", helper);
+        std::ofstream(dir / "wrapped.desktop") << "[Desktop Entry]\nType=Application\nName=Wrapped\n"
+            "Exec=prime-run demo\nPrefersNonDefaultGPU=true\n";
+        auto rows = discover_apps("", cfg);
+        REQUIRE(application(rows, "wrapped")["recipe"]["cmd"] == arr({"prime-run", "demo"}));
+        set("PATH", old_path);
+        REQUIRE(application(rows, "fixture")["recipe"]["cmd"] == direct);
+        REQUIRE(application(rows, "myalias")["recipe"]["cmd"] == arr({"editor", "--new"}));
+        Env vars;
+        auto args = launch_arguments(application(rows, "gpu-fixture"), application(rows, "wl"), {}, vars);
+#ifdef __linux__
+        REQUIRE(args == arr({"--", helper.string(), "demo", "two words"}));
+#else
+        REQUIRE(args == arr({"--", "demo", "two words"}));
+#endif
+    }
     auto call = [](string op, J kw) { return request("", op, kw); };
     auto rows = catalog(call);
     auto legacy = application(rows, "legacy");

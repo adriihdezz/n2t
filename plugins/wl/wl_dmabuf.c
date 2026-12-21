@@ -48,6 +48,13 @@ struct n2t_wl_dmabuf {
     PFNEGLCREATEIMAGEKHRPROC create;
     PFNEGLDESTROYIMAGEKHRPROC destroy;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target;
+    PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC query;
+    PFNEGLEXPORTDMABUFIMAGEMESAPROC share;
+    n2t_wl_buffer *slot;
+    GLuint export_texture, export_fbo;
+    /* The GLES2 extension header declares the same signature as the ES 3 core call. */
+    PFNGLBLITFRAMEBUFFERNVPROC blit;
+    EGLImageKHR export_image;
     GLuint texture, fbo;
     struct wl_array formats, indices;
 };
@@ -132,6 +139,25 @@ static EGLImageKHR import(Buffer *b) {
     return image;
 }
 
+static void detach(n2t_wl_dmabuf *ctx, EGLImageKHR image) {
+    // Drop the texture's reference before releasing the client buffer.
+    glBindTexture(GL_TEXTURE_2D, ctx->texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    ctx->destroy(ctx->dpy, image);
+}
+
+static EGLImageKHR attach(Buffer *b) {
+    n2t_wl_dmabuf *ctx = b->ctx;
+    EGLImageKHR image = import(b);
+    if (!image) return EGL_NO_IMAGE_KHR;
+    ctx->target(GL_TEXTURE_2D, image);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctx->texture, 0);
+    if (glGetError() == GL_NO_ERROR && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        return image;
+    detach(ctx, image);
+    return EGL_NO_IMAGE_KHR;
+}
+
 int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, Buffer *b, int x, int y, int w, int h,
                        uint32_t *dst, int stride, bool *opaque) {
     if (!ctx || !b || !dst || stride < w) return -EINVAL;
@@ -143,17 +169,11 @@ int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, Buffer *b, int x, int y, int w, int h
     uint32_t *tmp = flip || stride != w ? malloc((size_t)w * h * 4) : dst;
     if (!tmp) return -ENOMEM;
     int rc = -EIO;
-    EGLImageKHR image = import(b);
+    EGLImageKHR image = attach(b);
     if (image) {
-        ctx->target(GL_TEXTURE_2D, image);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctx->texture, 0);
-        if (glGetError() == GL_NO_ERROR && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-            glReadPixels(x, flip ? b->h - y - h : y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-            if (glGetError() == GL_NO_ERROR) rc = 0;
-        }
-        // Drop the texture's reference before releasing the client buffer.
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        ctx->destroy(ctx->dpy, image);
+        glReadPixels(x, flip ? b->h - y - h : y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+        if (glGetError() == GL_NO_ERROR) rc = 0;
+        detach(ctx, image);
     }
     if (!rc && (tmp != dst || rgb)) {
         for (int j = 0; j < h; j++) {
@@ -165,6 +185,105 @@ int n2t_wl_dmabuf_read(n2t_wl_dmabuf *ctx, Buffer *b, int x, int y, int w, int h
     }
     if (tmp != dst) free(tmp);
     return rc;
+}
+
+void n2t_wl_dmabuf_retire(n2t_wl_dmabuf *ctx) {
+    if (!ctx) return;
+    if (ctx->export_image) ctx->destroy(ctx->dpy, ctx->export_image);
+    if (ctx->export_fbo) glDeleteFramebuffers(1, &ctx->export_fbo);
+    ctx->export_fbo = 0;
+    if (ctx->export_texture) glDeleteTextures(1, &ctx->export_texture);
+    n2t_wl_dmabuf_unref(ctx->slot);
+    ctx->export_image = EGL_NO_IMAGE_KHR;
+    ctx->export_texture = 0;
+    ctx->slot = NULL;
+}
+
+/* Export only bridge-owned storage. Retain the fd for a later CPU repaint. */
+static bool allocate_slot(n2t_wl_dmabuf *ctx, int w, int h) {
+    if (!ctx->query || !ctx->share) return false;
+    Buffer *slot = calloc(1, sizeof *slot);
+    if (!slot) return false;
+    ctx->slot = slot;
+    slot->refs = 1;
+    slot->ctx = ctx;
+    slot->w = w;
+    slot->h = h;
+    for (int i = 0; i < 4; i++) slot->planes[i].fd = -1;
+    glGenTextures(1, &ctx->export_texture);
+    if (!ctx->export_texture) return false;
+    glBindTexture(GL_TEXTURE_2D, ctx->export_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, ctx->texture);
+    if (glGetError() != GL_NO_ERROR) return false;
+    ctx->export_image = ctx->create(ctx->dpy, ctx->context, EGL_GL_TEXTURE_2D_KHR,
+                                    (EGLClientBuffer)(uintptr_t)ctx->export_texture, NULL);
+    EGLuint64KHR mods[4];
+    int format, fd, stride, offset;
+    if (!ctx->export_image || !ctx->query(ctx->dpy, ctx->export_image, &format, &slot->count, mods) ||
+        format != DRM_FORMAT_ABGR8888 || slot->count != 1 ||
+        !ctx->share(ctx->dpy, ctx->export_image, &fd, &stride, &offset)) return false;
+    slot->format = format;
+    slot->planes[0] = (Plane){fd, offset, stride, mods[0]};
+    if (fd < 0 || stride < w * 4 || offset < 0 || mods[0] == DRM_FORMAT_MOD_INVALID ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC)) return false;
+    /* A paused app may leave only this copy for the next spectator. */
+    EGLImageKHR probe = attach(slot);
+    if (!probe) return false;
+    detach(ctx, probe);
+    return true;
+}
+
+int n2t_wl_dmabuf_copy(Buffer *source, n2t_gpu_frame *frame, Buffer **retained,
+                       n2t_wl_gpu_trace *trace) {
+    if (trace) trace->start = n2t_gpu_now_ns();
+    n2t_wl_dmabuf *ctx = source->ctx;
+    if (source->flags) return -ENOTSUP;
+    if (!ctx->slot && !allocate_slot(ctx, source->w, source->h)) return -ENOTSUP;
+    Buffer *slot = ctx->slot;
+    if (slot->refs != 1 || slot->w != source->w || slot->h != source->h) return -EBUSY;
+    EGLImageKHR image = attach(source);
+    if (!image) return -EIO;
+    glBindTexture(GL_TEXTURE_2D, ctx->export_texture);
+    /* Some drivers reject RGB to RGBA texture copies when the source has no alpha. */
+    GLint alpha = 0;
+    if (ctx->blit) glGetIntegerv(GL_ALPHA_BITS, &alpha);
+    if (ctx->blit && !alpha) {
+        if (!ctx->export_fbo) glGenFramebuffers(1, &ctx->export_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER_NV, ctx->export_fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER_NV, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctx->export_texture, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER_NV) == GL_FRAMEBUFFER_COMPLETE)
+            ctx->blit(0, 0, slot->w, slot->h, 0, 0, slot->w, slot->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        else {
+            glBindFramebuffer(GL_FRAMEBUFFER, ctx->fbo);
+            detach(ctx, image);
+            return -EIO;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx->fbo);
+    } else {
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, slot->w, slot->h);
+    }
+    if (source->format == DRM_FORMAT_XRGB8888 || source->format == DRM_FORMAT_XBGR8888) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctx->export_texture, 0);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    }
+    if (trace) trace->finish = n2t_gpu_now_ns();
+    glFinish();
+    if (trace) trace->done = n2t_gpu_now_ns();
+    detach(ctx, image);
+    if (glGetError() != GL_NO_ERROR) return -EIO;
+    frame->format = slot->format;
+    frame->stride = slot->planes[0].stride;
+    frame->offset = slot->planes[0].offset;
+    frame->modifier = slot->planes[0].modifier;
+    slot->refs++;
+    *retained = slot;
+    return slot->planes[0].fd;
 }
 
 #define PARAM_ERROR(code) do { \
@@ -323,6 +442,7 @@ static bool formats(n2t_wl_dmabuf *ctx) {
 void n2t_wl_dmabuf_destroy(n2t_wl_dmabuf *ctx) {
     if (!ctx) return;
     if (ctx->context) {
+        n2t_wl_dmabuf_retire(ctx);
         if (ctx->texture) glDeleteTextures(1, &ctx->texture);
         if (ctx->fbo) glDeleteFramebuffers(1, &ctx->fbo);
         eglMakeCurrent(ctx->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -347,7 +467,7 @@ static bool extension(const char *list, const char *name) {
     return false;
 }
 
-static bool setup(n2t_wl_dmabuf *ctx) {
+static bool setup(n2t_wl_dmabuf *ctx, bool gpu_link) {
     struct stat st;
     if (fstat(ctx->fd, &st)) return false;
     ctx->device = st.st_rdev;
@@ -359,9 +479,20 @@ static bool setup(n2t_wl_dmabuf *ctx) {
     if (!extension(ext, "EGL_EXT_image_dma_buf_import") ||
         !extension(ext, "EGL_EXT_image_dma_buf_import_modifiers") ||
         !extension(ext, "EGL_KHR_surfaceless_context") || !extension(ext, "EGL_KHR_no_config_context")) return false;
-    const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    ctx->context = eglCreateContext(ctx->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
+    if (extension(ext, "EGL_MESA_image_dma_buf_export") && extension(ext, "EGL_KHR_gl_texture_2D_image")) {
+        ctx->query = (PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
+        ctx->share = (PFNEGLEXPORTDMABUFIMAGEMESAPROC)eglGetProcAddress("eglExportDMABUFImageMESA");
+    }
+    EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    if (gpu_link) ctx->context = eglCreateContext(ctx->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
+    if (!ctx->context) {
+        attrs[1] = 2;
+        ctx->context = eglCreateContext(ctx->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
+    }
     if (!ctx->context || !eglMakeCurrent(ctx->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx->context)) return false;
+    const char *version = (const char *)glGetString(GL_VERSION);
+    if (version && strstr(version, "OpenGL ES 3."))
+        ctx->blit = (PFNGLBLITFRAMEBUFFERNVPROC)eglGetProcAddress("glBlitFramebuffer");
     ext = (const char *)glGetString(GL_EXTENSIONS);
     ctx->create = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     ctx->destroy = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
@@ -374,7 +505,7 @@ static bool setup(n2t_wl_dmabuf *ctx) {
     return glGetError() == GL_NO_ERROR && formats(ctx);
 }
 
-n2t_wl_dmabuf *n2t_wl_dmabuf_init(struct wl_display *display) {
+n2t_wl_dmabuf *n2t_wl_dmabuf_init(struct wl_display *display, bool gpu_link) {
     for (int i = 128; i <= 135; i++) {
         char path[32];
         snprintf(path, sizeof path, "/dev/dri/renderD%d", i);
@@ -384,7 +515,7 @@ n2t_wl_dmabuf *n2t_wl_dmabuf_init(struct wl_display *display) {
         if (!ctx) { close(fd); return NULL; }
         ctx->fd = fd;
         ctx->table = -1;
-        if (setup(ctx) && wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 4, ctx, bind_dmabuf))
+        if (setup(ctx, gpu_link) && wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 4, ctx, bind_dmabuf))
             return ctx;
         n2t_wl_dmabuf_destroy(ctx);
     }

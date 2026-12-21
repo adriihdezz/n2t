@@ -38,7 +38,7 @@ static pid_t start(Strings args, int output = STDERR_FILENO)
     return pid;
 }
 
-static Display *private_display()
+static Display *private_display(bool hd)
 {
     // FamilyWild, empty address and display number, MIT cookie for this server only.
     string auth("\xff\xff\0\0\0\0\0\x12"
@@ -46,7 +46,7 @@ static Display *private_display()
                 28);
     char cookie[16];
     require(getrandom(cookie, sizeof cookie, 0) == sizeof cookie, "cookie generation failed");
-    save("auth", auth.append(cookie, sizeof cookie));
+    save(getenv("XAUTHORITY"), auth.append(cookie, sizeof cookie));
     // Pick a free display >= 100 so Xvfb -displayfd never probes :0 and collides with Xwayland.
     string chosen;
     for (int num = 100; num < 1000; num++) {
@@ -60,7 +60,7 @@ static Display *private_display()
     require(!chosen.empty(), "no free Xvfb display");
     Pipe pipe;
     auto pid = start({"Xvfb", chosen, "-displayfd", "1", "-nolisten", "tcp", "-auth",
-                      getenv("XAUTHORITY"), "-screen", "0", "1024x768x24"},
+                      getenv("XAUTHORITY"), "-screen", "0", hd ? "1920x1080x24" : "1024x768x24"},
                      pipe.wr);
     pipe.wr.reset();
     string name = ":";
@@ -147,8 +147,14 @@ static J idle_viewer(pid_t gui)
                 {"voluntary_switches_per_s", switches / seconds}});
 }
 
-static void trial(string mode, int n, string dir)
+static void trial(const Args &args, int n, string dir)
 {
+    string mode = args.pos[0], browser = args.get("browser");
+    bool hd = args.has("hd");
+    if (args.has("video")) {
+        fs::copy_file(args.get("video"), dir + "/clip.webm");
+        fs::copy_file(here / "playback.html", dir + "/playback.html");
+    }
     checked(clearenv());
     require(freopen("/dev/null", "r", stdin), "cannot detach stdin");
     for (auto key : {"HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"})
@@ -158,10 +164,13 @@ static void trial(string mode, int n, string dir)
     checked(setenv("SDL_VIDEO_DRIVER", "x11", 1));
     checked(setenv("SDL_RENDER_DRIVER", "software", 1));
     fs::current_path(dir);
-    auto d = private_display();
+    auto d = private_display(hd);
+    int cx = DisplayWidth(d, 0) / 2, cy = DisplayHeight(d, 0) / 2;
+    string width = hd ? "1920" : "960", height = hd ? "1080" : "640";
     Window rootwin = DefaultRootWindow(d), target = rootwin;
-    bool direct = mode == "baseline";
+    bool direct = mode == "baseline", animate = !browser.empty();
     pid_t gui = -1;
+    Display *spectator = nullptr;
     auto paint = [&](unsigned color) {
         auto gc = DefaultGC(d, 0);
         XSetForeground(d, gc, color);
@@ -177,45 +186,121 @@ static void trial(string mode, int n, string dir)
             remaining(deadline);
             usleep(10000);
         }
-        fs::create_symlink(fs::canonical("/proc/self/exe"), "responder");
-        start({bin / "n2t-term", "--connect", uri, "--session", "visible", "--shell",
-               dir + "/responder"});
-        while (!fs::exists("ready")) {
-            remaining(deadline);
-            usleep(10000);
+        string session = "visible";
+        if (animate) {
+            string url = "file://" + dir + "/playback.html";
+            if (!args.has("video")) {
+                auto server = start({"lua", here / "animation.lua"});
+                while (!fs::exists("port")) {
+                    require(!checked(waitpid(server, nullptr, WNOHANG)), "animation server exited");
+                    remaining(deadline);
+                    usleep(10000);
+                }
+                url = "http://127.0.0.1:" + file("port") + "/";
+            }
+            if (browser == "web") {
+                checked(setenv("CHROME_DEVEL_SANDBOX", BENCH_CEF_DIR "/chrome-sandbox", 1));
+                session = "n2t-web";
+                start({bin / "n2t-web", "--connect", uri, url});
+            } else {
+                bool wl = browser == "wl";
+                session = wl ? "Wayland" : "X11";
+                start({bin / ("n2t-" + browser), "--connect", uri, "--width", width, "--height", height,
+                       "--", args.get("chromium", "chromium"),
+                       wl ? "--ozone-platform=wayland" : "--ozone-platform=x11",
+                       "--no-first-run", "--disable-background-networking",
+                       "--user-data-dir=" + dir + "/profile",
+                       "--app=" + url, "--start-maximized"});
+            }
+        } else {
+            fs::create_symlink(fs::canonical("/proc/self/exe"), "responder");
+            start({bin / "n2t-term", "--connect", uri, "--session", "visible", "--shell",
+                   dir + "/responder"});
+            while (!fs::exists("ready")) {
+                remaining(deadline);
+                usleep(10000);
+            }
         }
         if (mode == "ssh") {
             ssh_fixture(dir);
             uri = "ssh://visible";
         }
-        gui = start({bin / "n2t-gui", "--connect", uri, "--session", "visible", "--width", "800",
-                     "--height", "480"});
+        gui = start({bin / "n2t-gui", "--connect", uri, "--session", session,
+                     "--width", animate ? width : "800", "--height", animate ? height : "480"});
+        if (args.has("spectator")) {
+            ssh_fixture(dir);
+            checked(setenv("XAUTHORITY", (dir + "/spectator.auth").c_str(), 1));
+            spectator = private_display(hd);
+            start({bin / "n2t-gui", "--connect", "ssh://visible", "--session", session,
+                   "--read-only", "--width", width, "--height", height});
+        }
     }
-    auto pixel = [&]() {
-        auto img = XGetImage(d, rootwin, 512, 384, 1, 1, AllPlanes, ZPixmap);
+    vector<double> gaps;
+    int previous = -1;
+    bool measuring = false;
+    double last = 0;
+    auto center = [&](Display *display) {
+        auto img = XGetImage(display, DefaultRootWindow(display), cx, cy, 1, 1, AllPlanes, ZPixmap);
         require(img, "XGetImage failed");
         auto rgb = XGetPixel(img, 0, 0);
         XDestroyImage(img);
         return rgb;
     };
-    double end = now() + 8;
-    while (pixel() != 0xff00) {
+    int remote_frame = -1;
+    double remote_check = 0, remote_last = 0;
+    vector<double> remote_gaps;
+    auto pixel = [&]() {
+        if (spectator && measuring && now() >= remote_check) {
+            auto rgb = center(spectator);
+            require((rgb >> 8) == 0xff00 || (rgb >> 8) == 0xff, "lost spectator marker");
+            int frame = rgb & 255;
+            double current = now();
+            remote_check = current + 0.004;
+            if (remote_frame != frame) {
+                if (remote_last) remote_gaps.push_back((current - remote_last) * 1000);
+                remote_last = current;
+                remote_frame = frame;
+            }
+        }
+        auto rgb = center(d);
+        if (animate) {
+            require(!measuring || (rgb >> 8) == 0xff00 || (rgb >> 8) == 0xff, "lost animation marker");
+            int frame = rgb & 255;
+            if (frame != previous) {
+                double current = now();
+                if (last) gaps.push_back((current - last) * 1000);
+                last = current;
+                previous = frame;
+            }
+            rgb &= 0xffff00;
+        }
+        return rgb;
+    };
+    double end = now() + (animate ? 20 : 8);
+    while (pixel() != 0xff00 || (spectator && (center(spectator) >> 8) != 0xff)) {
         remaining(end);
         usleep(10000);
     }
     if (!direct) {
         int x, y;
-        XTranslateCoordinates(d, rootwin, rootwin, 512, 384, &x, &y, &target);
+        XTranslateCoordinates(d, rootwin, rootwin, cx, cy, &x, &y, &target);
         require(target, "no viewer");
     }
     XSetInputFocus(d, target, RevertToParent, CurrentTime);
     XSync(d, False);
+    if (args.has("video"))
+        usleep(3000000);
     J result = obj({{"mode", mode}, {"warmup", 6}});
     if (mode == "idle")
         result["gui_idle"] = idle_viewer(gui);
     vector<double> samples;
     J raw(Json::arrayValue);
     for (int i = 0; i < n + 6; i++) {
+        if (animate && i == 6) {
+            measuring = true;
+            gaps.clear();
+            last = 0;
+        }
         unsigned color = i % 2 ? 0xff00 : 0xff0000;
         auto code = XKeysymToKeycode(d, i % 2 ? XK_g : XK_r);
         require(code && pixel() == (color ^ 0xffff00), "unexpected pre-key pixel");
@@ -243,14 +328,38 @@ static void trial(string mode, int n, string dir)
             raw.append(ms);
         }
         // Sweep the phase relative to periodic redraws.
-        if (mode != "idle")
+        if (animate) {
+            double until = now() + 0.05 + (i * 7919) % 20000 / 1e6;
+            while (now() < until) {
+                usleep(1000);
+                pixel();
+            }
+        } else if (mode != "idle")
             usleep(10000 + (i * 7919) % 20000);
     }
     if (gui > 0) {
         kill(gui, SIGTERM);
         checked(waitpid(gui, nullptr, 0));
     }
+    if (spectator) {
+        XCloseDisplay(spectator);
+        require(!remote_gaps.empty() && now() - remote_last < 1, "spectator stalled");
+        result["spectator_fps"] = remote_gaps.size() * 1000 / accumulate(remote_gaps.begin(), remote_gaps.end(), 0.0);
+        result["spectator_gap_p95_ms"] = ::rank(remote_gaps, 95);
+        for (auto gap : remote_gaps)
+            result["spectator_gaps_ms"].append(gap);
+    }
     XCloseDisplay(d);
+    if (animate) {
+        require(!gaps.empty(), "no animation frames");
+        result["browser"] = browser;
+        result["workload"] = args.has("video") ? "playback" : "canvas";
+        result["viewport"] = width + "x" + height;
+        result["visible_fps"] = gaps.size() * 1000 / accumulate(gaps.begin(), gaps.end(), 0.0);
+        result["gap_p95_ms"] = ::rank(gaps, 95);
+        for (auto gap : gaps)
+            result["gaps_ms"].append(gap);
+    }
     result["samples_ms"] = raw;
     result["median_ms"] = median(samples);
     result["p95_ms"] = ::rank(samples, 95);
@@ -274,13 +383,25 @@ try {
         execl("/usr/bin/ssh", "ssh", "-F", "ssh.conf", "-T", "visible", "n2t bridge", nullptr);
         return 127;
     }
-    Args args(argc, argv, "baseline|local|idle|ssh [--samples N]", "", "samples");
+    Args args(argc, argv, "baseline|local|idle|ssh [--samples N] [--browser web|wl|x11] [--hd] [--spectator] "
+                          "[--chromium PATH] [--video CLIP.webm]", "hd spectator", "samples browser chromium video");
     int n = args.integer("samples", 100);
     valid(args.pos.size() == 1 &&
               (args.pos[0] == "local" || args.pos[0] == "baseline" || args.pos[0] == "idle" ||
                args.pos[0] == "ssh") &&
               n >= 1 && n <= 500,
           "expected baseline|local|idle|ssh and 1..500 samples");
+    string browser = args.get("browser");
+    valid(!args.has("browser") || ((browser == "web" || browser == "wl" || browser == "x11") &&
+          (args.pos[0] == "local" || args.pos[0] == "ssh")), "browser requires web|wl|x11 and local|ssh");
+    valid(!args.has("spectator") || (args.pos[0] == "local" && !browser.empty() && n >= 2),
+          "--spectator requires a local browser and at least two samples");
+    valid(!args.has("hd") || !browser.empty(), "--hd requires --browser");
+    valid(!(args.has("video") || args.has("chromium")) || browser == "wl" || browser == "x11",
+          "--video and --chromium require --browser wl or x11");
+    valid(!args.has("video") || fs::is_regular_file(args.get("video")), "expected a video file");
+    valid(!args.has("chromium") || fs::path(args.get("chromium")).is_absolute(),
+          "expected an absolute browser path");
     bin = fs::canonical("/proc/self/exe").parent_path().parent_path();
     require(access("/proc/thread-self/children", R_OK) == 0, "Linux procfs required");
     signal(SIGCHLD, SIG_DFL);
@@ -291,12 +412,13 @@ try {
     deadline = now() + 45;
     if (args.pos[0] == "idle")
         deadline += 13 + (n + 6) * 0.330;
+    if (!browser.empty()) deadline += 20 + (n + 6) * 0.4;
     auto worker = checked(fork());
     if (!worker) {
         for (int sig : {SIGINT, SIGTERM, SIGHUP})
             signal(sig, SIG_DFL);
         auto dir = exchange(tmp.path, {}); // Only the supervisor removes the directory.
-        trial(args.pos[0], n, dir);
+        trial(args, n, dir);
         return 0;
     }
     int status = 1;

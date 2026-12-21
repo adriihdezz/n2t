@@ -61,6 +61,8 @@ static unsigned version = 2;
 static bool suspended, capabilities, repositioned;
 static bool configured, resized, key, button, motion, frame, entered, keymap;
 static uint32_t frame_time;
+static unsigned frame_count;
+static struct wl_callback *ordered[2];
 static bool oversized, stall, hold_copy;
 static int held_fd = -1;
 static const int orientations[] = {0, 2, 4, 6, 1, 3, 5, 7, 0, 1};
@@ -143,6 +145,8 @@ static int event(const void *iface, void *proxy, uint32_t op, const struct wl_me
         if (!strcmp(name, "button")) button = a[2].u == 0x110 && a[3].u == 1;
     } else if (iface == &wl_callback_interface) {
         assert(!suspended);
+        if (stall) assert(frame_count < 2 && proxy == ordered[frame_count]);
+        frame_count++;
         frame_time = a[0].u;
         frame = true;
         wl_callback_destroy(proxy);
@@ -285,7 +289,10 @@ static int app(const char *mode) {
         assert(read(1, &signal, 1) == 1);
         wl_surface_attach(surface, large, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, width, 512);
-        LISTEN(wl_surface_frame(surface), wl_callback);
+        for (int i = 0; i < 2; i++) {
+            ordered[i] = wl_surface_frame(surface);
+            LISTEN(ordered[i], wl_callback);
+        }
         wl_surface_commit(surface);
         assert(wl_display_roundtrip(d) >= 0);
         while (!captures(atoi(getenv("N2T_TEST_COUNTER")))) usleep(1000);
@@ -299,7 +306,7 @@ static int app(const char *mode) {
         }
         assert(write(1, "R", 1) == 1);
         while (!key) assert(wl_display_dispatch(d) >= 0);
-        assert(frame);
+        assert(frame_count == 2);
         if (grow) {
             struct wl_proxy *viewport = wl_proxy_marshal_constructor(viewporter, 1, &wp_viewport_interface, NULL, surface);
             wl_proxy_marshal(viewport, 2, 1, 1);
@@ -389,6 +396,35 @@ static int app(const char *mode) {
         while (!key) assert(wl_display_dispatch(d) >= 0);
     }
     if (first != buffer) wl_buffer_destroy(first);
+    if (!strcmp(mode, "software")) {
+        struct wl_surface *child = wl_compositor_create_surface(compositor);
+        struct wl_surface *leaf = wl_compositor_create_surface(compositor);
+        struct wl_subsurface *child_role = wl_subcompositor_get_subsurface(subs, child, surface);
+        wl_subsurface_set_position(child_role, 2, 3);
+        wl_subsurface_set_desync(wl_subcompositor_get_subsurface(subs, leaf, child));
+        pixels[0] = 0x00ff00;
+        pixels[1] = 0xffff0000;
+        wl_surface_attach(leaf, green, 0, 0);
+        wl_surface_damage(leaf, 0, 0, 1, 1);
+        wl_surface_commit(leaf);
+        wl_surface_attach(child, wl_shm_pool_create_buffer(pool, 8, 1, 1, 4, WL_SHM_FORMAT_XRGB8888), 0, 0);
+        wl_surface_damage(child, 0, 0, 1, 1);
+        wl_surface_commit(child);
+        frame = false;
+        LISTEN(wl_surface_frame(surface), wl_callback);
+        wl_surface_commit(surface);
+        while (!frame) assert(wl_display_dispatch(d) >= 0);
+
+        unsigned before = frame_count;
+        wl_surface_attach(leaf, red, 0, 0);
+        wl_surface_damage(leaf, 0, 0, 1, 1);
+        LISTEN(wl_surface_frame(leaf), wl_callback);
+        wl_surface_commit(leaf);
+        assert(wl_display_roundtrip(d) >= 0 && frame_count == before);
+        wl_subsurface_set_desync(child_role);
+        while (frame_count == before) assert(wl_display_dispatch(d) >= 0);
+        assert(wl_display_roundtrip(d) >= 0 && frame_count == before + 1);
+    }
     struct wl_surface *sub = wl_compositor_create_surface(compositor);
     struct wl_subsurface *role = wl_subcompositor_get_subsurface(subs, sub, surface);
     wl_subsurface_set_position(role, 4, 5);
@@ -771,6 +807,10 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         expect_pixel("\x00\x00\xff\xff");
         if (!strcmp(mode, "shm")) assert(!n2t_client_send_focus(viewer, id, true));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
+        if (!strcmp(mode, "software")) {
+            expect_pixel("\x00\xff\x00\xff");
+            expect_pixel("\xff\x00\x00\xff");
+        }
     }
     b = next(N2T_OP_RASTER_TILE);
     assert(n2t_decode_raster_tile(&tile, b.data, b.len) > 0);
@@ -852,6 +892,7 @@ int main(int argc, char **argv) {
     exercise(argv[0], "raw", "stall", "off");
     exercise(argv[0], "raw", "grow", "off");
     exercise(argv[0], "raw", "immed", "2");
+    exercise(argv[0], NULL, "direct", "0"); /* DMA-BUF to SHM, then an overlapping child. */
     exercise(argv[0], "lz4", "invert", "2");
     exercise(argv[0], "raw", "hidden-shm", "2");
     exercise(argv[0], "zstd", "shm", "1");

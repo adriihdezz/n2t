@@ -42,7 +42,7 @@ static struct {
     uint32_t session, surface, buttons;
     unsigned tile_pixels;
     uint64_t sequence;
-    int64_t scroll_until;
+    int64_t active_until;
     float x, y;
     int error, bg_fps;
     bool use_shm, busy, closed, pointer_inside, focused, throttle, hidden, paused;
@@ -315,7 +315,7 @@ static void key_event(n2t_key_event m)
         event.modifiers |= usage < 0xe4 ? CEF_EVENTFLAG_IS_LEFT : CEF_EVENTFLAG_IS_RIGHT;
     if (usage >= 0x54 && usage <= 0x63)
         event.modifiers |= CEF_EVENTFLAG_IS_KEY_PAD;
-    web.scroll_until = monotonic_ms() + 250;
+    web.active_until = monotonic_ms() + 250;
     web.host->send_keyboard_event(web.host, &event);
     if (key == CEF_DOM_KEY_ENTER && m.action != N2T_KEY_ACTION_RELEASE &&
         !(m.modifiers & (N2T_MODIFIER_CTRL | N2T_MODIFIER_ALT | N2T_MODIFIER_SUPER))) {
@@ -364,7 +364,7 @@ static void pointer_event(n2t_pointer_event m)
         .click_count = click ? 1 : 0, .modifiers = modifiers(m.modifiers) | web.buttons,
         .pointer_type = CEF_POINTER_TYPE_MOUSE, .pointer_id = INT32_MAX, .device_id = -1
     };
-    web.scroll_until = monotonic_ms() + 250;
+    web.active_until = monotonic_ms() + 250;
     web.host->send_mouse_event(web.host, &event);
 }
 
@@ -381,7 +381,7 @@ static void scroll_event(n2t_scroll_event m)
         .modifiers = modifiers(m.modifiers) | web.buttons,
         .delta_x = 40 * dx, .delta_y = 40 * dy, .wheel_ticks_x = dx, .wheel_ticks_y = dy
     };
-    web.scroll_until = monotonic_ms() + 250;
+    web.active_until = monotonic_ms() + 250;
     web.host->send_wheel_event(web.host, &event);
 }
 
@@ -643,6 +643,7 @@ static int present(void)
     int rc = n2t_client_frame_commit(web.client, web.surface, sequence);
     if (!rc) {
         web.sequence = sequence;
+        if (web.focused) web.active_until = monotonic_ms() + 250;
         web.busy = web.use_shm;
         web_clear_damage(&web.frame);
         if (sequence == 1 && !web.bg_fps)
@@ -756,8 +757,8 @@ static int run(const char *uri, bool allow_shm)
     }
 
     while (!rc && !stopping && !web.closed) {
-        /* Poll faster during input and ensuing animations. */
-        rc = pump(monotonic_ms() < web.scroll_until ? 2 : 10);
+        /* Poll faster during input and active foreground animation. */
+        rc = pump(monotonic_ms() < web.active_until ? 2 : 10);
         if (rc || stopping)
             break;
         cef_do_message_loop_work();

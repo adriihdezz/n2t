@@ -49,6 +49,8 @@ pub const Cap = enum(u64) {
     ZSTD_PREFIX = 2097152,
     SHM_REPLAY = 4194304,
     VISIBILITY = 8388608,
+    GPU_LINK = 16777216,
+    GPU_REPAIR = 33554432,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -196,6 +198,9 @@ pub const Opcode = enum(u16) {
     FRAME_ACK = 517,
     SHM_DAMAGE = 518,
     SHM_RELEASE = 519,
+    GPU_LINK = 520,
+    GPU_READY = 521,
+    GPU_RETIRED = 522,
     KEY_EVENT = 769,
     TEXT_INPUT = 770,
     POINTER_EVENT = 771,
@@ -525,6 +530,21 @@ pub const ShmDamage = struct {
 pub const ShmRelease = struct {
     buffer_id: u32,
     pub const opcode = Opcode.SHM_RELEASE;
+};
+
+pub const GpuLink = struct {
+    link_id: u32,
+    pub const opcode = Opcode.GPU_LINK;
+};
+
+pub const GpuReady = struct {
+    link_id: u32,
+    pub const opcode = Opcode.GPU_READY;
+};
+
+pub const GpuRetired = struct {
+    link_id: u32,
+    pub const opcode = Opcode.GPU_RETIRED;
 };
 
 pub const KeyEvent = struct {
@@ -1146,6 +1166,9 @@ test "wire round trips" {
     try roundTrip(FrameAck{ .sequence = 1, .max_in_flight = 1 });
     try roundTrip(ShmDamage{ .buffer_id = 1, .x = -2, .y = -2, .w = 1, .h = 1, .sequence = 1 });
     try roundTrip(ShmRelease{ .buffer_id = 1 });
+    try roundTrip(GpuLink{ .link_id = 1 });
+    try roundTrip(GpuReady{ .link_id = 1 });
+    try roundTrip(GpuRetired{ .link_id = 1 });
     try roundTrip(KeyEvent{ .hid_usage = 1, .modifiers = 1, .action = 1 });
     try roundTrip(TextInput{ .text = "test" });
     try roundTrip(PointerEvent{ .x = 1.5, .y = 1.5, .button = 1, .action = 1, .modifiers = 1 });

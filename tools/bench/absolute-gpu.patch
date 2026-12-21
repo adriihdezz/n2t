@@ -1,0 +1,45 @@
+--- a/plugins/wl/main.c
++++ b/plugins/wl/main.c
+@@ -1245,6 +1245,9 @@
+ static int loop(int signals, pid_t pid) {
+     struct wl_event_loop *events = wl_display_get_event_loop(display);
+     uint32_t last = 0, finished = 0;
++#ifdef N2T_WL_HAVE_DMABUF
++    uint64_t deadline = 0;
++#endif
+     bool copy_ready = false;
+     while (!failure && !quit) {
+         int rc;
+@@ -1274,18 +1277,32 @@
+             uint32_t interval = background && bg_fps ? (uint32_t)(1000 / bg_fps) : 16u;
+             uint32_t elapsed = now() - (background ? finished : last);
+             delay = early_frame || elapsed >= interval ? 0 : (int)(interval - elapsed);
++#ifdef N2T_WL_HAVE_DMABUF
++            if (deadline && gpu_socket >= 0 && !background && !early_frame) {
++                uint64_t ns = n2t_gpu_now_ns();
++                delay = ns >= deadline ? 0 : (int)((deadline - ns + 999999) / 1000000);
++            }
++#endif
+         }
+         if (!delay) {
+             /* Count composition toward the interval on regular frames. */
+             bool paced = !raster.image && !early_frame && use_shm;
+             if (paced) last = now();
+             if (!raster.image) move_list(&raster.callbacks, &ready);
++#ifdef N2T_WL_HAVE_DMABUF
++            uint64_t start = n2t_gpu_now_ns();
++#endif
+             rc = raster.image ? send_tile() : render();
+             if (rc) return fatal("render", rc);
+             if (!raster.image) {
+                 callbacks(&raster.callbacks, true);
+                 finished = now();
+ #ifdef N2T_WL_HAVE_DMABUF
++                /* Keep future ticks on early frames and skip missed ticks without drifting. */
++                const uint64_t period = 16666667;
++                if (!waiting_release || background) deadline = 0;
++                else if (!deadline) deadline = start + period;
++                else if (start >= deadline) deadline += ((start - deadline) / period + 1) * period;
+                 if (gpu_trace && waiting_release) gpu_trace->callbacks = n2t_gpu_now_ns();
+                 /* An early GPU frame can carry video queued before input.
+                  * Keep the next tick for the actual response if still ahead. */

@@ -525,11 +525,25 @@ string catalog_stamp()
         key += stamp(root.st) + ";";
     return key + dump(errors);
 }
-static J desktop_app(const fs::path &path)
+static string prime_run_path()
+{
+#ifdef __linux__
+    std::istringstream paths(env("PATH"));
+    for (string dir; std::getline(paths, dir, ':');) {
+        auto path = fs::path(dir) / "prime-run";
+        std::error_code ec;
+        if (path.is_absolute() && fs::is_regular_file(path, ec) && !access(path.c_str(), X_OK))
+            return path.string();
+    }
+#endif
+    return {};
+}
+
+static J desktop_app(const fs::path &path, const string &prime_run)
 {
     std::ifstream file(path);
     string name, exec, type;
-    bool entry = false;
+    bool entry = false, prefers_gpu = false;
     for (string line; std::getline(file, line);) {
         line = trim(line);
         if (line.empty() || line[0] == '#')
@@ -547,6 +561,7 @@ static J desktop_app(const fs::path &path)
         if (key == "Name") name = value;
         if (key == "Exec") exec = value;
         if (key == "Type") type = value;
+        if (key == "PrefersNonDefaultGPU") prefers_gpu = value == "true";
         if (value == "true" && has({"NoDisplay", "Hidden", "Terminal"}, key))
             return {};
     }
@@ -562,8 +577,11 @@ static J desktop_app(const fs::path &path)
                 else
                     arg.erase(i, 2);
             }
-            if (!arg.empty())
-                cmd.append(arg);
+            if (arg.empty())
+                continue;
+            if (cmd.empty() && prefers_gpu && !prime_run.empty() && fs::path(arg).filename() != "prime-run")
+                cmd.append(prime_run);
+            cmd.append(arg);
         }
     } catch (const runtime_error &) {
         return {};
@@ -649,11 +667,12 @@ J discover_apps(string priority, const J &cfg)
                 ec.clear();
             }
         }
+        auto prime_run = prime_run_path();
         for (auto &[stem, path] : files) {
             string id = stem;
             for (char &c : id)
                 c = c == '.' ? '-' : tolower((unsigned char)c);
-            add(id, desktop_app(path), "desktop");
+            add(id, desktop_app(path, prime_run), "desktop");
         }
     }
     return rows;

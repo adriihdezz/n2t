@@ -1,6 +1,21 @@
 # n2t roadmap
 
+## Temporary feature freeze
+
+Managed Linux desktops now try GPU delivery for the standard Wayland bridge and a compatible local writer. Keep raster fallback, the `N2T_GPU_LINK=0` override and explicit opt-in for standalone peers. Prioritize recovery over further performance tuning.
+
+See the [recovery audit](docs/recovery-audit.md) for reproduction steps, reruns and remaining gaps. Keep these checks open until repeated fault and reconnect tests cover each case.
+
+- [ ] **Frame integrity.** Compare actual pixels against the expected image on the first repaired frame, partial updates and paused spectator joins. Reject torn, blank, stale or mixed frames.
+- [x] **Immediate input and application state.** [Reconnect a direct viewer](tools/bench/smoke-refocus.sh) 1,000 times with a stopped spectator. Check the original Neovim process, unsaved edits, first Return, resulting pixels and spectator catch-up.
+- [x] **Managed GPU default.** [Check automatic activation, opt-out and software fallback](tools/bench/smoke-gpu-default.sh) on Intel and NVIDIA. Back off rapid failures.
+- [ ] **Session progress.** Repeat with a managed desktop, input during GPU import and release faults, a stalled spectator and reconnects. Verify the app state after each fault.
+- [ ] **Release coverage.** Check AMD, older drivers, missing GPU access, device loss, suspend and resume, and sustained hybrid use. Verify that forced raster works on each setup.
+
 ## Active work
+
+- [x] Make private P7.2 builds find their configured Ghostty library without exporting a global library path. Verify live terminal and Neovim replay and corruption checks.
+- [x] Isolate P7.2 from the launching desktop's grid, theme and live configuration. Check all original pixel hashes under conflicting inherited settings.
 
 - [x] Update `smoke-tabs`, `smoke-picker`, `smoke-ssh-cli` and `smoke-viewer-close`
   for Protocol 1.2. Check [desktop behavior](docs/expected-behavior.md)
@@ -9,11 +24,67 @@
   [destination.cpp](tools/cli/native/destination.cpp). Check title changes
   when switching tabs and renaming the focused session.
 
+### Local games and mixed viewers
+
+See [graphics research and decision criteria](docs/research.md#local-games-and-mixed-viewers). Keep the existing raster path available throughout.
+
+- [x] Measure local key-to-pixel p50/p95 and frame gaps alone and with a read-only SSH viewer. Check that the spectator actually receives new frames. Repeat with a stalled spectator.
+- [x] Compare full-frame GPU transfer with readback and upload on the same accelerated SDL renderer. Validate color, orientation and reuse before changing the protocol.
+- [x] Pass one GPU allocation between processes in the [offscreen probe](tools/bench/README.md#gpu-transfer-experiment). Check slot release and pixel correctness on Intel and NVIDIA.
+- [x] Bound remote spectator compression batches. Verify local p95, spectator progress and recovery after a stall.
+- [x] Deliver one dedicated DMA-BUF to one trusted local viewer behind `N2T_GPU_LINK=1`. Measure [live 1080p input](docs/paper/bench-results/live-gpu.json), check paused spectator joins, continued playback and recovery.
+- [x] Preserve the next GPU frame deadline after an early input redraw. Compare [Helium response and frame gaps](docs/paper/bench-results/gpu-pacing.json) with full cooldown.
+
+#### Playback measurement and spectator correctness
+
+- [x] Schedule Helium input independently of frame arrivals and responses. Record failed trials and use matching windows across paths. See [Open Versus Closed](https://www.usenix.org/legacy/event/nsdi06/tech/full_papers/schroeder/schroeder_html/).
+- [x] Defer initial replay during GPU revocation until the producer confirms repair. Verify the first delivered pixels through the [SDK](tests/test_client_sdk.c) and cover idle links and disconnects in [server tests](tests/test_server_pressure.c).
+- [x] Skip the repair wait when the [server](server/n2t_server.c) still holds the unsent producer descriptor. [Test blocked delivery](tests/test_server_pressure.c) and preserve any pending repair.
+- [x] Check the first spectator image and require fresh evidence of GPU recovery after disconnect in the [live smoke test](tools/bench/smoke-gpu.sh).
+- [x] Reject duplicate or skipped GPU sequences and changes to the base or rectangle. Reset packet state for each new link.
+- [x] Trace buffer commits, both GPU waits, slot release and SDL presentation. Check event ordering and measure how often one slot blocks a 16 ms interval.
+- [x] Archive raw events, activations and failures for 30 alternating raster/GPU pairs. Retain the [earlier response-dependent workload](docs/paper/bench-results/gpu-final.json) as a historical baseline.
+
+The [30 fixed-rate pairs](docs/paper/bench-results/gpu-fixed.json) favored GPU for median response (109.1 → 31.8 ms) and input-period p95 marker gaps (38.0 → 34.7 ms). Idle p99 went the other way (71.3 → 83.8 ms). Track this regression during rollout. The [547-frame trace](docs/paper/bench-results/gpu-trace.json) showed a 13.77 ms median wait from buffer retention to copy start. Only the first copy through release exceeded 16 ms.
+
+#### Hybrid GPU selection and recovery
+
+- [x] Support app-only offload for discovered Linux desktop entries requesting a non-default GPU. Check explicit favorites, missing helpers and argument preservation. Document [per-app selection](docs/guide.md) for Intel and NVIDIA.
+- [x] Verify Balatro renderer strings on Intel integrated graphics and NVIDIA PRIME with an offscreen viewer and ordinary raster delivery.
+- [x] Revoke the link when the writer disconnects. Test a producer delayed past 500 ms and the first fresh spectator snapshot after recovery.
+- [x] Defer GPU offers while raster delivery is pending. Check [credit pressure](tests/test_server_pressure.c) after the spectator disconnects.
+- [x] Apply cached Wayland updates when inherited synchronization ends and preserve frame callback order under [software backpressure](tests/test_wl.c).
+- [x] Preserve paused pixels through a transient read failure and defer hidden callbacks until resume. Verify on Intel and NVIDIA with [live smoke](tools/bench/smoke-gpu.sh).
+- [x] Keep the last complete GPU image through rejected copies and retry committed pixels and commands together in software tests.
+- [ ] Verify on real drivers that failed imports and raster uploads preserve the last complete frame through expose, partial repair and retry. Compare with [renderer tests](tests/test_gui.c).
+- [x] Fix NVIDIA RGB to RGBA copy failures using an ES3 framebuffer blit. Verify offscreen playback and recovery on both Intel and NVIDIA.
+- [x] Exercise failed import and missing slot release in [live playback](tools/bench/smoke-gpu.sh). Require changing raster frames and a new activation after each fault.
+- [x] Relaunch an app on Intel → NVIDIA PRIME → Intel with one Intel viewer. Confirm raster motion through six real cross-device rejections. Exercise three injected failures in the [hybrid smoke test](tools/bench/smoke-hybrid.sh).
+- [x] Verify physical suspend and resume on a hybrid laptop with a live Intel GPU session and the desktop running.
+- [ ] Check long sessions, power use and return to idle on a physical hybrid laptop. Repeat suspend with the discrete card unavailable. Test the launcher with a working Kdenlive installation.
+
+#### Next graphics experiments, in priority order
+
+- [x] Compare immediate GPU copy against scheduled delivery in [30 pairs](docs/paper/bench-results/gpu-immediate.json). Keep scheduled delivery for now. Immediate copy improved p95 response from 64.3 to 54.8 ms but raised median response from 31.0 to 34.4 ms and idle p99 gaps from 73.3 to 77.2 ms.
+- [x] Keep the 16 ms scheduler. In [four traced Intel pairs](docs/paper/bench-results/gpu-absolute.json), [absolute 60 Hz deadlines](tools/bench/absolute-gpu.patch) raised median key response from 32.6 to 48.4 ms and p95 from 68.0 to 77.7 ms. Idle p95 gaps stayed near 34 ms.
+- [x] Compare the first four seconds with seconds 8–12 in [three Intel Helium trials](docs/paper/bench-results/gpu-startup.json) without input. The longest viewer gaps were 90–138 ms near one second and 35–54 ms in the later window.
+- [x] Match markers to GPU sequences and SDL presentations in [three startup traces](docs/paper/bench-results/gpu-startup-trace.json). Each peak included one repeated marker, then 72–83 ms from release receipt to the bridge commit timestamp of the next copied buffer. The changed pixel followed that commit in 4–5 ms.
+- [ ] **Startup stalls.** Align clocks and trace browser submissions, Wayland dispatch and all bridge commits, including buffers skipped before GPU copy. Collect decode and compositor timing to distinguish client pacing from dispatch or buffer selection before changing pacing. Keep [startup measurements](tools/bench/README.md#helium-startup-without-input) separate from longer settled runs.
+
+- [x] **Late repair.** Wait for the producer to retire the matching GPU link after repair. Check stale retirements, unused links and a stalled bridge with a paused spectator join.
+- [ ] **Measurement overhead.** Compare marker readback with passive presentation timestamps using the same playback and key schedule. Count capture calls, GPU copies and fallbacks during the measured interval separately from startup. Check other key rates and randomized phases against the 250 ms cadence.
+- [ ] **Frame pacing.** Trace video callbacks, Wayland commits, GPU copies, releases and presentation. Compare fixed and refresh-aligned scheduling using [LoopTailor](https://www.usenix.org/conference/nsdi25/presentation/li-yang). Measure uninterrupted playback and playback with input separately. Keep changes that reduce p95 gaps without increasing p95 input latency.
+- [ ] **Asynchronous GPU synchronization.** The diagnostic run measured p95 waits of 2.17 ms on the bridge and 1.95 ms on the viewer. If waits dominate on other devices, test [EGL native fences](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_native_fence_sync.txt) for copy completion and slot release. Try a second slot only if reuse stalls persist. Reject stale pixels or increased frame age. Retain synchronous and raster fallbacks.
+- [ ] **Real applications and hardware.** Repeat on local Balatro and YouTube in Helium at 1080p60. Use the physical measurement procedure below for input-to-photon timing. Verify raster recovery on unsupported hardware, resize, popups and device loss.
+- [ ] **Independent spectator delivery.** Keep local GPU presentation active while a read-only SSH viewer joins. Capture only when the spectator has credit. Keep its sequence and acknowledgments independent of the GPU base and invalidate old captures on resize or revocation. Compare local p95 input, compression time and remote frame age with shared raster replay before adding a worker. Verify the first image on paused joins, continued motion and recovery after a reader stall.
+- [ ] **Slow receivers.** Compare a CPU-limited SSH viewer with a bandwidth-limited one. Record decoder or tile processing time, ACK delay and queue depth before tuning spectator cadence, following [AFR](https://www.usenix.org/conference/nsdi23/presentation/meng).
+- [ ] **Adaptive remote video.** After measuring mixed playback, test [Salsify](https://www.usenix.org/conference/nsdi18/presentation/fouladi)-inspired per-frame bandwidth budgeting and negotiated low-delay encoding for sustained motion. Compare frame age, quality, CPU and bandwidth against SSH raster replay under varying link limits before changing transport. Preserve input, scene state and lossless replay for static content and peers without codec support.
+
 ### M7.1 physical and network checks
 
 - [ ] On the original Hyprland desktop load the [Foot profile](contrib/foot.lua). Check the 29 px font and 15 × 37 cells, Gogh colors, selection, block cursor and pointer hiding and restoration. Try each physical Ctrl key with Space then `c`. Check focus, Return to cancel the stop prompt with both sessions intact, then `y` to stop only the selected session.
 
-- [ ] Repeat the red/green full-screen workload with a physical key actuator and display sensor or high-speed camera. Record refresh rate, input and display timestamps, first key after idle and median and p95 over the same six warmups and 20 retained keys. Xvfb stops at framebuffer readback.
+- [ ] Repeat the red/green full-screen workload with a physical key actuator and display sensor or high-speed camera. Record refresh rate, input and display timestamps, first key after idle and median and p95 over the same six warmups and 20 retained keys. Check camera frame alignment and uncertainty using [Friston and Steed](https://veiv.cs.ucl.ac.uk/people/students/105-publications/publications-2014/408-measuring-latency-in-virtual-environments.html). Xvfb stops at framebuffer readback.
 
 - [ ] On a real WAN SSH host, open a terminal, add a second viewer, interrupt and restore connectivity, then check session identity, tab state, read-only behavior and continued input. Record path, RTT, recovery time and each viewer's traffic. Repeat with a slow peer. Local namespaces do not establish production reachability or recovery.
 

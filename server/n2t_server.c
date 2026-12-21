@@ -36,7 +36,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Raster replay stops between tiles at HIGH_WATER. Leave headroom for
+/* Raster replay checks its budget between tiles. Leave headroom for
  * control messages and retained draw lists already being encoded. */
 enum {
     SHM_ATTACH_BYTES = 34,
@@ -89,7 +89,7 @@ typedef struct {
 } n2t_desktop;
 
 typedef struct view {
-    uint32_t stream;
+    uint32_t stream, gpu_offer;
     room *room;
     n2t_attachment credit;
     bool writer, wanted, vote, reserved, fresh, blits, remap;
@@ -99,6 +99,9 @@ typedef struct view {
     unsigned count;
     uint64_t replay_seq, resume_after, draw_seq, focus_order;
     uint32_t offset;
+    int gpu_fd;
+    unsigned gpu_failures;
+    int64_t gpu_retry, gpu_started;
     n2t_scene_extent replay_size;
     n2t_surface_configure deferred_resize;
     n2t_scene_regions replay;
@@ -113,6 +116,8 @@ typedef struct owned {
     n2t_surface *surface;
     struct owned *next;
     int visibility;
+    uint32_t gpu_link;
+    bool gpu_wait;
 } owned;
 
 typedef struct lease {
@@ -160,7 +165,7 @@ typedef struct {
     n2t_session_launch launch;
     char *term_dir;
     history *continuation;
-    bool published;
+    bool published, allow_gpu;
 } process;
 
 struct room {
@@ -471,27 +476,138 @@ static void report(client *c, uint16_t op, int rc, bool fatal)
         c->closing = true;
 }
 
+static owned *surface_record(room *r, n2t_surface *f)
+{
+    owned *o = r->surfaces;
+    while (o->surface != f)
+        o = o->next;
+    return o;
+}
+
+static void stop_gpu(view *v)
+{
+    if (!v->gpu_fd)
+        return;
+    /* shutdown also revokes copies already queued or passed to the producer. */
+    shutdown(v->gpu_fd, SHUT_RDWR);
+    close(v->gpu_fd);
+    v->gpu_fd = 0;
+    owned *node = surface_record(v->room, v->surface);
+    /* A producer may already have retired the link before the viewer's ACK. */
+    if (node->gpu_link != v->gpu_offer) return;
+    /* An unsent producer descriptor cannot have carried any frames. */
+    client *owner = lookup(v->room->server, v->surface->owner_client_id);
+    if (owner)
+        for (unsigned i = 0; i < SHM_SLOTS; ++i)
+            if (owner->snapshots[i].id == v->gpu_offer && owner->snapshots[i].fd >= 0)
+                return;
+    node->gpu_wait = true;
+}
+
+#ifdef __linux__
+static publication *gpu_slot(client *c)
+{
+    if (c->dead || c->closing || c->last_snapshot == UINT32_MAX ||
+        outbox(c)->len >= HIGH_WATER || n2t_buf_reserve(outbox(c), 2 * (N2T_HEADER_SIZE + 4)))
+        return NULL;
+    for (unsigned i = 0; i < SHM_SLOTS; ++i)
+        if (!c->snapshots[i].id)
+            return &c->snapshots[i];
+    return NULL;
+}
+
+static void send_gpu_link(client *c, publication *p, uint32_t stream, int fd)
+{
+    uint32_t id = ++c->last_snapshot;
+    *p = (publication){.id = id, .stream = stream, .fd = fd, .start = outbox(c)->len};
+    uint8_t bytes[4];
+    int n = n2t_encode_gpu_link(bytes, sizeof bytes, &(n2t_gpu_link){id});
+    send_payload_flags(c, N2T_OP_GPU_LINK, N2T_FLAG_HAS_FD, stream, bytes, n, 0);
+    p->marker = outbox(c)->len;
+    /* Keep bytes after the descriptor marker so the outbox always drains it. */
+    n2t_gpu_ready ready = {id};
+    SEND(c, GPU_READY, stream, gpu_ready, &ready);
+    p->end = outbox(c)->len;
+}
+
+static void offer_gpu(client *c, view *v)
+{
+    n2t_surface *f = v->surface;
+    if (!(c->caps & N2T_CAP_GPU_LINK) || !v->acked || !f->committed.rgba ||
+        v->attachment->read_only || v->room->private_id || !v->stream ||
+        stream_mode(c, v) != N2T_VIEW_MODE_WRITER || !stream_visible(c, v))
+        return;
+    if (v->gpu_fd) {
+        struct pollfd p = {v->gpu_fd, 0, 0};
+        if (poll(&p, 1, 0) <= 0)
+            return;
+        stop_gpu(v);
+        /* Back off repeated import failures on incompatible devices. */
+        int64_t now = now_ms();
+        if (now - v->gpu_started >= 1000) v->gpu_failures = 0;
+        v->gpu_retry = now + (++v->gpu_failures >= 3 ? 30000 : 1000);
+    }
+    /* An ACK can free credit for the first raster the viewer needs for import. */
+    if (v->dirty || v->replay_seq || now_ms() < v->gpu_retry)
+        return;
+    client *owner = lookup(c->server, f->owner_client_id);
+    if (!owner || !(owner->caps & N2T_CAP_GPU_LINK))
+        return;
+    for (client *other = c->server->clients; other; other = other->next) {
+        view *s = find_view(other, f);
+        if (other != c && s && s->stream && stream_visible(other, s))
+            return;
+    }
+    owned *node = surface_record(v->room, f);
+    if (node->gpu_wait) return;
+    publication *a = gpu_slot(owner), *b = gpu_slot(c);
+    int pair[2];
+    if (!a || !b || n2t_socketpair(SOCK_SEQPACKET, pair, 1))
+        return;
+    int revoke = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
+    if (revoke < 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return;
+    }
+    v->gpu_fd = revoke;
+    v->gpu_started = now_ms();
+    send_gpu_link(c, b, v->stream, pair[1]);
+    send_gpu_link(owner, a, f->surface_id, pair[0]);
+    node->gpu_link = v->gpu_offer = a->id;
+}
+#endif
+
 static void update_visibility(room *r, n2t_surface *f)
 {
     client *owner = lookup(r->server, f->owner_client_id);
     if (!owner || !(owner->caps & N2T_CAP_VISIBILITY))
         return;
-    bool visible = false;
+    int visible = 0;
+    view *linked = NULL;
     for (client *c = r->server->clients; c; c = c->next) {
-        if (c->dead || c->closing)
-            continue;
         view *v = find_view(c, f);
-        if (v && v->stream && stream_visible(c, v)) {
-            visible = true;
-            break;
+        if (!v) continue;
+        /* A spectator can join before the disconnected writer is detached. */
+        bool shown = !c->dead && !c->closing && v->stream && stream_visible(c, v);
+        if (v->gpu_fd) {
+            if (!shown || stream_mode(c, v) != N2T_VIEW_MODE_WRITER)
+                stop_gpu(v);
+            else
+                linked = v;
+        }
+        if (shown) {
+            ++visible;
+            if (!(owner->caps & N2T_CAP_GPU_LINK)) break;
         }
     }
+    if (linked && visible != 1)
+        stop_gpu(linked);
+    visible = !!visible;
     /* Managed sessions cannot acquire their first lease until the root commits. */
     if (!visible && r->app && !r->app->committed && r->session->root_surface_id == f->surface_id)
         return;
-    owned *o = r->surfaces;
-    while (o->surface != f)
-        o = o->next;
+    owned *o = surface_record(r, f);
     if (o->visibility != visible) {
         o->visibility = visible;
         n2t_visibility_event m = {visible};
@@ -591,9 +707,18 @@ static void queue_commit(client *c, view *v, uint64_t seq)
     }
 }
 
+/* Yield sooner so spectator compression does not delay the active player. */
+static uint32_t replay_budget(const client *c)
+{
+    uint64_t caps = N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD;
+    return c->role == N2T_CLIENT_ROLE_SPECTATOR && (c->caps & caps) == caps
+               ? HIGH_WATER / 4 : HIGH_WATER;
+}
+
 static uint32_t tile_pixels(const client *c)
 {
-    uint32_t limit = c->limit < HIGH_WATER ? c->limit : HIGH_WATER;
+    uint32_t budget = replay_budget(c);
+    uint32_t limit = c->limit < budget ? c->limit : budget;
     return limit >= RASTER_TILE_OVERHEAD ? (limit - RASTER_TILE_OVERHEAD) / 4 : 0;
 }
 
@@ -868,7 +993,7 @@ static void replay_pixels(client *c, view *v)
     uint8_t *packed = NULL;
     /* Preserve the raw work budget even for highly compressible images. */
     size_t saved = 0;
-    while (!c->dead && !c->closing && replay_queued(c) + saved < HIGH_WATER) {
+    while (!c->dead && !c->closing && replay_queued(c) + saved < replay_budget(c)) {
         n2t_scene_rect rect = v->replay.rects[v->region];
         uint32_t y = v->offset / rect.w, x = v->offset % rect.w;
         if (y == rect.h) {
@@ -922,10 +1047,10 @@ static void replay_pixels(client *c, view *v)
     /* No pending plaintext across a yield, even for a partial record. */
     if (c->kind == N2T_CONN_CRYPTO)
         wrap_writer(c);
-    /* A short write already limits raw refills through HIGH_WATER. When
+    /* A short write already limits raw refills through the replay budget. When
      * compression saved most of the budget, wait for this batch's last
      * byte. Later control traffic must not move that boundary. */
-    if (v->replay_seq && saved >= HIGH_WATER / 2)
+    if (v->replay_seq && saved >= replay_budget(c) / 2)
         v->resume_after = c->written + outbox(c)->len;
     free(packed);
 }
@@ -1081,6 +1206,11 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
     uint16_t mode = stream_mode(c, v);
     if (!mode)
         return;
+    if ((v->dirty || (updates & SNAPSHOT)) && f->committed.rgba && v->room &&
+        surface_record(v->room, f)->gpu_wait) {
+        v->dirty = true;
+        return;
+    }
     /* A dirty preview borrows the latest committed scene until the queue drains. */
     if (c->desktop_pending || v->replay_seq || v->count >= v->attachment->max_in_flight ||
         v->count == WINDOW || outbox(c)->len >= HIGH_WATER ||
@@ -1176,6 +1306,9 @@ static int acknowledge(client *c, view *v, n2t_frame_ack *m)
         v->acked = true;
     }
     int rc = n2t_attachment_ack(v->attachment, m);
+#ifdef __linux__
+    if (!rc) offer_gpu(c, v);
+#endif
     if (!rc && v->dirty && stream_mode(c, v) != N2T_VIEW_MODE_PREVIEW)
         deliver(c, v, SNAPSHOT, NULL);
     return rc;
@@ -1277,6 +1410,7 @@ static int update_permissions(room *r, client *c, bool requested_ro)
             if (locked)
                 cancel_pointer(r, c, v);
             v->attachment->read_only = locked;
+            if (locked) stop_gpu(v);
         }
     }
     return n2t_sharing_set_client(&r->sharing, c->id, c->auth ? N2T_CLIENT_ROLE_VIEWER : c->role, locked, !locked);
@@ -1352,6 +1486,7 @@ static void release_buffers(room *r, n2t_surface *f)
 
 static void reset_delivery(client *c, view *v)
 {
+    stop_gpu(v);
     clear_replay(c, v);
     c->in_flight -= v->count;
     v->count = 0;
@@ -1385,6 +1520,7 @@ static int configure(room *r, n2t_surface *f, n2t_surface_configure *m)
             c->pressure_header.target_id == f->surface_id)
             c->pressure_resized = true;
         view *v = find_view(c, f);
+        if (v && changed_size) stop_gpu(v);
         if (v)
             v->draw_seq = 0;
         if (c->desktop) {
@@ -1606,7 +1742,7 @@ static uint64_t management_caps(client *);
 
 static void desktop_event(client *);
 
-int n2t_server_bind_producer(n2t_server *s, uint32_t session, pid_t child, n2t_transport *t)
+int n2t_server_bind_producer(n2t_server *s, uint32_t session, pid_t child, n2t_transport *t, bool allow_gpu)
 {
     if (!s || !t || child <= 0)
         return -EINVAL;
@@ -1616,6 +1752,7 @@ int n2t_server_bind_producer(n2t_server *s, uint32_t session, pid_t child, n2t_t
             app->producer && !app->producer->id) {
             n2t_transport_destroy(app->producer->transport);
             app->producer->transport = t;
+            app->allow_gpu = allow_gpu;
             return 0;
         }
     }
@@ -1719,6 +1856,18 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
                     supported |= g->caps & N2T_CAP_DESKTOP_LAYOUT;
             }
         }
+#ifdef __linux__
+        if (m.minor >= 2 && (m.caps & N2T_CAP_GPU_LINK) && (m.caps & supported & N2T_CAP_SHM) &&
+            !(m.caps & N2T_CAP_REMOTE_REPLAY) && n2t_transport_same_user(c->transport) &&
+            (!c->auth || (c->auth->grant.caps & N2T_CAP_GPU_LINK)) &&
+            (!c->producer || (c->producer->app && c->producer->app->allow_gpu)) &&
+            ((c->role == N2T_CLIENT_ROLE_PLUGIN && (m.caps & N2T_CAP_VISIBILITY) &&
+              (m.caps & N2T_CAP_GPU_REPAIR)) ||
+             (c->role == N2T_CLIENT_ROLE_VIEWER && (supported & N2T_CAP_SHM_REPLAY)))) {
+            supported |= N2T_CAP_GPU_LINK;
+            if (c->role == N2T_CLIENT_ROLE_PLUGIN) supported |= N2T_CAP_GPU_REPAIR;
+        }
+#endif
         c->caps = m.caps & supported;
         if (c->auth && c->auth->grant.desktop_view_id &&
             (!output(c) || (!c->auth->grant.preview_only && !c->auth->grant.desktop_ui &&
@@ -1916,6 +2065,8 @@ static int create_surface(room *r, client *c, n2t_surface_create m)
     node->surface->generation = ++c->server->last_generation;
     invalidate(r);
     node->visibility = -1;
+    node->gpu_link = 0;
+    node->gpu_wait = false;
     node->next = r->surfaces;
     r->surfaces = node;
     ++c->server->num_surfaces;
@@ -2100,6 +2251,18 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
     if (f->owner_client_id != c->id)
         return -EACCES;
     switch (h.opcode) {
+    case N2T_OP_GPU_RETIRED: {
+        DECODE(gpu_retired);
+        if (h.flags || !(c->caps & N2T_CAP_GPU_REPAIR) || !m.link_id || m.link_id > c->last_snapshot)
+            return -EPROTO;
+        owned *node = surface_record(r, f);
+        /* A revoked, unsent offer may arrive after its replacement was queued. */
+        if (node->gpu_link == m.link_id) {
+            node->gpu_wait = false;
+            node->gpu_link = 0;
+        }
+        return 0;
+    }
     case N2T_OP_SURFACE_DESTROY:
         if (len)
             return -EPROTO;
@@ -2919,7 +3082,7 @@ static size_t queued_frame_size(client *c, size_t pos, n2t_header *h, publicatio
     if (n2t_decode_header(h, n2t_buf_peek(b) + pos, left) != N2T_HEADER_SIZE ||
         h->payload_len > left - N2T_HEADER_SIZE)
         return 0;
-    if (h->opcode == N2T_OP_SHM_ATTACH) {
+    if (h->opcode == N2T_OP_SHM_ATTACH || h->opcode == N2T_OP_GPU_LINK) {
         for (unsigned i = 0; i < SHM_SLOTS; ++i) {
             publication *p = &c->snapshots[i];
             if (p->end && p->start == pos) {
@@ -5113,6 +5276,7 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
         return -EACCES;
     if (op >= N2T_OP_DESKTOP_OUTPUT_SIZE)
         return h.target_id || h.flags ? -EPROTO : desktop_request(c, op, p, len);
+    if (op == N2T_OP_GPU_LINK || op == N2T_OP_GPU_READY) return -EPROTO;
     if (op == N2T_OP_SHM_RELEASE) {
         DECODE(shm_release);
         if (h.flags || !(c->caps & N2T_CAP_SHM_REPLAY) || !m.buffer_id)
@@ -5635,6 +5799,8 @@ static bool flush(client *c, bool writable)
                 p->end = p->end > (size_t)n ? p->end - n : 0;
                 if (p->fd >= 0)
                     p->marker -= n;
+                if (!p->end && !p->bytes)
+                    retire_snapshot(c, p);
             }
             n2t_buf_consume(b, n);
             c->written += n;

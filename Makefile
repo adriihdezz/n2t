@@ -177,7 +177,7 @@ $(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test
 $(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
 
 FONTCONFIG_LIBS = $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null)
-SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 sdl3-ttf) $(FONTCONFIG_LIBS)
+SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 sdl3-ttf) $(FONTCONFIG_LIBS) $(GPU_VIEWER_LIBS)
 FONTCONFIG_STAMP := $(BUILD_DIR)/fontconfig.stamp
 $(FONTCONFIG_STAMP): FORCE
 	@mkdir -p $(@D)
@@ -263,6 +263,8 @@ WL_DMABUF_XML := $(wildcard $(WL_STABLE)/linux-dmabuf/linux-dmabuf-v1.xml)
 HAVE_WL_DMABUF := $(if $(WL_DMABUF_XML),$(shell $(PKG_CONFIG) --exists $(WL_DMABUF_PKGS) && echo yes))
 CONFIG_VARS += HAVE_WL_DMABUF
 ifdef HAVE_WL_DMABUF
+GPU_VIEWER_LIBS := $(shell $(PKG_CONFIG) --libs egl glesv2)
+$(RENDER_OBJS) $(OBJ_DIR)/gui/main.o: private DEP_CFLAGS += -DN2T_GUI_GPU_LINK $(shell $(PKG_CONFIG) --cflags egl glesv2 libdrm)
 $(WL_DIR)/linux-dmabuf-v1-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.c $(WL_DIR)/linux-dmabuf-v1-client.h: $(WL_DMABUF_XML)
 $(WL_DIR)/wl_dmabuf.o: $(WL_DIR)/linux-dmabuf-v1-protocol.h
 $(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/linux-dmabuf-v1-client.h

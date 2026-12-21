@@ -23,12 +23,13 @@ The test target checks the [archived path summaries](../../docs/paper/bench-resu
 traffic calculations, burst and snapshot checks, replay timing and input
 probes, per-commit sizes and both P7.2 tables. Exact archived Zstd sizes
 require the recorded library version. For live text replay and corruption
-checks, install Neovim and run with the archived font. Set `ghostty` to
-the absolute prefix so the temporary build can load the shared library.
+checks, install Neovim and run with the archived font. The temporary
+build links its runtime library directory to the selected Ghostty prefix.
+The runner fixes the viewer grid at 10 × 18 and ignores inherited theme
+and live configuration overrides so the 14 px fixture renders consistently.
 
 ```sh
 ghostty="$PWD/build/ghostty-vt"
-export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 P72_TEXT=1 make test-bench-native BENCH_GHOSTTY="$ghostty"
 ```
 
@@ -44,12 +45,10 @@ font. The runner builds the peers, server and plugins in a private temporary
 directory. It uses a Unix socket and loopback TCP for standard trials.
 SSH trials use the current user, private ephemeral keys, a local OpenSSH
 daemon in inetd mode, and a bridge. They need ssh, ssh-keygen and sshd.
-Set `ghostty` to the absolute prefix. The temporary build needs
-`LD_LIBRARY_PATH` to find the shared library at runtime.
+Set `ghostty` to the absolute prefix.
 
 ```sh
 ghostty="$PWD/build/ghostty-vt"
-export LD_LIBRARY_PATH="$ghostty/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 build/bench/run --ghostty-prefix "$ghostty" --actions 3 --warmup 1 --repeats 1 --output /tmp/n2t-trials
 build/bench/run --ghostty-prefix "$ghostty" --ssh --output /tmp/n2t-ssh-trials
 ```
@@ -277,3 +276,215 @@ supervisor bypasses cleanup.
 Use `baseline` for direct Xlib, `local` for SDL and a PTY, `idle` for viewer
 CPU after settling and `ssh` for the bridge. Report the first key after idle
 separately. Xvfb readback excludes physical display latency.
+
+## Local GPU link and key response
+
+[smoke-gpu.sh](smoke-gpu.sh) runs a private server, Wayland bridge and
+offscreen GLES viewer at 1920×1080. It needs SDL3 development files and
+compatible EGL devices for DMA-BUF sharing. On the Intel/Mesa test host
+we set `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`
+in the environment. The smoke test checks changing pixels without bridge
+readbacks, the first marker seen by a late read-only viewer on a paused image,
+raster delivery during motion and a fresh GPU activation after disconnect.
+The join includes a one-second bridge stall and a failed read. The test
+then simulates texture allocation failure, fails one viewer import and
+drops one release. Each fault must
+trigger bridge readback, changing viewer pixels and a fresh GPU activation.
+The `--keys` build omits fault injection. To exercise NVIDIA on a hybrid
+host with the corresponding GLVND file, set
+`__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json`
+for the entire smoke command. This tests matching devices. Offloading only
+the application exercises a different path.
+
+```sh
+make -j4 build/n2t-server build/n2t-wl build/n2t-gui build/probe-wl.so
+bash tools/bench/smoke-gpu.sh
+for link in 0 1; do
+  N2T_GPU_LINK=$link bash tools/bench/smoke-gpu.sh --keys > "marker-$link.log"
+done
+```
+
+For Helium, put [playback.html](playback.html) next to a local VP9 clip.
+The benchmark launches `helium` from PATH with a fresh temporary profile.
+
+```sh
+video=$(mktemp -d)
+cp tools/bench/playback.html "$video/"
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 4 -c:v libvpx-vp9 \
+  -b:v 6M -deadline realtime -cpu-used 8 -row-mt 1 -threads 3 -an "$video/clip.webm"
+results=$(mktemp -d)
+echo "Results in $results"
+for pair in {1..30}; do
+  for link in $((1-pair%2)) $((pair%2)); do
+    run="$results/$pair-$link"
+    status=0
+    N2T_GPU_LINK=$link N2T_BENCH_PLAYBACK="$video/playback.html" \
+      bash tools/bench/smoke-gpu.sh --keys > "$run.out" 2> "$run.err" || status=$?
+    echo "$pair $link $status" >> "$results/status"
+  done
+done
+rm "$video/clip.webm" "$video/playback.html"
+rmdir "$video"
+```
+
+To repeat the [immediate-copy comparison](../../docs/paper/bench-results/gpu-immediate.json),
+use two builds of the same revision, one with [the scheduling patch](immediate-gpu.patch)
+applied via `git apply tools/bench/immediate-gpu.patch` in a separate checkout.
+Keep `N2T_GPU_LINK=1` in both arms. Pass the corresponding absolute build
+directory after `--keys`, alternating the order as above. Arm 0 uses the
+standard scheduler and arm 1 the patched bridge. Capture stderr and time
+the full harness, including its compiler and child processes.
+
+The SDL marker receives F4 on the first frame and after each response.
+For Helium, a separate SDL thread sends 22 alternating R/G keys every
+250 ms starting three seconds after the first valid marker. The probe
+prints `schedule first_deadline_ns period_ns`. A missing response by the
+next deadline or an unexpected color transition fails the run. Keep failed
+runs in the report and compare only complete pairs. Check GPU activations
+in stderr (zero for raster, one expected for GPU). A single activation
+does not establish that every sampled frame used the GPU.
+
+Each `frame sample_ns blue_counter red` records a changed counter.
+Each `key start_ns sample_ns` times SDL injection through the first
+matching pixel read before presentation. The probe samples two pixels
+for SDL and the center pixel for Helium. Readback may stall rendering.
+These times exclude physical input, scanout and panel response.
+
+Drop six warmups per run to retain 20 SDL or 16 Helium keys. For example,
+`awk '$1 == "key" && ++n > 6 {print ($3-$2)/1e6}' "$results/1-1.out"`
+prints milliseconds. Compare injection time with its scheduled deadline
+separately. For Helium, include consecutive marker gaps with both ends
+inside the same window relative to the first deadline. Use [−2, 0) seconds
+for idle playback and [1.5, 5.5) for measured input in both arms. Never
+join runs. Pool samples for the median and nearest-rank p95 and check
+the direction of change per pair. The [earlier trials](../../docs/paper/bench-results/gpu-final.json)
+waited for the preceding response before scheduling another key.
+
+For timing diagnostics, repeat one GPU run with `N2T_GPU_TRACE=1` and
+filter stderr for lines beginning with `N2T_GPU_TRACE `. Tracing adds I/O.
+Match bridge (`wl`) and viewer (`gui`) records by sequence and base within
+a single link. Stream IDs may differ across peers. All timestamps use
+CLOCK_MONOTONIC nanoseconds. The probe's SDL ticks have a separate origin.
+The bridge records buffer retention during commit, copy start, send,
+callback dispatch completion and release receipt. Both sides include
+the blocking `finish_ns` in `copy_ns`. The bridge's `slot_ns` spans send
+through release receipt. The viewer records the start and duration of
+the release call. A `present` record covers the next SDL presentation call
+for the batch, including any probe readback. It cannot establish scanout.
+
+### Helium startup without input
+
+With the clip and page above, run this before removing `$video`. Use the
+same lock path for all GPU experiments on the host.
+
+```sh
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+for trial in 1 2 3; do
+  N2T_GPU_LINK=1 N2T_BENCH_PLAYBACK="$video/playback.html" \
+    flock -x /tmp/n2t-gpu.lock bash tools/bench/smoke-gpu.sh --startup build \
+    > "$results/startup-$trial.out" 2> "$results/startup-$trial.err" || break
+done
+```
+
+`--startup` uses a fresh profile and no keys. It requires at least 12 s
+of both viewer and browser samples. After the usual `frame` rows it prints
+`callback elapsed_ms presentedFrames totalVideoFrames droppedVideoFrames`
+from Helium's video frame callback and `getVideoPlaybackQuality()`.
+Logging and pixel reads add overhead. Drops include playback losses and
+cannot isolate decoder failures.
+
+Compare [startup and settled playback](../../docs/paper/bench-results/gpu-startup.json)
+in [0, 4) and [8, 12) seconds. Zero each stream at its own first sample.
+This excludes launch to first pixel and does not synchronize clocks.
+Keep consecutive gaps with both ends in the window. Report maximum and
+nearest-rank p95 in ms, and gap count divided by summed gap seconds for Hz.
+Subtract quality counters at the first callbacks at or after each boundary.
+Cold here means a new process and profile. System caches may be warm.
+
+To repeat the [traced trials](../../docs/paper/bench-results/gpu-startup-trace.json),
+apply `git apply tools/bench/startup-trace.patch` in a separate checkout.
+Repeat the startup loop with `N2T_GPU_TRACE=1` and a fresh results directory.
+The harness compiles the patched probe and includes its records in stderr.
+
+Find the largest changed-marker gap wholly inside [0, 4) seconds. Match
+each endpoint to `SYNC lo_ns sdl_ns hi_ns blue` by SDL ticks and blue.
+Use the midpoint of that sample's CLOCK_MONOTONIC bracket for its time
+on the GPU timeline. For intervening repeats use `PIX mono_ns r g b`.
+Require one viewer copy and one pixel per presentation and check that
+the pixel falls inside the recorded presentation interval. Join consecutive
+copies to bridge records as above. Compare browser callbacks by marker ID
+before the blue byte wraps. Browser timestamps have a separate origin.
+
+## Local browser animation and video
+
+The same private Xvfb probe runs a 960×640 animated canvas or a 1920×1080
+viewport with `--hd`. Build the desired bridge. The canvas needs LuaSocket
+to serve [animation.lua](animation.lua) on loopback. Use `--browser web`
+for the [sandboxed CEF plugin](../../plugins/web/README.md) or `wl` and
+`x11` for Chromium. The latter accept an absolute `--chromium` executable
+path and an optional local WebM clip. Each launch uses a temporary profile.
+
+```sh
+make -j4 bench-visible build/n2t-wl GHOSTTY="$PWD/build/ghostty-vt"
+build/bench/visible local --browser wl --samples 20
+clip=$(mktemp --suffix=.webm)
+ffmpeg -y -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 4 -c:v libvpx-vp9 \
+  -b:v 6M -deadline realtime -cpu-used 8 -row-mt 1 -threads 3 -an "$clip"
+build/bench/visible local --browser wl --hd --samples 16 \
+  --chromium "$(command -v helium)" --video "$clip"
+rm -- "$clip"
+```
+
+The center marker alternates red and green in response to XTEST keys.
+Its blue byte advances with the canvas frame or the [video callback](playback.html)
+counter. The player runs muted and loops. After six warmups, the probe checks
+each expected response and polls during 50–70 ms pauses. `visible_fps` counts
+observed counter transitions over elapsed time. `gap_p95_ms` measures the
+long gaps between those observations. Sampling can miss frames. A video
+callback marker measures the page update accompanying playback and cannot
+count decoded video frames or measure panel scanout. Compare the same clip,
+viewport and renderer in alternating order. Browser trials extend the timeout
+by 20 seconds plus 400 ms per key.
+
+### Simultaneous SSH spectator
+
+Add `--spectator` to a local browser run to start a second private Xvfb
+and a read-only viewer of the same session through the benchmark's SSH
+pipe. The command needs the [terminal probe's SSH prerequisites](#terminal-key-to-visible-pixel).
+
+```sh
+build/bench/visible local --browser wl --hd --samples 12 --spectator
+```
+
+The probe waits for the green marker on both displays. It times the
+response on the local one, sampling the other at intervals of at least
+4 ms. `spectator_fps` and `spectator_gap_p95_ms` describe changes in that
+viewer's blue frame counter. A stalled spectator fails the run. The two
+X servers, encryption and both viewers share the test CPU. There is no WAN
+delay. Compare alternating builds using the same polling settings.
+
+### GPU transfer experiment
+
+```sh
+make bench-gpu
+EGL_PLATFORM=surfaceless build/bench/gpu
+```
+
+This optional Linux test requires SDL3 offscreen GLES, jsoncpp, EGL,
+single-plane DMA-BUF export via EGL_MESA_image_dma_buf_export and import
+with modifiers. A missing extension fails the probe without affecting
+normal builds. On a hybrid Mesa/GLVND host the test can select Mesa for
+one command by setting `__EGL_VENDOR_LIBRARY_FILENAMES` to its vendor JSON.
+
+Two processes on the same GPU use a 1920 × 1080 test pattern. The producer
+either reads pixels into shared CPU memory for SDL upload or copies to a
+reusable GPU texture. It exports the texture once through an n2t Unix
+socketpair. The receiver imports it once, wraps it with SDL and rebinds
+the image after each GPU write. Timing includes capture, the ready message,
+SDL drawing and GPU completion. The viewer checks asymmetric corner colors
+and releases the slot before reuse, outside the timer. Eight warmups precede
+64 samples per path in ABBA order. The JSON reports microseconds.
+
+The forked pair trusts each other and uses one slot with synchronous
+completion. The test excludes app rendering, server replay, remote capture
+and display scanout. The private exchange is confined to this benchmark.

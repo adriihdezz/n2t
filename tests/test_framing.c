@@ -215,6 +215,7 @@ static void test_header_rules(void)
         {N2T_OP_DRAW_LIST, N2T_FLAG_COMPRESSED_LZ4},
         {N2T_OP_DRAW_LIST, N2T_FLAG_ZSTD_PREFIX},
         {N2T_OP_RASTER_TILE, N2T_FLAG_COMPRESSED_ZSTD | N2T_FLAG_ZSTD_PREFIX},
+        {N2T_OP_GPU_LINK, 0}, {N2T_OP_GPU_READY, N2T_FLAG_HAS_FD},
         {N2T_OP_SHM_ATTACH, 0}, {N2T_OP_PING, N2T_FLAG_HAS_FD}
     };
     n2t_frame_writer w;

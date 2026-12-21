@@ -443,9 +443,9 @@ static int loop(int signals) {
             delay = refresh || elapsed >= interval ? 0 : (int)(interval - elapsed);
         }
         if (!delay) {
+            last = now_ms();
             if ((rc = render())) return rc;
             refresh = false;
-            last = now_ms();
             delay = -1;
         }
         struct pollfd fds[] = {{ConnectionNumber(dpy), POLLIN, 0}, {n2t_client_fd(client), POLLIN, 0},

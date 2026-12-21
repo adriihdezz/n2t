@@ -36,7 +36,8 @@ The #link("../../docs/product.md")[desktop service] builds on the
 version 1.0 surface, input, in-session composition and retained delivery
 operations. Version 1.1 adds optional destination-scoped catalog, lease,
 session and continuation operations. Version 1.2 adds per-viewer desktops,
-source-specific input, optional draw prefixes and local SHM replay.
+source-specific input, optional draw prefixes, local SHM replay and
+an optional local GPU link.
 Use only negotiated operations within the connection’s grant.
 Plugin installation, shortcut registration and the
 bundled SDL viewer’s private tab coordination remain outside this wire
@@ -96,13 +97,13 @@ its last field.
  Mask     Name               Use
  0x0001   COMPRESSED_LZ4     One LZ4 block in RASTER_TILE.pixels
  0x0002   COMPRESSED_ZSTD    RASTER_TILE pixels or DRAW_LIST replay
- 0x0004   HAS_FD             Unix descriptor after SHM_ATTACH
+ 0x0004   HAS_FD             Descriptor after SHM_ATTACH or GPU_LINK
  0x0008   END_OF_FRAME       Marks FRAME_COMMIT
  0x0010   ZSTD_PREFIX        Base sequence for Zstd DRAW_LIST
 ```
 
 Set only flags applicable to the opcode. Set HAS_FD on SHM_ATTACH
-and END_OF_FRAME on FRAME_COMMIT. The server and native SDK
+and GPU_LINK. Set END_OF_FRAME on FRAME_COMMIT. The server and native SDK
 reject a missing END_OF_FRAME on a commit or its presence
 on any other opcode. COMPRESSED_LZ4 and COMPRESSED_ZSTD are
 mutually exclusive and each requires its matching capability.
@@ -221,6 +222,12 @@ uses a Boolean read_only field.
     buffer_id:u32 x:i32 y:i32 w:u32 h:u32 sequence:u64
  0x0207  SHM_RELEASE  surface
     buffer_id:u32
+ 0x0208  GPU_LINK  surface
+    link_id:u32
+ 0x0209  GPU_READY  surface
+    link_id:u32
+ 0x020a  GPU_RETIRED  surface
+    link_id:u32
 ```
 
 Owners send drawing, raster, shared-memory submissions and
@@ -228,6 +235,9 @@ commits. The server sends raster, drawing and commits to
 viewers, and SHM_RELEASE to the submitting owner. Viewers
 send FRAME_ACK to the server. With SHM_REPLAY the server can also
 send SHM_ATTACH and SHM_DAMAGE and the viewer sends SHM_RELEASE.
+Only the server sends GPU_LINK and GPU_READY, in pairs to the
+owner and viewer as described in @gpu-link. Only the owner sends
+GPU_RETIRED to the server.
 Ordinary surface owners do not receive FRAME_ACK. For an authorized private desktop UI stream,
 the server forwards a validated viewer FRAME_ACK to the owning
 producer, replacing the output-local stream ID with the producer’s
@@ -786,10 +796,14 @@ CAPABILITIES.
 0x200000 ZSTD_PREFIX     requires DRAW_LIST, ZSTD, DRAW_ZSTD
 0x400000 SHM_REPLAY      requires SHM, excludes REMOTE_REPLAY
 0x800000 VISIBILITY      PLUGIN only
+0x1000000 GPU_LINK       trusted local PLUGIN or VIEWER
+0x2000000 GPU_REPAIR     trusted local PLUGIN with GPU_LINK
 ```
 
 At minor zero both peers MUST omit the seven management bits.
-Below minor two omit the three desktop bits and VISIBILITY. INPUT_CONTEXT
+Below minor two omit the three desktop bits, VISIBILITY, GPU_LINK and GPU_REPAIR.
+GPU_LINK requires SHM and excludes REMOTE_REPLAY. It also requires
+VISIBILITY and GPU_REPAIR for a PLUGIN or SHM_REPLAY for a VIEWER. INPUT_CONTEXT
 requires a PLUGIN and at least 14 payload octets. DESKTOP_OUTPUT
 requires an admitted VIEWER or SPECTATOR. DESKTOP_LAYOUT requires
 a bound PLUGIN. For minor one and later, intersect the offer with the implementation and
@@ -987,7 +1001,9 @@ Viewers MUST retain pixels outside the delivered rectangles.
 For inline delivery the server splits each region into tightly
 packed RGBA8 tiles with stride four times tile width. The raw payload, including
 26 octets of tile metadata, fits the smaller of the peer limit
-and 1 MiB. One pixel requires at least 30 octets. The server
+and the replay budget. The reference server uses 256 KiB for
+SPECTATOR connections with both REMOTE_REPLAY and ZSTD and
+1 MiB otherwise. One pixel requires at least 30 octets. The server
 can split a retained draw list only at command boundaries where
 the clip stack is empty. If it cannot fit a tile or a balanced
 command group, it sends ERROR and closes that viewer connection.
@@ -1020,9 +1036,10 @@ and MUST decode flagged pixels to exactly stride times h octets.
 These thresholds are sender policy. They do not change frame
 credit, ACKs or commit ordering. Between tiles the reference
 server adds the pixel bytes saved during this replay call to
-queued output when testing the 1 MiB high-water mark. This
-limits work per call even for highly compressible rasters.
-If a paused replay saved at least 512 KiB in that call, it waits
+queued output when testing the replay budget. This limits
+work per call even for highly compressible rasters. The general
+1 MiB output high-water mark remains unchanged.
+If a paused replay saved at least half its budget in that call, it waits
 until the transport accepts output through the end of that batch
 before resuming. This requires no additional viewer ACK.
 
@@ -1229,6 +1246,76 @@ server-wide. Smaller updates, unavailable resources and ineligible
 connections use inline tiles. Viewers MUST accept either path
 when SHM_REPLAY is negotiated.
 
+=== Local GPU link <gpu-link>
+
+GPU_LINK allows a trusted producer and viewer to exchange mutable
+DMA-BUFs directly. Both peers MUST opt in independently on direct
+same-UID Unix connections. Any applicable grant must permit GPU_LINK.
+The managed Linux desktop requests this capability by default for
+the standard Wayland bridge and a compatible local native viewer.
+`N2T_GPU_LINK=0` disables it. Standalone peers opt in with `N2T_GPU_LINK=1`.
+Enable this only when all eligible peers are trusted. A UID check
+alone cannot isolate applications running as the same user. The
+server cannot inspect these buffers or revoke descriptors already
+delivered over the private socket.
+
+After a viewer acknowledges a raster frame, the server MAY create a
+nonblocking Unix SOCK_SEQPACKET pair for that surface. The reference
+server requires exactly one visible viewer in writer mode and
+excludes read-only attachments and private desktop UI surfaces.
+It sends one endpoint to each peer, targeting the owner's surface ID
+and the viewer's stream ID respectively.
+
+On each connection, send GPU_LINK with a nonzero connection-local
+link_id and HAS_FD. Follow it with the zero marker and exactly one
+SCM_RIGHTS socket descriptor as in @shm-marker, then immediately
+send GPU_READY with zero flags, the same target and the same link_id.
+IDs on opposite ends may differ. An unsolicited GPU_READY, an
+intervening frame or a mismatch is a protocol error. Neither message
+consumes frame credit or requires SHM_RELEASE.
+
+The private socket uses the native Linux ABI shared by the two peers.
+Each producer packet carries one `n2t_gpu_frame` from
+`libn2t/n2t_gpu_link.h` and one SCM_RIGHTS DMA-BUF descriptor in
+the same sendmsg, without an n2t header or marker.
+
+```
+ base_sequence:u64 modifier:u64 sequence:u32
+ x:u32 y:u32 width:u32 height:u32 format:u32 stride:u32 offset:u32
+```
+
+The bridge finishes a dedicated GPU copy before sending it. Each
+packet replaces the same rectangle in surface pixels, preserving
+pixels outside it. Use one DRM_FORMAT_ABGR8888 plane with an explicit
+supported modifier, byte stride and byte offset. Check the allocation
+extent and surface bounds before import. Width and height must each
+be in 1 through 32767 with at most 16777216 pixels in total.
+
+The nonzero base_sequence identifies the last ordinary FRAME_COMMIT.
+The viewer waits for that commit and MUST discard a packet if a
+newer commit has arrived. The independent sequence starts at one
+and increases without wrapping. Allow one packet in flight. After
+finishing its copy into private storage, the viewer returns just the
+matching native u32 sequence in one packet. This releases the slot
+for reuse and conveys no presentation timestamp.
+
+The server retains the ordinary raster while GPU updates bypass it.
+It shuts down the link on loss of visibility or writer access,
+resize, detach or a second visible viewer. On link loss, invalid
+packets, incompatible content, import failure or release timeout
+(250 ms in the bridge), retire the link and resume ordinary delivery.
+After sending GPU updates the producer MUST restore the full current
+raster before resuming incremental updates. After the final repair commit on the same
+connection, the producer MUST send GPU_RETIRED with its own link ID.
+For an unused link send GPU_RETIRED immediately on close. A producer
+without GPU_REPAIR must decline the link and continue raster delivery.
+After revocation the server defers initial replay and new offers for
+that surface until it receives the matching retirement. An unsent
+descriptor or an already retired link needs no wait. A retirement for
+an older link cannot release a newer wait. A stalled producer can
+delay a join indefinitely. Peers MUST continue
+to support ordinary raster delivery regardless of link availability.
+
 == SSH Forwarding
 
 The native SDK runs OpenSSH with `-T` and `BatchMode=yes`,
@@ -1240,7 +1327,7 @@ Unix connection to the server and forwards bytes in both
 directions. Across the bridge the server sees the bridge's
 Unix peer credentials. The bridge carries no remote identity
 metadata or file descriptors. Peers on this binding MUST omit
-SHM and SHM_REPLAY even though the local socket can pass
+SHM, SHM_REPLAY and GPU_LINK even though the local socket can pass
 descriptors. See @RFC4254 and @Relays.
 
 The native GUI offers REMOTE_REPLAY and DRAW_ZSTD with ZSTD
@@ -1258,7 +1345,7 @@ by server configuration and the client API. Neither endpoint
 detects or falls back to the other mode. The server uses plain
 TCP when encryption is unconfigured. Plain TCP supplies no
 transport authentication, confidentiality or integrity. Both
-modes omit SHM and SHM_REPLAY.
+modes omit SHM, SHM_REPLAY and GPU_LINK.
 
 The encrypted listener requires both a static key file and a
 32-octet pre-shared key (PSK), configured with `--crypto-key`
@@ -1350,8 +1437,8 @@ frames separately @RFC6455. They reject text, a short message
 or extra n2t data within a message. During reassembly each
 data fragment's declared length must fit the remaining budget
 of 12 octets plus the applicable payload limit, less data
-already accumulated. WebSocket endpoints omit SHM, SHM_REPLAY
-and HAS_FD. The upgrade has an 8 KiB HTTP header limit
+already accumulated. WebSocket endpoints omit SHM, SHM_REPLAY,
+GPU_LINK and HAS_FD. The upgrade has an 8 KiB HTTP header limit
 and selects no extension or subprotocol.
 
 The native SDK supports `ws://` and preserves bytes read

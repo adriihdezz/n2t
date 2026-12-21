@@ -61,6 +61,14 @@ static n2t_wl_dmabuf *gpu;
 static uint64_t sequence;
 static pixman_image_t *canvas;
 static Region dirty;
+#ifdef N2T_WL_HAVE_DMABUF
+enum { GPU_RELEASE_MS = 250 };
+static int gpu_socket = -1;
+static n2t_gpu_frame sent;
+static bool waiting_release, restore_snapshot;
+static uint32_t sent_at, gpu_link_id;
+static n2t_wl_gpu_trace gpu_times, *gpu_trace;
+#endif
 static struct {
     pixman_image_t *image;
     pixman_box32_t remaining;
@@ -269,6 +277,30 @@ static int fatal(const char *reason, int rc) {
     return rc;
 }
 
+#ifdef N2T_WL_HAVE_DMABUF
+static void retire_gpu_link(void) {
+    if (!gpu_link_id) return;
+    int rc = n2t_client_gpu_retired(client, target, gpu_link_id);
+    if (rc) failure = fatal("GPU retirement", rc);
+    gpu_link_id = 0;
+}
+
+static void close_gpu_link(void) {
+    if (gpu_socket < 0) return;
+    shutdown(gpu_socket, SHUT_RDWR);
+    close(gpu_socket);
+    gpu_socket = -1;
+    waiting_release = false;
+    n2t_wl_dmabuf_retire(gpu);
+    if (sent.sequence) {
+        /* Repair the server's last CPU image even when a static app is paused. */
+        restore_snapshot = true;
+        pixman_region32_union_rect(&dirty, &dirty, 0, 0, width, height);
+        sent = (n2t_gpu_frame){0};
+    } else retire_gpu_link();
+}
+#endif
+
 static void resize(uint32_t w, uint32_t h) {
     if (canvas && w == (unsigned)width && h == (unsigned)height) return;
     if (!extent(w, h)) { failure = fatal("resize", -EINVAL); return; }
@@ -279,6 +311,9 @@ static void resize(uint32_t w, uint32_t h) {
         raster.x = 0;
     }
     if (canvas) {
+#ifdef N2T_WL_HAVE_DMABUF
+        close_gpu_link();
+#endif
         pixman_image_unref(canvas);
         pixman_region32_union_rect(&dirty, &dirty, 0, 0, w, h);
     }
@@ -297,6 +332,7 @@ typedef struct {
     struct wl_listener lost;
     struct wl_shm_buffer *shm;
     n2t_wl_buffer *dma;
+    unsigned long long commit_ns;
 } Backing;
 
 static void lost_backing(struct wl_listener *listener, void *resource) {
@@ -320,9 +356,9 @@ static void release_backing(pixman_image_t *image, void *data) {
     free(b);
 }
 
-static void acquire_pixels(pixman_image_t *image) {
+static bool acquire_pixels(pixman_image_t *image) {
     Backing *b = pixman_image_get_destroy_data(image);
-    if (!b) return;
+    if (!b) return true;
     int w = pixman_image_get_width(image), h = pixman_image_get_height(image);
     uint32_t *dst = pixman_image_get_data(image);
     if (b->shm) {
@@ -334,21 +370,23 @@ static void acquire_pixels(pixman_image_t *image) {
 #ifdef N2T_WL_HAVE_DMABUF
     } else if (n2t_wl_dmabuf_read(gpu, b->dma, 0, 0, w, h, dst, w, NULL)) {
         n2t_log_msg(N2T_LOG_ERROR, "DMA-BUF read failed for %dx%d buffer", w, h);
-        memset(dst, 0, (size_t)w * h * 4);
+        return false;
 #endif
     }
     pixman_image_set_destroy_function(image, NULL, NULL);
     release_backing(image, b);
+    return true;
 }
 
-static void paint(Surface *s, pixman_box32_t b) {
+static bool paint(Surface *s, pixman_box32_t b) {
     Surface *c;
-    wl_list_for_each(c, &s->children, link) if (c->mapped && c->below) paint(c, b);
+    wl_list_for_each(c, &s->children, link)
+        if (c->mapped && c->below && !paint(c, b)) return false;
     int x = b.x1 > s->x ? b.x1 : s->x, y = b.y1 > s->y ? b.y1 : s->y;
     int right = b.x2 < s->x + s->w ? b.x2 : s->x + s->w;
     int bottom = b.y2 < s->y + s->h ? b.y2 : s->y + s->h;
     if (x < right && y < bottom) {
-        acquire_pixels(s->image);
+        if (!acquire_pixels(s->image)) return false;
         /* Pixman can skip composites whose source extent reaches 32767. */
         pixman_transform_t transform = s->transform;
         for (int i = 0; i < 2; i++) {
@@ -358,7 +396,9 @@ static void paint(Surface *s, pixman_box32_t b) {
         pixman_image_set_transform(s->image, &transform);
         pixman_image_composite32(PIXMAN_OP_OVER, s->image, NULL, canvas, 0, 0, 0, 0, x, y, right - x, bottom - y);
     }
-    wl_list_for_each(c, &s->children, link) if (c->mapped && !c->below) paint(c, b);
+    wl_list_for_each(c, &s->children, link)
+        if (c->mapped && !c->below && !paint(c, b)) return false;
+    return true;
 }
 
 static int write_shm(int fd, const void *data, size_t size, off_t offset) {
@@ -406,14 +446,94 @@ static int send_tile(void) {
     return n2t_client_frame_commit(client, target, ++sequence);
 }
 
+/* A decoration outside the damage need not force a full composite. */
+static bool single_layer(struct wl_list *layers, pixman_box32_t b, Surface **only) {
+    Surface *s;
+    wl_list_for_each(s, layers, link) {
+        if (!s->mapped) continue;
+        if (s->x < b.x2 && s->y < b.y2 && s->x + s->w > b.x1 && s->y + s->h > b.y1) {
+            if (*only) return false;
+            *only = s;
+        }
+        if (!single_layer(&s->children, b, only)) return false;
+    }
+    return true;
+}
+
+static bool compose(pixman_box32_t b) {
+    pixman_image_fill_boxes(PIXMAN_OP_SRC, canvas, &(pixman_color_t){0}, 1, &b);
+    Surface *s;
+    wl_list_for_each(s, &roots, link) if (s->mapped && !paint(s, b)) return false;
+    return true;
+}
+
+#ifdef N2T_WL_HAVE_DMABUF
+static bool send_gpu_frame(Surface *s) {
+    Backing *b = pixman_image_get_destroy_data(s->image);
+    if (!b || !b->dma || s->x < 0 || s->y < 0 || s->x + s->w > width || s->y + s->h > height)
+        return false;
+    Surface *only = NULL;
+    pixman_box32_t layer = {s->x, s->y, s->x + s->w, s->y + s->h};
+    if (!single_layer(&roots, layer, &only) || only != s) return false;
+    n2t_gpu_frame f = {.sequence = sent.sequence + 1, .base_sequence = sequence,
+                       .x = s->x, .y = s->y, .width = s->w, .height = s->h};
+    if (!f.sequence || (sent.sequence && (sent.x != f.x || sent.y != f.y ||
+        sent.width != f.width || sent.height != f.height))) return false;
+    Backing *copy = calloc(1, sizeof *copy);
+    if (!copy) return false;
+    int fd = n2t_wl_dmabuf_copy(b->dma, &f, &copy->dma, gpu_trace);
+    if (gpu_trace) gpu_trace->send = n2t_gpu_now_ns();
+    int rc = fd < 0 ? fd : n2t_gpu_send(gpu_socket, &f, fd);
+    if (rc) {
+        n2t_log_msg(N2T_LOG_WARN, "GPU transfer unavailable: %s", strerror(-rc));
+        release_backing(NULL, copy);
+        close_gpu_link();
+        return false;
+    }
+    /* Return the app buffer immediately. Read our copy only on CPU fallback. */
+    if (gpu_trace) {
+        gpu_trace->commit = copy->commit_ns = b->commit_ns;
+        gpu_trace->early = early_frame;
+    }
+    pixman_image_set_destroy_function(s->image, release_backing, copy);
+    release_backing(NULL, b);
+    if (!sent.sequence) n2t_log_msg(N2T_LOG_INFO, "GPU transfer %ux%u", f.width, f.height);
+    sent = f;
+    sent_at = now();
+    waiting_release = true;
+    return true;
+}
+#endif
+
+enum { RETRY_READ = 1, READ_RETRY_MS = 50 };
+
 static int render(void) {
     pixman_region32_intersect_rect(&dirty, &dirty, 0, 0, width, height);
     if (!pixman_region32_not_empty(&dirty)) return 0;
     pixman_box32_t b = *pixman_region32_extents(&dirty);
+    Surface *s = NULL;
+    bool direct = use_shm && single_layer(&roots, b, &s) && s &&
+                  s->x <= b.x1 && s->y <= b.y1 && s->x + s->w >= b.x2 && s->y + s->h >= b.y2 &&
+                  pixman_transform_is_identity(&s->transform) &&
+                  pixman_image_get_format(s->image) == PIXMAN_a8b8g8r8 &&
+                  pixman_image_get_width(s->image) == s->w && pixman_image_get_height(s->image) == s->h;
+#ifdef N2T_WL_HAVE_DMABUF
+    if (gpu_socket >= 0 && !restore_snapshot && sequence && direct && send_gpu_frame(s)) {
+        early_frame = false;
+        pixman_region32_clear(&dirty);
+        return 0;
+    }
+    if (sent.sequence) close_gpu_link();
+    if (restore_snapshot) {
+        b = (pixman_box32_t){0, 0, width, height};
+        direct = false;
+    }
+#endif
     int w = b.x2 - b.x1, h = b.y2 - b.y1;
-    pixman_image_fill_boxes(PIXMAN_OP_SRC, canvas, &(pixman_color_t){0}, 1, &b);
-    Surface *s;
-    wl_list_for_each(s, &roots, link) if (s->mapped) paint(s, b);
+    if (!(direct ? acquire_pixels(s->image) : compose(b))) return RETRY_READ;
+#ifdef N2T_WL_HAVE_DMABUF
+    restore_snapshot = false;
+#endif
     early_frame = false;
     pixman_region32_clear(&dirty);
     if (use_shm) {
@@ -424,12 +544,14 @@ static int render(void) {
             n2t_shm_destroy(&shared);
             rc = n2t_shm_create(size, &shared);
         }
-        uint8_t *src = (uint8_t *)pixman_image_get_data(canvas);
-        int rows = w == width ? h : 1;
-        for (int y = b.y1; !rc && y < b.y2; y += rows) {
-            int offset = y * stride + b.x1 * 4;
-            rc = write_shm(shared.fd, src + offset, rows * w * 4, offset);
-        }
+        pixman_image_t *image = direct ? s->image : canvas;
+        int pitch = pixman_image_get_stride(image);
+        int x = direct ? b.x1 - s->x : b.x1;
+        int y = direct ? b.y1 - s->y : b.y1;
+        uint8_t *src = (uint8_t *)pixman_image_get_data(image) + y * pitch + x * 4;
+        int rows = w == width && pitch == stride ? h : 1;
+        for (int i = 0; !rc && i < h; i += rows)
+            rc = write_shm(shared.fd, src + i * pitch, rows * w * 4, (b.y1 + i) * stride + b.x1 * 4);
         if (!rc) {
             n2t_shm_attach a = {1, 0, size, width, height, stride, N2T_PIXEL_FORMAT_RGBA8};
             n2t_shm_damage d = {1, b.x1, b.y1, w, h, sequence + 1};
@@ -441,6 +563,7 @@ static int render(void) {
         }
         n2t_shm_destroy(&shared);
         use_shm = false;
+        if (direct) compose(b);
     }
     raster.image = pixman_image_ref(canvas);
     raster.remaining = b;
@@ -561,6 +684,7 @@ static void retain_buffer(Surface *s) {
     if (b) backing->shm = wl_shm_buffer_ref(b);
 #ifdef N2T_WL_HAVE_DMABUF
     else backing->dma = n2t_wl_dmabuf_ref(s->buffer);
+    if (gpu_trace) backing->commit_ns = n2t_gpu_now_ns();
 #endif
     pixman_image_set_destroy_function(s->next, release_backing, backing);
     detach_buffer(s);
@@ -822,7 +946,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         struct wl_list *list = REQ(get_keyboard)  ? &keyboards
                                : REQ(get_pointer) ? &pointers
                                : REQ(get_data_device) ? &devices
-                               : REQ(frame)       ? &s->pending
+                               : REQ(frame)       ? s->pending.prev
                                                   : NULL;
         child = create(c, type, v < type->version ? v : type->version, a[0].n, list);
         if (!child) return 0;
@@ -960,8 +1084,9 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
             s->dx = bounded(a[0].i);
             s->dy = bounded(a[1].i);
         } else if (REQ(set_sync) || REQ(set_desync)) {
+            /* Walk with the old inherited sync so desynchronized descendants flush too. */
+            if (s->sync && REQ(set_desync) && !synced(s->parent)) apply(s, true);
             s->sync = REQ(set_sync);
-            if (!synced(s)) apply(s, true);
         } else {
             Surface *ref = data((Resource *)a[0].o), *p = s->parent;
             if (ref == s || (ref != p && (ref->popup || ref->parent != p))) goto invalid;
@@ -1017,6 +1142,25 @@ static int receive(int timeout) {
     size_t len;
     int fd;
     if (n2t_client_poll_frame(client, &h, &p, &len, &fd) != 1) return -EPROTO;
+#ifdef N2T_WL_HAVE_DMABUF
+    if (h.opcode == N2T_OP_GPU_LINK) {
+        int type;
+        socklen_t size = sizeof type;
+        n2t_gpu_link link;
+        if (n2t_decode_gpu_link(&link, p, len) != (int)len || !link.link_id ||
+            !target || h.target_id != target || fd < 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_SEQPACKET) {
+            if (fd >= 0) close(fd);
+            return -EPROTO;
+        }
+        close_gpu_link();
+        gpu_socket = fd;
+        if (n2t_client_get_info(client)->caps & N2T_CAP_GPU_REPAIR)
+            gpu_link_id = link.link_id;
+        if (!gpu_link_id || !gpu || !use_shm) close_gpu_link();
+        return 1;
+    }
+#endif
     if (fd >= 0) close(fd);
     if (h.opcode == N2T_OP_VISIBILITY_EVENT && h.target_id != target) return -EPROTO;
     if (h.opcode == N2T_OP_ERROR) {
@@ -1120,8 +1264,8 @@ static int wait_child(pid_t pid, int options) {
 
 static int loop(int signals, pid_t pid) {
     struct wl_event_loop *events = wl_display_get_event_loop(display);
-    uint32_t last = 0;
-    bool copy_ready = false;
+    uint32_t last = 0, finished = 0;
+    bool copy_ready = false, retry_read = false;
     while (!failure && !quit) {
         int rc;
         while ((rc = receive(0)) > 0 && !quit && !failure) {}
@@ -1132,35 +1276,96 @@ static int loop(int signals, pid_t pid) {
         copy_ready = false;
         int delay = -1;
         bool background = !focused && throttle;
-        bool paused = hidden || (background && !bg_fps && sequence);
+        bool suspended = hidden || (background && !bg_fps && sequence);
+        bool paused = suspended;
+#ifdef N2T_WL_HAVE_DMABUF
+        if (waiting_release && now() - sent_at >= GPU_RELEASE_MS) {
+            n2t_log_msg(N2T_LOG_WARN, "GPU release timed out");
+            close_gpu_link();
+        }
+        if (restore_snapshot) {
+            paused = false;
+            early_frame = true;
+        }
+        if (waiting_release) paused = true;
+#endif
         if (raster.image && !n2t_client_want_write(client)) delay = 0;
         else if (!paused && !busy && !n2t_client_want_write(client) &&
             (!wl_list_empty(&ready) || pixman_region32_not_empty(&dirty))) {
             uint32_t interval = background && bg_fps ? (uint32_t)(1000 / bg_fps) : 16u;
-            uint32_t elapsed = now() - last;
+            uint32_t elapsed = now() - (background ? finished : last);
             delay = early_frame || elapsed >= interval ? 0 : (int)(interval - elapsed);
+            if (retry_read) {
+                elapsed = now() - finished;
+                if (elapsed < READ_RETRY_MS) delay = READ_RETRY_MS - elapsed;
+            }
         }
         if (!delay) {
-            if (!raster.image) move_list(&raster.callbacks, &ready);
+            /* Count composition toward the interval on regular frames. */
+            bool paced = !raster.image && !early_frame && use_shm;
+            if (paced) last = now();
+            if (!raster.image && !suspended) move_list(&raster.callbacks, &ready);
             rc = raster.image ? send_tile() : render();
-            if (rc) return fatal("render", rc);
+            retry_read = rc == RETRY_READ;
+            if (rc && !retry_read) return fatal("render", rc);
+#ifdef N2T_WL_HAVE_DMABUF
+            /* The retirement follows the final repair commit on the same stream. */
+            if (gpu_socket < 0 && !restore_snapshot && !raster.image) retire_gpu_link();
+#endif
             if (!raster.image) {
                 callbacks(&raster.callbacks, true);
-                last = now();
+                finished = now();
+#ifdef N2T_WL_HAVE_DMABUF
+                if (gpu_trace && waiting_release) gpu_trace->callbacks = n2t_gpu_now_ns();
+                /* An early GPU frame can carry video queued before input.
+                 * Keep the next tick for the actual response if still ahead. */
+                if (waiting_release && finished - last < 16u) paced = true;
+#endif
+                if (!paced) last = finished;
             }
-            delay = -1;
+            delay = retry_read ? READ_RETRY_MS : -1;
         }
         struct pollfd fds[] = {{wl_event_loop_get_fd(events), POLLIN, 0},
                                {n2t_client_fd(client), POLLIN, 0},
                                {signals, POLLIN, 0},
                                {n2t_client_want_write(client) ? n2t_client_write_fd(client) : -1, POLLOUT, 0},
                                {copy_fd, POLLIN, 0},
-                               {remaining ? paste_fd : -1, POLLOUT, 0}};
+                               {remaining ? paste_fd : -1, POLLOUT, 0},
+#ifdef N2T_WL_HAVE_DMABUF
+                               {gpu_socket, POLLIN, 0},
+#endif
+        };
+#ifdef N2T_WL_HAVE_DMABUF
+        if (waiting_release) {
+            uint32_t elapsed = now() - sent_at;
+            delay = elapsed < GPU_RELEASE_MS ? GPU_RELEASE_MS - elapsed : 0;
+        }
+#endif
         wl_display_flush_clients(display);
-        if (poll(fds, 6, delay) < 0) {
+        if (poll(fds, sizeof fds / sizeof *fds, delay) < 0) {
             if (errno == EINTR) continue;
             return fatal("poll", -errno);
         }
+#ifdef N2T_WL_HAVE_DMABUF
+        if (fds[6].revents) {
+            if (fds[6].revents != POLLIN || !waiting_release ||
+                n2t_gpu_released(gpu_socket, sent.sequence) != 1)
+                close_gpu_link();
+            else {
+                waiting_release = false;
+                if (gpu_trace) {
+                    unsigned long long released = n2t_gpu_now_ns();
+                    fprintf(stderr, "N2T_GPU_TRACE side=wl stream=%u seq=%u base=%llu start_ns=%llu "
+                            "copy_ns=%llu finish_ns=%llu send_ns=%llu released_ns=%llu slot_ns=%llu "
+                            "commit_ns=%llu callbacks_ns=%llu early=%d\n",
+                            target, sent.sequence, (unsigned long long)sent.base_sequence, gpu_trace->start,
+                            gpu_trace->send - gpu_trace->start, gpu_trace->done - gpu_trace->finish,
+                            gpu_trace->send, released, released - gpu_trace->send,
+                            gpu_trace->commit, gpu_trace->callbacks, gpu_trace->early);
+                }
+            }
+        }
+#endif
         if (fds[2].revents) {
             struct signalfd_siginfo info;
             if (read(signals, &info, sizeof info) != sizeof info) return fatal("signal read", -errno);
@@ -1220,7 +1425,9 @@ static int run(char **cmd) {
     int signals = signalfd(-1, &mask, SFD_CLOEXEC);
     if (signals < 0) return -errno;
 #ifdef N2T_WL_HAVE_DMABUF
-    if (!software) gpu = n2t_wl_dmabuf_init(display);
+    const char *trace = getenv("N2T_GPU_TRACE");
+    if (trace && !strcmp(trace, "1")) gpu_trace = &gpu_times;
+    if (!software) gpu = n2t_wl_dmabuf_init(display, n2t_client_get_info(client)->caps & N2T_CAP_GPU_LINK);
 #endif
     pid_t pid = fork();
     if (pid < 0) return -errno;
@@ -1298,6 +1505,13 @@ int main(int argc, char **argv) {
         }
     }
     if (i == argc || !*argv[i] || !extent(width, height)) goto usage;
+#ifdef N2T_WL_HAVE_DMABUF
+    const char *link = getenv("N2T_GPU_LINK");
+    bool automatic = session && link && !strcmp(link, "auto");
+    if (link && (automatic || !strcmp(link, "1")) && !software && (caps & N2T_CAP_SHM))
+        caps |= N2T_CAP_GPU_LINK | N2T_CAP_GPU_REPAIR;
+    if (automatic) unsetenv("N2T_GPU_LINK");
+#endif
     if (background) {
         if (!strcmp(background, "off") || !strcmp(background, "false")) throttle = false;
         else {
@@ -1324,6 +1538,7 @@ int main(int argc, char **argv) {
         wl_display_destroy(display);
     }
 #ifdef N2T_WL_HAVE_DMABUF
+    close_gpu_link();
     n2t_wl_dmabuf_destroy(gpu);
 #endif
     if (target && !quit && !n2t_client_surface_destroy(client, target)) n2t_client_flush(client, 1000);

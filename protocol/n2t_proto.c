@@ -116,6 +116,9 @@ const char *n2t_opcode_name(uint16_t opcode)
     case N2T_OP_FRAME_ACK: return "FRAME_ACK";
     case N2T_OP_SHM_DAMAGE: return "SHM_DAMAGE";
     case N2T_OP_SHM_RELEASE: return "SHM_RELEASE";
+    case N2T_OP_GPU_LINK: return "GPU_LINK";
+    case N2T_OP_GPU_READY: return "GPU_READY";
+    case N2T_OP_GPU_RETIRED: return "GPU_RETIRED";
     case N2T_OP_KEY_EVENT: return "KEY_EVENT";
     case N2T_OP_TEXT_INPUT: return "TEXT_INPUT";
     case N2T_OP_POINTER_EVENT: return "POINTER_EVENT";
@@ -1616,6 +1619,72 @@ int n2t_decode_shm_release(n2t_shm_release *msg, const uint8_t *buf, size_t len)
     n2t_shm_release tmp = {0};
     size_t pos = 0;
     tmp.buffer_id = get_u32(buf + pos);
+    pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_gpu_link(uint8_t *buf, size_t len, const n2t_gpu_link *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->link_id);
+    pos += 4;
+    return (int)pos;
+}
+
+int n2t_decode_gpu_link(n2t_gpu_link *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    n2t_gpu_link tmp = {0};
+    size_t pos = 0;
+    tmp.link_id = get_u32(buf + pos);
+    pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_gpu_ready(uint8_t *buf, size_t len, const n2t_gpu_ready *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->link_id);
+    pos += 4;
+    return (int)pos;
+}
+
+int n2t_decode_gpu_ready(n2t_gpu_ready *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    n2t_gpu_ready tmp = {0};
+    size_t pos = 0;
+    tmp.link_id = get_u32(buf + pos);
+    pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_gpu_retired(uint8_t *buf, size_t len, const n2t_gpu_retired *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->link_id);
+    pos += 4;
+    return (int)pos;
+}
+
+int n2t_decode_gpu_retired(n2t_gpu_retired *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 4) return -ENOBUFS;
+    n2t_gpu_retired tmp = {0};
+    size_t pos = 0;
+    tmp.link_id = get_u32(buf + pos);
     pos += 4;
     *msg = tmp;
     return (int)pos;

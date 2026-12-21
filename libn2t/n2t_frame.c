@@ -17,7 +17,8 @@ static int validate_header(const n2t_header *h)
     if (compression && h->opcode != N2T_OP_RASTER_TILE &&
         !(h->opcode == N2T_OP_DRAW_LIST && compression == N2T_FLAG_COMPRESSED_ZSTD))
         return -EINVAL;
-    if (((h->flags & N2T_FLAG_HAS_FD) != 0) != (h->opcode == N2T_OP_SHM_ATTACH))
+    if (((h->flags & N2T_FLAG_HAS_FD) != 0) !=
+        (h->opcode == N2T_OP_SHM_ATTACH || h->opcode == N2T_OP_GPU_LINK))
         return -EINVAL;
     return 0;
 }

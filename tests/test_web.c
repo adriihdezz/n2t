@@ -291,7 +291,7 @@ static void test_input(void)
 
     FEED(SCROLL_EVENT, scroll_event, 0, 0, 0);
     FEED(SCROLL_EVENT, scroll_event, NAN, 1, 0);
-    assert(input.wheel_count == 0 && !web.scroll_until);
+    assert(input.wheel_count == 0 && !web.active_until);
     FEED(SCROLL_EVENT, scroll_event, 0, 1, 0);
     assert(input.wheel_count == 1 && input.wheel.x == 400 && input.wheel.y == 300);
     assert(input.wheel.screen_x == 400 && input.wheel.screen_y == 300);
@@ -306,16 +306,16 @@ static void test_input(void)
 
     int64_t start = monotonic_ms();
     FEED(SCROLL_EVENT, scroll_event, 150, -0.5f, N2T_MODIFIER_ALT);
-    assert(web.scroll_until > start);
+    assert(web.active_until > start);
     assert(input.wheel_count == 2 && input.wheel.x == 12.5f && input.wheel.y == 4.25f);
     assert(input.wheel.delta_x == 4000 && input.wheel.delta_y == -20);
     assert(input.wheel.wheel_ticks_x == 100 && input.wheel.wheel_ticks_y == -0.5f);
     assert(input.wheel.modifiers == (CEF_EVENTFLAG_LEFT_MOUSE_BUTTON | CEF_EVENTFLAG_ALT_DOWN));
 
-    web.scroll_until = 0;
+    web.active_until = 0;
     start = monotonic_ms();
     FEED(KEY_EVENT, key_event, 0x70004, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_REPEAT);
-    assert(web.scroll_until >= start + 250);
+    assert(web.active_until >= start + 250);
     FEED(KEY_EVENT, key_event, 0x70004, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_RELEASE);
     FEED(KEY_EVENT, key_event, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS);
     FEED(KEY_EVENT, key_event, 0x90001, 0, N2T_KEY_ACTION_PRESS);

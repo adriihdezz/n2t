@@ -1,0 +1,46 @@
+--- a/tools/bench/native/gpu-marker.c
++++ b/tools/bench/native/gpu-marker.c
+@@ -7,6 +7,14 @@
+ #ifdef PROBE
+ #include <dlfcn.h>
+ #include <stdatomic.h>
++#include <time.h>
++
++static unsigned long long mono(void)
++{
++    struct timespec t;
++    if (clock_gettime(CLOCK_MONOTONIC, &t)) exit(1);
++    return t.tv_sec * 1000000000ULL + t.tv_nsec;
++}
+ 
+ #ifdef FAULTS
+ #include <EGL/egl.h>
+@@ -93,7 +101,9 @@
+ static void frame(SDL_Renderer *renderer, int red, int blue, bool video)
+ {
+     static int sent, expected;
++    unsigned long long lo = mono();
+     Uint64 now = SDL_GetTicksNS();
++    fprintf(stderr, "SYNC %llu %llu %llu %d\n", lo, (unsigned long long)now, mono(), blue);
+     bool keys = getenv("N2T_BENCH_KEYS") != NULL;
+     if (video && keys) {
+         static int responses, previous_red;
+@@ -143,6 +153,7 @@
+         SDL_DestroySurface(s);
+     }
+     static int previous = -1;
++    fprintf(stderr, "PIX %llu %d %d %d\n", mono(), r[0], g[0], b[0]);
+     if (video && !((r[0] == 255 && !g[0]) || (g[0] == 255 && !r[0]))) return next(renderer);
+     if (!video && (r[0] + r[1] != 255 || g[0] || g[1] != 255 || b[0] != b[1])) {
+         if (previous >= 0) {
+--- a/tools/bench/smoke-gpu.sh
++++ b/tools/bench/smoke-gpu.sh
+@@ -38,7 +38,7 @@
+         if [[ -n ${N2T_BENCH_KEYS-} && -f viewer ]]; then cat viewer; fi
+         cat *.err n2t/n2t.log >&2 || true
+     elif [[ ${N2T_GPU_TRACE-} == 1 ]]; then
+-        grep -h '^N2T_GPU_TRACE ' *.err >&2 || true
++        grep -hE '^(N2T_GPU_TRACE|PIX|SYNC) ' *.err >&2 || true
+     fi
+     rm -rf "$work"
+ }

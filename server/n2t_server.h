@@ -64,7 +64,7 @@ typedef struct {
 } n2t_desktop_status;
 n2t_desktop_status n2t_server_desktop_status(const n2t_server *, uint64_t manager_view_id);
 /* Trusted host adapters for URI-only producers and legacy viewers. */
-int n2t_server_bind_producer(n2t_server *, uint32_t session, pid_t child, n2t_transport *);
+int n2t_server_bind_producer(n2t_server *, uint32_t session, pid_t child, n2t_transport *, bool allow_gpu);
 int n2t_server_add_viewer(n2t_server *, n2t_transport *, uint64_t window);
 int n2t_server_present(n2t_server *, uint32_t control_client, uint64_t window);
 void n2t_server_revoke(n2t_server *, uint64_t view_id);

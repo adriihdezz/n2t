@@ -57,6 +57,8 @@ enum n2t_cap {
     N2T_CAP_ZSTD_PREFIX = 2097152,
     N2T_CAP_SHM_REPLAY = 4194304,
     N2T_CAP_VISIBILITY = 8388608,
+    N2T_CAP_GPU_LINK = 16777216,
+    N2T_CAP_GPU_REPAIR = 33554432,
 };
 
 enum n2t_pixel_format {
@@ -204,6 +206,9 @@ enum n2t_opcode {
     N2T_OP_FRAME_ACK = 0x0205,
     N2T_OP_SHM_DAMAGE = 0x0206,
     N2T_OP_SHM_RELEASE = 0x0207,
+    N2T_OP_GPU_LINK = 0x0208,
+    N2T_OP_GPU_READY = 0x0209,
+    N2T_OP_GPU_RETIRED = 0x020a,
     N2T_OP_KEY_EVENT = 0x0301,
     N2T_OP_TEXT_INPUT = 0x0302,
     N2T_OP_POINTER_EVENT = 0x0303,
@@ -624,6 +629,27 @@ typedef struct n2t_shm_release {
 } n2t_shm_release;
 int n2t_encode_shm_release(uint8_t *buf, size_t len, const n2t_shm_release *msg);
 int n2t_decode_shm_release(n2t_shm_release *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_gpu_link {
+    uint32_t link_id;
+} n2t_gpu_link;
+int n2t_encode_gpu_link(uint8_t *buf, size_t len, const n2t_gpu_link *msg);
+int n2t_decode_gpu_link(n2t_gpu_link *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_gpu_ready {
+    uint32_t link_id;
+} n2t_gpu_ready;
+int n2t_encode_gpu_ready(uint8_t *buf, size_t len, const n2t_gpu_ready *msg);
+int n2t_decode_gpu_ready(n2t_gpu_ready *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_gpu_retired {
+    uint32_t link_id;
+} n2t_gpu_retired;
+int n2t_encode_gpu_retired(uint8_t *buf, size_t len, const n2t_gpu_retired *msg);
+int n2t_decode_gpu_retired(n2t_gpu_retired *msg, const uint8_t *buf, size_t len);
 
 /* Target: surface */
 typedef struct n2t_key_event {

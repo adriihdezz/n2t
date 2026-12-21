@@ -1039,7 +1039,8 @@ static void capture_test(void)
 
 static void interrupt_test(void)
 {
-    n2t_term *t = start("trap 'echo INTERRUPTED; exit' INT; printf 'READY'; read x");
+    /* A shell can defer the trap while entering a blocking read just after READY. */
+    n2t_term *t = start("trap 'echo INTERRUPTED; exit' INT; printf READY; while :; do :; done");
     screen s = {0};
     until(t, &s, "READY");
     send_key(t, 6, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS);

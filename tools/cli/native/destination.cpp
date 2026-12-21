@@ -18,6 +18,7 @@ struct Pending {
     pid_t pid;
     Fd listener, producer;
     double expires;
+    bool gpu;
 };
 // Match plugins/tabs/tabs_core.h, whose C UI dependencies are private to the plugins.
 using TabId = std::array<uint32_t, 5>; // Session ID followed by the 16-byte launch ID.
@@ -371,11 +372,15 @@ struct Host {
         h.plugin_env(p, str(selected["descriptor"]["id"]), m->cols, m->rows);
         for (auto &arg : launch_arguments(row, selected, tokens, p.vars))
             p.args.push_back(str(arg));
+        const char *link = getenv("N2T_GPU_LINK");
+        bool gpu = link ? string(link) == "1" :
+                          selected["tier"] == "standard" && selected["id"] == "wl";
+        if (!link && gpu) p.vars.emplace("N2T_GPU_LINK", "auto");
         unlink(path.c_str());
         auto &entry = h.pending[path];
         try {
             entry = {id, 0, listen_on(path, SOCK_STREAM),
-                     Fd(check(fcntl(producer, F_DUPFD_CLOEXEC, 3))), now() + 8};
+                     Fd(check(fcntl(producer, F_DUPFD_CLOEXEC, 3))), now() + 8, gpu};
             int pipe[2];
             check(n2t_pipe(pipe, true));
             Fd reader(pipe[0]), writer(pipe[1]);
@@ -984,6 +989,8 @@ struct Host {
         g.view_id = ++serial;
         g.caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
                  N2T_CAP_COMPOSE | N2T_CAP_ZSTD | N2T_CAP_LZ4 | N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
+        if (!w.readonly && (!getenv("N2T_GPU_LINK") || env("N2T_GPU_LINK") == "1"))
+            g.caps |= N2T_CAP_GPU_LINK;
         if (n2t_server_admit(s, t, &g))
             n2t_transport_destroy(t);
         else
@@ -1231,7 +1238,7 @@ int destination(int fd)
                     continue;
                 }
 #endif
-                if (n2t_server_bind_producer(s, p.session, p.pid, t))
+                if (n2t_server_bind_producer(s, p.session, p.pid, t, p.gpu))
                     n2t_transport_destroy(t);
             } else if (now() < p.expires && !readable(p.producer)) {
                 ++it;

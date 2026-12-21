@@ -25,6 +25,7 @@ typedef struct n2t_gui_mapped_event {
         n2t_focus_event focus;
     };
     /* SDL details absent from the corresponding protocol messages. */
+    Uint64 timestamp;
     SDL_Keycode keysym;
     SDL_Scancode scancode;
     float scroll_x, scroll_y;

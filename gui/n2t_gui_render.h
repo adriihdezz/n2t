@@ -36,6 +36,19 @@ int n2t_gui_renderer_apply_draw_list(n2t_gui_renderer *r, uint32_t surface_id, c
 int n2t_gui_renderer_stage_draw_list(n2t_gui_renderer *r, uint32_t surface_id, const void *payload,
                                      size_t len);
 int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t surface_id);
+/* Retry only committed frames. True requests a repaint. */
+bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r);
+#ifdef N2T_GUI_GPU_LINK
+#include "n2t_gpu_link.h"
+typedef bool n2t_gui_gpu_copy(SDL_Renderer *sdl, SDL_Texture *dst, const n2t_gpu_frame *frame,
+                              int fd, unsigned long long *finish_ns);
+bool n2t_gui_gpu_supported(SDL_Renderer *sdl);
+/* Takes the private link descriptor only on success. */
+bool n2t_gui_renderer_gpu_link(n2t_gui_renderer *r, uint32_t id, int fd);
+void n2t_gui_renderer_gpu_base(n2t_gui_renderer *r, uint32_t id, uint64_t sequence);
+bool n2t_gui_renderer_gpu_poll(n2t_gui_renderer *r);
+bool n2t_gui_renderer_gpu_poll_with_copy(n2t_gui_renderer *r, n2t_gui_gpu_copy *copy);
+#endif
 int n2t_gui_renderer_configure(n2t_gui_renderer *r, uint32_t surface_id, uint32_t width,
                                uint32_t height);
 int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t surface_id, uint16_t flags,
@@ -70,7 +83,7 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t root_surface_id, int 
                              int viewport_h);
 
 typedef struct {
-    char fps[32], frame[32], ping[32];
+    char fps[32], frame[32], ping[32], input[32];
 } n2t_gui_stats;
 
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */

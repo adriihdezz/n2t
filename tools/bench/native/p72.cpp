@@ -60,7 +60,7 @@ struct Setup {
     bool ssh = false;
     Setup()
     {
-        for (auto &k : split("MAKEFLAGS MAKEOVERRIDES MFLAGS GNUMAKEFLAGS"))
+        for (auto &k : split("MAKEFLAGS MAKEOVERRIDES MFLAGS GNUMAKEFLAGS N2T_THEME N2T_LIVE_CONFIG"))
             unsetenv(k.c_str());
         for (auto &k :
              split("XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR")) {
@@ -72,6 +72,9 @@ struct Setup {
         for (auto &kv : Env{{"LC_ALL", "C"},
                             {"TZ", "UTC"},
                             {"TERM", "xterm-256color"},
+                            // Match the archived producer grid so the viewer keeps the 14 px font.
+                            {"N2T_TERM_CELL_W", "10"},
+                            {"N2T_TERM_CELL_H", "18"},
                             {"TMPDIR", work},
                             {"NVIM_LOG_FILE", work / "nvim.log"}})
             setenv(kv.first.c_str(), kv.second.c_str(), 1);
@@ -83,6 +86,7 @@ struct Setup {
         require(fs::is_regular_file(ghost / "lib/libghostty-vt.so") &&
                     fs::is_regular_file(ghost / "include/ghostty/vt.h"),
                 "libghostty-vt required under " + ghost.string() + ", pass --ghostty-prefix");
+        fs::create_directory_symlink(ghost, work / "ghostty-vt");
         Strings cmd{"make",
                     "--no-print-directory",
                     "-s",

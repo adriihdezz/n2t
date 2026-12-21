@@ -1,0 +1,38 @@
+{
+  "finding": "Each longest startup gap (91.7–103.5 ms) included one more SDL present with unchanged blue. After that buffer’s release reached the bridge, 72.4–82.7 ms elapsed before the commit recorded for the next copied buffer. From that commit to changed pixel took 4.0–4.9 ms. The long interval precedes that copy.",
+  "method": "Repeat gpu-startup.json playback with private build copies, fresh Helium profiles and private cache shared across trials. Same clip, GUI, wl and probe hashes. Server SHA256 71702232f00e9b7186c5e2c195180e209affda52d554359b14aeb170894597b5. Set __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json N2T_GPU_LINK=1 N2T_GPU_TRACE=1 N2T_BENCH_PLAYBACK=$D/playback.html. Run flock -x \"$LOCK\" bash tools/bench/smoke-gpu.sh --startup \"$D\" three times, retaining work directories. No input, one GPU activation and zero bridge captures each.",
+  "selection": "Largest adjacent SDL_GetTicksNS frame gap wholly in [0,4000) ms from first changed marker. Match blue to presentedFrames before wrap. Callback gap and droppedVideoFrames delta compare endpoint callbacks only, with no browser clock alignment.",
+  "clock": "In private gpu-marker.c, log CLOCK_MONOTONIC ns and RGB after every readback before filtering. Bracket frame() SDL_GetTicksNS with two CLOCK_MONOTONIC reads and log all three with blue. Across samples, offset_span_us is range of midpoint minus SDL ticks. Use local midpoint for changed markers and direct readback timestamp for repeats. peak_max_bracket_us covers both endpoints. All nine pixel times fell inside their monotonic SDL present intervals.",
+  "join": "In viewer.err require one GUI copy, one pixel and one present in order per row. Join consecutive sequences to complete bridge.err rows by stream, base and seq. Check commit <= copy start <= send <= GUI start <= release call <= bridge release. Some unrelated trace lines interleaved with console output.",
+  "frames": "Times in ms relative to first peak sample except copy durations. Release is bridge receipt. release_to_next_commit_ms uses second and third rows.",
+  "columns": [
+    "seq",
+    "blue",
+    "commit",
+    "wl_start",
+    "wl_copy_duration",
+    "gui_copy_duration",
+    "released",
+    "present_start",
+    "pixel",
+    "present_return"
+  ],
+  "limits": "commit_ns timestamps buffer retention during bridge commit handling for copied buffers only. No client submission times or complete commit history. Cannot separate browser scheduling, dispatch or skipped buffers. Marker repeats do not establish identical video. Offscreen, no scanout. Logging, readback and warm caches may affect timing.",
+  "runs": [
+    {"trial": 1, "start_ms": 1376.275, "gap_ms": 103.536, "callback_ids": [81, 82], "callback_gap_ms": 37.9, "drop_delta": 2, "samples": 502, "offset_span_us": 254.44, "peak_max_bracket_us": 1.673, "release_to_next_commit_ms": 74.37, "frames": [
+      [86, 81, -18.412, -5.602, 1.63, 1.907, -1.741, -1.775, 0.0, 0.033],
+      [87, 81, 20.956, 20.972, 1.372, 1.322, 24.765, 24.74, 26.245, 26.283],
+      [88, 82, 99.135, 99.151, 1.258, 1.461, 102.029, 102.042, 103.538, 103.563]
+    ]},
+    {"trial": 2, "start_ms": 804.143, "gap_ms": 100.781, "callback_ids": [51, 53], "callback_gap_ms": 32.1, "drop_delta": 0, "samples": 524, "offset_span_us": 251.38, "peak_max_bracket_us": 1.357, "release_to_next_commit_ms": 82.673, "frames": [
+      [55, 51, -18.935, -6.579, 1.749, 1.593, -2.268, -2.247, 0.0, 0.022],
+      [56, 51, 7.303, 9.429, 2.22, 1.652, 14.098, 14.085, 15.709, 15.737],
+      [57, 53, 96.771, 96.805, 1.32, 1.305, 99.59, 99.611, 100.783, 100.816]
+    ]},
+    {"trial": 3, "start_ms": 1175.102, "gap_ms": 91.749, "callback_ids": [74, 76], "callback_gap_ms": 33.1, "drop_delta": 0, "samples": 532, "offset_span_us": 250.87, "peak_max_bracket_us": 1.341, "release_to_next_commit_ms": 72.368, "frames": [
+      [78, 74, -18.982, -4.573, 1.281, 1.08, -1.181, -1.183, 0.0, 0.02],
+      [79, 74, -0.59, 11.584, 1.213, 1.148, 14.461, 14.47, 15.58, 15.608],
+      [80, 76, 86.829, 86.847, 1.405, 1.092, 89.939, 89.951, 91.751, 91.772]
+    ]}
+  ]
+}

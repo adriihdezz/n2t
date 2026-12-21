@@ -11,6 +11,7 @@
 
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE)
 #define HAVE_SNAPSHOTS 1
+#include "n2t_gpu_link.h"
 /* Avoid the protocol's n2t_shm_attach typedef. */
 #define n2t_shm_attach unused_shm_attach
 #include "n2t_shm.h"
@@ -1409,6 +1410,98 @@ static void test_step_bulk_fairness(enum input_timing timing)
 }
 
 #if HAVE_SNAPSHOTS
+static int gpu_endpoint(n2t_client *c, uint32_t id, uint32_t *offer)
+{
+    n2t_header h;
+    payload p;
+    int fd;
+    CHECK(n2t_client_step(c, TIMEOUT) == 1);
+    CHECK(n2t_client_poll_frame(c, &h, &p.data, &p.len, &fd) == 1);
+    CHECK(h.opcode == N2T_OP_GPU_LINK && h.target_id == id && fd >= 0);
+    n2t_gpu_link link;
+    CHECK(n2t_decode_gpu_link(&link, p.data, p.len) == (int)p.len);
+    READ(c, GPU_READY, id, gpu_ready, ready);
+    CHECK(link.link_id && ready.link_id == link.link_id);
+    if (offer) *offer = link.link_id;
+    return fd;
+}
+
+static void test_gpu_link(void)
+{
+    n2t_server *s = server();
+    n2t_client *clients[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        n2t_transport *a, *b;
+        CHECK(!n2t_transport_socketpair(&a, &b));
+        CHECK(!n2t_server_add_client(s, a, N2T_CONN_RAW));
+        clients[i] = n2t_client_from_transport(b);
+        CHECK(clients[i]);
+    }
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, serve, s));
+    n2t_client *plugin = clients[0], *viewer = clients[1], *peer = clients[2];
+    uint64_t base = N2T_CAP_RASTER_TILE | N2T_CAP_SHM | N2T_CAP_GPU_LINK;
+    CHECK(!n2t_client_handshake(plugin, N2T_CLIENT_ROLE_PLUGIN, base | N2T_CAP_VISIBILITY | N2T_CAP_GPU_REPAIR, "wl"));
+    CHECK(!n2t_client_handshake(viewer, N2T_CLIENT_ROLE_VIEWER, base | N2T_CAP_SHM_REPLAY, "gui"));
+    CHECK(!n2t_client_handshake(peer, N2T_CLIENT_ROLE_VIEWER,
+                               base | N2T_CAP_SHM_REPLAY | N2T_CAP_REMOTE_REPLAY, "remote"));
+    CHECK(!(n2t_client_get_info(peer)->caps & N2T_CAP_GPU_LINK));
+    CHECK(!n2t_client_handshake(clients[3], N2T_CLIENT_ROLE_PLUGIN, base | N2T_CAP_VISIBILITY, "legacy"));
+    CHECK(!(n2t_client_get_info(clients[3])->caps & N2T_CAP_GPU_LINK));
+    uint32_t session = create_session(plugin);
+    CHECK(!n2t_client_session_attach(viewer, session, false));
+    check_list(viewer, session, 2);
+    uint32_t id = surface(plugin, viewer, session);
+    receive(plugin, N2T_OP_VISIBILITY_EVENT, id);
+    uint8_t data[LIMIT] = {0};
+    n2t_raster_tile tile = {0, 0, 1, 1, N2T_PIXEL_FORMAT_RGBA8, 4, {data, 4}};
+    CHECK(!n2t_client_send_raster_tile(plugin, id, &tile, 0));
+    commit(plugin, id, 1);
+    pixels(viewer, id, 1, data);
+    uint32_t offer;
+    int src = gpu_endpoint(plugin, id, &offer), dst = gpu_endpoint(viewer, id, NULL);
+    int slot = n2t_shm_snapshot_fd(4), fd;
+    n2t_gpu_frame frame = {.base_sequence = 1, .sequence = 1, .width = 1, .height = 1, .stride = 4};
+    CHECK(slot >= 0 && !n2t_gpu_send(src, &frame, slot));
+    n2t_gpu_frame received = {0};
+    CHECK(n2t_gpu_receive(dst, &received, &fd) == 1 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    close(fd);
+    CHECK(!n2t_gpu_release(dst, frame.sequence) && n2t_gpu_released(src, 1) == 1);
+    n2t_gpu_frame invalid[] = {frame, frame, frame, frame};
+    invalid[1].sequence = 3;
+    invalid[2].sequence = invalid[3].sequence = 2;
+    invalid[2].x = 1;
+    invalid[3].base_sequence++;
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        CHECK(!n2t_gpu_send(src, &invalid[i], slot));
+        CHECK(n2t_gpu_receive(dst, &received, &fd) == -EPROTO && fd == -1);
+    }
+    frame.sequence++;
+    CHECK(!n2t_gpu_send(src, &frame, slot));
+    CHECK(n2t_gpu_receive(dst, &received, &fd) == 1 && received.sequence == 2);
+    close(fd);
+    frame.height = 2;
+    frame.sequence = 1;
+    received = (n2t_gpu_frame){0};
+    CHECK(!n2t_gpu_send(src, &frame, slot));
+    CHECK(n2t_gpu_receive(dst, &received, &fd) == -EPROTO && fd == -1);
+    close(slot);
+    CHECK(!n2t_client_session_attach(peer, session, true));
+    receive(peer, N2T_OP_SURFACE_CONFIGURE, id);
+    CHECK(n2t_gpu_released(src, 1) == -EPIPE);
+    close(src);
+    close(dst);
+    data[0] = 0xff;
+    CHECK(!n2t_client_send_raster_tile(plugin, id, &tile, 0));
+    commit(plugin, id, 2);
+    CHECK(!n2t_client_gpu_retired(plugin, id, offer));
+    CHECK(!n2t_client_flush(plugin, TIMEOUT));
+    receive(peer, N2T_OP_SURFACE_TITLE, id);
+    pixels(peer, id, 2, data);
+    for (unsigned i = 0; i < 4; ++i) n2t_client_destroy(clients[i]);
+    stop(s, thread);
+}
+
 static void test_snapshot_validation(void)
 {
     const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
@@ -1758,6 +1851,7 @@ int main(void)
 #endif
     test_unix();
 #if HAVE_SNAPSHOTS
+    test_gpu_link();
     test_snapshot_validation();
 #endif
     test_shm_replay();

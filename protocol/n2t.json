@@ -24,7 +24,8 @@
     "Only the server may send DRAW_LIST with COMPRESSED_ZSTD, to a non-local or REMOTE_REPLAY viewer or spectator negotiating DRAW_LIST, ZSTD and DRAW_ZSTD. Payload is a little-endian u32 original payload length followed by one level 1 Zstd frame of the entire original payload including the commands length. Both payloads must fit max_payload_len. Send compressed only for original payloads of at least 512 bytes with at least 12.5% savings including the prefix.",
     "ZSTD_PREFIX is an optional modifier of COMPRESSED_ZSTD on DRAW_LIST only, requiring the additional ZSTD_PREFIX capability. Insert a little-endian u64 base FRAME_COMMIT sequence after the u32 size. Use the last decoded DRAW_LIST payload on this connection as the raw Zstd prefix only for an acknowledged, unsplit draw on the same surface and attachment. Send standalone after configure, attachment changes, snapshots or uncertain state, and whenever the delta including both fields does not beat standalone delivery.",
     "SHM_REPLAY requires SHM on a same-UID direct Unix viewer without REMOTE_REPLAY. Server snapshots are immutable tightly packed RGBA8 at offset zero. Each attachment is followed immediately by one or more matching damage messages and their commit. Release the buffer independently of frame acknowledgement.",
-    "SHM_ATTACH requires HAS_FD and exactly one SCM_RIGHTS descriptor. No other message carries descriptors. Producers assign nonzero buffer IDs unique per surface while attached.",
+    "SHM_ATTACH and GPU_LINK require HAS_FD and exactly one SCM_RIGHTS descriptor. No other message carries descriptors. Producers assign nonzero buffer IDs unique per surface while attached.",
+    "GPU_LINK is optional for trusted same-user local peers. Only the server sends GPU_LINK and the adjacent GPU_READY with matching link_id. The descriptor is a private socket endpoint. Producers negotiate GPU_REPAIR and send GPU_RETIRED with their link_id after restoring the raster or immediately on closure if unused.",
     "SHM_DAMAGE submits a dirty rectangle for the attached buffer and names the FRAME_COMMIT sequence. From submission until SHM_RELEASE the producer must not modify or reuse the storage. The consumer sends SHM_RELEASE when finished reading, retiring the attachment and freeing the ID for reuse.",
     "END_OF_FRAME marks FRAME_COMMIT. FRAME_ACK echoes its sequence and advertises the allowed number of outstanding frames.",
     "Rectangles use surface pixels from top left. Scale is device pixels per logical pixel. Colors are 0xRRGGBBAA. Pixel formats specify byte order in memory.",
@@ -37,7 +38,7 @@
   "enums": {
     "client_role": {"PLUGIN":1,"VIEWER":2,"SPECTATOR":3,"ADMIN":4},
     "flag": {"COMPRESSED_LZ4":1,"COMPRESSED_ZSTD":2,"HAS_FD":4,"END_OF_FRAME":8,"ZSTD_PREFIX":16},
-    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608},
+    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432},
     "pixel_format": {"RGBA8":1,"BGRA8":2,"RGB8":3},
     "resize_policy": {"ACTIVE_CLIENT":0,"MIN":1,"FIXED_SCALED":2},
     "key_action": {"RELEASE":0,"PRESS":1,"REPEAT":2},
@@ -95,7 +96,10 @@
       {"opcode":"0x0204","name":"FRAME_COMMIT","target":"surface","fields":[["sequence","u64"]]},
       {"opcode":"0x0205","name":"FRAME_ACK","target":"surface","fields":[["sequence","u64"],["max_in_flight","u32"]]},
       {"opcode":"0x0206","name":"SHM_DAMAGE","target":"surface","fields":[["buffer_id","u32"],["x","i32"],["y","i32"],["w","u32"],["h","u32"],["sequence","u64"]]},
-      {"opcode":"0x0207","name":"SHM_RELEASE","target":"surface","fields":[["buffer_id","u32"]]}
+      {"opcode":"0x0207","name":"SHM_RELEASE","target":"surface","fields":[["buffer_id","u32"]]},
+      {"opcode":"0x0208","name":"GPU_LINK","target":"surface","fields":[["link_id","u32"]]},
+      {"opcode":"0x0209","name":"GPU_READY","target":"surface","fields":[["link_id","u32"]]},
+      {"opcode":"0x020a","name":"GPU_RETIRED","target":"surface","fields":[["link_id","u32"]]}
     ],
     "events": [
       {"opcode":"0x0301","name":"KEY_EVENT","target":"surface","fields":[["hid_usage","u32"],["modifiers","u16","modifier"],["action","u8","key_action"]]},

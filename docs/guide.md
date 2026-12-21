@@ -97,6 +97,10 @@ The [`n2t-wl` plugin](../plugins/wl/wl.n2t.json) gives the child a private `WAYL
 
 The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input, resizing and automatic tab titles. Stopping the session terminates the child process group.
 
+**Automatic local GPU delivery.** On Linux, the managed desktop tries GPU delivery for the standard Wayland bridge and a compatible local SDL viewer. It respects an explicit SDL renderer. Use `N2T_GPU_LINK=0 n2t wl -- ...` to force raster in a fresh viewer. Set the override before starting the server as well to disable GPU grants. An existing server keeps its startup environment. Save work before stopping a server because stopping it ends its apps. Standalone peers still require `N2T_GPU_LINK=1` at both ends. Treat configured development plugin directories as trusted.
+
+Use this only with trusted local programs and viewers. The bridge shares a writable copy with the sole local writer. Look for `GPU transfer` and `GPU link active` in the log. This needs compatible EGL export and GLES2 import, a DMA-BUF application and an unobstructed layer that fits inside the surface. Unsupported hardware, clipped or overlapping content and a second visible viewer use ordinary raster delivery. A joining viewer waits for the bridge to confirm the saved image is current. If the bridge stalls, the first frame waits until it recovers. Closing the second viewer allows GPU delivery to resume. SSH never receives a GPU descriptor.
+
 A focused writable viewer exchanges UTF-8 text with Wayland apps through the session clipboard. Clearing the app’s selection or replacing it with an image cancels a pending text copy. Image data stays local.
 
 `n2t-x11` switches RandR modes as you resize the tab, up to the [Xvfb virtual screen limit](../plugins/x11/README.md) (normally 4096 × 4096). If VLC shows solid green video, try software decoding for that launch with `n2t-x11 -- vlc --avcodec-hw=none`.
@@ -140,7 +144,9 @@ With `reuse = true`, running `n2t helium` or selecting Helium in **All** focuses
 
 Chromium and Helium can forward new windows to an existing browser process. To run independent instances, give each favorite a separate profile, for example `cmd = { "helium", "--user-data-dir=/home/alex/.config/helium-work" }`. Use your own absolute path. Separate profiles have independent cookies, logins and extensions.
 
-Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default.
+Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default. On Linux, n2t honors [PrefersNonDefaultGPU=true](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) for discovered apps when it finds an executable `prime-run` on an absolute PATH entry. Explicit favorites take precedence.
+
+On an Intel/NVIDIA laptop with Intel as the default, put `prime-run` inside the favorite's command to offload just that app. For example, use `cmd = { "prime-run", "love", "/path/to/game" }` for NVIDIA or `cmd = { "love", "/path/to/game" }` for Intel. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
 
 The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
 
@@ -183,6 +189,10 @@ The external examples require Python 3. To try the [counter](../examples/externa
 The tab workflow puts independent app sessions in one SDL window. When there is room, the window shows a tab strip. A background highlight marks the active tab. Click a tab to switch to it, or drag and drop it along the bar to reorder tabs. Labels stay the same when you switch tabs. The viewer renders one app at a time while the other apps keep running. Tab groups have no pane splits.
 
 Press **Ctrl+Shift+F** to toggle performance stats in the top-right corner of the SDL window. The viewer reserves this shortcut. Once per second, **FPS** shows how many times per second the window presented new app content, **Frame** shows the latest gap between those presentations, and **Ping** shows the round trip to the connected n2t server. Ping excludes app rendering and display time. Multiple updates presented together count as one frame. An idle window shows zero FPS and a dash for frame time.
+
+**Input** estimates the time from the latest non-modifier key press, text input, click or scroll to the next app frame presented by SDL. It uses the SDL event timestamp when available and falls back to local submission time. The overlay shows the latest completed sample each second, or a dash if none qualified. Samples expire after one second. Try one key at a time in a quiet terminal. A cursor blink or another app can trigger the next frame, and the monitor may still be scanning out. For a verified pixel change, use the [key-to-pixel benchmark](../tools/bench/README.md#terminal-key-to-visible-pixel).
+
+During games and video, continuous animation can make **Input** look faster than the actual response. Check **FPS** and **Frame** too. If a local game feels slow at 1080p, try a smaller window to reduce the number of pixels copied per frame. The [playback test](../tools/bench/README.md#local-browser-animation-and-video) compares window sizes using the same offline clip.
 
 With SDL 3.4+, pinch on the touchpad to zoom in apps that support Ctrl+scroll.
 

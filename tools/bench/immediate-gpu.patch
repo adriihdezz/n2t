@@ -1,0 +1,96 @@
+--- a/plugins/wl/main.c
++++ b/plugins/wl/main.c
+@@ -481,6 +481,7 @@
+     /* Return the app buffer immediately. Read our copy only on CPU fallback. */
+     if (gpu_trace) {
+         gpu_trace->commit = copy->commit_ns = b->commit_ns;
++        gpu_trace->callbacks = 0;
+         gpu_trace->early = early_frame;
+     }
+     pixman_image_set_destroy_function(s->image, release_backing, copy);
+@@ -493,7 +494,7 @@
+ }
+ #endif
+ 
+-static int render(void) {
++static int render(bool gpu_only) {
+     pixman_region32_intersect_rect(&dirty, &dirty, 0, 0, width, height);
+     if (!pixman_region32_not_empty(&dirty)) return 0;
+     pixman_box32_t b = *pixman_region32_extents(&dirty);
+@@ -509,6 +510,9 @@
+         pixman_region32_clear(&dirty);
+         return 0;
+     }
++#endif
++    if (gpu_only) return 0;
++#ifdef N2T_WL_HAVE_DMABUF
+     if (sent.sequence) close_gpu_link();
+     if (restore_snapshot) {
+         b = (pixman_box32_t){0, 0, width, height};
+@@ -1257,6 +1261,7 @@
+         int delay = -1;
+         bool background = !focused && throttle;
+         bool paused = hidden || (background && !bg_fps && sequence);
++        bool can_render = true;
+ #ifdef N2T_WL_HAVE_DMABUF
+         if (waiting_release && now() - sent_at >= GPU_RELEASE_MS) {
+             n2t_log_msg(N2T_LOG_WARN, "GPU release timed out");
+@@ -1266,30 +1271,37 @@
+             paused = false;
+             early_frame = true;
+         }
+-        if (waiting_release) paused = true;
+ #endif
+         if (raster.image && !n2t_client_want_write(client)) delay = 0;
+-        else if (!paused && !busy && !n2t_client_want_write(client) &&
+-            (!wl_list_empty(&ready) || pixman_region32_not_empty(&dirty))) {
++        else if (!paused && !busy && !n2t_client_want_write(client)) {
++#ifdef N2T_WL_HAVE_DMABUF
++            /* Copy foreground damage immediately, leaving callbacks on the frame clock. */
++            if (!background && !waiting_release && gpu_socket >= 0 && sequence && !restore_snapshot &&
++                pixman_region32_not_empty(&dirty)) {
++                rc = render(true);
++                if (rc) return fatal("render", rc);
++            }
++            can_render = !waiting_release;
++#endif
+             uint32_t interval = background && bg_fps ? (uint32_t)(1000 / bg_fps) : 16u;
+             uint32_t elapsed = now() - (background ? finished : last);
+-            delay = early_frame || elapsed >= interval ? 0 : (int)(interval - elapsed);
++            if (!wl_list_empty(&ready) || (can_render && pixman_region32_not_empty(&dirty)))
++                delay = (can_render && early_frame) || elapsed >= interval ? 0 : (int)(interval - elapsed);
+         }
+         if (!delay) {
+             /* Count composition toward the interval on regular frames. */
+-            bool paced = !raster.image && !early_frame && use_shm;
++            bool paced = !raster.image && (!can_render || !early_frame) && use_shm;
+             if (paced) last = now();
+             if (!raster.image) move_list(&raster.callbacks, &ready);
+-            rc = raster.image ? send_tile() : render();
+-            if (rc) return fatal("render", rc);
++            if (can_render) {
++                rc = raster.image ? send_tile() : render(false);
++                if (rc) return fatal("render", rc);
++            }
+             if (!raster.image) {
+                 callbacks(&raster.callbacks, true);
+                 finished = now();
+ #ifdef N2T_WL_HAVE_DMABUF
+-                if (gpu_trace && waiting_release) gpu_trace->callbacks = n2t_gpu_now_ns();
+-                /* An early GPU frame can carry video queued before input.
+-                 * Keep the next tick for the actual response if still ahead. */
+-                if (waiting_release && finished - last < 16u) paced = true;
++                if (gpu_trace && waiting_release && !gpu_trace->callbacks) gpu_trace->callbacks = n2t_gpu_now_ns();
+ #endif
+                 if (!paced) last = finished;
+             }
+@@ -1308,7 +1320,8 @@
+ #ifdef N2T_WL_HAVE_DMABUF
+         if (waiting_release) {
+             uint32_t elapsed = now() - sent_at;
+-            delay = elapsed < GPU_RELEASE_MS ? GPU_RELEASE_MS - elapsed : 0;
++            int timeout = elapsed < GPU_RELEASE_MS ? GPU_RELEASE_MS - elapsed : 0;
++            if (delay < 0 || timeout < delay) delay = timeout;
+         }
+ #endif
+         wl_display_flush_clients(display);

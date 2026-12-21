@@ -40,7 +40,7 @@ bench-visible: $(bench_bin)/visible $(addprefix $(BUILD_DIR)/n2t-,server term gu
 $(bench_bin)/visible: $(bench_src)/visible.cpp $(bench_src)/common.hpp $(bench_src)/bench.mk $(CONFIG)
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -DBENCH_ROOT='"$(CURDIR)"' \
-	  $< $(LDFLAGS) $$($(PKG_CONFIG) --cflags --libs jsoncpp x11 xtst) $(LDLIBS) -o $@
+	  -DBENCH_CEF_DIR='"$(CEF_LIB)"' $< $(LDFLAGS) $$($(PKG_CONFIG) --cflags --libs jsoncpp x11 xtst) $(LDLIBS) -o $@
 
 # Observe frames before SDK expansion only in this probe.
 .PHONY: bench-echo
@@ -72,3 +72,11 @@ $(bench_bin)/scroll_replay: $(bench_obj)/scroll.o $(OBJ_DIR)/plugins/pdf/pdf_cor
 	@mkdir -p $(@D)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ $(N2T_LIB_LIBS) \
 	  $$($(PKG_CONFIG) --libs $(bench_pkgs) $(PDF_PKGS)) $(LDLIBS) -o $@
+
+# Optional offscreen EGL experiment, outside the portable build.
+.PHONY: bench-gpu
+bench-gpu: $(bench_bin)/gpu
+$(bench_bin)/gpu: $(bench_src)/gpu.cpp $(bench_src)/common.hpp $(bench_src)/bench.mk $(N2T_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -DBENCH_ROOT='"$(CURDIR)"' \
+	  -Ilibn2t $< $(LDFLAGS) $(N2T_LIB) $(N2T_LIB_LIBS) $$($(PKG_CONFIG) --cflags --libs jsoncpp sdl3 egl glesv2) $(LDLIBS) -o $@

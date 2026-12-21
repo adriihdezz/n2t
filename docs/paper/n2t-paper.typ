@@ -80,13 +80,13 @@ The #repo("protocol/n2t.json", [schema]) in `protocol/n2t.json` defines layouts,
   [The server retains the full raster and can send only damaged regions when the viewer has acknowledged the base commit.]) <commit-path>
 *Fan-out.* The #repo("server/n2t_server.c", [server]) multiplexes nonblocking peers in one `poll` loop and tries output after dispatch, including cross-peer replies. Each commit scans clients and serializes per attachment within peer limits. Independent queues share CPU. Per-surface ACKs grant credit within a 64-entry sent window. Ordinary owners get no `FRAME_ACK`. For authorized private desktop UI, the server forwards validated ACKs with the producer’s surface ID replacing the output-local stream ID. Viewers ACK each applied commit before presentation.
 
-A 1 MiB output high-water mark pauses replay between tiles. Each output buffer caps at 128 MiB. Stalled viewers can skip commits and recover by snapshot. Paused replays share immutable versions, keeping old pixels alive for coherent tiles and commits. #repo("tests/test_server.c", [Server integration tests]) check replay, credit, ACK validation, recovery after exhaustion and paused pixels across replacement.
+The output high-water mark is 1 MiB. Compressed remote spectators yield between tiles at a smaller 256 KiB replay budget. Each output buffer caps at 128 MiB. Stalled viewers can skip commits and recover by snapshot. Paused replays share immutable versions, keeping old pixels alive for coherent tiles and commits. #repo("tests/test_server.c", [Server integration tests]) check replay, credit, ACK validation, recovery after exhaustion and paused pixels across replacement.
 
 *Damage selection.* Like RFB @rfb, n2t needs a valid base. A joining viewer receives composition, commands and a full RGBA8 raster when present. Only an exact ACK of the preceding commit with none outstanding permits damage. Missing or stale ACKs, skipped updates and invalidation on resize force snapshots. The server remembers up to 64 prior surface extents to identify stale tiles and SHM damage after shrink (B5). This history survives stale-only commits until a commit publishes raster pixels for the current geometry or the server explicitly discards pending updates. Retired SHM buffer metadata expires on every successful commit or explicit discard.
 
 The scene records overall bounds for deferred delivery and up to eight rectangles covering tile and SHM writes. At the eight-region limit it considers merging an earlier pair for a distant write. For eligible viewers it compares regions of 1,024 to 65,536 pixels against the old raster once per commit, sharing trimmed bounds. This avoids overhead on small writes and long scans on large ones. Immediate replay merges nearby rectangles at no extra byte cost and uses multiple regions only if cheaper than one box including raw headers at that viewer’s tile limit.
 
-*Scheduling.* Bulk tiles can precede keys in stream order @thinc @yang-display. To bound hidden decode work the server yields between messages at 4 MiB estimated raster work per client turn, charging at least one full image for the first write over a retained raster. It tries eligible writes before refilling replays. A paused replay saving at least 512 KiB per call waits for writes through that batch. An extra scan and possible idle time limit encoding ahead of input. Burst tests check key progress on plain, encrypted and WebSocket streams without guaranteeing latency @thinc.
+*Scheduling.* Bulk tiles can precede keys in stream order @thinc @yang-display. To bound hidden decode work the server yields between messages at 4 MiB estimated raster work per client turn, charging at least one full image for the first write over a retained raster. It tries eligible writes before refilling replays. A paused replay saving at least half its budget per call waits for writes through that batch. An extra scan and possible idle time limit encoding ahead of input. Burst tests check key progress on plain, encrypted and WebSocket streams without guaranteeing latency @thinc.
 
 For Overview, #repo("server/n2t_server.c", [the server]) adapts Salsify’s use of delivery feedback @salsify. It estimates each viewer’s drain time by multiplying the last interval per acknowledged frame by the outstanding count. With frames in flight, an estimate or ACK gap above 500 ms defers eligible previews for up to 500 ms. New commits replace pending state without moving the deadline. Each preview has at most one frame outstanding. The delay applies only to that viewer’s previews. Foreground typing, writer and spectator frames and other viewers proceed independently.
 == Transports, Compression and Security
@@ -169,7 +169,7 @@ CLI and headless server share an entry point. The destination discovers and chec
 - *Terminal and editor.* #repo("plugins/term/vt_backend.h", [The VT interface]) wraps the Zig-built Ghostty VT library pinned at `ebb2320` for the release. A PTY connects the plugin to the shell, while the plugin owns scrollback, cursor, selection, and clipboard integration. #repo("plugins/nvim/nvim_ui.c", [Neovim]) uses MessagePack RPC and `ext_linegrid` for a single grid. Session-scoped `cwd.changed` events connect producers through the #repo("server/n2t_pubsub.c", [broker]), avoiding direct coupling while requiring topic and payload agreement. See #repo("tests/test_vt_backend.c", [VT]) and #repo("tests/test_nvim.c", [editor tests]).
 - *UI and composition.* #repo("plugins/imgui/n2t_ui.c", [The immediate-mode helper]) rebuilds commands from plugin-owned state and leaves retained visual output to the server. It avoids putting widget objects into the wire protocol. The #repo("examples/layout/layout_tree.c", [layout example]) manages split, tab, and floating placement. The #repo("plugins/picker/picker_core.c", [picker]) supplies fuzzy selection. See #repo("tests/test_ui.c", [UI]), #repo("tests/test_layout.c", [layout]), and #repo("tests/test_picker.c", [picker]).
 - *Pixel producers.* #repo("plugins/image/main.c", [Image]) uses tiles or SHM for pan and zoom. #repo("plugins/pdf/pdf_core.c", [PDF]) uses Poppler/Cairo and compares output tiles, with polling-based live reload in the plugin. #repo("plugins/web/web_core.c", [Web]) tracks CEF paint damage in tiles and forwards input to the off-screen browser. This reuses mature source renderers at the cost of extra native dependencies. #repo("plugins/files/main.c", [Files]) reads directories on the plugin host. It sends draw commands for the tree and text previews and raster tiles for image previews. See #repo("tests/test_image.c", [image]), #repo("tests/test_pdf.c", [PDF]), #repo("tests/test_files.c", [files]), and #repo("tests/smoke_web.lua", [CEF smoke coverage]).
-- *Wayland bridge.* #repo("plugins/wl/main.c", [`n2t-wl`]) implements a portable headless compositor in C11 without `wlroots`. It uses `wayland-server`, `wayland-protocols` (`xdg-shell` and `viewporter`), `xkbcommon` for keyboard input and `pixman-1` for composition. Each persistent tab has a private display. The bridge forwards exact `wl_surface` damage rectangles as `RASTER_TILE` updates via Zstd, LZ4 or shared memory. It accepts `wl_shm` buffers and can read back DMA-BUFs on supported systems.
+- *Wayland bridge.* #repo("plugins/wl/main.c", [`n2t-wl`]) implements a portable headless compositor in C11 without `wlroots`. It uses `wayland-server`, `wayland-protocols` (`xdg-shell` and `viewporter`), `xkbcommon` for keyboard input and `pixman-1` for composition. Each persistent tab has a private display. The bridge sends the bounds of accumulated damage via shared memory or compressed `RASTER_TILE` updates. It accepts `wl_shm` buffers and can read back DMA-BUFs on supported systems.
 - *Shared drawing (B6).* #repo("plugins/board/board_core.c", [Whiteboard]) owns vector strokes for command replay. Negotiated `POINTER_SOURCE` separates overlapping pens and cancels each on departure or target loss. Scene, server and #repo("tests/test_board.c", [whiteboard]) tests cover resize races, interleaved drags, disconnect and focus loss. See #repo("tests/smoke_plugins.lua", [live plugin coverage]).
 
 *Synchronized output.* The #repo("plugins/term/main.c", [terminal plugin]) queries Ghostty’s `DEC 2026` mode @dec-2026. Mode 2026 defers `FRAME_COMMIT` for at most 32 ms to avoid freezes, torn TUI redraws and redundant SSH commits. Reset or timeout bypasses input batching. After a normal commit the terminal immediately attempts a nonblocking flush.
@@ -390,7 +390,7 @@ Path order varied, direct controls shifted and Unix and SSH exchanged rank. The 
 
 *Editing versus erase.* Local software Xvfb alternated 16 Bash insertions and 16 deletions, checking cursor and cell. With 90–110 ms pauses after responses, 256 edits gave median/p95 18.93/30.88 ms versus 14.35/31.35 ms for 256 matched erases. At 10–30 ms pauses erase median reached 26.35 ms. Separate traces showed median 2.40 ms to swap and 15.89 ms inside through presentation. Probes sample different areas. Pacing and presentation constrain predictions from byte savings.
 
-Two Unix traces gave median terminal read-to-send 0.45 and 1.31 ms versus 10.66 and 23.34 ms in `SDL_RenderPresent`. Pixels may appear before return. Scheduling contributes and percentiles do not add. Disabling X11 software framebuffer acceleration lowered p95 in four of four pairs and median in two. Pooled median/p95 over 400 keys/setting fell from 14.50/33.36 to 8.68/20.25 ms. Driver specificity precluded production changes.
+Two Unix traces gave median terminal read-to-send 0.45 and 1.31 ms versus 10.66 and 23.34 ms in `SDL_RenderPresent`. Pixels may appear before return. Scheduling contributes and percentiles do not add. Disabling X11 software framebuffer acceleration lowered p95 in four of four pairs and median in two. Pooled median/p95 over 400 keys/setting fell from 14.50/33.36 to 8.68/20.25 ms. The viewer now defaults to this hint only for explicitly selected X11 software rendering.
 
 *Active polling.* Eight runs crossed Unix/local SSH and 16/29 pixel fonts, reversing start order and alternating two keys per mode. Replacing one-millisecond sleep with equal socket polling cut median paired callback-to-first-list time by 0.434 ms and injection-to-pixel by 0.311 ms across 1,600 same-color pairs. Visible p95 rose in six runs including all four SSH runs (default SSH font pooled 33.88 to 35.52 ms). Idle CPU effects reversed across fonts. Sleep remains.
 
@@ -403,6 +403,115 @@ Two Unix traces gave median terminal read-to-send 0.45 and 1.31 ms versus 10.66 
 Changing only GUI `DRAW_ZSTD` reduced mean payload from 11,157 to 1,083 bytes excluding headers, commits and transport. At 10 Mbit/s and 20 ms each way, paired median savings were 7.56, 46.58, 7.58 and 7.45 ms, three near the 8.06 ms serialization difference. Both unshaped modes clustered near 23 and 63 ms. Compression saved 39 ms once and cost 39–41 ms three times. Four shared-host pairs cannot separate scheduling, transport and rendering or predict physical latency.
 
 Across four local SSH connections, splitting 128 unshaped edits at 43 ms gave 61 fast and 67 slow (median key-to-pixel 23.10 and 63.70 ms). All decoded within 6.63 ms (medians 3.03 and 5.68 ms). SDL flush and presentation dominated the gap at 19.85 and 56.77 ms on software Xvfb. Unix controls also slowed. Low sampled CPU frequency correlated with slow frames. GUI thread pinning raised both paths’ p95. With shaping and normal affinity (64 edits/mode), Zstd cut median bridge-output to last pre-dispatch SSH read from 29.60 to 21.13 ms.
+
+*Input and presentation.* NVIDIA reports GeForce NOW click-to-pixel times as low as 30 ms with Reflex @gfn. LoopTailor traced delays across multiple Android synchronization points @looptailor. Both motivate timing the entire interaction. Neither the vendor figure nor Android VSync counts provide a baseline for n2t. Our SDL stats overlay times the latest eligible input event through return from the next app-frame presentation, falling back to submission time if the timestamp is absent. This estimate can include unrelated commits and excludes any remaining display delay. We used the color-checked Xvfb probe above for causal comparisons.
+
+*Opaque fills.* In source-over composition @porter-duff, an opaque source gives the destination zero weight. For SDL software rendering we temporarily disable standard blending for opaque rectangles and restore it immediately. This preserves translucent drawing and leaves other renderers unchanged.
+#let visible = json("bench-results/visible-fills.json")
+#let comparison(case, metric) = {
+  for arm in (case.A, case.B) {
+    assert(arm.samples_ms.len() == 4 and arm.samples_ms.all(run => run.len() == 80))
+  }
+  [#fixed(case.A.at(metric), 2) → #fixed(case.B.at(metric), 2)]
+}
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([Software path], [Median (ms)], [p95 (ms)]),
+  ..(("Unix", visible.software.local), ("Local SSH", visible.software.ssh)).map(pair =>
+    (pair.first(), comparison(pair.last(), "median_ms"), comparison(pair.last(), "p95_ms"))).flatten()
+), caption: [Standard blending → opaque shortcut. Four pairs per path, alternating which build ran first. Each arm retained 320 keys after six warmups per run. Pooled median and nearest-rank p95.])
+
+Median and p95 fell in all eight pairs. The exploratory version also won all eight pairs, with lower Unix medians (7.29 → 3.26 ms). Absolute timings varied across runs on this shared host. Part of the confirmation overlapped a scheduling experiment. The #repo("docs/paper/bench-results/visible-fills.json", [samples]) cover full-screen terminal erases on SDL 3.4.22 with stats off. Small edits, GPUs, WAN links and physical displays may behave differently.
+
+*Bounded socket waits.* Independently, for up to 10 ms after input or until presentation, we replaced idle sleeps with one-millisecond socket waits. With the same paired design and original renderer, Unix median/p95 changed from 16.74/20.02 to 16.42/19.98 ms and local SSH from 18.48/21.58 to 18.36/21.68 ms. One Xvfb startup collision required a retry before input. Tail latency rose in four of eight pairs. We retained the existing scheduler.
+
+== Local games and video
+
+*Finding the bottleneck.* A focused 1920 × 1080 Wayland session spent time clearing a canvas and blending a surface that covered the entire update. Measuring the 16 ms period from render start alone moved Chromium's key median only from 245 to 244 ms. Skipping those two passes in a separate paced comparison brought 259 ms down to 214 ms. Requiring a window without child surfaces missed Balatro because of its title bar.
+
+The bridge now checks the damaged bounds. If exactly one untransformed RGBA layer intersects and covers them at native size, it copies the corresponding rows straight into the outgoing shared buffer. This still pays for capture, copying and server validation. Overlays, scaling, other formats and tile transport retain Pixman composition. Shared memory failure also falls back to composition. GPU import is optional. Ordinary focused shared-memory frames count render time toward the interval. Early input frames keep their cooldown.
+
+#figure(table(columns: (1fr, auto, auto, auto), align: (left, right, right, right),
+  table.header([Workload], [Median ms], [p95 ms], [Marker Hz]),
+  [Balatro], [136.4 → 122.6], [164.6 → 143.3], [27.5 → 34.1],
+  [Helium], [174.8 → 120.6], [245.8 → 177.4], [32.6 → 45.2],
+), caption: [Original → pacing plus single-layer copy. Four alternating pairs per workload. Each arm pools 64 keys, 16 per run after six warmups.])
+
+*Endpoint.* We injected XTEST keys into a private Xvfb desktop and sampled the center pixel of the software SDL viewer over local Unix transport. The Wayland clients used Intel Mesa on a shared laptop. In Balatro a temporary SDL event watch selected red or green and a GL scissor clear drew a marker just before LÖVE 11.5 swapped buffers. In Helium a video frame callback painted the requested color over a looping four-second 1080p60 VP9 test pattern. The tests measure the path to a matching pixel. Game logic, YouTube delivery and physical scanout require separate measurements.
+
+The blue byte identified successive swaps or video callbacks. Marker Hz divides observed transitions by time between the first and last observations within runs. Sampling may miss transitions. The p95 gap fell from 45.7 to 39.0 ms for Balatro and 48.7 to 42.9 ms for Helium. These short trials do not establish sustained 60 Hz. See the #repo("docs/paper/bench-results/browser-motion.json", [input and gap samples]) and #repo("tools/bench/README.md", [playback procedure]).
+
+*Other renderers.* Counting X11 capture toward the interval raised Chromium's marker rate in all eight 960 × 640 pairs (50.7 → 59.7 Hz). Median input fell from 52.5 to 47.1 ms while p95 rose from 73.0 to 73.9 ms. A diagnostic readback overlapped the first block. The separate embedded CEF viewer now renews its 2 ms polling cap for 250 ms on focused commits. In four 800 × 480 pairs each, p95 frame gaps fell from 26.1 to 21.0 ms on canvas and 26.7 to 21.5 ms on VP9 at about 60 Hz. Main-process CPU rose by 2.5 and 1.7 percentage points of one core respectively (#repo("docs/paper/bench-results/web-pacing.json", [measurements])).
+
+*Stopping point.* Flushing Wayland frame callbacks before capture raised Balatro's median from 120 to 154 ms in a two-pair check. A combined packed channel swap and full-overwrite allocation change reduced CEF throughput from 51 to 46 Hz at 1080p. We dropped both prototypes. Before changing buffer ownership or reducing image quality, measure capture and presentation on a physical display with the intended workload.
+
+== Simultaneous local and remote viewing
+
+*Where viewers compete.* In four alternating pairs, adding a separate read-only GUI over pipe SSH raised local Helium median key-to-marker from 119.7 to 150.4 ms and p95 from 175.5 to 191.8 ms. Both Xvfb servers, viewers and SSH ran on one laptop. This measures interference from that complete setup. It cannot attribute all the delay to compression or predict a WAN result.
+
+*Server change.* Per-viewer credit limits outstanding frames. Synchronous compression still occupies the shared loop. The server now checks a 256 KiB budget between tiles for spectators negotiating both `REMOTE_REPLAY` and `ZSTD`. Tile sizing uses the same budget. Saved bytes count toward work. After saving half a budget on a paused replay, the server waits for that batch to drain. Writers and other peers retain 1 MiB. No new opcodes or ACKs are needed.
+
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([With SSH spectator], [1 MiB], [256 KiB]),
+  [Local median (ms)], [160.6], [132.1],
+  [Local p95 (ms)], [193.5], [151.7],
+  [Local marker Hz], [39.1], [45.9],
+  [Spectator marker Hz], [33.6], [36.4],
+), caption: [Four new alternating 1080p VP9 pairs. Six warmups and twelve inputs per run. Pooled median and nearest-rank p95 over 48 keys per arm. The second display was sampled at intervals of at least 4 ms.])
+
+Local median and p95 improved in all four confirmation pairs. In a separate two-pair pilot spectator throughput fell from 34.0 to 31.3 Hz. Remote throughput remains workload dependent. In two additional checks we stopped the spectator process after warmup. Local input continued through all twelve keys per run. Its remote counter advanced again after resumption. These comparisons use independent baselines as contention varied. See the #repo("docs/paper/bench-results/mixed-viewers.json", [samples]) and #repo("tools/bench/README.md", [procedures]).
+
+*GPU transfer experiment.* A preliminary test with two EGL contexts in one process showed stale colors on Mesa when the consumer reused a cached texture binding. Rebinding after each producer write fixed the observed failures. We then split the #repo("tools/bench/native/gpu.cpp", [probe]) into two processes using the native SDK Unix socketpair. The producer exports one dedicated texture by DMA-BUF. The receiver imports it once and wraps it as an SDL texture. The comparison path uses a shared CPU mapping for readback and upload. The producer waits for release before reuse. After each frame the viewer checks the frame number and orientation in opposite corners.
+
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([Same GPU], [CPU path (ms)], [GPU path (ms)]),
+  [Intel ADL GT2], [12.42 / 17.26], [3.04 / 3.70],
+  [RTX 2050], [7.56 / 8.58], [0.71 / 0.90],
+), caption: [Median / p95 for 1080p transfer through completed offscreen drawing. Four runs per GPU with eight warmups and 64 samples per path per run in ABBA order.])
+
+Timing includes the ready message and synchronous GPU completion. The synthetic pattern uses two flat colors. Setup, rendering the source, validation, release, server fan-out and physical scanout are excluded. Both processes trust each other. These results establish a transfer opportunity only. A live path must isolate writable allocations, track consumer completion and recover from failed imports.
+
+*Rejected alternative.* Mapping complete sealed snapshots privately for copy-on-write GUI staging raised local Helium median from 119.4 to 125.4 ms and p95 from 165.4 to 177.6 ms over four alternating pairs. It also kept pages alive beyond release. We retained the existing viewer storage.
+
+== Live local GPU delivery
+
+*Implementation and trust.* The managed desktop now negotiates this path automatically for the standard Linux Wayland bridge and a compatible local viewer. The standalone tests set `N2T_GPU_LINK=1` at both ends. The server can pair the Linux Wayland bridge and a sole visible writer over a private Unix socket after a raster ACK. The #repo("docs/rfc/n2t-protocol.typ", [protocol]) requires direct same-UID connections and permission under any applicable grant. All eligible peers must be trusted because the server cannot inspect mutable DMA-BUFs or revoke delivered descriptors.
+
+The bridge finishes a GPU copy into one dedicated slot and sends its descriptor each frame. The GUI imports it afresh, copies the rectangle into its retained SDL texture and releases the slot after GPU completion. Input, leases and scene state stay on the server. A second visible viewer, including an SSH spectator, closes the link. The bridge restores a full raster before incremental updates resume, as on import failure. The server now waits up to 500 ms for repair before allowing a newcomer to see the previous snapshot. An unused link may produce no repair. The #repo("tools/bench/smoke-gpu.sh", [smoke test]) checks static joins, motion and GPU recovery after spectator departure.
+
+*Endpoint.* Four alternating pairs per workload (AB BA AB BA) compared raster (A) and the initial GPU implementation (B) at 1920 × 1080 on Intel ADL GT2 with Mesa. We timed SDL key injection through the first matching pixel read immediately before `SDL_RenderPresent` in an offscreen GLES viewer. Readback can stall rendering. The earlier software Xvfb tests sampled the window after presentation. Both methods exclude physical input, scanout and panel response.
+
+#figure(table(columns: (1fr, auto, auto, auto),
+  align: (left, right, right, right),
+  table.header([Workload], [Key p50 / p95 (ms)], [Marker Hz], [Gap p95 (ms)]),
+  [SDL A], [96.9 / 129.3], [33.1], [38.6],
+  [SDL B], [41.0 / 43.6], [73.1], [20.5],
+  [Helium A], [97.7 / 158.3], [46.1], [38.3],
+  [Helium B], [56.5 / 89.1], [44.8], [47.2],
+), caption: [Pooled #repo("docs/paper/bench-results/live-gpu.json", [samples]) after six warmups per run, with 80 SDL and 64 Helium keys per arm. We use the median and nearest-rank p95. Marker Hz divides observed counter changes by their total gap duration in seconds.])
+
+Median response improved in every pair. During local Helium 1080p60 VP9 playback, p95 gaps grew under input. Exploratory two-second windows before warmup (`idle_gaps`) gave 43.0 Hz and 38.3 ms p95 for A, 42.3 Hz and 34.2 ms for B. Early input redraws can inflate marker rates. Balatro smoke checks established delivery only.
+
+*Early input frames.* If an early frame already carries video queued before input, restarting a full 16 ms interval can delay the visible response. We now preserve the next regular deadline when the early GPU copy finishes before it. In a separate #repo("docs/paper/bench-results/gpu-pacing.json", [four-pair comparison]) with GPU delivery in both arms, median response improved in every pair. Pooled median / p95 went from 55.2 / 87.4 to 33.4 / 65.8 ms. The p95 marker gap fell from 47.1 to 42.1 ms while mean gaps remained near 23 ms.
+
+*Response-dependent comparison.* We repeated the complete comparison with the final bridge on Helium. In #repo("docs/paper/bench-results/gpu-final.json", [four new pairs]) of 16 retained inputs per run, median / p95 fell from 104.9 / 148.0 ms to 32.4 / 65.0 ms. Marker rate moved from 45.7 to 44.4 Hz and p95 gaps grew from 37.8 to 43.2 ms. This result supports faster interactive response. It does not establish smoother video playback.
+
+*Independent arrivals.* The earlier probe waited for each response and a further 50 ms before injecting another key on a changed frame. This coupled input frequency to response time @open-closed. The observed gaps spanned 10.55 s on raster and 6.49 s on GPU. We repeated the Helium comparison with an independent timer and the same 250 ms period on both paths. After three seconds, each launch injected 22 alternating keys. An unmatched key at the next deadline failed the run.
+
+#let paced = json("bench-results/gpu-fixed.json")
+#figure(table(columns: (1fr, auto, auto), align: (left, right, right),
+  table.header([Offscreen timing (ms)], [Raster], [GPU]),
+  ..(("Response median", "response_ms", "median"), ("Response p95", "response_ms", "p95"),
+     ("Response p99", "response_ms", "p99"), ("Idle gap p95", "idle_gap_ms", "p95"),
+     ("Input gap p95", "input_gap_ms", "p95")).map(row =>
+       (row.first(), ..("0", "1").map(arm => fixed(paced.pooled.at(arm).at(row.at(1)).at(row.last()), 1)))).flatten()
+), caption: [#repo("docs/paper/bench-results/gpu-fixed.json", [Fixed-rate playback]) on Intel with Mesa. #paced.complete_pairs complete pairs in 30 attempts with alternating launch order. Each arm retains 16 keys per pair. Consecutive marker gaps must start and end within the two seconds before the first key or the four seconds following the six warmups.])
+
+Both response percentiles (median and p95) improved in every pair. Input-period p95 gaps fell in 24 pairs. Idle p99 rose from 71.3 to 83.8 ms, with the largest GPU gaps clustered near startup. The fixed schedule changes both the input rate and the duration. These measurements do not establish physical display latency.
+
+*Where frames waited.* In a separate #repo("docs/paper/bench-results/gpu-trace.json", [547-frame trace]), the median time from buffer retention to copy start was 13.77 ms. The two synchronous waits had p95 durations of 2.17 ms on the bridge and 1.95 ms on the viewer. Only the first frame took longer than 16 ms from copy start through release receipt. Investigate scheduling before allocating another slot.
+
+*Next measurements.* Trace frame age from video callback through release and presentation, comparing fixed and refresh-aligned pacing with and without input. Repeat timing across devices before testing native fences. For mixed viewers, compare raster fallback with independent remote capture gated by spectator credit under stalled and bandwidth-limited SSH.
+
 == Memory and Idle CPU
 *Draw buffers.* A private prototype released buffers over 2 MiB after 64 uses of at most 64 KiB leaving them empty. With two raw pipe viewers, one 16,760,836-byte draw and 96 small replacements, allocator usage fell from 49,178 to 38 KiB versus current. Both reused consecutive large draws.
 
@@ -488,10 +597,10 @@ Both frozen archives passed checksums before `build/dist` vanished for unknown r
 = Future Work
 The #repo("docs/product.md", [desktop design]) moves commands, picker, tabs and shortcuts to destination-owned M5 plugins hosted by the server through negotiated desktop interfaces. Standard SDL now defaults to Protocol 1.2 desktop output. Retiring the legacy workflow requires updating smoke fixtures that still expect legacy window titles.
 
-*Measurement.* Compare joins and stalls with uninterrupted replay for snapshot frequency and cost. Test concurrent input bursts for skipped commits and queue delays. Isolate viewer decoding from key timing under current scheduling. Trace startup and presentation across layers @xtrace with Wayland `wp_presentation` scanout timestamps @wp-presentation and test further picker startup consolidation @nfsv41.
+*Measurement.* Compare joins and stalls with uninterrupted replay for snapshot frequency and cost. Test concurrent input bursts for skipped commits and queue delays. Isolate viewer decoding from key timing under current scheduling. Trace startup and presentation across layers @xtrace with Wayland `wp_presentation` feedback @wp-presentation and test further picker startup consolidation @nfsv41.
 
 *Protocol and trust.* The #repo("docs/research.md", [remaining research proposals]) include QUIC streams and unreliable datagrams for head-of-line isolation and roaming @quic @quic-datagram, and bounded raster scroll blits (`CopyRect`) @thinc @rfb. Offline evaluation of speculative echo remains open @client-speculation.
 
-Repeat M7 fixtures with 30 alternating baseline/prototype launch pairs per profile on one host. Separate fresh and multiplexed SSH, retaining Unix and unshaped pipe SSH controls. Publish raw samples, median, p95, failures, directional bytes/action and CPU/viewer. Verify on physical displays and real WANs.
+Repeat M7 fixtures with 30 alternating baseline/prototype launch pairs per profile on one host. Separate fresh and multiplexed SSH, retaining Unix and unshaped pipe SSH controls. Publish raw samples, median, p95, failures, directional bytes/action and CPU/viewer. Verify on real WANs and use a USB input generator and light sensor @feedback-delay for physical display timing.
 = Conclusion
 Snapshots let viewers join live apps. ACKs make smaller updates safe. Structured text cut viewer traffic and raster damage saved bytes on both legs in separate trials. For remaining page pixels, Zstd beat gzip on size and CPU. LZ4 traded bytes for lower CPU. Presentation can hide these gains, making physical display tests essential.

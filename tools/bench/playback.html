@@ -1,0 +1,27 @@
+<!doctype html>
+<style>
+  * { margin: 0; overflow: hidden }
+  video { width: 100vw; height: 100vh; object-fit: cover }
+  div { position: fixed; left: 45vw; top: 40vh; width: 10vw; height: 20vh }
+</style>
+<video id="clip" src="clip.webm" autoplay muted loop playsinline></video>
+<div id="marker"></div>
+<script>
+  let red = false;
+  onkeydown = e => {
+    if (e.key === 'r' || e.key === 'g') red = e.key === 'r';
+  };
+  const startup = location.hash === '#startup';
+  let first;
+  function frame(time, data) {
+    marker.style.background = 'rgb(' + (red ? '255,0,' : '0,255,') + data.presentedFrames % 256 + ')';
+    if (startup) {
+      first ??= time;
+      const q = clip.getVideoPlaybackQuality();
+      console.info('callback', (time - first).toFixed(3), data.presentedFrames,
+                   q.totalVideoFrames, q.droppedVideoFrames);
+    }
+    clip.requestVideoFrameCallback(frame);
+  }
+  clip.requestVideoFrameCallback(frame);
+</script>

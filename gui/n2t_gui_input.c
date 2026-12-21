@@ -97,6 +97,7 @@ bool n2t_gui_translate_event(const SDL_Event *ev, float content_scale,
     if (!out) return false;
     *out = (n2t_gui_mapped_event){0};
     if (!ev) return false;
+    out->timestamp = ev->common.timestamp;
     if (!isfinite(content_scale) || content_scale <= 0) content_scale = 1;
 
     switch (ev->type) {
