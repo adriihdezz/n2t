@@ -54,3 +54,41 @@ The 1920 × 1080 scene pans 13 pixels per scheduled tick across a deterministic 
 | Split 2 | 20/20 | 7.2 | 178.0 / 182.5 | 417.5 / 535.4 / 539.4 | 405.65 / 0.003 |
 
 Split 1 skipped marker 5. Retain the failure even though the GUI exited normally. These short software runs share CPU and memory bandwidth and differ in replay representation between Unix and SSH. They cannot isolate SSH overhead, predict LAN performance, or measure physical input, scanout or panel delay. Before ranking changes, run the [paired comparison protocol](research.md#research-proposals-for-n2t-after-m7) on two hosts and verify physical response separately.
+
+## Trace a missing marker
+
+In three fresh same-machine split runs with a private pipe sshd and a traced copy of the scene, the viewer matched 20/20, 20/20 and 19/20 at 7.0, 10.2 and 6.8 distinct fps. In the third run the game polled key 6 at tick 197. `SDL_UpdateWindowSurface` succeeded for marker 6 at ticks 197 and 205 before the game polled key 7 at tick 207. The viewer jumped from tick 192 (5) to 207 (7). **The game received the key and updated the surface, but the viewer never sampled that response.** The trace cannot identify which downstream stage skipped it.
+
+A separate 100 ms stress run matched 12/20 at 6.5 fps. Across all four runs the game polled all 20 keys in order, updated the surface for every marker and agreed with every sampled viewer tick. Both incomplete trials failed despite normal GUI exits. The original Split 1 had no game trace, so the cause of its missing marker 5 remains unknown.
+
+For a one-host control, use fresh files in a private directory. For separate processes, add `--game-trace /private/bench/game.log` to **host** and keep the usual viewer command. Pair files from the same trial after stopping the host. Tracing is optional because line-buffered writes can change timing. The game records event, scheduled tick, marker and game SDL nanoseconds. Join by tick only. The SDL clocks have separate origins.
+
+```sh
+python3 tools/bench/remote-game.py loopback --game-trace game.log >viewer.json
+```
+
+Check the files even if the driver exits 1. This checks the conditions observed above and leaves the viewer's success criteria unchanged.
+
+```sh
+python3 - <<'PY'
+import json
+result = json.load(open("viewer.json"))
+raw = result["raw"]
+keys, surface = [], {}
+for line in open("game.log"):
+    event, tick, marker, ns = line.split()
+    if event == "key":
+        keys.append(int(marker))
+    else:
+        assert event == "surface"
+        surface[int(tick)] = int(marker)
+assert keys == [k for _, k, _ in raw["key"]] == list(range(1, 21))
+assert set(keys) <= set(surface.values())
+assert raw["frame"] and all(surface[t] == k for _, t, k in raw["frame"])
+for k in result["summary"]["missed"]:
+    print(k, "surface ticks", [t for t in surface if surface[t] == k],
+          "viewer ticks", [t for _, t, m in raw["frame"] if m == k])
+PY
+```
+
+To repeat the stress variant, copy both benchmark files into a private directory. In the copy of `inject`, change `due += 250000000` to `due += 100000000` and `i <= 24` to `i <= 30` to retain one second of drain. Run the copied driver with the same build. The input window becomes two seconds. Check injection lag separately against 100 ms because the driver still uses 250 ms.

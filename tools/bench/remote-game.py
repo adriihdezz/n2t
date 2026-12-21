@@ -129,6 +129,8 @@ def run(args, work, stack):
         Path("cli").symlink_to(args.build / "n2t")
         uri = "unix://" + work + "/sock"
         start("n2t-server", "--socket", work + "/sock", ready="sock")
+        if args.game_trace:
+            env["N2T_BENCH_GAME_TRACE"] = str(args.game_trace)
         bridge = start("n2t-wl", "--connect", uri, *size, "--", work + "/game",
                        ready="n2t-wl-{}")
         if args.mode == "host":
@@ -184,10 +186,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["local", "loopback", "host", "viewer", "check"])
     parser.add_argument("--build", type=Path, default=Path("build"))
+    parser.add_argument("--game-trace", type=Path, help="new game poll and surface log for local, loopback or host")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--remote")
     args = parser.parse_args()
+    if args.game_trace:
+        if args.mode in ("check", "viewer"):
+            parser.error("--game-trace requires local, loopback or host")
+        args.game_trace = args.game_trace.absolute()
+        if args.game_trace.exists():
+            parser.error("--game-trace needs a new file")
     if args.mode == "check":
         self_test()
         sys.exit()

@@ -15,6 +15,15 @@ static void check(bool ok)
 }
 
 #ifndef PROBE
+static void record(FILE *trace, const char *event, unsigned tick, unsigned marker)
+{
+    if (trace && fprintf(trace, "%s %u %u %llu\n", event, tick, marker,
+                         (unsigned long long)SDL_GetTicksNS()) < 0) {
+        perror("game trace");
+        exit(1);
+    }
+}
+
 int main(void)
 {
     check(SDL_Init(SDL_INIT_VIDEO));
@@ -32,6 +41,16 @@ int main(void)
             row[x] = row[x + W] = SDL_MapSurfaceRGB(map, z, (z + y) & 255, (x + y) & 255);
         }
     }
+    FILE *trace = NULL;
+    const char *path = getenv("N2T_BENCH_GAME_TRACE");
+    if (path) {
+        trace = fopen(path, "wx");
+        if (!trace) {
+            perror(path);
+            return 1;
+        }
+        setlinebuf(trace);
+    }
     unsigned input = 0;
     Uint64 start = SDL_GetTicksNS();
     for (unsigned id = 1; id <= 65535; ++id) {
@@ -42,8 +61,10 @@ int main(void)
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) return 0;
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode >= SDL_SCANCODE_A &&
-                e.key.scancode <= SDL_SCANCODE_T)
+                e.key.scancode <= SDL_SCANCODE_T) {
                 input = e.key.scancode - SDL_SCANCODE_A + 1;
+                record(trace, "key", id, input);
+            }
         }
         SDL_Rect src = {(id * 13) % W, 0, W, H};
         check(SDL_BlitSurface(map, &src, screen, NULL));
@@ -54,6 +75,7 @@ int main(void)
                   input ^ mask, (id >> 8) ^ mask, (id & 255) ^ mask)));
         }
         check(SDL_UpdateWindowSurface(window));
+        record(trace, "surface", id, input);
         // Drop missed ticks instead of producing catch-up bursts.
         id = SDL_max(id, (SDL_GetTicksNS() - start) * 60 / SDL_NS_PER_SECOND);
     }
