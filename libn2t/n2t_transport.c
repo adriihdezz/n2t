@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/param.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -244,7 +247,16 @@ static int unix_recv(n2t_transport *t, int *out)
 {
     unsigned char marker;
     struct iovec iov = { &marker, 1 };
+#ifdef __APPLE__
+    /* XNU installs all rights before truncating copyout. sockargs bounds
+     * the entire control message by MCLBYTES. */
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[MCLBYTES];
+    } control;
+#else
     union control_buffer control;
+#endif
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
         .msg_control = control.bytes, .msg_controllen = sizeof control.bytes };
     int flags = 0;
@@ -275,7 +287,13 @@ static int unix_recv(n2t_transport *t, int *out)
 #endif
         if (c->cmsg_type != SCM_RIGHTS)
             continue;
-        for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= c->cmsg_len;
+        size_t available = control.bytes + msg.msg_controllen - (unsigned char *)c;
+        size_t len = c->cmsg_len;
+        if (len > available) {
+            len = available;
+            error = -EMSGSIZE;
+        }
+        for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= len;
              off += sizeof(int)) {
             int received;
             memcpy(&received, CMSG_DATA(c) + off, sizeof received);

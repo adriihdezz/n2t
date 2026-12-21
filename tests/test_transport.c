@@ -260,9 +260,11 @@ static int sandbox_denied(int rc)
 static void malformed_rights(n2t_transport *a, n2t_transport *b, int fd,
                              size_t count, unsigned char marker, int error)
 {
-    int fds[] = {fd, fd, fd, fd};
+    int fds[16];
     size_t bytes = count * sizeof fd;
-    CHECK(bytes <= sizeof fds);
+    CHECK(count <= sizeof fds / sizeof *fds);
+    for (size_t i = 0; i < count; ++i)
+        fds[i] = fd;
     union {
         struct cmsghdr align;
         unsigned char data[CMSG_SPACE(sizeof fds)];
@@ -348,8 +350,9 @@ static void test_socketpair(void)
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     CHECK(fd >= 0);
     malformed_rights(a, b, fd, 2, 0, -EMSGSIZE);
-    /* Four descriptors exceed even the receiver's alignment padding. */
+    /* Exercise truncation on Linux and full-batch cleanup on Darwin. */
     malformed_rights(a, b, fd, 4, 0, -EMSGSIZE);
+    malformed_rights(a, b, fd, 16, 0, -EMSGSIZE);
     malformed_rights(a, b, fd, 1, 1, -EPROTO);
     CHECK(n2t_transport_close(b) == 0);
     CHECK(n2t_transport_write(a, "x", 1) == -EPIPE);
