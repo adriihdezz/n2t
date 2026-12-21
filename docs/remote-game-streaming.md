@@ -1,10 +1,24 @@
 # Remote games on n2t
 
-Research decision record · 21 December 2026 · original base `592bcc8` · stabilized baseline `7250856` · no protocol or implementation changes
+Research decision record · 21 December 2026 · original base `592bcc8` · stabilized baseline `7250856` · no production or protocol changes
 
-**Start by sending the game's moving surface as low-delay video over the existing SSH connection. Keep n2t in charge of the session, input and composition.** Then compare the same encoded frames over a separate connection and a congestion-controlled datagram path. The strongest candidate for lossy networks is a separate media path. A clean LAN may get the same visible result with much less machinery. The first experiment must distinguish those cases.
+**Measure the active writer on two machines before changing transport.** Run the game, its native bridge and the server on A with a generic viewer on B. Keep n2t in charge of the session, input and composition. Start with today's raster path at SDR 1080p60. The first candidate is low-delay video for the moving surface over the same SSH connection. Test a stalled second viewer, 720p60, 1080p120 and higher resolution separately.
 
-The game, its native bridge and the server run on machine A. The active player on machine B uses a generic viewer. A second viewer may join or stall. The first target is SDR 1080p60. Test 720p60, 1080p120 and higher resolution separately. These are proposed experiments. No two-machine gameplay measurements were made for this report.
+## What the single-host experiments establish
+
+The experiments used `bd12b7e`. Its production code matches `7250856`. Each probe ends at a different point in the pipeline. Their times cannot be added or used to estimate a gameplay speedup.
+
+| Measured on one laptop | Result | What remains open |
+|---|---|---|
+| [Active writer and deterministic pan](remote-game-benchmark.md) | Two software-rendered pairs gave 14.0–14.4 distinct fps over Unix and 7.4–7.6 over private SSH pipes. Per-run p95 key-to-matching-pixel was 209–215 ms and 504–583 ms respectively. | Even Unix fell far short of 60 Hz. Synchronous readback before SDL presentation, shared CPU and different raster paths confound the comparison. |
+| [H.264 batch checks](remote-game-codecs.md) | Both VA-API and NVENC encoded 120 synthetic frames at a target 12 Mbit/s. Both hardware decoders handled each stream. With a 200 kbit buffer, mean SSIM was 0.9482 and 0.9913 respectively by encoder. | Test RGB conversion, HUD quality, device copies and per-frame delay under game load. |
+| [Byte-verified SSH replay](remote-game-transport.md) | A separate 180-frame NVENC stream used a 400 kbit buffer. With a 50 ms credit delay from receipt, two slots met the 40 ms receipt budget for 6/180 frames and four for 180/180 in each of three runs. A 250 ms reader stall reduced four slots to 133–134/180. | The fixture drains every frame at nominal 60 Hz release times. It excludes TCP, n2t snapshot skipping, decoding and display. |
+
+One of two additional same-machine host/viewer runs missed marker 5. Count it as a failure even though the game may have sampled the key. A later unpaired SSH integration check matched 20/20 at 10.8 fps and 349 ms p95. This variation makes paired repeats essential.
+
+**Model only.** At 40 ms RTT and 20 Mbit/s, the same encoded sizes yielded 2/180 on-time receipts with two slots and 180/180 with three. With six slots a single simulated 40 ms hold raised the maximum gap from 18.86 to 56.10 ms while p95 age moved only from 30.32 to 30.39 ms. Neither the model nor the pipe test establishes a live credit setting.
+
+**Next trial.** Follow the [host and viewer commands](remote-game-benchmark.md#reproduce) on a wired LAN, then repeat at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Compare identical motion over tiles and H.264 before testing alternative transports. The current marker requires exact RGB values. Validate a compression-tolerant marker against known IDs before timing lossy video. Two-host gameplay and optical response remain unmeasured.
 
 ## What counts as a win
 
