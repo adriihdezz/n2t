@@ -80,3 +80,10 @@ $(bench_bin)/gpu: $(bench_src)/gpu.cpp $(bench_src)/common.hpp $(bench_src)/benc
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 $(WARNINGS) -DBENCH_ROOT='"$(CURDIR)"' \
 	  -Ilibn2t $< $(LDFLAGS) $(N2T_LIB) $(N2T_LIB_LIBS) $$($(PKG_CONFIG) --cflags --libs jsoncpp sdl3 egl glesv2) $(LDLIBS) -o $@
+
+# Optional media probe with an active writer for the private game fixture.
+$(BUILD_DIR)/game-video: tools/bench/game-video.c tools/bench/game-source.c tools/bench/game-source.h \
+                         tools/bench/game-scene.h $(bench_src)/bench.mk $(CORE_LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=gnu11 -DN2T_VIDEO_SOURCE -Iprotocol -Ilibn2t \
+	  $(N2T_LIB_CFLAGS) $(filter %.c,$^) $(LDFLAGS) $(CORE_LIB) $(N2T_LIB_LIBS) \
+	  $$($(PKG_CONFIG) --cflags --libs sdl3 libavcodec libavutil libswscale) $(LDLIBS) -lm -o $@

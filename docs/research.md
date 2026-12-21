@@ -1,5 +1,7 @@
 # Research proposals for n2t after M7
 
+For a game and server on one machine with the player on another, see [Remote games on n2t](remote-game-streaming.md). It compares surface encoding, transport, frame credit and physical response measurements.
+
 **For local games and video**, start with the [input latency findings](#input-latency-findings-and-next-experiment). For remote startup, trace the delayed picker. In the [post-review retest](product.md#responsiveness-and-failures), delayed SSH took **794.58 ms** to reach selection in Running and **1,704.73 ms** to show the first Overview preview. Both improved on [initial M7](paper/n2t-paper.typ), but each retest measured only one launch. Trace each step and repeat the comparison.
 
 The numbered sections collect [ROADMAP](../ROADMAP.md) checks. Start with 1 and use its results to decide 2. Run 3 and 4 independently on replayable workloads. Require 5 before extending desktop authority, and 6 before exposing local clipboard data. Keep 7 offline.

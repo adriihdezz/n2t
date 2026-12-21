@@ -424,6 +424,25 @@ Median and p95 fell in all eight pairs. The exploratory version also won all eig
 
 *Bounded socket waits.* Independently, for up to 10 ms after input or until presentation, we replaced idle sleeps with one-millisecond socket waits. With the same paired design and original renderer, Unix median/p95 changed from 16.74/20.02 to 16.42/19.98 ms and local SSH from 18.48/21.58 to 18.36/21.68 ms. One Xvfb startup collision required a retry before input. Tail latency rose in four of eight pairs. We retained the existing scheduler.
 
+== Remote game probes over SSH
+
+The #repo("docs/paper/bench-results/game-video-lan.json", [standalone probe]) sends synthetic input directly to a moving 1080p60 scene. The #repo("tools/bench/game-source.c", [n2t adapter]) instead sends normal key events through the server and Wayland bridge to the SDL game and consumes local shared-memory replay. Both use a private SSH stream with up to three outstanding pictures. Only the probe understands its records and credit returns, so this experiment needs no n2t wire change.
+
+#figure(table(columns: (1fr, auto, auto, auto), align: (left, right, right, right),
+  table.header([Source], [Hits], [fps], [p50 / p95 ms]),
+  [Standalone], [59/60], [53.8–59.4], [42.5 / 70.5],
+  [n2t], [60/60], [44.8–49.2], [112.5 / 141.8],
+  [n2t (pacing)], [60/60], [45.8–49.2], [111.0 / 136.6],
+), caption: [Three runs per row. Distinct frame rates span runs. Matched input to rendered marker times pool responses within one second.])
+
+CPU libx264 encoded H.264 and VA-API hardware decoded it. Hardware encoding was unverified. A separate standalone software decode run reached 13.2 fps with a different rendering path. Compressed downstream records averaged 9.97–10.79 Mbit/s across standalone hardware decode trials and 8.52–9.44 across the #repo("docs/paper/bench-results/game-video-n2t-ssh.json", [two integrated batches]), before SSH overhead. Worst holds were 365.8, 228.5 and 46.8 ms in table order.
+
+Standalone results use bounded1–3. Earlier builds varied buffering and marker processing. The archived source hashes do not identify the later integrated builds. Of the three standalone source hashes, only `game-scene.h` matches this checkout. Both `game-video.c` and `remote-game.py` have changed. The pacing label alone establishes no causal effect. These short, unpaired probes end at offscreen readback before presentation and omit the production GUI and physical display. They cannot establish production latency or isolate server overhead.
+
+*Proposed selection.* Keep commands, lossless raster, SHM and local GPU delivery available. A future server would explicitly negotiate video per authorized surface and viewer, matching its available software or hardware encoders independently to viewer decoder profiles, formats and limits. Older peers retain current replay. Enter video after sustained high damage when predicted byte savings, compute headroom and queue age favor it. Use a lower motion threshold for exit and minimum dwell time. Exact content and failures override dwell time.
+
+*Recovery and gates.* Bound bytes and outstanding frames per viewer, skip stale captures before encoding and keep input independent. After reference loss, require configuration and a keyframe for the current geometry generation. Discard revoked or obsolete frames. Resume lossless deltas only after a fresh authorized exact snapshot, even while paused. Before deployment, update the schema, bindings and RFC and test mixed versions, malformed records, stalled viewers, resize, reconnect and device loss. Require paired trials at matched quality across link conditions, measuring response tails, image age, bandwidth, CPU/GPU load and optical delay without regressing ordinary applications.
+
 == Local games and video
 
 *Finding the bottleneck.* A focused 1920 × 1080 Wayland session spent time clearing a canvas and blending a surface that covered the entire update. Measuring the 16 ms period from render start alone moved Chromium's key median only from 245 to 244 ms. Skipping those two passes in a separate paced comparison brought 259 ms down to 214 ms. Requiring a window without child surfaces missed Balatro because of its title bar.
