@@ -173,7 +173,7 @@ static int draw_help(desktop *d)
             n2t_ui_begin_column(&ui, (33 - cols) * cw, 0, 0);
             n2t_ui_end_column(&ui);
         }
-        n2t_ui_label(&ui, r->description, ui.theme.fg);
+        n2t_ui_label(&ui, r->description, ui.theme.status_fg);
         n2t_ui_end_row(&ui);
     }
     n2t_ui_end_column(&ui);

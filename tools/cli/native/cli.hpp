@@ -118,6 +118,7 @@ Fd lock_file(string);
 J read_private(string, size_t);
 void publish(string, const J &);
 fs::path executable_path(const char *argv0, std::error_code &ec);
+bool cached_release();
 void init_locale();
 void record_binary() noexcept;
 string remote_binary(const string &host);

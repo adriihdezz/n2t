@@ -76,6 +76,9 @@ static SDL_Window *keyboard_focus;
 static int clipboard_writes, desktop_copies;
 static bool has_text = true, write_ok = true;
 static uint64_t copy_revision, copy_epoch;
+static uint64_t viewer_caps;
+static n2t_desktop_scroll desktop_scroll;
+static int desktop_scrolls, desktop_leaves;
 static uint32_t payload_limit = N2T_MAX_PAYLOAD_LEN;
 static const char *host_text = "copied";
 
@@ -94,6 +97,19 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
         CHECK(focus.focused == (keyboard_focus != NULL));
         return 0;
     }
+    if (input->kind == N2T_OP_POINTER_EVENT) {
+        n2t_pointer_event pointer;
+        CHECK(n2t_decode_pointer_event(&pointer, input->body.data, input->body.len) ==
+              (int)input->body.len);
+        if (pointer.action == N2T_POINTER_ACTION_LEAVE) ++desktop_leaves;
+        return 0;
+    }
+    if (input->kind == N2T_OP_SCROLL_EVENT) {
+        CHECK(n2t_decode_desktop_scroll(&desktop_scroll, input->body.data, input->body.len) ==
+              (int)input->body.len);
+        ++desktop_scrolls;
+        return 0;
+    }
     CHECK(client && input->kind == N2T_OP_CLIPBOARD_SET);
     copy_revision = input->revision;
     copy_epoch = input->input_epoch;
@@ -106,7 +122,7 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
 
 #define n2t_client_desktop_input desktop_copy
 #define SDL_SetClipboardText set_clipboard
-#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = payload_limit})
+#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = payload_limit, .caps = viewer_caps})
 #define SDL_GetKeyboardFocus() keyboard_focus
 #define SDL_HasClipboardText() has_text
 #define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
@@ -310,7 +326,7 @@ static void test_config(void)
 static n2t_gui_mapped_event translate(SDL_Event e, float scale, uint16_t opcode)
 {
     n2t_gui_mapped_event m;
-    CHECK(n2t_gui_translate_event(&e, scale, &m));
+    CHECK(n2t_gui_translate_event(&e, scale, NULL, &m));
     CHECK(m.opcode == opcode);
     if (opcode) CHECK(!m.quit && !m.clipboard_sync);
     return m;
@@ -340,7 +356,7 @@ static void test_paste(void)
     n2t_gui_mapped_event out = translate(e, 1, N2T_OP_KEY_EVENT);
     CHECK(out.paste && out.key.action == N2T_KEY_ACTION_PRESS);
     e.key.repeat = true;
-    CHECK(!n2t_gui_translate_event(&e, 1, &out));
+    CHECK(!n2t_gui_translate_event(&e, 1, NULL, &out));
     e.type = SDL_EVENT_KEY_UP;
     CHECK(!translate(e, 1, N2T_OP_KEY_EVENT).paste);
     e = (SDL_Event){.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "界"}};
@@ -416,13 +432,13 @@ static void test_input(void)
     m = translate(e, 1, N2T_OP_TEXT_INPUT);
     CHECK(m.text.text.data == utf8 && m.text.text.len == sizeof utf8 - 1);
     e.text.text = NULL;
-    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+    CHECK(!n2t_gui_translate_event(&e, 1, NULL, &m));
 
     e = (SDL_Event){.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = utf8, .start = 1, .length = 2}};
     m = translate(e, 1, N2T_OP_TEXT_EDITING);
     CHECK(m.editing.text.len == sizeof utf8 - 1 && m.editing.start == 1 && m.editing.length == 2);
     e.edit.length = 3;
-    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+    CHECK(!n2t_gui_translate_event(&e, 1, NULL, &m));
     e.edit.text = "";
     e.edit.start = e.edit.length = -1;
     m = translate(e, 1, N2T_OP_TEXT_EDITING);
@@ -475,7 +491,7 @@ static void test_input(void)
     m = translate(e, 1, 0);
     CHECK(m.quit && !m.clipboard_sync);
     e.type = SDL_EVENT_USER;
-    CHECK(!n2t_gui_translate_event(&e, 1, &m));
+    CHECK(!n2t_gui_translate_event(&e, 1, NULL, &m));
     CHECK(!m.opcode && !m.quit && !m.clipboard_sync);
 }
 
@@ -1041,6 +1057,21 @@ static void test_stats(app *a, n2t_client *peer)
     n2t_header pong = {.opcode = N2T_OP_PONG};
     CHECK(!dispatch(a, pong, data.data, data.len, NULL) && !a->stats.sent);
 
+    n2t_gui_mapped_event scroll = {.opcode = N2T_OP_SCROLL_EVENT, .timestamp = 10,
+                                   .scroll = {.dx = 1, .modifiers = N2T_SCROLL_FINGER}};
+    submitted(a, &scroll);
+    scroll.timestamp = 25;
+    scroll.scroll = (n2t_scroll_event){.modifiers = N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X};
+    submitted(a, &scroll);
+    CHECK(a->stats.input == 10);
+    scroll.timestamp = 30;
+    scroll.scroll = (n2t_scroll_event){.dy = 1, .modifiers = N2T_MOD_CTRL | N2T_SCROLL_PINCH_UPDATE};
+    submitted(a, &scroll);
+    scroll.timestamp = 40;
+    scroll.scroll = (n2t_scroll_event){.modifiers = N2T_MOD_CTRL | N2T_SCROLL_PINCH_END};
+    submitted(a, &scroll);
+    CHECK(a->stats.input == 30);
+
     SDL_Event text = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = "a"}};
     text.text.timestamp = SDL_GetTicksNS();
     CHECK(SDL_AppEvent(a, &text) == SDL_APP_CONTINUE && a->stats.input == text.text.timestamp);
@@ -1057,11 +1088,19 @@ static void test_stats(app *a, n2t_client *peer)
     a->stats.gap = 16500000;
     a->stats.rtt = 2500000;
     a->stats.response = 7200000;
-    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND));
+    Uint64 received = n2t_client_received_bytes(a->client);
+    CHECK(received - a->stats.received == 2 * (N2T_HEADER_SIZE + 8));
+    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received));
+    CHECK(!strcmp(a->stats.text.rx, "Rx      40  B/s"));
     CHECK(strstr(a->stats.text.fps, "1.0") && strstr(a->stats.text.frame, "16.5 ms") &&
-          strstr(a->stats.text.ping, "2.5 ms") && strstr(a->stats.text.input, "7.2 ms"));
-    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND));
-    CHECK(strstr(a->stats.text.input, "--"));
+          strstr(a->stats.text.ping, "2.5 ms") && !strcmp(a->stats.text.input, "In>Frm    7.2ms"));
+    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received));
+    CHECK(!strcmp(a->stats.text.input, "In>Frm     --ms"));
+    CHECK(!strcmp(a->stats.text.rx, "Rx       0  B/s"));
+    CHECK(!update_stats(a, a->stats.start + 2 * SDL_NS_PER_SECOND, received + 2500000));
+    CHECK(!strcmp(a->stats.text.rx, "Rx    1.25 MB/s"));
+    CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received + 2501500));
+    CHECK(!strcmp(a->stats.text.rx, "Rx    1.50 kB/s"));
     CHECK(strstr(a->stats.text.fps, "0.0") && !strstr(a->stats.text.frame, "16.5 ms"));
     CHECK(!n2t_client_flush(a->client, 0));
     receive_event(peer, 0, N2T_OP_PING);
@@ -1159,6 +1198,230 @@ static int upload_shm(n2t_gui_renderer *r)
     return fd;
 }
 
+static void test_wayland_scroll_stops(void)
+{
+    uint16_t active = 0;
+    CHECK(n2t_gui_wayland_scroll_flags(&active, true, true, 0, 1, 1) == N2T_SCROLL_FINGER);
+    CHECK(n2t_gui_wayland_scroll_flags(&active, false, false, N2T_SCROLL_STOP_X, 0, 1) ==
+          (N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X));
+    CHECK(n2t_gui_wayland_scroll_flags(&active, false, false, N2T_SCROLL_STOP_Y, 0, 0) ==
+          (N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y));
+    CHECK(!active);
+    CHECK(!n2t_gui_wayland_scroll_flags(&active, false, false, N2T_SCROLL_STOP_X, 0, 1));
+}
+
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+static void test_scroll_wire(app a, n2t_client *peer)
+{
+    a.root = ROOT;
+    a.revision = 1;
+    a.wayland = true;
+    a.geometry.width = 32;
+    a.geometry.height = N2T_GUI_ORIGIN_HEIGHT;
+    SDL_Event events[] = {
+        {.type = SDL_EVENT_PINCH_BEGIN},
+        {.pinch = {.type = SDL_EVENT_PINCH_UPDATE, .scale = 1.15f}},
+        {.type = SDL_EVENT_PINCH_END},
+    };
+    const unsigned phases[] = {N2T_SCROLL_PINCH_BEGIN, N2T_SCROLL_PINCH_UPDATE, N2T_SCROLL_PINCH_END};
+    for (int desktop = 0; desktop <= 1; ++desktop) {
+        a.desktop = desktop;
+        for (int capable = 0; capable <= 1; ++capable) {
+            clear_hover(&a);
+            viewer_caps = capable ? N2T_CAP_SCROLL_GESTURES : 0;
+            for (size_t i = 0; i < SDL_arraysize(events); ++i) {
+                desktop_scrolls = 0;
+                CHECK(SDL_AppEvent(&a, &events[i]) == SDL_APP_CONTINUE);
+                CHECK(!n2t_client_flush(a.client, 0));
+                if (!capable && i != 1) {
+                    CHECK(!desktop_scrolls && !n2t_client_step(peer, 0));
+                    continue;
+                }
+                unsigned mods = N2T_MOD_CTRL | (capable ? phases[i] : 0);
+                CHECK(a.hovering);
+                if (desktop) {
+                    CHECK(desktop_scrolls == 1 && desktop_scroll.modifiers == mods);
+                    CHECK(!desktop_scroll.dx && fabs(desktop_scroll.dy - (i == 1)) < 1e-5);
+                } else {
+                    n2t_bytes data;
+                    if (!capable || i == 0) {
+                        data = receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+                        n2t_pointer_event pos;
+                        CHECK(n2t_decode_pointer_event(&pos, data.data, data.len) == (int)data.len);
+                        CHECK(!pos.modifiers);
+                    }
+                    data = receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+                    n2t_scroll_event scroll;
+                    CHECK(n2t_decode_scroll_event(&scroll, data.data, data.len) == (int)data.len);
+                    CHECK(scroll.modifiers == mods && !scroll.dx && fabs(scroll.dy - (i == 1)) < 1e-5);
+                }
+            }
+        }
+    }
+    /* A narrower surface puts the original pinch position in the left margin. */
+    a.desktop = false;
+    CHECK(SDL_AppEvent(&a, &events[0]) == SDL_APP_CONTINUE && a.pinching);
+    a.geometry.width = 16;
+    CHECK(SDL_AppEvent(&a, &events[2]) == SDL_APP_CONTINUE && !a.pinching);
+    CHECK(!n2t_client_flush(a.client, 0));
+    receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    n2t_pointer_event leave;
+    CHECK(n2t_decode_pointer_event(&leave, data.data, data.len) == (int)data.len);
+    CHECK(leave.action == N2T_POINTER_ACTION_LEAVE && !a.hovering);
+
+    /* Capture survives a scene refresh, but a new epoch cancels even a held pinch. */
+    a.desktop = true;
+    a.pressed = SDL_BUTTON_LMASK;
+    a.input_epoch = 1;
+    n2t_desktop_scene scene = {.revision = 2, .input_epoch = 1, .width = 32, .height = 4, .scale = 1};
+    n2t_header h = {.opcode = N2T_OP_DESKTOP_SCENE};
+    uint8_t buf[64];
+    for (int capable = 1; capable >= 0; --capable) {
+        viewer_caps = capable ? N2T_CAP_SCROLL_GESTURES : 0;
+        a.wayland = capable;
+        desktop_scrolls = 0;
+        CHECK(SDL_AppEvent(&a, &events[0]) == SDL_APP_CONTINUE);
+        int len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+        CHECK(len > 0 && !dispatch(&a, h, buf, len, NULL));
+        CHECK(SDL_AppEvent(&a, &events[1]) == SDL_APP_CONTINUE);
+        CHECK(desktop_scrolls == capable + 1);
+        ++scene.input_epoch;
+        len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+        CHECK(len > 0 && !dispatch(&a, h, buf, len, NULL));
+        events[1].pinch.scale = 1.3f;
+        CHECK(SDL_AppEvent(&a, &events[1]) == SDL_APP_CONTINUE);
+        CHECK(SDL_AppEvent(&a, &events[2]) == SDL_APP_CONTINUE);
+        CHECK(desktop_scrolls == capable + 1 && a.pressed);
+        ++scene.revision;
+    }
+    viewer_caps = N2T_CAP_SCROLL_GESTURES;
+    a.pressed = 0;
+
+    /* Blur cancels the gesture remotely. Ignore late SDL updates and end. */
+    a.desktop = true;
+    a.wayland = false;
+    desktop_scrolls = 0;
+    CHECK(SDL_AppEvent(&a, &events[0]) == SDL_APP_CONTINUE && a.pinching);
+    CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_LOST}) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(&a, &events[1]) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(&a, &events[2]) == SDL_APP_CONTINUE);
+    CHECK(!a.pinching && desktop_scrolls == 1);
+    viewer_caps = 0;
+}
+#endif
+
+static void test_desktop_stops(app a, n2t_client *peer)
+{
+    SDL_Surface *target = SDL_CreateSurface(32, 32, SDL_PIXELFORMAT_RGBA32);
+    CHECK(target);
+    a.sdl = SDL_CreateSoftwareRenderer(target);
+    CHECK(a.sdl);
+    a.desktop = true;
+    a.revision = a.input_epoch = 1;
+    a.origin = n2t_origin_parse("ssh://dev", false);
+    desktop_scrolls = 0;
+    n2t_gui_mapped_event press = {.opcode = N2T_OP_POINTER_EVENT,
+        .pointer = {.action = N2T_POINTER_ACTION_PRESS, .button = 1, .x = 5, .y = 9}};
+    CHECK(!send_event(&a, &press) && a.pressed);
+    n2t_gui_mapped_event motion = {.opcode = N2T_OP_SCROLL_EVENT, .scroll_x = 7, .scroll_y = 10,
+                                   .scroll = {1, 0, N2T_SCROLL_FINGER}};
+    CHECK(!send_event(&a, &motion) && desktop_scrolls == 1);
+    /* Over the origin strip only the captured axis ending belongs to the leaf. */
+    n2t_gui_mapped_event stop = {.opcode = N2T_OP_SCROLL_EVENT, .scroll_y = 1,
+        .scroll = {0, 1, N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X | N2T_MOD_SHIFT},
+        .scroll_pointer_mods = N2T_MOD_SHIFT};
+    CHECK(!send_event(&a, &stop) && desktop_scrolls == 2);
+    CHECK(desktop_scroll.x == 7 && desktop_scroll.y == 10 - N2T_GUI_ORIGIN_HEIGHT);
+    CHECK(!desktop_scroll.dx && !desktop_scroll.dy &&
+          desktop_scroll.modifiers == (N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X | N2T_MOD_SHIFT));
+    stop.scroll_y = 1;
+    CHECK(!send_event(&a, &stop) && desktop_scrolls == 2);
+    press.pointer.action = N2T_POINTER_ACTION_RELEASE;
+    press.pointer.y = 9;
+    CHECK(!send_event(&a, &press) && !a.pressed);
+
+    /* Keyboard refocus need not generate a mouse move before finger scrolling. */
+    CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_LOST}) == SDL_APP_CONTINUE);
+    keyboard_focus = a.window;
+    CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
+    CHECK(!n2t_client_flush(a.client, 0));
+    n2t_bytes ping = receive_event(peer, 0, N2T_OP_PING);
+    CHECK(!dispatch(&a, (n2t_header){.opcode = N2T_OP_PONG}, ping.data, ping.len, NULL));
+    CHECK(a.desktop_focused && !a.hovering);
+    motion.scroll_y = N2T_GUI_ORIGIN_HEIGHT;
+    CHECK(!send_event(&a, &motion) && desktop_scrolls == 3 && desktop_scroll.y == 0);
+    desktop_leaves = 0;
+    SDL_Event move = {.motion = {.type = SDL_EVENT_MOUSE_MOTION, .x = 7,
+                                 .y = N2T_GUI_ORIGIN_HEIGHT - 1}};
+    CHECK(SDL_AppEvent(&a, &move) == SDL_APP_CONTINUE && !flush_pending_move(&a));
+    CHECK(desktop_leaves == 1 && !a.hovering && !a.finger_axes);
+    stop.scroll_y = move.motion.y;
+    CHECK(!send_event(&a, &stop) && desktop_scrolls == 3);
+    stop.scroll_y = N2T_GUI_ORIGIN_HEIGHT;
+    CHECK(!send_event(&a, &stop) && desktop_scrolls == 4 && !a.hovering);
+    keyboard_focus = NULL;
+    SDL_DestroyRenderer(a.sdl);
+    SDL_DestroySurface(target);
+}
+
+static void test_margin_stops(app a, n2t_client *peer)
+{
+    a.root = ROOT;
+    a.geometry.width = 32;
+    a.geometry.height = N2T_GUI_ORIGIN_HEIGHT;
+    n2t_gui_mapped_event motion = {.opcode = N2T_OP_SCROLL_EVENT,
+                                   .scroll = {1, 1, N2T_SCROLL_FINGER}};
+    CHECK(!send_event(&a, &motion));
+    CHECK(!n2t_client_flush(a.client, 0));
+    receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+
+    /* A stop alone must not reclaim the pointer from another writer. */
+    n2t_gui_mapped_event end = {.opcode = N2T_OP_SCROLL_EVENT,
+        .scroll = {.modifiers = N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X}};
+    CHECK(!send_event(&a, &end) && !send_event(&a, &motion));
+    CHECK(!n2t_client_flush(a.client, 0));
+    receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+    receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+    receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+
+    /* After resize only the stops belong to the old target, even on a mixed frame. */
+    a.geometry.width = 16;
+    const unsigned stops[] = {N2T_SCROLL_STOP_X, N2T_SCROLL_STOP_Y};
+    for (size_t i = 0; i < SDL_arraysize(stops); ++i) {
+        n2t_gui_mapped_event stop = {.opcode = N2T_OP_SCROLL_EVENT,
+                                     .scroll = {0, i == 0, N2T_SCROLL_FINGER | stops[i]}};
+        CHECK(!send_event(&a, &stop) && a.hovering);
+        CHECK(!n2t_client_flush(a.client, 0));
+        n2t_bytes data = receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+        n2t_scroll_event scroll;
+        CHECK(n2t_decode_scroll_event(&scroll, data.data, data.len) == (int)data.len);
+        CHECK(!scroll.dx && !scroll.dy && scroll.modifiers == (N2T_SCROLL_FINGER | stops[i]));
+        CHECK(!send_event(&a, &stop));
+        CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
+    }
+
+    /* A pinch supersedes both axes. A late stop must not cancel it. */
+    a.geometry.width = 32;
+    motion.scroll_x = motion.scroll_y = 0;
+    CHECK(!send_event(&a, &motion));
+    n2t_gui_mapped_event pinch = {.opcode = N2T_OP_SCROLL_EVENT,
+                                  .scroll = {.modifiers = N2T_MOD_CTRL | N2T_SCROLL_PINCH_BEGIN}};
+    CHECK(!send_event(&a, &pinch));
+    CHECK(!n2t_client_flush(a.client, 0));
+    for (int i = 0; i < 2; ++i) {
+        receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+        receive_event(peer, ROOT, N2T_OP_SCROLL_EVENT);
+    }
+    a.geometry.width = 16;
+    n2t_gui_mapped_event late = {.opcode = N2T_OP_SCROLL_EVENT,
+        .scroll = {.modifiers = N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X | N2T_SCROLL_STOP_Y}};
+    CHECK(!send_event(&a, &late) && a.pinching && a.hovering);
+    CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
+}
+
 static void test_callbacks(void)
 {
     n2t_transport *viewer, *server;
@@ -1180,6 +1443,24 @@ static void test_callbacks(void)
     CHECK(a->renderer);
     a->window = SDL_CreateWindow("n2t", 32, 32, SDL_WINDOW_HIDDEN);
     CHECK(a->window);
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    test_scroll_wire(*a, peer);
+#endif
+    test_desktop_stops(*a, peer);
+    test_margin_stops(*a, peer);
+    /* A focus removal can leave just the tab strip at epoch 3. */
+    a->desktop = a->desktop_has_layers = true;
+    a->show_by = SDL_GetTicks() + 1000;
+    a->input_epoch = 3;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE && a->show_by);
+    /* A replacement target cannot extend the original deadline. */
+    a->input_epoch = 4;
+    a->show_by = 1;
+    CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE && !a->show_by);
+    CHECK(!(SDL_GetWindowFlags(a->window) & SDL_WINDOW_HIDDEN));
+    CHECK(SDL_HideWindow(a->window));
+    a->desktop = a->desktop_has_layers = false;
+    a->input_epoch = a->show_by = 0;
     test_detach(a, peer);
     test_dispatch_shm(a, peer, TILES, 8, true);
     test_probe(a, peer);
@@ -1426,6 +1707,71 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
 }
 #endif
+
+static void expect_waiting(n2t_gui_renderer *r, SDL_Renderer *out, const n2t_origin *origin,
+                           SDL_Surface *waiting)
+{
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, origin, NULL));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    for (int y = 0; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+            expect_pixel(s, x, y, pixel(waiting, x, y));
+    SDL_DestroySurface(s);
+}
+
+static void test_empty_draw_list(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, WIDTH, HEIGHT));
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE09}));
+    submit(r, ROOT, &b);
+    submit(r, ROOT, &b); /* An explicit empty list clears the previous drawing. */
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    for (int y = 0; y < HEIGHT; ++y)
+        for (int x = 0; x < WIDTH; ++x)
+            expect_pixel(s, x, y, N2T_GOGH_BASE00);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
+}
+
+static void test_first_upload(n2t_gui_renderer *r, SDL_Renderer *out)
+{
+    n2t_origin origin = n2t_origin_parse("unix:///test", false);
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, "Waiting for a frame...", &origin, NULL));
+    SDL_Surface *waiting = SDL_RenderReadPixels(out, NULL);
+    CHECK(waiting);
+    CHECK(!n2t_gui_renderer_configure(r, ROOT, WIDTH, HEIGHT));
+    n2t_cursor_presence cursor = {.client_id = 1, .visible = 1, .x = 30, .y = 30,
+                                  .color = N2T_GOGH_BASE09};
+    CHECK(!n2t_gui_renderer_apply_cursor_presence(r, ROOT, &cursor));
+    expect_waiting(r, out, &origin, waiting);
+
+    uint8_t rgba[] = {0x10, 0x20, 0x30, 0xff};
+    n2t_raster_tile tile = {.x = 2, .w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {rgba, sizeof rgba}};
+    CHECK(!n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile));
+    SDL_PropertiesID props = SDL_GetRendererProperties(out);
+    const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+    Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    CHECK(SDL_SetNumberProperty(props, key, limit));
+    expect_waiting(r, out, &origin, waiting);
+    SDL_DestroySurface(waiting);
+
+    CHECK(n2t_gui_renderer_retry_uploads(r));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, NULL));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 2, 0, 0x102030ff);
+    SDL_DestroySurface(s);
+    CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
+}
 
 static void test_retained_raster(n2t_gui_renderer *r, SDL_Renderer *out)
 {
@@ -1978,10 +2324,16 @@ static void test_desktop(SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_scene(r, scene));
     n2t_draw_builder b;
     CHECK(!n2t_draw_builder_init(&b));
-    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}));
-    submit(r, ROOT, &b);
+    /* A ready child must remain visible while its parent has no frame. */
     CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE09}));
     submit(r, FRONT, &b);
+    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    SDL_Surface *child_only = SDL_RenderReadPixels(out, NULL);
+    CHECK(child_only);
+    expect_pixel(child_only, 19, 19, N2T_GOGH_BASE09);
+    SDL_DestroySurface(child_only);
+    CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE08}));
+    submit(r, ROOT, &b);
     n2t_draw_builder_free(&b);
     CHECK(!n2t_gui_renderer_desktop(r));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
@@ -2053,19 +2405,6 @@ static void test_desktop(SDL_Renderer *out)
     expect_pixel(s, WIDTH / 2, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE0A);
     expect_pixel(s, 0, N2T_GUI_ORIGIN_HEIGHT, N2T_GOGH_BASE00);
     SDL_DestroySurface(s);
-    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin,
-                                   &(n2t_gui_stats){"FPS", "Frame", "Ping", "Input"}));
-    s = SDL_RenderReadPixels(out, NULL);
-    CHECK(s);
-    expect_pixel(s, 0, 0, origin.color);
-    for (int row = 0; row < 4; row++) {
-        bool ink = false;
-        for (int y = 0; y < 8; y++)
-            for (int x = 30; x < 38; x++)
-                ink |= pixel(s, x, 12 + row * 8 + y) == 0xffffffff;
-        CHECK(ink);
-    }
-    SDL_DestroySurface(s);
 
     root.generation++;
     CHECK(n2t_encode_desktop_node(nodes, 44, &root) == 44);
@@ -2085,6 +2424,71 @@ static void test_desktop(SDL_Renderer *out)
     n2t_gui_renderer_destroy(r);
 }
 
+static void test_viewer_text(SDL_Renderer *out)
+{
+    CHECK(!setenv("N2T_TERM_CELL_W", "8", 1));
+    CHECK(!setenv("N2T_TERM_CELL_H", "14", 1));
+    n2t_theme t = n2t_theme_gogh();
+    t.status_bg = 0x321056ff;
+    t.status_fg = 0xabcdefff;
+    n2t_gui_renderer *r = n2t_gui_renderer_create(out, NULL, 13, &t);
+    CHECK(r);
+    unsetenv("N2T_TERM_CELL_W");
+    unsetenv("N2T_TERM_CELL_H");
+
+    n2t_gui_stats stats = {"FPS", "Frame", "Ping", "In>Frm 1000.0ms", "Rx    1.25 MB/s"};
+    const char *rows[] = {stats.fps, stats.frame, stats.ping, stats.input, stats.rx};
+    n2t_origin origin = n2t_origin_parse("ssh://dev", false);
+    int top = n2t_gui_origin_height(&origin);
+    int cw, ch;
+    n2t_gui_renderer_cell_size(r, &cw, &ch);
+    int pad = cw / 2, x = WIDTH - 15 * cw - 2 * pad;
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    CHECK(!n2t_grid_fill(&b, 0, 0, WIDTH, HEIGHT, t.status_bg));
+    for (size_t i = 0; i < SDL_arraysize(rows); ++i)
+        CHECK(!n2t_grid_text(&b, 0, i * ch, rows[i], t.status_fg));
+    CHECK(!n2t_grid_fill(&b, 0, 5 * ch, WIDTH, ch, t.bg));
+    CHECK(!n2t_grid_text(&b, 0, 5 * ch, "Connecting...", t.fg));
+    submit(r, ROOT, &b);
+    n2t_draw_builder_free(&b);
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    SDL_Surface *reference = snapshot(r, out);
+
+    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin, NULL));
+    SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    int step = ch + ch / 2;
+    int y = top + (HEIGHT - top - ch - step) / 2 + step;
+    for (int j = 0; j < ch; ++j)
+        for (int i = 0; i < 13 * cw; ++i)
+            expect_pixel(s, (WIDTH - 13 * cw) / 2 + i, y + j, pixel(reference, i, 5 * ch + j));
+    SDL_DestroySurface(s);
+
+    CHECK(!n2t_gui_renderer_viewer(r, 0, WIDTH, HEIGHT, "Connecting...", &origin, &stats));
+    CHECK(!SDL_RenderClipEnabled(out) && !SDL_RenderViewportSet(out));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, x, 0, origin.color);
+    expect_pixel(s, x - pad, top + pad, t.status_bg);
+    for (int j = 0; j < 5 * ch; ++j)
+        for (int i = 0; i < 15 * cw; ++i)
+            expect_pixel(s, x + i, top + 2 * pad + j, pixel(reference, i, j));
+    SDL_DestroySurface(s);
+
+    /* A narrow viewport clips the panel and keeps the trusted strip visible. */
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, 0, top - 1, origin.color);
+    expect_pixel(s, 0, top + pad, t.status_bg);
+    expect_pixel(s, 4 * cw, top + pad, t.bg);
+    expect_pixel(s, 0, top + 2 * ch, t.bg);
+    SDL_DestroySurface(s);
+    SDL_DestroySurface(reference);
+    n2t_gui_renderer_destroy(r);
+}
+
 static void test_render(void)
 {
     if (!getenv("SDL_VIDEODRIVER")) CHECK(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy"));
@@ -2100,6 +2504,7 @@ static void test_render(void)
     test_cell_edges(out);
     test_graphemes(out);
     test_desktop(out);
+    test_viewer_text(out);
     n2t_gui_renderer *r = n2t_gui_renderer_create(out, NULL, 16, NULL);
     CHECK(r);
     n2t_theme theme = n2t_theme_gogh();
@@ -2197,6 +2602,8 @@ static void test_render(void)
 #ifdef N2T_GUI_GPU_LINK
     test_gpu_recovery(r, out);
 #endif
+    test_first_upload(r, out);
+    test_empty_draw_list(r, out);
     test_retained_raster(r, out);
     test_partial_shm_damage(r, out);
     test_zstd_replay(r, out);
@@ -2237,18 +2644,65 @@ static void test_pinch_input(void)
     ev.type = SDL_EVENT_PINCH_UPDATE;
     ev.pinch.scale = 1.15f;
     n2t_gui_mapped_event out;
-    CHECK(n2t_gui_translate_event(&ev, 2.0f, &out));
+    CHECK(n2t_gui_translate_event(&ev, 2.0f, NULL, &out));
     CHECK(out.opcode == N2T_OP_SCROLL_EVENT);
-    CHECK(out.scroll.modifiers == N2T_MOD_CTRL);
+    CHECK(out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_UPDATE));
     CHECK(out.scroll.dy > 0.9f && out.scroll.dy < 1.1f);
     ev.pinch.scale = 1.0f / 1.15f;
-    CHECK(n2t_gui_translate_event(&ev, 1.0f, &out));
-    CHECK(out.scroll.modifiers == N2T_MOD_CTRL);
+    CHECK(n2t_gui_translate_event(&ev, 1.0f, NULL, &out));
+    CHECK(out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_UPDATE));
     CHECK(out.scroll.dy < -0.9f && out.scroll.dy > -1.1f);
     ev.pinch.scale = 1.0f;
-    CHECK(!n2t_gui_translate_event(&ev, 1.0f, &out));
+    CHECK(!n2t_gui_translate_event(&ev, 1.0f, NULL, &out));
     ev.pinch.scale = 0.0f;
-    CHECK(!n2t_gui_translate_event(&ev, 1.0f, &out));
+    CHECK(!n2t_gui_translate_event(&ev, 1.0f, NULL, &out));
+
+    float previous = 0;
+    for (int samples = 1; samples <= 64; samples *= 8) {
+        ev.type = SDL_EVENT_PINCH_BEGIN;
+        CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+        CHECK(out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_BEGIN) && !out.scroll.dx && !out.scroll.dy);
+        ev.type = SDL_EVENT_PINCH_UPDATE;
+        double total = 0;
+        for (int i = 1; i <= samples; ++i) {
+            ev.pinch.scale = 1 + 0.25f * i / samples;
+            CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+            CHECK(out.opcode == N2T_OP_SCROLL_EVENT && out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_UPDATE));
+            total += out.scroll.dy;
+        }
+        CHECK(fabs(total - log(1.25) / log(1.15)) < 1e-6);
+        for (int i = 0; i < 100; ++i)
+            CHECK(!n2t_gui_translate_event(&ev, 1, &previous, &out));
+        const float invalid[] = {0, -1, NAN, INFINITY};
+        for (size_t i = 0; i < SDL_arraysize(invalid); ++i) {
+            ev.pinch.scale = invalid[i];
+            CHECK(!n2t_gui_translate_event(&ev, 1, &previous, &out));
+        }
+        ev.pinch.scale = 1.125f;
+        CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out) && out.scroll.dy < 0);
+        total += out.scroll.dy;
+        ev.pinch.scale = 1;
+        CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+        CHECK(fabs(total + out.scroll.dy) < 1e-6);
+        ev.type = SDL_EVENT_PINCH_END;
+        CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+        CHECK(out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_END) && !out.scroll.dx && !out.scroll.dy);
+        ev.type = SDL_EVENT_PINCH_UPDATE;
+        ev.pinch.scale = 1.25f;
+        CHECK(!n2t_gui_translate_event(&ev, 1, &previous, &out));
+    }
+    ev.type = SDL_EVENT_PINCH_BEGIN;
+    CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+    CHECK(out.scroll.modifiers == (N2T_MOD_CTRL | N2T_SCROLL_PINCH_BEGIN) && !out.scroll.dx && !out.scroll.dy);
+    ev.type = SDL_EVENT_PINCH_UPDATE;
+    CHECK(n2t_gui_translate_event(&ev, 1, &previous, &out));
+    SDL_Event wheel = {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL, .y = 2}};
+    CHECK(n2t_gui_translate_event(&wheel, 1, &previous, &out));
+    CHECK(out.scroll.dy == 2 && !out.scroll.modifiers && previous == 1.25f);
+    SDL_Event lost = {.type = SDL_EVENT_WINDOW_FOCUS_LOST};
+    CHECK(n2t_gui_translate_event(&lost, 1, &previous, &out));
+    ev.pinch.scale = 1.5f;
+    CHECK(!n2t_gui_translate_event(&ev, 1, &previous, &out));
 #endif
 }
 
@@ -2262,6 +2716,7 @@ int main(void)
     test_input();
     test_paste();
     test_pinch_input();
+    test_wayland_scroll_stops();
     test_viewer_input();
     test_canvas_input();
     test_mouse_visibility();

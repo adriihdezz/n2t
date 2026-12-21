@@ -9,6 +9,7 @@
 #include "../gui/n2t_theme.h"
 #include "n2t_ui.h"
 #include <assert.h>
+#include "badge.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -369,6 +370,7 @@ static void hosted_lists(void)
             assert(!p.done && p.form && !strcmp(p.inputs[PATH].text, "世界👩‍💻"));
             press(&p, 42, 0);
             assert(!strcmp(p.inputs[PATH].text, "世界"));
+            commit_text(&p, "e\u0301");
             press(&p, 43, 0);
             commit_text(&p, "xx");
             press(&p, 40, 0);
@@ -379,6 +381,19 @@ static void hosted_lists(void)
             press(&p, 44, 0);
             assert(*p.inputs[p.focus].text);
             assert(!picker_layout(&p, 80, 24));
+            n2t_bytes data;
+            n2t_draw_iter it;
+            n2t_draw_command cmd;
+            assert(!n2t_draw_builder_finish(&p.draw, &data));
+            assert(!n2t_draw_iter_init(&it, data.data, data.len));
+            bool field = false;
+            while (n2t_draw_iter_next(&it, &cmd) > 0) {
+                if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+                char label[sizeof p.origin.label];
+                n2t_draw_text_run t = badge_run(&it, cmd.body.cell_grid_delta, p.grid, label);
+                if (equals(t.text, "世界e\u0301")) field = t.color == n2t_theme_env().status_fg;
+            }
+            assert(field);
             press(&p, 41, 0);
             assert(!p.form && !p.done);
             press(&p, 40, 0);
@@ -471,6 +486,10 @@ static void check_badges(picker_ui *p, const char *origin, int groups, int marke
     n2t_draw_command cmd;
     assert(!n2t_draw_builder_finish(&p->draw, &data));
     assert(!n2t_draw_iter_init(&it, data.data, data.len));
+    uint32_t badge_fg = n2t_theme_env().tab_fg;
+    n2t_draw_clip_push clip = {0};
+    int prefix_end = 0, pins = 0, focused = 0;
+    bool row = false;
     int badges = 0, fills = 0, ro = 0, counters = 0;
     bool local_name = false;
     int right = (p->list.x + p->list.w) * p->grid.cw;
@@ -484,16 +503,40 @@ static void check_badges(picker_ui *p, const char *origin, int groups, int marke
             }
             fills++;
         }
-        if (cmd.header.opcode != N2T_DRAW_TEXT_RUN) continue;
-        n2t_draw_text_run t = cmd.body.text_run;
+        if (cmd.header.opcode == N2T_DRAW_CLIP_PUSH) clip = cmd.body.clip_push;
+        /* TEXT_RUN uses viewer metrics and can disappear inside a smaller producer clip. */
+        assert(cmd.header.opcode != N2T_DRAW_TEXT_RUN);
+        if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+        char label[sizeof p->origin.label];
+        n2t_draw_text_run t = badge_run(&it, cmd.body.cell_grid_delta, p->grid, label);
+        assert(it.depth == 1 && clip.x == t.x && clip.y == t.y && (int)clip.h == p->grid.ch);
+        assert(clip.x + (int)clip.w <= right);
         if (equals(t.text, origin)) {
-            assert(t.x == p->list.x * p->grid.cw && t.color == 0xffffffff);
+            assert(clip.w == strlen(origin) * p->grid.cw);
+            assert(t.x == p->list.x * p->grid.cw && t.color == badge_fg);
             badges++;
         }
         if (equals(t.text, "[RO]")) {
-            assert(t.x + 4 * p->grid.cw <= right);
+            assert((int)clip.w == 4 * p->grid.cw);
+            assert(t.x + 4 * p->grid.cw <= right && t.color == badge_fg);
             ro++;
         }
+        if (equals(t.text, "◆")) {
+            assert((int)clip.w == p->grid.cw && t.color == n2t_theme_env().tab_pin);
+            pins++;
+        }
+        if (equals(t.text, p->tree ? "    ● 1: " : "●")) {
+            focused++;
+        }
+        if (equals(t.text, "      2: ")) prefix_end = clip.x + clip.w;
+        if (p->tree && equals(t.text, "nvim")) {
+            int marker = right - 4 * p->grid.cw;
+            assert(prefix_end == t.x);
+            assert(t.x + 4 * 18 > marker); /* Wider viewer cells would cover [RO]. */
+            assert(clip.x + (int)clip.w < marker);
+            row = true;
+        }
+        if (equals(t.text, "Writer")) assert(t.color == n2t_theme_env().status_fg);
         if (t.y >= p->list.y * p->grid.ch && equals(t.text, "LOCAL")) {
             assert(p->card_count && t.y == p->cards[0].box.y * p->grid.ch);
             local_name = true;
@@ -506,6 +549,8 @@ static void check_badges(picker_ui *p, const char *origin, int groups, int marke
         }
     }
     assert(badges == groups && fills == groups && ro == markers);
+    assert(pins == p->current->pinned && focused == 1);
+    assert(!p->tree || row);
     assert(p->tree || counters == 1);
     if (!strcmp(origin, "SSH dev")) assert(local_name);
 }
@@ -547,7 +592,8 @@ static void hosted_tree(void)
     assert(picker_append(&p, (const char *[]){"3", "top", "", "Session 1", "", "", ""}));
     p.rows[1].spectator = true;
     assert(!picker_init(&p, NULL) && !p.searching && p.group_count == 2);
-    assert(!picker_layout(&p, 80, 15));
+    p.current->pinned = true;
+    assert(!picker_layout(&p, 20, 15));
     check_badges(&p, "TCP work:7420", 2, 1);
     assert(!picker_layout(&p, 80, 5) && !p.card_count && !p.first);
     n2t_bytes data;
@@ -555,13 +601,14 @@ static void hosted_tree(void)
     n2t_draw_command cmd;
     assert(!n2t_draw_builder_finish(&p.draw, &data));
     assert(!n2t_draw_iter_init(&it, data.data, data.len));
-    bool header = false, focused = false;
+    bool header = false;
     while (n2t_draw_iter_next(&it, &cmd) > 0) {
-        if (cmd.header.opcode != N2T_DRAW_TEXT_RUN) continue;
-        header |= equals(cmd.body.text_run.text, "▾ This window (2 tabs)");
-        focused |= equals(cmd.body.text_run.text, "    ● 1: ");
+        if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+        char label[sizeof p.origin.label];
+        n2t_draw_text_run t = badge_run(&it, cmd.body.cell_grid_delta, p.grid, label);
+        header |= equals(t.text, "▾ This window (2 tabs)");
     }
-    assert(header && focused);
+    assert(header);
     commit_text(&p, "j");
     assert(p.current == p.rows + 1);
     press(&p, 81, 0);
@@ -579,7 +626,6 @@ static void hosted_tree(void)
     assert(p.confirm == CONFIRM_STOP && !picker_layout(&p, 80, 20) && !p.card_count);
     commit_text(&p, "n");
     assert(!p.confirm && !p.done);
-    p.current->pinned = true;
     commit_text(&p, "p");
     assert(p.confirm == CONFIRM_UNPIN);
     press(&p, 41, 0);
@@ -607,6 +653,7 @@ static void hosted_overview(void)
                                                  i == 3 ? "read-only" : ""}));
     }
     assert(!picker_init(&p, NULL) && !p.searching && p.current == p.rows + 4);
+    p.current->pinned = true;
     assert(!picker_layout(&p, 100, 30) && p.card_count == 9);
     check_badges(&p, "TCP host:42", 3, 0);
     assert(p.cards[4].member == p.current);
@@ -1172,9 +1219,13 @@ int main(int argc, char **argv)
     folder_rows();
     favorite_launch();
 #endif
+    assert(!setenv("N2T_THEME", "fg=000000ff,status_bg=000000ff,status_fg=ffffffff", 1));
     hosted_lists();
+    assert(!unsetenv("N2T_THEME"));
     overview_grid();
+    assert(!setenv("N2T_THEME", "tab_fg=fedcbaff,status_fg=ffffffff", 1));
     hosted_origin();
+    assert(!unsetenv("N2T_THEME"));
     hosted_tree();
     hosted_overview();
     ranking();

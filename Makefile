@@ -176,6 +176,13 @@ $(OBJ_DIR)/plugins/term/vt_backend.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG
 $(OBJ_DIR)/plugins/image/%.o $(OBJ_DIR)/tests/test_files.o $(OBJ_DIR)/tests/test_image.o: private DEP_CFLAGS += -DN2T_HAVE_LIBPNG $(shell $(PKG_CONFIG) --cflags libpng)
 $(OBJ_DIR)/gui/%.o $(OBJ_DIR)/plugins/picker/%.o $(OBJ_DIR)/tests/test_gui.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags sdl3 sdl3-ttf)
 
+HAVE_GUI_WAYLAND_SCROLL := $(shell $(PKG_CONFIG) --atleast-version=1.22 wayland-client 2>/dev/null && echo yes)
+CONFIG_VARS += HAVE_GUI_WAYLAND_SCROLL
+ifdef HAVE_GUI_WAYLAND_SCROLL
+$(OBJ_DIR)/gui/n2t_gui_wayland_scroll.o: private DEP_CFLAGS += -DN2T_GUI_WAYLAND_SCROLL $(shell $(PKG_CONFIG) --cflags wayland-client)
+$(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-gui: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs wayland-client)
+endif
+
 FONTCONFIG_LIBS = $(shell $(PKG_CONFIG) --libs fontconfig 2>/dev/null)
 SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 sdl3-ttf) $(FONTCONFIG_LIBS) $(GPU_VIEWER_LIBS)
 FONTCONFIG_STAMP := $(BUILD_DIR)/fontconfig.stamp
@@ -273,26 +280,27 @@ $(BUILD_DIR)/n2t-wl: $(WL_DIR)/wl_dmabuf.o
 $(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/linux-dmabuf-v1-protocol.o
 $(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_DMABUF_PKGS))
 endif
+$(WL_DIR)/gestures-protocol.h $(WL_DIR)/gestures-protocol.c $(WL_DIR)/gestures-client.h: $(WL_STABLE)/../unstable/pointer-gestures/pointer-gestures-unstable-v1.xml
 $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/xdg-shell-protocol.c: $(WL_XML)
 $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/viewporter-protocol.c: $(WL_STABLE)/viewporter/viewporter.xml
-$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.h:
+$(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/linux-dmabuf-v1-protocol.h $(WL_DIR)/gestures-protocol.h:
 	@mkdir -p $(@D)
 	wayland-scanner server-header $< $@
 $(WL_DIR)/xdg-shell-client.h: $(WL_XML)
-$(WL_DIR)/xdg-shell-client.h $(WL_DIR)/linux-dmabuf-v1-client.h:
+$(WL_DIR)/xdg-shell-client.h $(WL_DIR)/linux-dmabuf-v1-client.h $(WL_DIR)/gestures-client.h:
 	@mkdir -p $(@D)
 	wayland-scanner client-header $< $@
-$(WL_DIR)/xdg-shell-protocol.c $(WL_DIR)/viewporter-protocol.c $(WL_DIR)/linux-dmabuf-v1-protocol.c:
+$(WL_DIR)/xdg-shell-protocol.c $(WL_DIR)/viewporter-protocol.c $(WL_DIR)/linux-dmabuf-v1-protocol.c $(WL_DIR)/gestures-protocol.c:
 	@mkdir -p $(@D)
 	wayland-scanner private-code $< $@
 $(WL_DIR)/%-protocol.o: $(WL_DIR)/%-protocol.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags wayland-server) -std=c11 -c $< -o $@
 $(BUILD_DIR)/n2t-wl: $(WL_DIR)/viewporter-protocol.o
-$(WL_DIR)/main.o: $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h
+$(WL_DIR)/main.o: $(WL_DIR)/xdg-shell-protocol.h $(WL_DIR)/viewporter-protocol.h $(WL_DIR)/gestures-protocol.h
 $(WL_DIR)/main.o $(WL_DIR)/wl_dmabuf.o: private DEP_CFLAGS += -I$(WL_DIR) $(shell $(PKG_CONFIG) --cflags $(WL_PKGS))
 $(BUILD_DIR)/n2t-wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs $(WL_PKGS))
-$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/xdg-shell-protocol.o
-$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/xdg-shell-client.h
+$(BUILD_DIR)/n2t-wl $(TEST_DIR)/test_wl: $(WL_DIR)/xdg-shell-protocol.o $(WL_DIR)/gestures-protocol.o
+$(OBJ_DIR)/tests/test_wl.o: $(WL_DIR)/xdg-shell-client.h $(WL_DIR)/gestures-client.h
 $(OBJ_DIR)/tests/test_wl.o: private DEP_CFLAGS += -I$(WL_DIR) -DBIN_DIR='"$(BUILD_DIR)"' $(shell $(PKG_CONFIG) --cflags wayland-client)
 $(TEST_DIR)/test_wl: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs wayland-client)
 $(BUILD_DIR)/probe-wl.so: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-server)

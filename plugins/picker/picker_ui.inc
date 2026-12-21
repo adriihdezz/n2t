@@ -1,5 +1,6 @@
 #include "picker_ui.h"
 #include "n2t_ui.h"
+#include "../tabs/n2t_badge.h"
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -10,6 +11,7 @@ static bool inside(int x, int y, const box_rect *r)
 }
 #define BG p->core->theme.bg
 #define FIELD p->core->theme.status_bg
+#define FIELD_TEXT p->core->theme.status_fg
 #define SELECT p->core->theme.selection
 #define TEXT p->core->theme.fg
 #define MUTED p->core->theme.base[4]
@@ -274,10 +276,8 @@ static void fill_box(picker_ui *p, box_rect box, uint32_t color)
 static void text(picker_ui *p, int x, int y, int width, uint32_t color, const char *s)
 {
     if (p->error || !*s || width <= 0 || y < 0 || y >= p->height) return;
-    size_t bytes = n2t_utf8_fit(s, strlen(s), width);
-    if (!bytes) return;
-    p->error =
-        n2t_grid_span(&p->draw, n2t_grid_x(p->grid, x), n2t_grid_y(p->grid, y), s, bytes, color);
+    box_rect b = picker_pixels(p, (box_rect){x, y, width, 1});
+    p->error = n2t_label_draw(&p->draw, p->grid, b.x, b.y, width, s, color, false);
 }
 
 static void input(picker_ui *p, int id, box_rect box)
@@ -293,7 +293,7 @@ static void input(picker_ui *p, int id, box_rect box)
         e->scroll += n2t_utf8_next(e->text + e->scroll, e->cursor - e->scroll, &cells);
         col -= cells;
     }
-    text(p, box.x, box.y, box.w, TEXT, e->text + e->scroll);
+    text(p, box.x, box.y, box.w, id == SEARCH ? TEXT : FIELD_TEXT, e->text + e->scroll);
     if (p->focus == id && (id != SEARCH || p->searching)) {
         box_rect caret = picker_pixels(p, (box_rect){box.x + col, box.y, 1, 1});
         caret.w = MIN(2, caret.w);
@@ -320,11 +320,25 @@ static void list_rows(picker_ui *p)
     }
 }
 
+static void marker_text(picker_ui *p, int x, int y, int width, uint32_t color, const char *label)
+{
+    if (p->error || width <= 0 || y < 0 || y >= p->height) return;
+    box_rect b = picker_pixels(p, (box_rect){x, y, width, 1});
+    p->error = n2t_label_draw(&p->draw, p->grid, b.x, b.y, width, label, color, true);
+}
+
 static int right_label(picker_ui *p, int x, int y, int width, uint32_t color, const char *label)
 {
     int len = n2t_utf8_width(label, strlen(label));
-    text(p, x + MAX(0, width - len), y, width, color, label);
+    marker_text(p, x + MAX(0, width - len), y, MIN(width, len), color, label);
     return MAX(0, width - len - 1);
+}
+
+static void draw_badge(picker_ui *p, box_rect box, uint32_t bg, const char *label)
+{
+    if (p->error || box.w <= 0 || box.y < 0 || box.y >= p->height) return;
+    fill_box(p, box, bg);
+    marker_text(p, box.x, box.y, box.w, n2t_badge_fg(p->core->theme.tab_fg, bg), label);
 }
 
 static void group_header(picker_ui *p, int y, int width, uint32_t color, const char *title)
@@ -333,8 +347,7 @@ static void group_header(picker_ui *p, int y, int width, uint32_t color, const c
     int badge = strlen(p->origin.label);
     /* Collapse to the transport so a partial hostname cannot look like another host. */
     if (badge + 2 > width) badge = MIN(width, (int)strcspn(p->origin.label, " "));
-    fill_box(p, (box_rect){x, y, badge, 1}, p->origin.color);
-    text(p, x, y, badge, 0xffffffff, p->origin.label);
+    draw_badge(p, (box_rect){x, y, badge, 1}, p->origin.color, p->origin.label);
     text(p, x + badge + 1, y, width - badge - 1, color, title);
 }
 
@@ -342,8 +355,8 @@ static int access_marker(picker_ui *p, row *r, int x, int y, int width)
 {
     if (!p->read_only && !r->spectator) return width;
     int size = MIN(4, width);
-    fill_box(p, (box_rect){x + width - size, y, size, 1}, N2T_ORIGIN_RO_COLOR);
-    text(p, x + width - size, y, size, 0xffffffff, size == 4 ? "[RO]" : "RO");
+    draw_badge(p, (box_rect){x + width - size, y, size, 1}, N2T_ORIGIN_RO_COLOR,
+               size == 4 ? "[RO]" : size == 1 ? "R" : "RO");
     return MAX(0, width - size - 1);
 }
 
@@ -378,9 +391,9 @@ static void tree_rows(picker_ui *p)
             uint32_t color = active ? ACCENT : TEXT;
             bool pin = r->pinned && box.w >= 6;
             int space = access_marker(p, r, box.x, line, box.w - (pin ? 2 : 0));
-            text(p, box.x, line, space, color, prefix);
+            marker_text(p, box.x, line, MIN(space, pad), color, prefix);
             text(p, box.x + pad, line, space - pad, color, label(r));
-            if (pin) text(p, box.x + box.w - 1, line, 1, p->core->theme.tab_pin, "◆");
+            if (pin) marker_text(p, box.x + box.w - 1, line, 1, p->core->theme.tab_pin, "◆");
         }
     }
 }
@@ -437,10 +450,10 @@ static void overview_rows(picker_ui *p)
                 int pad = w >= 6 || (w >= 4 && !p->read_only && !r->spectator);
                 bool pinned = r->pinned || !strncmp(r->value[ALIASES], "Pinned ", 7);
                 int marker = pinned && w >= 8 ? 2 : 0;
-                if (pad && !strcmp(r->value[PROMPT], "focused")) text(p, x, y, 1, ACCENT, "●");
+                if (pad && !strcmp(r->value[PROMPT], "focused")) marker_text(p, x, y, 1, ACCENT, "●");
                 int space = access_marker(p, r, x + pad, y, w - 2 * pad - marker);
-                text(p, x + pad, y, space, active ? ACCENT : TEXT, label(r));
-                if (marker) text(p, x + w - pad - 1, y, 1, p->core->theme.tab_pin, "◆");
+                text(p, x + pad, y, space, active ? ACCENT : FIELD_TEXT, label(r));
+                if (marker) marker_text(p, x + w - pad - 1, y, 1, p->core->theme.tab_pin, "◆");
             }
 
             box_rect frame = border;

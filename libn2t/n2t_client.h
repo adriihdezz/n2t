@@ -41,6 +41,8 @@ n2t_client *n2t_client_connect_uri(const char *uri, const n2t_client_crypto *cry
 void n2t_client_destroy(n2t_client *c);
 int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps, const char *name);
 const n2t_client_info *n2t_client_get_info(const n2t_client *c);
+/* Cumulative headers and encoded payloads consumed by poll_frame. */
+uint64_t n2t_client_received_bytes(const n2t_client *c);
 
 /* Negative errno on failure. Timeouts in milliseconds, negative = infinite.
  * flush returns 0 when drained, -EAGAIN on timeout. step services both

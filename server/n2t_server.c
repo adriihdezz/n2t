@@ -65,7 +65,7 @@ enum {
 };
 typedef struct client client;
 typedef struct room room;
-enum { MAX_STACK = 256, MAX_NODES = 512 };
+enum { MAX_STACK = 256, MAX_NODES = 512, HID_RETURN = 40 };
 typedef struct {
     uint32_t placement, surface;
     uint64_t generation;
@@ -83,7 +83,10 @@ typedef struct {
     bool focused, dirty;
     size_t partial; /* Bytes remaining in a partially written message. */
     layout current;
-    target capture, hover;
+    target capture, hover, pinch;
+    unsigned pending_stops;
+    uint64_t bootstrap_generation, bootstrap_manager;
+    int64_t return_until;
     uint32_t buttons, keys[256], key_count;
     float x, y;
 } n2t_desktop;
@@ -106,9 +109,9 @@ typedef struct view {
     n2t_surface_configure deferred_resize;
     n2t_scene_regions replay;
     unsigned region, cropped_mask;
-    uint32_t pointer_surface; /* Opted-in destination of input sent through this view. */
+    uint32_t pointer_surface; /* Tracked pointer or legacy pinch destination. */
     uint8_t *replay_rgba;
-    bool acked, dirty, initial, geometry_pending;
+    bool acked, dirty, initial, geometry_pending, pinching;
     struct view *next;
 } view;
 
@@ -116,7 +119,8 @@ typedef struct owned {
     n2t_surface *surface;
     struct owned *next;
     int visibility;
-    uint32_t gpu_link;
+    uint32_t gpu_link, pointer_client;
+    float pointer_x, pointer_y;
     bool gpu_wait;
 } owned;
 
@@ -642,16 +646,28 @@ static void on_presence(void *ctx, uint32_t id, uint32_t to, const n2t_cursor_pr
              PRESENCE_MIN_BYTES + copy.name.len);
 }
 
+static owned *shared_pointer(client *owner, room *r, n2t_surface *f);
+static void forward_pointer(client *owner, owned *seat, uint32_t id, uint32_t source,
+                            n2t_pointer_event m);
+
 static void cancel_pointer(room *r, client *c, view *v)
 {
     uint32_t id = v->pointer_surface;
     if (!id)
         return;
     v->pointer_surface = 0;
+    v->pinching = false;
     n2t_surface *f = n2t_session_find_surface(r->session, id);
-    if (f) {
+    if (!f)
+        return;
+    client *owner = lookup(r->server, f->owner_client_id);
+    owned *seat = shared_pointer(owner, r, f);
+    if (seat) {
+        forward_pointer(owner, seat, id, c->id,
+                        (n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
+    } else if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE)) {
         n2t_cursor_presence m = {.client_id = c->id, .color = cursor_color(c->id)};
-        SEND(lookup(r->server, f->owner_client_id), CURSOR_PRESENCE, id, cursor_presence, &m);
+        SEND(owner, CURSOR_PRESENCE, id, cursor_presence, &m);
     }
 }
 
@@ -1826,6 +1842,8 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
                     supported |= N2T_CAP_ZSTD_PREFIX;
             }
         }
+        if (c->role != N2T_CLIENT_ROLE_ADMIN)
+            supported |= N2T_CAP_SCROLL_GESTURES;
         if (s->cfg.max_payload_len >= PRESENCE_MIN_BYTES)
             supported |= N2T_CAP_POINTER_SOURCE;
         if (c->kind == N2T_CONN_RAW &&
@@ -2064,6 +2082,7 @@ static int create_surface(room *r, client *c, n2t_surface_create m)
     }
     node->surface->generation = ++c->server->last_generation;
     invalidate(r);
+    node->pointer_client = 0;
     node->visibility = -1;
     node->gpu_link = 0;
     node->gpu_wait = false;
@@ -2478,11 +2497,116 @@ static int clipboard(room *r, client *c, n2t_surface *f, uint16_t op, const uint
     return 0;
 }
 
+static bool valid_scroll(const client *v, n2t_scroll_event m)
+{
+    if (!isfinite(m.dx) || !isfinite(m.dy))
+        return false;
+    unsigned flags = m.modifiers & ~15u;
+    if (!flags)
+        return true;
+    if (!(v->caps & N2T_CAP_SCROLL_GESTURES))
+        return false;
+    if (flags & N2T_SCROLL_FINGER)
+        return !(flags & ~(N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X | N2T_SCROLL_STOP_Y)) &&
+               (m.dx || m.dy || flags != N2T_SCROLL_FINGER);
+    if (m.dx || !(m.modifiers & N2T_MODIFIER_CTRL))
+        return false;
+    return flags == N2T_SCROLL_PINCH_UPDATE ||
+           (!m.dy && (flags == N2T_SCROLL_PINCH_BEGIN || flags == N2T_SCROLL_PINCH_END));
+}
+
+static void input_source(client *v, client *owner, uint32_t id, uint16_t kind)
+{
+    if (owner && (owner->caps & N2T_CAP_INPUT_CONTEXT)) {
+        n2t_input_source m = {v->id, v->desktop->epoch, kind};
+        SEND_WITH(send_input, owner, INPUT_SOURCE, id, input_source, &m);
+    }
+}
+
+/* Gesture owners without source tags (Wayland) have one pointer per surface. */
+static owned *shared_pointer(client *owner, room *r, n2t_surface *f)
+{
+    if (!owner || !(owner->caps & N2T_CAP_SCROLL_GESTURES) ||
+        (owner->caps & (N2T_CAP_INPUT_CONTEXT | N2T_CAP_POINTER_SOURCE)))
+        return NULL;
+    return surface_record(r, f);
+}
+
+static void forward_pointer(client *owner, owned *seat, uint32_t id, uint32_t source,
+                            n2t_pointer_event m)
+{
+    if (seat) {
+        if (m.action == N2T_POINTER_ACTION_LEAVE) {
+            if (seat->pointer_client != source)
+                return;
+            seat->pointer_client = 0;
+            /* Detach can cancel a pointer after the input batch has flushed. */
+            SEND(owner, POINTER_EVENT, id, pointer_event, &m);
+            return;
+        }
+        if (seat->pointer_client && seat->pointer_client != source) {
+            client *prev = lookup(owner->server, seat->pointer_client);
+            if (prev && prev->desktop) {
+                if (prev->desktop->pinch.surface == id)
+                    prev->desktop->pinch = (target){0};
+            } else if (prev) {
+                for (view *v = prev->views; v; v = v->next)
+                    if (v->pointer_surface == id)
+                        v->pinching = false;
+            }
+            SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event,
+                      &(n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE});
+        }
+        seat->pointer_client = source;
+        seat->pointer_x = m.x;
+        seat->pointer_y = m.y;
+    }
+    SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event, &m);
+}
+
+/* Updates and stop-only frames must never reclaim a displaced pointer. */
+static bool positions_pointer(n2t_scroll_event m)
+{
+    return (m.modifiers & N2T_SCROLL_PINCH_BEGIN) ||
+           ((m.modifiers <= 15 || (m.modifiers & N2T_SCROLL_FINGER)) && (m.dx || m.dy));
+}
+
+static void track_pointer(client *c, view *v, uint32_t id, bool visible)
+{
+    /* Input through an ancestor and through the leaf shares one stream. */
+    if (v->pointer_surface != id)
+        for (view *other = c->views; other; other = other->next)
+            if (other->pointer_surface == id) {
+                other->pointer_surface = 0;
+                other->pinching = false;
+            }
+    if (!visible)
+        v->pinching = false;
+    v->pointer_surface = visible ? id : 0;
+}
+
+static void send_scroll(client *v, client *owner, uint32_t id, n2t_scroll_event m)
+{
+    if (!owner)
+        return;
+    if (m.modifiers > 15 && !(owner->caps & N2T_CAP_SCROLL_GESTURES)) {
+        if (!m.dx && !m.dy && !(m.modifiers & N2T_SCROLL_PINCH_UPDATE))
+            return;
+        m.modifiers &= 15;
+    }
+    if (v->desktop)
+        input_source(v, owner, id, N2T_OP_SCROLL_EVENT);
+    SEND_WITH(send_input, owner, SCROLL_EVENT, id, scroll_event, &m);
+}
+
 static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, size_t len)
 {
     n2t_surface *f = v->surface;
     n2t_sharing_state *sh = &r->sharing;
     uint32_t id = f->surface_id;
+    n2t_scroll_event scroll = {0};
+    n2t_pointer_event position = {0};
+    bool positioned = false;
     bool allowed = n2t_sharing_can_send_input(sh, id, c->id);
     switch (op) {
     case N2T_OP_FRAME_ACK: {
@@ -2569,31 +2693,36 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
         if (!n2t_sharing_can_send_input(sh, f->surface_id, c->id))
             return -EACCES;
         client *owner = lookup(c->server, f->owner_client_id);
-        if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE)) {
-            /* The owner has one stream per viewer even if input can arrive
-             * through both an ancestor view and the destination view. */
-            if (v->pointer_surface != f->surface_id)
-                for (view *other = c->views; other; other = other->next)
-                    if (other->pointer_surface == f->surface_id)
-                        other->pointer_surface = 0;
-            v->pointer_surface = visible ? f->surface_id : 0;
+        owned *seat = shared_pointer(owner, r, f);
+        bool tagged = owner && (owner->caps & N2T_CAP_POINTER_SOURCE);
+        if (seat || tagged || !visible)
+            track_pointer(c, v, f->surface_id, visible);
+        if (tagged) {
             n2t_cursor_presence source = {
                 .client_id = c->id, .x = m.x, .y = m.y, .color = color, .visible = visible
             };
             SEND_WITH(send_input, owner, CURSOR_PRESENCE, f->surface_id, cursor_presence,
                       &source);
         }
-        SEND_WITH(send_input, owner, POINTER_EVENT, f->surface_id, pointer_event, &m);
+        forward_pointer(owner, seat, f->surface_id, c->id, m);
         return 0;
     }
     case N2T_OP_SCROLL_EVENT: {
         DECODE(scroll_event);
-        if (!isfinite(m.dx) || !isfinite(m.dy) || m.modifiers > 15)
+        if (!valid_scroll(c, m))
             return -EPROTO;
+        if ((m.modifiers & (N2T_SCROLL_PINCH_UPDATE | N2T_SCROLL_PINCH_END)) && !v->pinching)
+            return 0;
+        scroll = m;
         const n2t_cursor_presence *pos = n2t_sharing_get_presence(sh, id, c->id);
         if (pos && pos->visible) {
-            float x, y;
-            int rc = n2t_scene_hit_test(f, pos->x, pos->y, &f, &x, &y);
+            positioned = true;
+            int rc = n2t_scene_hit_test(f, pos->x, pos->y, &f, &position.x, &position.y);
+            if (v->pointer_surface && (rc || v->pointer_surface != f->surface_id)) {
+                cancel_pointer(r, c, v);
+                if (!positions_pointer(m))
+                    return 0;
+            }
             if (rc)
                 return rc;
         }
@@ -2604,7 +2733,29 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
     }
     if (!allowed || !n2t_sharing_can_send_input(sh, f->surface_id, c->id))
         return -EACCES;
-    send_input(lookup(c->server, f->owner_client_id), op, f->surface_id, p, len);
+    client *owner = lookup(c->server, f->owner_client_id);
+    if (op == N2T_OP_SCROLL_EVENT) {
+        owned *seat = shared_pointer(owner, r, f);
+        if (seat) {
+            if (!positioned)
+                return 0;
+            if (positions_pointer(scroll)) {
+                track_pointer(c, v, f->surface_id, true);
+                if (seat->pointer_client != c->id || seat->pointer_x != position.x ||
+                    seat->pointer_y != position.y)
+                    forward_pointer(owner, seat, f->surface_id, c->id, position);
+            } else if (seat->pointer_client != c->id || v->pointer_surface != f->surface_id)
+                return 0;
+        }
+        if (scroll.modifiers & N2T_SCROLL_PINCH_BEGIN) {
+            if (!seat)
+                track_pointer(c, v, f->surface_id, true);
+            v->pinching = true;
+        } else if (scroll.modifiers & N2T_SCROLL_PINCH_END)
+            v->pinching = false;
+        send_scroll(c, owner, f->surface_id, scroll);
+    } else
+        send_input(owner, op, f->surface_id, p, len);
     return 0;
 }
 
@@ -3325,6 +3476,14 @@ bool n2t_server_desktop_bootstrap(n2t_server *s, uint64_t output_id, uint64_t ma
             l->mode != (v->auth->readonly ? N2T_VIEW_MODE_SPECTATOR : N2T_VIEW_MODE_WRITER) ||
             (l->deadline && now_ms() >= l->deadline))
             return false;
+        /* A scene has no keyboard identity. Only the validated writer lease
+         * can identify a root before the initial layout arrives. */
+        n2t_surface *root = n2t_session_find_surface(r->session, r->session->root_surface_id);
+        if (root && l->mode == N2T_VIEW_MODE_WRITER && v->desktop->epoch == 1) {
+            v->desktop->bootstrap_generation = root->generation;
+            v->desktop->bootstrap_manager = manager_id;
+            v->desktop->return_until = 0;
+        }
         a->status.bootstrap = control_id;
         l->handoff = manager_id;
         return true;
@@ -4449,10 +4608,7 @@ static view *eligible(client *v, layout *l, target t)
 static client *input_owner(client *v, view *s, uint16_t kind)
 {
     client *owner = lookup(v->server, s->surface->owner_client_id);
-    if (owner && (owner->caps & N2T_CAP_INPUT_CONTEXT)) {
-        n2t_input_source m = {v->id, v->desktop->epoch, kind};
-        SEND_WITH(send_input, owner, INPUT_SOURCE, s->surface->surface_id, input_source, &m);
-    }
+    input_source(v, owner, s->surface->surface_id, kind);
     return owner;
 }
 
@@ -4466,12 +4622,14 @@ static void pointer_to(client *v, view *s, n2t_pointer_event m)
     client *owner = input_owner(v, s, N2T_OP_POINTER_EVENT);
     if (owner && (owner->caps & N2T_CAP_POINTER_SOURCE))
         SEND_WITH(send_input, owner, CURSOR_PRESENCE, id, cursor_presence, &src);
-    SEND_WITH(send_input, owner, POINTER_EVENT, id, pointer_event, &m);
+    forward_pointer(owner, shared_pointer(owner, s->room, s->surface), id, v->id, m);
 }
 
 static void leave(client *v, bool cancel)
 {
     n2t_desktop *d = v->desktop;
+    d->pending_stops = 0;
+    d->pinch = (target){0};
     view *s = by_target(v, d->hover);
     if (!s)
         return;
@@ -4779,6 +4937,31 @@ static void remove_at(layout *l, unsigned i)
     memmove(l->stack + i, l->stack + i + 1, (l->count - i) * sizeof *l->stack);
 }
 
+static void initial_return(client *v)
+{
+    n2t_desktop *d = v->desktop;
+    int64_t until = d->return_until;
+    d->return_until = 0;
+    client *manager = lookup(v->server, d->manager);
+    target t = d->current.focus;
+    if (d->epoch != 2 || !d->focused || v->dead || v->closing || d->overlay_session ||
+        !manager || manager->auth->revoked || manager->auth->grant.view_id != d->bootstrap_manager ||
+        t.generation != d->bootstrap_generation || now_ms() >= until)
+        return;
+    view *s = eligible(v, &d->current, t);
+    if (!s)
+        return;
+    /* Balance the tap here even if the native release crosses the epoch change. */
+    n2t_key_event key = {HID_RETURN, 0, N2T_KEY_ACTION_PRESS};
+    for (int i = 0; i < 2; i++) {
+        client *owner = input_owner(v, s, N2T_OP_KEY_EVENT);
+        if (!owner)
+            return;
+        SEND_WITH(send_input, owner, KEY_EVENT, t.surface, key_event, &key);
+        key.action = N2T_KEY_ACTION_RELEASE;
+    }
+}
+
 /* Reserve all streams and memberships before touching focus or viewport votes. */
 static int install(client *v, layout *next, uint16_t op, uint32_t request)
 {
@@ -4849,7 +5032,9 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
     bool focus_changed = !same(next->focus, d->current.focus);
     if (focus_changed || (d->capture.surface && !eligible(v, next, d->capture)))
         cancel_desktop(v, focus_changed);
-    else if (d->hover.surface && !eligible(v, next, d->hover))
+    /* Uncaptured gesture endings from the previous revision will be discarded. */
+    else if ((!d->buttons && (d->pending_stops || d->pinch.surface)) ||
+             (d->hover.surface && !eligible(v, next, d->hover)))
         leave(v, false);
     layout previous = d->current;
     d->current = *next;
@@ -4904,6 +5089,11 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
     }
     desktop_event(v);
     desktop_scene(v);
+    if (focus_changed && d->bootstrap_generation) {
+        if (d->return_until)
+            initial_return(v);
+        d->bootstrap_generation = 0;
+    }
     return 0;
 rollback:
     finish_nodes(v, false);
@@ -4981,6 +5171,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
     size_t len = input.body.len;
     uint16_t op = input.kind;
     n2t_pointer_event pointer = {0};
+    n2t_scroll_event scroll = {0};
     n2t_key_event key = {0};
     bool down = false, up = false;
     switch (op) {
@@ -5015,13 +5206,11 @@ static int desktop_input(client *v, n2t_desktop_input input)
     }
     case N2T_OP_SCROLL_EVENT: {
         DECODE(desktop_scroll);
-        if (!isfinite(m.x) || !isfinite(m.y) || !isfinite(m.dx) || !isfinite(m.dy) ||
-            m.modifiers > 15)
+        scroll = (n2t_scroll_event){m.dx, m.dy, m.modifiers};
+        if (!isfinite(m.x) || !isfinite(m.y) || !valid_scroll(v, scroll))
             return -EPROTO;
         pointer.x = m.x;
         pointer.y = m.y;
-        p += 8;
-        len -= 8;
         break;
     }
     case N2T_OP_KEY_EVENT: {
@@ -5059,11 +5248,22 @@ static int desktop_input(client *v, n2t_desktop_input input)
             desktop_scene(v);
         return 0;
     }
+    bool enter = op == N2T_OP_KEY_EVENT && key.hid_usage == HID_RETURN && !key.modifiers;
+    /* Never submit a Return after dropping part of a command. */
+    if (d->bootstrap_generation && !enter && (op != N2T_OP_POINTER_EVENT || down)) {
+        d->bootstrap_generation = 0;
+        d->return_until = 0;
+    }
     if ((op == N2T_OP_KEY_EVENT || op == N2T_OP_TEXT_INPUT) && intercept(v, input))
         return 0;
     if (d->overlay_session && !d->buttons &&
         (op == N2T_OP_POINTER_EVENT || op == N2T_OP_SCROLL_EVENT || op == N2T_OP_TEXT_EDITING))
         return 0;
+    if (enter && d->epoch == 1 && d->bootstrap_generation && !d->overlay_session) {
+        if (key.action == N2T_KEY_ACTION_PRESS && !d->return_until)
+            d->return_until = now_ms() + 1000;
+        return 0;
+    }
     target t = d->current.focus;
     if (op == N2T_OP_POINTER_EVENT || op == N2T_OP_SCROLL_EVENT) {
         uint32_t bit = pointer.button ? 1u << (pointer.button - 1) : 0;
@@ -5079,10 +5279,17 @@ static int desktop_input(client *v, n2t_desktop_input input)
                 leave(v, false);
             return 0;
         }
+        bool continuing = scroll.modifiers & (N2T_SCROLL_PINCH_UPDATE | N2T_SCROLL_PINCH_END);
+        if (continuing && !d->pinch.surface)
+            return 0;
         float x = pointer.x, y = pointer.y;
         t = hit(v, d->capture, x, y, &pointer.x, &pointer.y);
-        if (!same(t, d->hover))
+        /* Legacy pinch begin has no pointer event and may have no hover. */
+        if (!same(t, d->hover.surface ? d->hover : d->pinch)) {
             leave(v, false);
+            if (continuing)
+                return 0;
+        }
         if (!eligible(v, &d->current, t))
             return v->auth->readonly ? -EACCES : 0;
         if (down && !d->buttons && d->current.on_press && !same(t, d->current.focus)) {
@@ -5099,6 +5306,39 @@ static int desktop_input(client *v, n2t_desktop_input input)
         view *s = eligible(v, &d->current, t);
         if (!s)
             return -EACCES;
+        if (op == N2T_OP_SCROLL_EVENT) {
+            client *owner = lookup(v->server, s->surface->owner_client_id);
+            bool begin = scroll.modifiers & N2T_SCROLL_PINCH_BEGIN;
+            if (begin) {
+                d->pending_stops = 0;
+                d->pinch = t;
+            } else if (scroll.modifiers & N2T_SCROLL_PINCH_END)
+                d->pinch = (target){0};
+            if (owner && (owner->caps & N2T_CAP_SCROLL_GESTURES)) {
+                unsigned started = 0;
+                if (scroll.modifiers & N2T_SCROLL_FINGER) {
+                    if (scroll.dx)
+                        started |= N2T_SCROLL_STOP_X;
+                    if (scroll.dy)
+                        started |= N2T_SCROLL_STOP_Y;
+                }
+                d->pending_stops = (d->pending_stops | started) & ~scroll.modifiers;
+                owned *seat = shared_pointer(owner, s->room, s->surface);
+                bool displaced = seat && seat->pointer_client != v->id;
+                bool position = seat ? positions_pointer(scroll) : begin || started;
+                if (displaced && !position)
+                    return 0;
+                if (position &&
+                    (displaced || !same(t, d->hover) || d->x != pointer.x || d->y != pointer.y)) {
+                    d->hover = t;
+                    d->x = pointer.x;
+                    d->y = pointer.y;
+                    pointer_to(v, s, pointer);
+                }
+            }
+            send_scroll(v, owner, t.surface, scroll);
+            return 0;
+        }
         if (op == N2T_OP_POINTER_EVENT) {
             if (down) {
                 if (!d->buttons) {
@@ -5114,7 +5354,8 @@ static int desktop_input(client *v, n2t_desktop_input input)
             if (up && !(d->buttons &= ~bit)) {
                 d->capture = (target){0};
                 d->capture_epoch = 0;
-                if (!same(t, hit(v, d->capture, x, y, &pointer.x, &pointer.y)))
+                if (((d->pending_stops || d->pinch.surface) && input.revision != d->revision) ||
+                    !same(t, hit(v, d->capture, x, y, &pointer.x, &pointer.y)))
                     leave(v, false);
             }
             return 0;

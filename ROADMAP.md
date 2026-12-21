@@ -6,7 +6,12 @@ Managed Linux desktops now try GPU delivery for the standard Wayland bridge and 
 
 ### Stabilization checkpoint — 21 December 2026
 
-Keep the feature freeze in place. The [recovery audit](docs/recovery-audit.md) records the test setup, failures and fixes.
+Keep the feature freeze. The [current recovery status](docs/stabilization.md) supersedes earlier run plans. Limit each test run to **30 minutes including recovery and cleanup**.
+
+- [x] **Verified integration.** On `bd12b7e`, 32 immediate Return reconnects passed. A separate capped repeat passed three terminal reconnects, two offscreen Intel holds, recovery and cleanup.
+- [x] **Managed recovery and frame integrity.** The [earlier integration](docs/recovery-review.md#final-integration) preserved the draft, first Return and spectator catch-up through import and release faults on Intel and NVIDIA. Full images matched on repair, partial updates, retry and resume.
+
+### Earlier [recovery audit](docs/recovery-audit.md)
 
 - [x] **Frame recovery.** A joining viewer waits for the matching GPU link to retire after repair. The first marker matched the paused image after a one-second bridge stall and a failed read. A permanently stalled producer can still delay the first frame indefinitely.
 - [x] **Reconnects.** Two [direct viewer runs](tools/bench/smoke-refocus.sh) of 1,000 reconnects each preserved the Neovim process, unsaved edits, first Return and expected pixels. The stopped spectator caught up on resume.
@@ -17,10 +22,8 @@ Keep the feature freeze in place. The [recovery audit](docs/recovery-audit.md) r
 
 ### Remaining stabilization work
 
-- [ ] **Overnight endurance — paused.** The terminal run reached 47 of 1,000 reconnects. The Intel GPU run entered round 4 of 96 with 79 frames and one activation. Resume both, exclude paused time from the eight-hour target and check spectator catch-up, frame progress, memory growth and open descriptors.
-- [ ] **Managed desktop recovery.** Combine immediate input, GPU import and release failures, a stalled spectator and reconnects. Verify application state after each fault.
-- [ ] **Frame integrity.** Extend marker checks to full-image comparisons on the first repaired frame, partial updates and paused joins. Check for torn, blank, stale or mixed frames.
-- [ ] **Hardware coverage.** Test AMD, older drivers, missing GPU access, device loss, suspend with the discrete GPU unavailable and sustained hybrid use. Verify forced raster on each setup.
+- [ ] **Resource stability.** The baseline workloads finished but failed strict verification. The later eight-hour attempt was cancelled. Use bounded runs to check memory, descriptors, spectator catch-up and clean exits. Long-term leaks remain unverified.
+- [ ] **Hardware coverage.** Repeat the integrated fault checks on NVIDIA. Test AMD, older drivers, physical scanout, device loss, VRAM exhaustion, suspend with the discrete GPU unavailable and sustained hybrid use. Verify forced raster on each setup.
 
 Review these results before lifting the freeze or tagging a release candidate.
 

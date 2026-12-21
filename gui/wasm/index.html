@@ -3,14 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#141617">
+  <meta name="color-scheme" content="light dark">
   <title>n2t</title>
   <style>
-    html, body { margin: 0; height: 100%; background: #141617; color: #d4be98; }
-    body { display: grid; place-items: center; overflow: hidden; font: 16px monospace; }
+    html, body { margin: 0; height: 100%; }
+    body { display: grid; place-items: center; }
     canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; outline: 0; touch-action: none; }
-    #status { position: relative; pointer-events: none; }
-    strong { color: #7daea3; }
+    #status { position: relative; text-align: center; overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
@@ -20,15 +19,32 @@
     var Module = (() => {
       const canvas = document.getElementById("canvas");
       const statusLine = document.getElementById("status");
+      let loadFont;
       canvas.addEventListener("contextmenu", event => event.preventDefault());
       function fail(message) {
+        canvas.hidden = true;
         statusLine.hidden = false;
         statusLine.textContent = message;
-        statusLine.style.color = "#ea6962";
+        if (loadFont) {
+          try {
+            document.fonts.add(new FontFace("n2t", loadFont()));
+          } catch (error) {
+            console.warn("Could not load the status font", error);
+          }
+          loadFont = null;
+        }
       }
 
       const options = {
         canvas,
+        styleStatus(bg, fg, error, size, font) {
+          const color = rgba => "#" + (rgba >>> 0).toString(16).padStart(8, "0");
+          document.body.style.background = color(bg);
+          document.body.style.color = color(fg);
+          statusLine.style.color = color(error);
+          statusLine.style.font = size + "px n2t, monospace";
+          loadFont = font;
+        },
         onRuntimeInitialized() {
           statusLine.hidden = true;
           canvas.focus();

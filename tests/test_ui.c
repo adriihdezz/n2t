@@ -96,7 +96,7 @@ static uint32_t controls(bool clicked, bool changed)
     assert(n2t_ui_checkbox(&ui, 2, "Pin", &checked) == changed);
     finish();
     run(0, "Go");
-    run(1, "Pin");
+    assert(run(1, "Pin").color == ui.theme.fg);
     return nth(N2T_DRAW_ROUNDED_RECT, 0).body.rounded_rect.color;
 }
 
@@ -235,6 +235,7 @@ static void test_layout(void)
 {
     n2t_theme theme = n2t_theme_gogh();
     theme.bg = 0x123456ff;
+    theme.status_fg = 0xffffffff;
     n2t_ui_init(&ui, &theme, 8, 16);
     begin();
     n2t_ui_begin_panel(&ui, "Panel", 10, 8, 180, 144);
@@ -245,6 +246,7 @@ static void test_layout(void)
     n2t_ui_end_column(&ui);
     n2t_ui_begin_column(&ui, 0, 0, 0);
     n2t_ui_scroll_list(&ui, 5, NULL, 0, &selected, &scroll, 36);
+    n2t_ui_checkbox(&ui, 8, "Pin", &checked);
     n2t_ui_end_column(&ui);
     n2t_ui_end_row(&ui);
     n2t_ui_label(&ui, "C", theme.fg);
@@ -255,7 +257,8 @@ static void test_layout(void)
     assert(p.x == 10 && p.y == 8 && p.w == 180 && p.h == 144);
     assert(run(0, "Panel").x == 18);
     assert(run(1, "A").x == 23 && run(1, "A").y == 41);
-    assert(run(2, "B").y == 62 && run(3, "C").y == 120);
+    assert(run(2, "B").y == 62 && run(4, "C").y == 120);
+    assert(run(3, "Pin").color == theme.status_fg);
     p = nth(N2T_DRAW_CLIP_PUSH, 1).body.clip_push;
     assert(p.x == 86 && p.y == 38 && p.w == 94 && p.h == 36);
 
@@ -407,8 +410,8 @@ static void test_prompt(void)
     decode();
     assert(peak == 1);
     run(0, "Open");
-    run(1, "Aé");
-    run(2, "Enter to open    Ctrl+U to clear    Esc to cancel");
+    assert(run(1, "Aé").color == ui.theme.fg);
+    assert(run(2, "Enter to open    Ctrl+U to clear    Esc to cancel").color == ui.theme.status_fg);
     assert(n2t_prompt_draw(&p, &builder, 1024, 480, "Open", "Missing") == 0);
     decode();
     assert(run(2, "Missing").color == N2T_GOGH_BASE08);
@@ -445,8 +448,8 @@ static void test_confirm(void)
                (i == 0 ? N2T_CONFIRM_NONE : i == 1 ? N2T_CONFIRM_NO : N2T_CONFIRM_YES));
         finish();
         run(0, "Title");
-        run(1, "Question?");
-        run(2, "Warning");
+        assert(run(1, "Question?").color == ui.theme.status_fg);
+        assert(run(2, "Warning").color == ui.theme.status_fg);
         run(3, "Enter: confirm  y: Yes  n/Esc: No");
         run(4, i == 2 ? "No" : "[No]");
         run(5, i == 2 ? "[Yes]" : "Yes");
@@ -476,8 +479,10 @@ int main(void)
     test_clipping();
     test_charts();
     test_grid();
+    assert(!setenv("N2T_THEME", "bg=ffffffff,fg=000000ff,status_bg=000000ff,status_fg=ffffffff", 1));
     test_prompt();
     test_confirm();
+    assert(!unsetenv("N2T_THEME"));
     n2t_draw_builder_free(&builder);
     printf("UI passed: %zu frames, %zu decoded commands, all clips balanced\n", frames, total);
     return 0;

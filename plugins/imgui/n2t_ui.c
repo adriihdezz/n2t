@@ -303,7 +303,7 @@ n2t_confirm_result n2t_ui_confirm_modal(n2t_ui *u, const char *title, const char
     for (const char *s = question;;) {
         size_t len = strcspn(s, "\n");
         if (len && !u->error)
-            u->error = n2t_grid_span(u->draw, r.x, r.y, s, len, u->theme.fg);
+            u->error = n2t_grid_span(u->draw, r.x, r.y, s, len, u->theme.status_fg);
         if (!s[len]) break;
         r.y += u->ch;
         s += len + 1;
@@ -391,7 +391,11 @@ bool n2t_ui_checkbox(n2t_ui *u, uint32_t id, const char *s, bool *checked)
         fill(u, inset(box, 4), u->theme.accent);
     r.x += side + 8;
     r.w -= side + 8;
-    text(u, r, s, u->theme.fg);
+    // Only panels push clipped layouts. Rows and columns inherit their background.
+    size_t i = u->depth - 1;
+    while (i && !u->stack[i].clipped)
+        --i;
+    text(u, r, s, i ? u->theme.status_fg : u->theme.fg);
     return change;
 }
 
@@ -576,7 +580,7 @@ int n2t_prompt_draw(const n2t_prompt *p, n2t_draw_builder *draw, uint32_t width,
     n2t_prompt field = *p;
     n2t_ui_text_input(&ui, 1, field.value, sizeof field.value, "");
     n2t_ui_label(&ui, error && *error ? error : "Enter to open    Ctrl+U to clear    Esc to cancel",
-                 error && *error ? ui.theme.base[8] : ui.theme.fg);
+                 error && *error ? ui.theme.base[8] : ui.theme.status_fg);
     n2t_ui_end_panel(&ui);
     return n2t_ui_end(&ui);
 }

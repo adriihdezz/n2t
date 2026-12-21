@@ -5,6 +5,7 @@
 #include "n2t_shm.h"
 #undef n2t_shm_attach
 #include "wl_dmabuf.h"
+#include "gestures-protocol.h"
 #include "xdg-shell-protocol.h"
 #include "viewporter-protocol.h"
 #include <errno.h>
@@ -22,6 +23,8 @@
 #include <unistd.h>
 #include <wayland-server.h>
 #include <xkbcommon/xkbcommon.h>
+
+#define HAVE_SHM_BUFFER_REF (WAYLAND_VERSION_MAJOR > 1 || WAYLAND_VERSION_MINOR >= 24)
 
 typedef struct wl_resource Resource;
 typedef struct Surface Surface;
@@ -48,6 +51,10 @@ struct Surface {
 
 static struct wl_display *display;
 static struct wl_list roots, keyboards, pointers, outputs, devices, ready;
+static struct wl_list pinches, active_pinches;
+static bool pinch_fallback;
+static double pinch_scale;
+static unsigned finger_axes;
 static Surface *focus, *hover, *grab;
 static struct xkb_keymap *keymap;
 static n2t_shm keys, shared;
@@ -105,8 +112,43 @@ static void cancel_copy(void) {
     copy_fd = -1;
 }
 
+static void move_list(struct wl_list *to, struct wl_list *from) {
+    wl_list_insert_list(to->prev, from);
+    wl_list_init(from);
+}
+
+static void end_pinch(bool cancelled) {
+    Resource *r;
+    wl_resource_for_each(r, &active_pinches)
+        zwp_pointer_gesture_pinch_v1_send_end(r, serial(), now(), cancelled);
+    move_list(&pinches, &active_pinches);
+    pinch_fallback = false;
+}
+
+static void axes(Resource *r, n2t_scroll_event w) {
+    bool frame = wl_resource_get_version(r) >= 5;
+    bool finger = frame && (w.modifiers & N2T_SCROLL_FINGER);
+    uint32_t t = now();
+    if (finger) wl_pointer_send_axis_source(r, WL_POINTER_AXIS_SOURCE_FINGER);
+    if (w.dy) wl_pointer_send_axis(r, t, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-10 * w.dy));
+    if (w.dx) wl_pointer_send_axis(r, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(10 * w.dx));
+    if (finger && (w.modifiers & N2T_SCROLL_STOP_Y)) wl_pointer_send_axis_stop(r, t, WL_POINTER_AXIS_VERTICAL_SCROLL);
+    if (finger && (w.modifiers & N2T_SCROLL_STOP_X)) wl_pointer_send_axis_stop(r, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL);
+    if (frame) wl_pointer_send_frame(r);
+}
+
+static void cancel_gestures(void) {
+    end_pinch(true);
+    if (!finger_axes) return;
+    Resource *r;
+    wl_resource_for_each(r, &pointers) if (owns(r, hover))
+        axes(r, (n2t_scroll_event){0, 0, N2T_SCROLL_FINGER | finger_axes});
+    finger_axes = 0;
+}
+
 static void activate(Surface *s) {
     if (focus == s) return;
+    cancel_gestures();
     cancel_copy();
     Resource *r;
     wl_resource_for_each(r, &keyboards) {
@@ -170,10 +212,53 @@ static Surface *hit(struct wl_list *list, double x, double y, Surface *parent) {
     return NULL;
 }
 
+/* Keep the recipients selected at begin even if subscriptions change mid-gesture. */
+static bool handle_gesture(n2t_scroll_event w) {
+    Resource *r, *next;
+    if (w.modifiers & N2T_SCROLL_PINCH_BEGIN) {
+        cancel_gestures();
+        pinch_scale = 1;
+        wl_resource_for_each_safe(r, next, &pinches) if (data(r) && owns(r, hover)) {
+            wl_list_remove(wl_resource_get_link(r));
+            wl_list_insert(&active_pinches, wl_resource_get_link(r));
+            zwp_pointer_gesture_pinch_v1_send_begin(r, serial(), now(), hover->wl, 2);
+        }
+        pinch_fallback = hover && wl_list_empty(&active_pinches);
+        return true;
+    }
+    if (w.modifiers & N2T_SCROLL_PINCH_END) {
+        end_pinch(false);
+        return true;
+    }
+    if (w.modifiers & N2T_SCROLL_PINCH_UPDATE) {
+        if (pinch_fallback) return false;
+        if (wl_list_empty(&active_pinches)) return true;
+        pinch_scale *= pow(1.15, w.dy);
+        if (!isfinite(pinch_scale) || pinch_scale < wl_fixed_to_double(1) ||
+            pinch_scale > wl_fixed_to_double(INT32_MAX)) {
+            end_pinch(true);
+            return true;
+        }
+        wl_resource_for_each(r, &active_pinches) {
+            zwp_pointer_gesture_pinch_v1_send_update(r, now(), 0, 0, wl_fixed_from_double(pinch_scale), 0);
+            if (focused) input_pending = true;
+        }
+        return true;
+    }
+    if (hover && (w.modifiers & N2T_SCROLL_FINGER)) {
+        if (w.dx) finger_axes |= N2T_SCROLL_STOP_X;
+        if (w.dy) finger_axes |= N2T_SCROLL_STOP_Y;
+        finger_axes &= ~w.modifiers;
+    }
+    return false;
+}
+
 static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
     static const unsigned buttons[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};
     if (!isfinite(p.x) || !isfinite(p.y)) return;
     Surface *s = wheel ? hover : p.action == N2T_POINTER_ACTION_LEAVE ? NULL : hit(&roots, p.x, p.y, NULL);
+    if (wheel && handle_gesture(*wheel)) return;
+    if (hover != s) cancel_gestures();
     if (grab && !wheel && p.action == N2T_POINTER_ACTION_PRESS) {
         Surface *parent = s;
         while (parent && parent != grab) parent = parent->parent;
@@ -193,15 +278,13 @@ static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
                 if (focused && (wheel->dx || wheel->dy)) input_pending = true;
                 uint32_t wmask = xkb_mods(wheel->modifiers);
                 uint32_t previous = owns(r, focus) ? last_mods : 0;
-                bool sync_mods = wmask != previous;
+                bool sync_mods = wmask != previous && (wheel->dx || wheel->dy);
                 if (sync_mods) {
                     Resource *kb;
                     wl_resource_for_each(kb, &keyboards) if (owns(kb, s))
                         wl_keyboard_send_modifiers(kb, serial(), wmask, 0, 0, 0);
                 }
-                if (wheel->dy) wl_pointer_send_axis(r, now(), 0, wl_fixed_from_double(-10 * wheel->dy));
-                if (wheel->dx) wl_pointer_send_axis(r, now(), 1, wl_fixed_from_double(10 * wheel->dx));
-                if (wl_resource_get_version(r) >= 5) wl_pointer_send_frame(r);
+                axes(r, *wheel);
                 if (sync_mods) {
                     Resource *kb;
                     wl_resource_for_each(kb, &keyboards) if (owns(kb, s))
@@ -349,7 +432,9 @@ static void release_backing(pixman_image_t *image, void *data) {
         wl_list_remove(&b->lost.link);
         if (!wl_resource_get_destroy_listener(b->resource, lost_backing)) wl_buffer_send_release(b->resource);
     }
+#if HAVE_SHM_BUFFER_REF
     if (b->shm) wl_shm_buffer_unref(b->shm);
+#endif
 #ifdef N2T_WL_HAVE_DMABUF
     if (b->dma) n2t_wl_dmabuf_unref(b->dma);
 #endif
@@ -575,11 +660,6 @@ static void invalidate(Surface *s) {
     if (s->mapped) pixman_region32_union_rect(&dirty, &dirty, s->x, s->y, s->w, s->h);
 }
 
-static void move_list(struct wl_list *to, struct wl_list *from) {
-    wl_list_insert_list(to->prev, from);
-    wl_list_init(from);
-}
-
 static bool synced(Surface *s) {
     for (; s && !s->popup; s = s->parent)
         if (s->sync) return true;
@@ -616,7 +696,10 @@ static void apply(Surface *s, bool update) {
         if (!p) activate(s);
     }
     s->mapped = mapped;
-    if (!mapped && hover == s) hover = NULL;
+    if (!mapped && hover == s) {
+        cancel_gestures();
+        hover = NULL;
+    }
     if (!mapped && focus == s) activate(NULL);
     if (redraw && (!replaced || moved)) invalidate(s);
     if (update) {
@@ -681,12 +764,20 @@ static void retain_buffer(Surface *s) {
     backing->resource = s->buffer;
     backing->lost.notify = lost_backing;
     wl_resource_add_destroy_listener(s->buffer, &backing->lost);
+#if HAVE_SHM_BUFFER_REF
     if (b) backing->shm = wl_shm_buffer_ref(b);
+#else
+    if (b) backing->shm = b;
+#endif
 #ifdef N2T_WL_HAVE_DMABUF
     else backing->dma = n2t_wl_dmabuf_ref(s->buffer);
     if (gpu_trace) backing->commit_ns = n2t_gpu_now_ns();
 #endif
     pixman_image_set_destroy_function(s->next, release_backing, backing);
+#if !HAVE_SHM_BUFFER_REF
+    /* Before Wayland 1.24 the borrowed SHM buffer dies with the resource. */
+    if (b) acquire_pixels(s->next);
+#endif
     detach_buffer(s);
 }
 
@@ -807,7 +898,16 @@ static void destroy(Resource *r) {
     Surface *s = data(r);
     wl_list_remove(wl_resource_get_link(r));
     const char *type = wl_resource_get_class(r);
-    if (!s || !strcmp(type, "wl_data_source")) return;
+    if (!strcmp(type, "wl_pointer")) {
+        Resource *g, *next;
+        wl_resource_for_each_safe(g, next, &active_pinches) if (data(g) == r) {
+            zwp_pointer_gesture_pinch_v1_send_end(g, serial(), now(), true);
+            wl_list_remove(wl_resource_get_link(g));
+            wl_list_insert(&pinches, wl_resource_get_link(g));
+        }
+        wl_resource_for_each(g, &pinches) if (data(g) == r) wl_resource_set_user_data(g, NULL);
+    }
+    if (!s || !strcmp(type, "wl_data_source") || !strcmp(type, "zwp_pointer_gesture_pinch_v1")) return;
     if (!strcmp(type, "wl_region")) {
         pixman_region32_fini(data(r));
         free(s);
@@ -944,6 +1044,7 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
     if (strchr(msg->signature, 'n') && msg->types[0]) {
         const struct wl_interface *type = msg->types[0];
         struct wl_list *list = REQ(get_keyboard)  ? &keyboards
+                               : REQ(get_pinch_gesture) ? &pinches
                                : REQ(get_pointer) ? &pointers
                                : REQ(get_data_device) ? &devices
                                : REQ(frame)       ? s->pending.prev
@@ -1103,6 +1204,8 @@ static int request(const void *iface, void *object, uint32_t opcode, const struc
         s->gy = bounded(a[1].i);
     } else if (REQ(set_title) && s && *a[0].s) {
         optional_error(N2T_OP_SURFACE_TITLE, n2t_client_surface_title(client, target, a[0].s));
+    } else if (REQ(get_pinch_gesture)) {
+        wl_resource_set_user_data(child, a[1].o);
     } else if (REQ(get_keyboard)) {
         wl_keyboard_send_keymap(child, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keys.fd, keys.size);
         if (v >= 4) wl_keyboard_send_repeat_info(child, 25, 400);
@@ -1194,6 +1297,7 @@ static int receive(int timeout) {
         EVENT(FOCUS_EVENT, focus_event, {
             focused = m.focused != 0;
             if (!focused) {
+                cancel_gestures();
                 cancel_copy();
                 input_pending = early_frame = false;
             }
@@ -1415,6 +1519,7 @@ static int run(char **cmd) {
     GLOBAL(xdg_wm_base, 2);
 #endif
     GLOBAL(wl_seat, 5);
+    if (n2t_client_get_info(client)->caps & N2T_CAP_SCROLL_GESTURES) GLOBAL(zwp_pointer_gestures_v1, 1);
     GLOBAL(wl_data_device_manager, 3);
     sigset_t mask, old;
     sigemptyset(&mask);
@@ -1472,7 +1577,7 @@ static int background_fps(const char *value) {
 int main(int argc, char **argv) {
     const char *background = getenv("N2T_BACKGROUND_FPS");
     const char *url = "unix://";
-    uint64_t caps = N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
+    uint64_t caps = N2T_CAP_SCROLL_GESTURES | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
                     N2T_CAP_SHM | N2T_CAP_LZ4 | N2T_CAP_ZSTD;
     codec = -1;
     int i = 1;
@@ -1529,6 +1634,8 @@ int main(int argc, char **argv) {
     pixman_region32_init(&dirty);
     wl_list_init(&keyboards);
     wl_list_init(&pointers);
+    wl_list_init(&pinches);
+    wl_list_init(&active_pinches);
     wl_list_init(&outputs);
     wl_list_init(&devices);
     int rc = connect_server(url, caps);

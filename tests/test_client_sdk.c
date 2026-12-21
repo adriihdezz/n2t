@@ -685,7 +685,9 @@ static void check_draw_frames(unsigned draws, uint64_t granted, const uint8_t *p
     if (granted & N2T_CAP_ZSTD_PREFIX) {
         for (int seq = 7; seq <= 8; ++seq) {
             for (unsigned i = 0; i < (seq == 7 ? 1 : draws); ++i) {
+                uint64_t before = n2t_client_received_bytes(c);
                 payload p = receive(c, N2T_OP_DRAW_LIST, streams[i]);
+                if (seq == 7) CHECK(n2t_client_received_bytes(c) - before == N2T_HEADER_SIZE + size);
                 CHECK(p.len == raw.len && !memcmp(p.data, raw.data, p.len));
             }
             receive(c, N2T_OP_FRAME_COMMIT, 42);

@@ -37,6 +37,25 @@ void wl_shm_buffer_begin_access(struct wl_shm_buffer *buffer) {
 
 #ifdef N2T_WL_HAVE_DMABUF
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+
+/* Report one lost context after the export copy, leaving real readback usable. */
+static int lost;
+void glFinish(void) {
+    typeof(&glFinish) finish = dlsym(RTLD_NEXT, "glFinish");
+    finish();
+    const char *fault = getenv("N2T_TEST_CONTEXT_LOST");
+    if (fault && !unlink(fault)) lost = 1;
+}
+
+GLenum glGetError(void) {
+    if (lost) {
+        lost = 0;
+        return GL_CONTEXT_LOST_KHR;
+    }
+    typeof(&glGetError) error = dlsym(RTLD_NEXT, "glGetError");
+    return error();
+}
 
 void glGenTextures(GLsizei count, GLuint *textures) {
     const char *fault = getenv("N2T_TEST_FAIL_TEXTURE");

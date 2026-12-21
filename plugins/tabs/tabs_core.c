@@ -1,5 +1,5 @@
 #include "tabs_core.h"
-#include "n2t_utf8.h"
+#include "n2t_badge.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -316,17 +316,21 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
     const char *badge = s->origin.label;
     if (s->origin.kind != N2T_ORIGIN_LOCAL || s->origin.read_only)
         l.badge_len = strlen(badge);
-    /* Collapse ASCII labels to the transport, keeping room for [RO] and a pin. */
-    if (l.n && l.badge_len && l.badge_len * g.cw + 2 * TAB_PAD > width / 3)
+    uint32_t badge_w = n2t_utf8_width(badge, l.badge_len) * g.cw;
+    /* Collapse to the transport, keeping room for [RO] and a pin. */
+    if (l.n && l.badge_len && badge_w + 2 * TAB_PAD > width / 3) {
         l.badge_len = strcspn(badge, " ");
+        badge_w = n2t_utf8_width(badge, l.badge_len) * g.cw;
+    }
     uint32_t reserve = l.n ? 5 * g.cw : 0;
     uint32_t limit = width > reserve ? width - reserve : 0;
-    if (l.badge_len * g.cw + 2 * TAB_PAD > limit) {
-        l.badge_pad = 5;
-        if (l.badge_len * g.cw + 10 > limit)
-            l.badge_len = limit > 10 ? (limit - 10) / g.cw : 0;
+    if (badge_w + 2 * TAB_PAD > limit) {
+        l.badge_pad = TAB_PAD / 2;
+        int cols = limit > TAB_PAD ? (limit - TAB_PAD) / g.cw : 0;
+        l.badge_len = n2t_utf8_fit(badge, l.badge_len, cols);
+        badge_w = n2t_utf8_width(badge, l.badge_len) * g.cw;
     }
-    uint32_t offset = l.badge_len ? l.badge_len * g.cw + 2 * l.badge_pad : 0;
+    uint32_t offset = l.badge_len ? badge_w + 2 * l.badge_pad : 0;
     uint32_t available = width - offset;
     l.edge[0] = offset;
     if (!l.n || !available)
@@ -419,6 +423,7 @@ tabs_ptr_result tabs_pointer(tabs_state *s, uint32_t width, const n2t_pointer_ev
     return TABS_PTR_NONE;
 }
 
+/* The viewer can have wider cells than the destination that laid out the strip. */
 int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *d)
 {
     if (s->prompt.session)
@@ -434,7 +439,8 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         return -1;
     if (l.badge_len &&
         (n2t_grid_fill(d, 0, 1, l.edge[l.first], sh - 1, s->origin.color) ||
-         n2t_grid_span(d, l.badge_pad, ty, s->origin.label, l.badge_len, 0xffffffff)))
+         n2t_label_draw(d, g, l.badge_pad, ty, (l.edge[l.first] - 2 * l.badge_pad) / g.cw,
+                        s->origin.label, n2t_badge_fg(theme.tab_fg, s->origin.color), true)))
         return -1;
     size_t active = tabs_find(s, s->active);
     for (size_t i = l.first; i < l.end; i++) {
@@ -464,19 +470,16 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         int prefix = snprintf(text, sizeof text, "%zu ", i + 1);
         int cols = n2t_grid_cols(g, label_w);
         if (cols >= prefix) {
-            size_t len = n2t_utf8_fit(row->name, strlen(row->name), cols - prefix);
-            memcpy(text + prefix, row->name, len);
+            strcpy(text + prefix, row->name);
             uint32_t fg = i == active ? theme.tab_fg : theme.base[3];
-            n2t_draw_clip_push clip = {x + pad, 0, label_w, sh};
-            if (n2t_draw_builder_clip_push(d, &clip) ||
-                n2t_grid_span(d, x + pad, ty, text, prefix + len, fg) ||
-                n2t_draw_builder_clip_pop(d, &(n2t_draw_clip_pop){0}))
+            if (n2t_label_draw(d, g, x + pad, ty, cols, text, fg, false))
                 return -1;
         }
         if (ro && (n2t_grid_fill(d, ro_x, ty, 4 * g.cw, g.ch, N2T_ORIGIN_RO_COLOR) ||
-                   n2t_grid_text(d, ro_x, ty, "[RO]", 0xffffffff)))
+                   n2t_label_draw(d, g, ro_x, ty, 4, "[RO]",
+                                  n2t_badge_fg(theme.tab_fg, N2T_ORIGIN_RO_COLOR), true)))
             return -1;
-        if (pin && n2t_grid_text(d, pin_x, ty, "◆", theme.tab_pin))
+        if (pin && n2t_label_draw(d, g, pin_x, ty, 1, "◆", theme.tab_pin, true))
             return -1;
     }
     return 0;

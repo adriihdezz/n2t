@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "../../../gui/n2t_gui_defaults.h"
 #include <cerrno>
 #include <sstream>
 #include <tuple>
@@ -55,7 +56,7 @@ return {
     -- Terminal and native UI font/grid profile.
     term = {
         -- font_path = "Iosevka NFM", -- file path or Fontconfig family name (e.g. "monospace")
-        font_size = 29, -- matches Foot's Iosevka NFM at 22 pt (96 DPI)
+        font_size = )LUA" + to_string(N2T_GUI_DEFAULT_FONT_SIZE) + R"LUA(, -- matches Foot's Iosevka NFM at 22 pt (96 DPI)
         -- shell = "/usr/bin/fish", -- defaults to $SHELL or /bin/sh
         cursor_style = "block", -- block, bar or underline
         cursor_blink = false,
@@ -133,8 +134,9 @@ J defaults()
     auto path = config_path();
     if (!fs::exists(path))
         return cfg;
-    std::istringstream input(
-        Process({"lua", binary.parent_path() / "n2t_config.lua", path}).capture());
+    auto dir = binary.parent_path();
+    auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
+    std::istringstream input(Process({lua, dir / "n2t_config.lua", path}).capture());
     for (string line; std::getline(input, line);) {
         auto eq = line.find('=');
         if (eq == string::npos)
@@ -183,7 +185,7 @@ J grid(const J &cfg)
                     std::stoi(cfg.get("term.cell_h", "20").asString())});
 
     auto path = cfg["term.font_path"].asString();
-    auto size = cfg.get("term.font_size", "29").asString();
+    auto size = cfg.get("term.font_size", N2T_GUI_DEFAULT_FONT_SIZE).asString();
     struct stat st{};
     if (!path.empty() && stat(path.c_str(), &st))
         st = {};
@@ -507,6 +509,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   unpin ID_OR_NAME                Make temporary
   toggle ID_OR_NAME               Toggle persistence
   stop ID_OR_NAME                 Stop session
+  --report                        Print a local bug report and optionally open GitHub
   -c, --continue                  Reopen the last closed or detached app viewer
 
 Launch with PROGRAM [ARGS] [--name NAME] [-p | --temporary] [--detach].

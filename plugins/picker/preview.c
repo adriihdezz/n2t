@@ -83,9 +83,9 @@ picker_preview *picker_preview_create(SDL_Renderer *renderer, const char *uri,
 
 n2t_gui_renderer *picker_renderer(SDL_Renderer *renderer, const n2t_gui_config *cfg)
 {
-    const char *path = cfg ? cfg->font_path : NULL;
-    float size = cfg ? cfg->font_size : 16;
-    if (!n2t_gui_terminal_font(&path, &size)) return NULL;
+    const char *path = NULL;
+    float size = N2T_GUI_DEFAULT_FONT_SIZE;
+    if (!n2t_gui_resolve_font(cfg, NULL, &path, &size)) return NULL;
     return n2t_gui_renderer_create(renderer, path, size, cfg ? &cfg->theme : NULL);
 }
 

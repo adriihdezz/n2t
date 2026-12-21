@@ -29,6 +29,7 @@ typedef struct n2t_gui_mapped_event {
     SDL_Keycode keysym;
     SDL_Scancode scancode;
     float scroll_x, scroll_y;
+    uint16_t scroll_pointer_mods; /* Physical keys only, even during pinch. */
 } n2t_gui_mapped_event;
 
 typedef struct {
@@ -56,9 +57,11 @@ static inline SDL_Keycode n2t_gui_stop_key(SDL_KeyboardEvent key)
 
 /* True for a mapped message or local signal. Text borrows ev->text.text.
  * Mouse events lack keyboard modifiers and enter/leave lack coordinates.
- * These fields remain zero unless filled by the caller from tracked state. */
+ * Pinch phases carry scroll flags and fallback Ctrl. The caller supplies
+ * pointer position and physical modifiers before transmission.
+ * Pass a zero-initialized scale per Wayland viewer, NULL on other drivers. */
 bool n2t_gui_translate_event(const SDL_Event *ev, float content_scale,
-                             n2t_gui_mapped_event *out);
+                             float *wayland_pinch, n2t_gui_mapped_event *out);
 
 enum { N2T_GUI_ORIGIN_HEIGHT = 4 };
 

@@ -101,28 +101,39 @@ int main(int argc, char **argv) {
         printf("%lu\n", writer);
         return 0;
     }
-    XSelectInput(d, writer, FocusChangeMask | KeyPressMask | KeyReleaseMask);
     KeyCode key = XKeysymToKeycode(d, XK_Return);
     i++;
+    // Root-to-writer setup under the pointer can itself issue FocusOut/FocusIn.
     XSetInputFocus(d, writer, RevertToParent, CurrentTime);
+    XSelectInput(d, writer, FocusChangeMask | KeyPressMask | KeyReleaseMask);
+    Window focus;
+    int revert;
+    XGetInputFocus(d, &focus, &revert);
+    if (focus != writer) {
+        fprintf(stderr, "step %d initial focus=%lu expected writer=%lu\n", i, focus, writer);
+        return 1;
+    }
     XSetInputFocus(d, reader, RevertToParent, CurrentTime);
     XSync(d, False);
     XSetInputFocus(d, writer, RevertToParent, CurrentTime);
     if (!XTestFakeKeyEvent(d, key, True, 0) || !XTestFakeKeyEvent(d, key, False, 0)) return 1;
     XSync(d, False);
-    int in = 0, out = 0, down = 0, up = 0;
-    while (XPending(d)) {
-        XEvent e;
-        XNextEvent(d, &e);
-        in += e.type == FocusIn;
-        out += e.type == FocusOut;
-        down += e.type == KeyPress && e.xkey.keycode == key;
-        up += e.type == KeyRelease && e.xkey.keycode == key;
-    }
     unsigned expected = ((i * 7 % 256) << 16) | 0xff00, rgb = 0;
     for (int j = 0; j < 200; j++) {
         if ((rgb = pixel(writer)) == expected) break;
         usleep(10000);
+    }
+    int in = 0, out = 0, down = 0, up = 0;
+    while (XPending(d)) {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type == FocusIn || e.type == FocusOut)
+            fprintf(stderr, "focus step=%d writer=%lu event=%s serial=%lu mode=%d detail=%d\n",
+                    i, writer, e.type == FocusIn ? "in" : "out", e.xany.serial, e.xfocus.mode, e.xfocus.detail);
+        in += e.type == FocusIn;
+        out += e.type == FocusOut;
+        down += e.type == KeyPress && e.xkey.keycode == key;
+        up += e.type == KeyRelease && e.xkey.keycode == key;
     }
     FILE *f = fopen("app.log", "r");
     int last = -1, value;
@@ -131,7 +142,7 @@ int main(int argc, char **argv) {
     fclose(f);
     fprintf(stderr, "step=%d X11 out=%d in=%d down=%d up=%d app=%d rgb=%06x expected=%06x\n",
             i, out, in, down, up, last, rgb, expected);
-    if (!in || !out || down != 1 || up != 1 || last != i || rgb != expected) return 1;
+    if (in != 1 || out != 1 || down != 1 || up != 1 || last != i || rgb != expected) return 1;
 }
 C
 
@@ -154,6 +165,18 @@ for ((i=0; i<cycles; ++i)); do
     ./drive "$i" "$window"
     kill "$writer"
     wait "$writer" || true
+    # Include startup in SDL's independent check, even before XSelectInput.
+    awk -v step="$((i+1))" '
+        /SDL_EVENT_WINDOW_FOCUS_|SDL_EVENT_KEY_DOWN|SDL_EVENT_KEY_UP/ {print "writer", step, $0}
+        /SDL_EVENT_WINDOW_FOCUS_GAINED/ {focus = focus "+"}
+        /SDL_EVENT_WINDOW_FOCUS_LOST/ {focus = focus "-"}
+        END {
+            if (focus != "+-+") {
+                print "Unexpected SDL focus sequence for writer", step, focus
+                exit 1
+            }
+        }
+    ' writer.err >&2
 done
 kill -CONT "$reader"
 [[ $(./drive "$cycles" 0) == "$window" ]]

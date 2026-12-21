@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "../../../gui/n2t_gui_defaults.h"
 #include <dirent.h>
 #include <fstream>
 #include <sstream>
@@ -274,7 +275,7 @@ vector<Root> roots(J &rows)
             }
             add(path, "standard", true);
         }
-    } else if (binary.parent_path() == N2T_BUILD_DIR)
+    } else if (binary.parent_path() == N2T_BUILD_DIR || cached_release())
         add(binary.parent_path() / "plugins", "standard", false);
     else
         add("/usr/lib/n2t/plugins", "standard", false, true);
@@ -599,7 +600,7 @@ void launch_settings(J &settings, const J &cfg, const string &id)
 
 void app_env(Env &vars, const J &cfg, const string &program)
 {
-    vars["N2T_TERM_FONT_SIZE"] = cfg.get("term.font_size", "29").asString();
+    vars["N2T_TERM_FONT_SIZE"] = cfg.get("term.font_size", N2T_GUI_DEFAULT_FONT_SIZE).asString();
     if (program == "term") {
         if (cfg.isMember("term.shell"))
             vars["N2T_TERM_SHELL"] = str(cfg["term.shell"]);

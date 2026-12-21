@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <poll.h>
@@ -1094,12 +1095,43 @@ static void expect_pointer_cancel(peer *owner, const peer *from, uint32_t id)
     quiet(owner);
 }
 
+static void test_invalid_scroll(void)
+{
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
+    uint32_t room = create_session(&owner);
+    uint32_t id = create_surface(&owner, room, WIDTH, HEIGHT);
+    const uint16_t ctrl = N2T_MODIFIER_CTRL, finger = N2T_SCROLL_FINGER;
+    const n2t_scroll_event bad[] = {
+        {1, 0, finger}, /* No negotiation on the first connection. */
+        {1, 0, 1024}, {0, 0, N2T_SCROLL_STOP_X}, {0, 0, finger},
+        {0, 0, ctrl | finger | N2T_SCROLL_PINCH_BEGIN},
+        {0, 0, ctrl | N2T_SCROLL_PINCH_BEGIN | N2T_SCROLL_PINCH_END},
+        {0, 1, ctrl | N2T_SCROLL_PINCH_END}, {1, 1, ctrl | N2T_SCROLL_PINCH_UPDATE},
+        {0, 1, N2T_SCROLL_PINCH_UPDATE}, {NAN, 1, finger}, {0, INFINITY, ctrl | N2T_SCROLL_PINCH_UPDATE}
+    };
+    for (size_t i = 0; i < COUNT(bad); i++) {
+        peer v = inject(N2T_CONN_RAW);
+        handshake_caps(&v, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
+                       i ? N2T_CAP_SCROLL_GESTURES : 0);
+        SEND(&v, SESSION_ATTACH, room, session_attach, 0);
+        EXPECT(&v, SURFACE_CONFIGURE, id, surface_configure, WIDTH, HEIGHT, 1);
+        EXPECT(&v, SURFACE_TITLE, id, surface_title, STR(""));
+        SEND(&v, SCROLL_EVENT, id, scroll_event, bad[i].dx, bad[i].dy, bad[i].modifiers);
+        error_reply(&v, N2T_OP_SCROLL_EVENT, -EPROTO);
+        disconnect_peer(&v);
+        quiet(&owner);
+    }
+    disconnect_peer(&owner);
+}
+
 static void test_pointer_source(void)
 {
     peer legacy = raw(N2T_CLIENT_ROLE_PLUGIN);
     uint32_t room = create_session(&legacy);
     uint32_t root = create_surface(&legacy, room, WIDTH, HEIGHT);
-    peer viewers[] = {raw(N2T_CLIENT_ROLE_VIEWER), raw(N2T_CLIENT_ROLE_VIEWER)};
+    peer viewers[] = {inject(N2T_CONN_RAW), raw(N2T_CLIENT_ROLE_VIEWER)};
+    handshake_caps(&viewers[0], N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_SCROLL_GESTURES);
     for (size_t i = 0; i < COUNT(viewers); ++i) {
         peer *v = &viewers[i];
         SEND(v, SESSION_ATTACH, room, session_attach, 0);
@@ -1107,7 +1139,8 @@ static void test_pointer_source(void)
         EXPECT(v, SURFACE_TITLE, root, surface_title, STR(""));
     }
     peer owner = inject(N2T_CONN_RAW);
-    handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, 21, N2T_CAP_POINTER_SOURCE);
+    handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, 21,
+                   N2T_CAP_POINTER_SOURCE | N2T_CAP_SCROLL_GESTURES);
     SEND(&owner, SESSION_ATTACH, room, session_attach, 0);
     uint32_t child = create_surface(&owner, room, 8, 8);
     SEND(&legacy, COMPOSE_EMBED, root, compose_embed, child, 4, 2, 4, 4, 1);
@@ -1126,24 +1159,65 @@ static void test_pointer_source(void)
     expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 6, 1, N2T_POINTER_ACTION_RELEASE, 0});
     presence(b, a, root, 5, 5);
     presence(a, b, child, 3, 4);
+    const uint16_t finger = N2T_SCROLL_FINGER, ctrl = N2T_MODIFIER_CTRL;
+    SEND(a, SCROLL_EVENT, root, scroll_event, .5f, -2, finger);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, finger | N2T_SCROLL_STOP_X);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, .5f, -2, finger);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, finger | N2T_SCROLL_STOP_X);
     quiet(&legacy);
     quiet(&owner);
 
+    /* Neither a cancelled child pinch nor a legacy pinch may follow a moved embed. */
+    const unsigned begin = ctrl | N2T_SCROLL_PINCH_BEGIN, update = ctrl | N2T_SCROLL_PINCH_UPDATE;
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+    SEND(&legacy, COMPOSE_EMBED, root, compose_embed, child, 8, 2, 4, 4, 1);
+    for (size_t i = 0; i < COUNT(viewers); ++i)
+        EXPECT(&viewers[i], COMPOSE_EMBED, root, compose_embed, child, 8, 2, 4, 4, 1);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 1, update);
+    expect_pointer_cancel(&owner, a, child);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 1, update);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, ctrl | N2T_SCROLL_PINCH_END);
+    SEND(&legacy, PING, 0, ping, 42);
+    EXPECT(&legacy, PONG, 0, pong, 42);
+
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
+    SEND(&legacy, COMPOSE_EMBED, root, compose_embed, child, 4, 2, 4, 4, 1);
+    for (size_t i = 0; i < COUNT(viewers); ++i)
+        EXPECT(&viewers[i], COMPOSE_EMBED, root, compose_embed, child, 4, 2, 4, 4, 1);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 1, update);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, ctrl | N2T_SCROLL_PINCH_END);
+    quiet(&owner);
+
+    SEND(a, POINTER_EVENT, root, pointer_event, 5, 5, 0, N2T_POINTER_ACTION_MOVE, 0);
+    expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 6, 0, N2T_POINTER_ACTION_MOVE, 0});
     SEND(a, POINTER_EVENT, root, pointer_event, 1, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
     EXPECT(&legacy, POINTER_EVENT, root, pointer_event, 1, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
     expect_pointer_cancel(&owner, a, child);
     presence(b, a, root, 1, 2);
+    /* The same viewer now hits the legacy root. */
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, ctrl | N2T_SCROLL_PINCH_BEGIN);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, .5f, ctrl | N2T_SCROLL_PINCH_UPDATE);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, ctrl | N2T_SCROLL_PINCH_END);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, finger | N2T_SCROLL_STOP_X);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 1, -2, finger | N2T_MODIFIER_SHIFT);
+    EXPECT(&legacy, SCROLL_EVENT, root, scroll_event, 0, .5f, ctrl);
+    EXPECT(&legacy, SCROLL_EVENT, root, scroll_event, 1, -2, N2T_MODIFIER_SHIFT);
     quiet(&legacy);
 
     /* Losing root focus cancels a stroke pressed directly on the child. */
     SEND(a, FOCUS_EVENT, root, focus_event, 1);
     EXPECT(&legacy, FOCUS_EVENT, root, focus_event, 1);
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
     SEND(a, POINTER_EVENT, child, pointer_event, 2, 3, 1, N2T_POINTER_ACTION_PRESS, 0);
     expect_pointer_source(&owner, a, child, (n2t_pointer_event){2, 3, 1, N2T_POINTER_ACTION_PRESS, 0});
     presence(b, a, child, 2, 3);
     SEND(a, FOCUS_EVENT, root, focus_event, 0);
     EXPECT(&legacy, FOCUS_EVENT, root, focus_event, 0);
     expect_pointer_cancel(&owner, a, child);
+
+    SEND(a, SCROLL_EVENT, root, scroll_event, 0, 1, update);
+    quiet(&legacy);
 
     /* Leaving the root still cancels after input switches to the child view. */
     SEND(a, POINTER_EVENT, root, pointer_event, 6, 3, 1, N2T_POINTER_ACTION_PRESS, 0);
@@ -1273,6 +1347,52 @@ static void expect_resize(peer *owner, uint32_t id, unsigned size)
 {
     EXPECT(owner, SURFACE_CONFIGURE, id, surface_configure, size, size, 1);
     EXPECT(owner, RESIZE_EVENT, id, resize_event, size, size, 1);
+}
+
+static void test_scroll_geometry(void)
+{
+    peer owner = inject(N2T_CONN_RAW), v = inject(N2T_CONN_RAW);
+    handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_SCROLL_GESTURES);
+    handshake_caps(&v, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_SCROLL_GESTURES);
+    uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
+    SEND(&v, SESSION_ATTACH, room, session_attach, 0);
+    SEND(&v, POINTER_EVENT, root, pointer_event, 6, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_SCROLL_FINGER);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 6, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_SCROLL_FINGER);
+    SEND(&v, RESIZE_EVENT, root, resize_event, 6, 6, 1);
+    expect_resize(&owner, root, 6);
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 0, N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y);
+    SEND(&owner, PING, 0, ping, 42);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, PONG, 0, pong, 42);
+
+    uint32_t child = create_surface(&owner, room, 2, 2);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 0, 0, 2, 2, 1);
+    SEND(&v, POINTER_EVENT, root, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    const unsigned begin = N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_BEGIN;
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 2, 0, 2, 2, 1);
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 0, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_END);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 1, 0);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, root, scroll_event, 0, 1, 0);
+    SEND(&v, POINTER_EVENT, root, pointer_event, 3, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    /* A moved child can still be hit, at different local coordinates. */
+    SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 3, 0, 2, 2, 1);
+    SEND(&v, SCROLL_EVENT, root, scroll_event, 0, 1, 0);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 0, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+    disconnect_peer(&v);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    disconnect_peer(&owner);
 }
 
 static void test_resize_votes(void)
@@ -1408,7 +1528,7 @@ static void test_readonly_desktop_copy(void)
 {
     /* A private UI can hold writer focus even on a read-only output. */
     peer reader = desktop_peer((n2t_grant){.view_id = 3, .role = N2T_CLIENT_ROLE_VIEWER,
-        .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT});
+        .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_SCROLL_GESTURES});
     SEND(&reader, DESKTOP_OUTPUT_SIZE, 0, desktop_output_size, 12, 12, 1);
     desktop_focus(&reader, 1);
     peer manager = desktop_peer((n2t_grant){.view_id = 4, .desktop_view_id = 3,
@@ -1432,6 +1552,29 @@ static void test_readonly_desktop_copy(void)
     READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
     CHECK(e.focused && e.read_only && e.surface_id == root);
     EXPECT(&ui, FOCUS_EVENT, root, focus_event, 1);
+    /* The private UI receives legacy Ctrl+wheel only until pointer leave. */
+    uint8_t body[64];
+    n = n2t_encode_desktop_scroll(body, sizeof body,
+        &(n2t_desktop_scroll){1, 1, 0, 0, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_BEGIN});
+    CHECK(n > 0);
+    SEND(&reader, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    n = n2t_encode_desktop_scroll(body, sizeof body,
+        &(n2t_desktop_scroll){1, 1, 0, 1, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_UPDATE});
+    CHECK(n > 0);
+    SEND(&reader, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&ui, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_MODIFIER_CTRL);
+    uint8_t leave[32];
+    int len = n2t_encode_pointer_event(leave, sizeof leave,
+        &(n2t_pointer_event){1, 1, 0, N2T_POINTER_ACTION_LEAVE, 0});
+    CHECK(len > 0);
+    SEND(&reader, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_POINTER_EVENT, {leave, len});
+    SEND(&reader, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    SEND(&ui, PING, 0, ping, 42);
+    EXPECT(&ui, PONG, 0, pong, 42);
     reject_desktop_copy(&reader);
     disconnect_peer(&ui);
     disconnect_peer(&manager);
@@ -1442,7 +1585,11 @@ enum desktop_case { RESIZE_FOCUS, LOCK_ROOM, SHORT_SET, LONG_SET };
 
 static void test_resize_focus(enum desktop_case scenario)
 {
-    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN), direct = raw(N2T_CLIENT_ROLE_VIEWER);
+    peer owner = inject(N2T_CONN_RAW), direct = inject(N2T_CONN_RAW);
+    handshake_caps(&direct, N2T_CLIENT_ROLE_VIEWER, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_SCROLL_GESTURES);
+    handshake_caps(&owner, N2T_CLIENT_ROLE_PLUGIN, false, N2T_MAX_PAYLOAD_LEN,
+                   N2T_CAP_SCROLL_GESTURES);
     uint32_t room = create_session(&owner), root = create_surface(&owner, room, 8, 8);
     uint32_t child = create_surface(&owner, room, 4, 4);
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, child, 0, 0, 4, 4, 1);
@@ -1450,7 +1597,7 @@ static void test_resize_focus(enum desktop_case scenario)
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, popup, 4, 0, 4, 4, 2);
 
     peer output = desktop_peer((n2t_grant){.view_id = 1, .role = N2T_CLIENT_ROLE_VIEWER,
-        .writer = true, .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT});
+        .writer = true, .raw = true, .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_SCROLL_GESTURES});
     SEND(&output, DESKTOP_OUTPUT_SIZE, 0, desktop_output_size, 12, 12, 1);
     desktop_focus(&output, 1);
     reject_desktop_copy(&output); /* No focus target yet. */
@@ -1532,14 +1679,145 @@ static void test_resize_focus(enum desktop_case scenario)
         }
         goto check_stored;
     }
+    /* The old revision's finger stop will be discarded once capture ends. */
+    n = n2t_encode_pointer_event(body, sizeof body,
+        &(n2t_pointer_event){1, 1, 1, N2T_POINTER_ACTION_PRESS, 0});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_POINTER_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 1, N2T_POINTER_ACTION_PRESS, 0);
+    n = n2t_encode_desktop_scroll(body, sizeof body,
+        &(n2t_desktop_scroll){1, 1, 0, 1, N2T_SCROLL_FINGER});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, N2T_SCROLL_FINGER);
+    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 4, e.revision, 0, 1, child,
+         leaf.generation, {stack, first});
+    receive(&manager, N2T_OP_DESKTOP_RESULT, 0);
+    n = n2t_encode_pointer_event(body, sizeof body,
+        &(n2t_pointer_event){1, 1, 1, N2T_POINTER_ACTION_RELEASE, 0});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_POINTER_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 1, N2T_POINTER_ACTION_RELEASE, 0);
+    n = n2t_encode_desktop_scroll(body, sizeof body,
+        &(n2t_desktop_scroll){1, 1, 0, 0, N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    SEND(&owner, PING, 0, ping, 42);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, PONG, 0, pong, 42);
+    uint64_t previous_revision = e.revision;
+    READ(&manager, DESKTOP_EVENT, 0, desktop_event, e);
+    CHECK(e.revision > previous_revision);
+
+    /* A wheel at the same spot restores hover after the revision cancelled the gesture. */
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){1, 1, 0, 1, 0});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 1, 0);
+
     n = n2t_encode_pointer_event(body, sizeof body,
         &(n2t_pointer_event){5, 1, 0, N2T_POINTER_ACTION_MOVE, 0});
     CHECK(n > 0);
     SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
          N2T_OP_POINTER_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_LEAVE, 0);
     EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
 
     SEND(&direct, SESSION_ATTACH, room, session_attach, 0);
+    /* Both writers hit the popup. The desktop's cached position survives a direct leave. */
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_SCROLL_FINGER);
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 2, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 2, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 1, N2T_SCROLL_FINGER);
+    SEND(&owner, PING, 0, ping, 43);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, PONG, 0, pong, 43);
+    const unsigned begin = N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_BEGIN;
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 0, begin});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 0, begin);
+
+    /* Taking over the same leaf must cancel the pinch before moving the shared pointer. */
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 2, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 0, begin);
+    const unsigned end = N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_END;
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 0, end});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    quiet(&owner);
+    const unsigned finger = N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y;
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 1, finger});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 1, finger);
+
+    /* Reclaiming the pointer cannot resume the displaced pinch. */
+    n = n2t_encode_desktop_scroll(body, sizeof body,
+        &(n2t_desktop_scroll){5, 1, 0, 1, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_UPDATE});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    quiet(&owner);
+
+    /* Late direct controls must not interrupt the desktop's new pinch. */
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 0, begin});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 0, begin);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_UPDATE);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 0, end);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 0, finger);
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 2, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    quiet(&owner);
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 0, end});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 0, end);
+
+    /* A wheel must reclaim the pointer even when the desktop position is cached. */
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 2, 2, 0, N2T_POINTER_ACTION_MOVE, 0);
+    n = n2t_encode_desktop_scroll(body, sizeof body, &(n2t_desktop_scroll){5, 1, 0, 1, 0});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_SCROLL_EVENT, {body, n});
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, popup, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, popup, scroll_event, 0, 1, 0);
+
+    /* Moving off the composed child must end its gesture before entering the root. */
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 0, begin);
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 6, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 1, 1, 0, N2T_POINTER_ACTION_MOVE, 0);
+    EXPECT(&owner, SCROLL_EVENT, child, scroll_event, 0, 0, begin);
+    EXPECT(&owner, POINTER_EVENT, child, pointer_event, 0, 0, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 6, 6, 0, N2T_POINTER_ACTION_MOVE, 0);
+    SEND(&direct, SCROLL_EVENT, root, scroll_event, 0, 1, N2T_MODIFIER_CTRL | N2T_SCROLL_PINCH_UPDATE);
+    SEND(&direct, POINTER_EVENT, root, pointer_event, 6, 6, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    EXPECT(&owner, POINTER_EVENT, root, pointer_event, 6, 6, 0, N2T_POINTER_ACTION_LEAVE, 0);
+
     SEND(&direct, RESIZE_EVENT, root, resize_event, 8, 8, 1);
     expect_resize(&owner, root, 12);
     peer fixed = raw(N2T_CLIENT_ROLE_VIEWER);
@@ -1593,12 +1871,18 @@ static void test_resize_focus(enum desktop_case scenario)
         .generation = leaf.generation, .dst_w = 4, .dst_h = 4, .clip_w = 4, .clip_h = 4,
         .mode = N2T_VIEW_MODE_WRITER});
     CHECK(n > 0);
-    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 4, e.revision, 0, 2, other,
+    SEND(&manager, DESKTOP_SET_LAYOUT, 0, desktop_set_layout, 5, e.revision, 0, 2, other,
          leaf.generation, {stack, first + n});
     receive(&manager, N2T_OP_DESKTOP_RESULT, 0);
     expect_resize(&owner, other, 4);
     desktop_focus(&output, 1);
     EXPECT(&owner, FOCUS_EVENT, other, focus_event, 1);
+    /* A Return from the previous keyboard target must not follow the switch. */
+    n = n2t_encode_key_event(body, sizeof body, &(n2t_key_event){40, 0, N2T_KEY_ACTION_PRESS});
+    CHECK(n > 0);
+    SEND(&output, DESKTOP_INPUT, 0, desktop_input, e.revision, e.input_epoch,
+         N2T_OP_KEY_EVENT, {body, n});
+    quiet(&owner);
     SEND(&owner, COMPOSE_EMBED, root, compose_embed, other, 0, 0, 4, 4, 2);
     EXPECT(&owner, FOCUS_EVENT, other, focus_event, 0);
     expect_resize(&owner, other, 6);
@@ -2695,6 +2979,7 @@ int main(void)
     isolated(test_coarse_tiles);
     test_initial_policy();
     isolated(test_policy_reconnect);
+    isolated(test_scroll_geometry);
     isolated(test_resize_votes);
     isolated(test_resize_composition);
     isolated(test_fixed_promotion);
@@ -2706,6 +2991,7 @@ int main(void)
         n2t_server_destroy(server);
     }
     puts("PASS sharing policy, resize votes and direct/desktop focus");
+    isolated(test_invalid_scroll);
     isolated(test_pointer_source);
     puts("PASS negotiated pointer source forwarding and cleanup");
     isolated(test_replay);

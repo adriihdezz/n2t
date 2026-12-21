@@ -6,11 +6,34 @@ This guide covers the current build. See the [product vision](product.md) for de
 
 ## Quick start
 
-Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, Zig 0.17.x for Ghostty, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
+Download `n2t` and `n2t.sha256` from the same [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) or [versioned release](https://github.com/hugoocoto/n2t/releases). On Linux, run these commands in the download directory.
 
-The full tarball and `git clone --recursive` include Ghostty (`thirdparty/ghostty`). You can also download the single-file executable ZIP `n2t` from [the nightly release](https://github.com/hugoocoto/n2t/releases/tag/nightly) (`chmod +x n2t && ./n2t`, or `unzip n2t` to inspect the source).
+```sh
+sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t
+```
 
-If you build manually from `n2t-source.zip`, extract it and fetch the pinned Ghostty source into `thirdparty/ghostty`:
+When the release includes a compatible pair of archives, the launcher needs ordinary shell tools, `sha256sum`, `tar`, `gzip` and `curl` for HTTPS downloads. It runs without a compiler, `unzip` or sudo. Check the [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) for the current app targets. The launcher checks both CPU and libc. A bundled Ghostty library alone does not imply a precompiled app.
+
+| Linux target IDs, when included | Required libc |
+| --- | --- |
+| `linux-x86_64-gnu` | glibc 2.39 or newer in the 2.x series |
+| `linux-aarch64-gnu` | glibc 2.41 or newer in the 2.x series |
+| `linux-x86_64-musl`, `linux-aarch64-musl` | musl 1.2.6 or newer in the 1.2.x series |
+
+- **Offline install.** Copy `n2t-<target>.tar.gz` and `n2t-runtime-<target>.tar.gz` beside `n2t` before first use. For example, use `n2t-linux-x86_64-gnu.tar.gz` and `n2t-runtime-linux-x86_64-gnu.tar.gz` on x86-64 glibc Linux. Versioned releases use these filenames. Nightly downloads include a SHA-256 suffix before `.tar.gz`. Run `grep -a 'linux-x86_64-gnu) app_sha=' ./n2t` with your target ID to find the matching app and runtime hashes, then remove the hash suffixes from the downloaded filenames.
+- **Verification and updates.** The launcher checks each archive against its embedded SHA-256 before extraction. A mismatch stops installation. If the rolling nightly changed, fetch a matching set of files. To update n2t, replace the launcher. Under `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/bin/`, each app directory is keyed by both hashes and links to a runtime keyed by its own hash. An unchanged runtime needs no new download.
+- **System requirements.** The app archive includes the CLI, server, helpers and plugins. The runtime supplies Lua, Ghostty, SDL3, SDL3_ttf and supporting libraries. The host supplies libc, fonts, graphics drivers and desktop display and audio libraries. PDF needs system Poppler GLib and Cairo. The X11 bridge uses Xvfb. CEF is separate.
+- **Source fallback.** If the target or libc is unsupported or an archive cannot be downloaded, the launcher uses the embedded source. Run `N2T_FROM_SOURCE=1 ./n2t` to force a local build. Setting `GHOSTTY=/path/to/ghostty-vt ./n2t` also selects source and supplies a library prefix.
+
+### Building from source
+
+The source path needs `unzip` and can use bundled or installed Ghostty libraries without Git or Zig. See the [package lists](../README.md#dependencies) for Linux.
+
+Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
+
+Manual builds use Zig 0.17.x to build Ghostty unless you [link a compatible installation](#private-installations). The full tarball and `git clone --recursive` include the pinned source in `thirdparty/ghostty`.
+
+For a manual build from `n2t-source.zip`, fetch Ghostty inside the extracted `n2t-source/` directory.
 
 ```sh
 git init -q thirdparty/ghostty
@@ -144,6 +167,8 @@ With `reuse = true`, running `n2t helium` or selecting Helium in **All** focuses
 
 Chromium and Helium can forward new windows to an existing browser process. To run independent instances, give each favorite a separate profile, for example `cmd = { "helium", "--user-data-dir=/home/alex/.config/helium-work" }`. Use your own absolute path. Separate profiles have independent cookies, logins and extensions.
 
+For native touchpad gestures, use an n2t server that supports gestures and launch Helium through the Wayland bridge with `build/n2t wl -- helium --ozone-platform=wayland`. Build the SDL viewer with the optional `wayland-client` 1.22+ development files and run it on Wayland to capture two-finger scrolling. The viewer forwards finger movement and lift-off so Helium can keep scrolling after a flick. With SDL 3.4+, pinch to zoom falls back to **Ctrl+wheel** when the server or app lacks native pinch support.
+
 Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default. On Linux, n2t honors [PrefersNonDefaultGPU=true](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) for discovered apps when it finds an executable `prime-run` on an absolute PATH entry. Explicit favorites take precedence.
 
 On an Intel/NVIDIA laptop with Intel as the default, put `prime-run` inside the favorite's command to offload just that app. For example, use `cmd = { "prime-run", "love", "/path/to/game" }` for NVIDIA or `cmd = { "love", "/path/to/game" }` for Intel. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
@@ -190,9 +215,11 @@ The tab workflow puts independent app sessions in one SDL window. When there is 
 
 Press **Ctrl+Shift+F** to toggle performance stats in the top-right corner of the SDL window. The viewer reserves this shortcut. Once per second, **FPS** shows how many times per second the window presented new app content, **Frame** shows the latest gap between those presentations, and **Ping** shows the round trip to the connected n2t server. Ping excludes app rendering and display time. Multiple updates presented together count as one frame. An idle window shows zero FPS and a dash for frame time.
 
-**Input** estimates the time from the latest non-modifier key press, text input, click or scroll to the next app frame presented by SDL. It uses the SDL event timestamp when available and falls back to local submission time. The overlay shows the latest completed sample each second, or a dash if none qualified. Samples expire after one second. Try one key at a time in a quiet terminal. A cursor blink or another app can trigger the next frame, and the monitor may still be scanning out. For a verified pixel change, use the [key-to-pixel benchmark](../tools/bench/README.md#terminal-key-to-visible-pixel).
+**Rx** shows incoming n2t protocol bytes per second over the last sampling interval (decimal MB/s, kB/s or B/s). It counts message headers and encoded payloads as the viewer processes them, including control traffic such as ping replies. It excludes encryption and transport overhead, outgoing traffic and pixels transferred separately through local shared memory or GPU links. Large local screen changes can therefore show very little traffic.
 
-During games and video, continuous animation can make **Input** look faster than the actual response. Check **FPS** and **Frame** too. If a local game feels slow at 1080p, try a smaller window to reduce the number of pixels copied per frame. The [playback test](../tools/bench/README.md#local-browser-animation-and-video) compares window sizes using the same offline clip.
+**In>Frm** measures the time from the latest non-modifier key press, text input, click or scroll to the next app frame presented by SDL. It uses the SDL event timestamp when available and falls back to local submission time. The overlay shows the latest completed sample each second, or a dash if none qualified. Samples expire after one second. The viewer cannot tell which input caused a frame or when the monitor displayed it. If an event produces no visible change, the timer can run until a cursor blink hundreds of milliseconds later, even when typing feels instant. For a verified pixel change, use the [key-to-pixel benchmark](../tools/bench/README.md#terminal-key-to-visible-pixel).
+
+During games and video, continuous animation can make **In>Frm** look faster than the actual response. Check **FPS** and **Frame** too. If a local game feels slow at 1080p, try a smaller window to reduce the number of pixels copied per frame. The [playback test](../tools/bench/README.md#local-browser-animation-and-video) compares window sizes using the same offline clip.
 
 With SDL 3.4+, pinch on the touchpad to zoom in apps that support Ctrl+scroll.
 
@@ -423,6 +450,22 @@ When several writers focus the same surface, an app copy updates the session cli
 
 Press **Ctrl+Shift+V** in a focused, writable terminal to paste once. The viewer rejects empty, malformed or NUL-containing UTF-8 and text too large for one input message. Changing focus, target surface, modal dialog or viewer cancels a pending paste. Key repeat cannot paste again. IME composition stays separate and the terminal honors bracketed paste mode.
 
+### Neovim yanks
+
+Use the optional [Neovim snippet](../contrib/nvim-yank.lua) only in trusted n2t terminals. It sends plain interactive yanks and explicit `"+` yanks through OSC 52 to the session clipboard, including linewise and blockwise selections. The sole focused writer at delivery can receive the text, even over SSH. The snippet does not broadcast to viewers.
+
+In a Lua mapping, `vim.cmd('normal! yy')` can write to the Neovim host’s Wayland clipboard because Neovim may delay the clipboard write until after `TextYankPost`. Use `vim.cmd('normal! "+yy')` in the mapping to send the line through OSC 52.
+
+With `unnamedplus`, `p` and `P` read the Wayland clipboard on the host running Neovim. Deletes such as `dd` still write there. Neovim warns if `wl-copy` fails. If the viewer shares that clipboard, a yank can reach it through the viewer. If the clipboards are separate, as they often are over SSH, `p` can paste older host text. Use `"0p` to paste the last plain yank directly from register 0.
+
+On the host running Neovim, install `wl-copy` and `wl-paste` and use Neovim with built-in OSC 52 support. Load the file immediately after setting `vim.o.clipboard = "unnamedplus"`, before the clipboard provider initializes. Adjust the checkout path in `init.lua`.
+
+```lua
+dofile("/path/to/n2t/contrib/nvim-yank.lua")
+```
+
+The snippet requires `N2T_SURFACE_ID` and `WAYLAND_DISPLAY` and leaves an existing `vim.g.clipboard` provider alone.
+
 ### Interactive updates
 
 `n2t-term` honors DEC Private Mode 2026 synchronized output. An app can bracket a redraw with `ESC[?2026h` and `ESC[?2026l`. A 32 ms safety timeout releases pending output if the reset is late. The terminal tries to flush each committed frame immediately without blocking.
@@ -435,7 +478,8 @@ For C plugins, [`n2t_ui.h`](../plugins/imgui/n2t_ui.h) exposes immediate-mode wi
 
 ## Packaging
 
-Both archives contain source and require the [build dependencies](#quick-start).
+The [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) builds n2t on each push to `main` for the rolling `nightly` tag and reuses unchanged archives. It stages archives by SHA-256 before uploading the launcher and retains the previous launcher's archives until the next publication attempt. GitHub Actions keeps `nightly` marked as Latest. Release Please opens a version PR based on Conventional Commits. Squash-merging it creates a versioned release. The workflow repackages the launcher with that tag so its downloads stay pinned to the version.
+
 Review [the input list](../tools/dist.sh)
 and [installation check](../tests/test_m7_3_install.sh) before packaging.
 Pause edits and generators, then inspect all selected paths for omissions and
@@ -445,30 +489,19 @@ private files. Globs can include ignored and untracked files.
   With Info-ZIP installed, `make package` creates or replaces `n2t`,
   `n2t.sha256`, `n2t-source.zip`, and `n2t-source.zip.sha256` in Make's working
   directory (after any `-C` option). Use `make package BUILD_DIR=build/candidate`
-  to write all four files under `build/candidate/`. The [release workflow](../.github/workflows/release.yml)
-  updates the rolling `nightly` release on every push to `main` and keeps it
-  marked as Latest. Release Please
-  opens a version PR based on Conventional Commits. Squash-merge it to publish
-  a versioned release with the same four files. GitHub Actions manages the tags.
-  - `n2t` is a POSIX `#!/bin/sh` + ZIP polyglot adjusted with `zip -A` so
-    `./n2t` runs it and `unzip n2t` extracts `n2t-source/` cleanly without
-    warnings. On first run it checks all required tools (`unzip`, `make`,
-    `cc`, `c++`, `pkg-config`, plus `zig` and `git` unless `GHOSTTY` already
-    provides `libghostty-vt`) and `pkg-config` packages before extracting
-    anything, then fetches the pinned Ghostty revision (or honors
-    `GHOSTTY=/path/to/ghostty-vt`), builds into
-    `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/<sha256>/`, and `exec`s the cached
-    binary on subsequent runs.
-    Use `./n2t --headless` or `N2T_HEADLESS=1` for the core and terminal only.
-    Android and Termux select this mode automatically. It uses a separate
-    `<sha256>-term/` cache. Missing dependencies trigger a suggested install
-    command for the detected package manager before any cache is created.
-    Run it yourself after review. Some releases require a separate Zig or SDL3
-    installation.
-  - `n2t-source.zip` is the plain archive without the launcher stub. Check
-    either archive with `unzip -tq` and `unzip -Z1`. Both omit Ghostty and the
-    paper. For manual builds from `n2t-source.zip`, follow the
-    [standalone libghostty-vt setup](../CONTRIBUTING.md#clone-and-build).
+  to write all four files under `build/candidate/`.
+  Without `N2T_BINARY_DIR`, the launcher always uses source.
+  - The source path builds once in `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/<sha256>/`.
+    The hash covers the source and any bundled files. Use `./n2t --headless`
+    or `N2T_HEADLESS=1` for the core and terminal in a separate `<sha256>-term/`
+    cache. Android and Termux select this automatically.
+  - The launcher tries the matching bundle, then installed prefixes including
+    `$PREFIX` and the one reported by `pkg-config`. It skips incompatible
+    libraries and falls back to Git and Zig to build the pinned revision.
+    Set `GHOSTTY=/path/to/ghostty-vt` to select a compatible prefix explicitly.
+  - `unzip n2t` extracts `n2t-source/` and any bundled files under `ghostty/`.
+    `n2t-source.zip` always contains just the source tree. Both ZIPs omit
+    Ghostty source and the paper.
 - **Full tarball.** Use the clean pinned Ghostty checkout. Run `make docs`
   and copy the verified `build/docs/n2t-paper.pdf` to `docs/paper/` and
   `build/docs/n2t-protocol.pdf` to `docs/rfc/`. Run `make dist` with GNU tar and gzip. It writes
@@ -481,6 +514,46 @@ Keep archives and checksums together outside the build tree. Preserve
 `LICENSE`, [vendored notices](../thirdparty/README.md) and applicable
 dependency licenses when redistributing. See [private installations](#private-installations)
 for the runtime layout.
+
+### Bundling Ghostty
+
+The [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) builds Ghostty headers,
+shared libraries and notices once per pinned `thirdparty/ghostty` commit.
+It publishes `ghostty-vt.tar.gz` under `ghostty-vt-<full-sha>`. Later runs verify
+the archive’s SHA-256 and reuse it for nightly and versioned launchers.
+
+Plain `make package` leaves the launcher source-only. To bundle one target in
+`build/candidate/`, start from a recursive checkout with the extracted Zig 0.17.1
+directory first on `PATH`. Run these commands with Bash, Python 3 and curl.
+
+```sh
+payload=$(mktemp -d) &&
+tools/build-ghostty.sh "$payload" linux-x86_64-gnu &&
+python3 tools/ghostty-notices.py "$(dirname "$(command -v zig)")" > "$payload/NOTICE-ghostty.txt" &&
+N2T_GHOSTTY_BUNDLE="$payload" make package BUILD_DIR=build/candidate
+```
+
+### Packaging a precompiled app
+
+In a fresh private copy of the checkout, use the [Debian build environment](https://github.com/hugoocoto/n2t/blob/main/.github/build-linux.sh) for the target architecture. A newer build host can introduce dependencies above the launcher’s ABI minimum. Set `payload` to the absolute path of the extracted pinned Ghostty archive containing the native target and `NOTICE-ghostty.txt`. On x86-64, you can reuse `payload` from the previous example. Use Bash, Info-ZIP, GNU tar, gzip, binutils, patchelf and the desktop build dependencies.
+
+```sh
+(
+  set -e
+  id=linux-$(uname -m)-gnu
+  test -s "${payload:?Set payload to the extracted Ghostty directory}/$id/lib/libghostty-vt.so"
+  export GHOSTTY="$payload/$id"
+  make -j3 programs
+  export N2T_BINARY_DIR="$PWD/build/candidate"
+  bash tools/package-binaries.sh "$id" "$N2T_BINARY_DIR"
+  N2T_GHOSTTY_BUNDLE="$payload" N2T_BINARY_TAG=nightly make package BUILD_DIR=build/candidate
+  cd build/candidate
+  sha256sum -c n2t.sha256
+  sha256sum -c n2t-source.zip.sha256
+)
+```
+
+The two tarballs stay beside the launcher in `build/candidate/` for offline use. At packaging time, `N2T_BINARY_DIR` must be an absolute directory containing complete app/runtime pairs. `N2T_BINARY_TAG` defaults to `nightly`. Set it to the exact release tag for a versioned launcher.
 
 ## Development and verification
 

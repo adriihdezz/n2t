@@ -44,6 +44,18 @@ fs::path executable_path(const char *argv0, std::error_code &ec)
     return fs::canonical(argv0, ec);
 }
 
+bool cached_release()
+{
+    // SSH can run the recorded binary without the launcher's XDG_CACHE_HOME.
+    auto dir = binary.parent_path(), bin = dir.parent_path();
+    auto key = dir.filename().string();
+    if (binary.filename() != "n2t" || bin.filename() != "bin" ||
+        bin.parent_path().filename() != "n2t" || key.size() != 129 || key[64] != '-')
+        return false;
+    key.erase(64, 1);
+    return key.find_first_not_of("0123456789abcdef") == string::npos;
+}
+
 void init_locale()
 {
     if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "UTF-8"))

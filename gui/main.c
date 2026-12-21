@@ -5,6 +5,7 @@
 #include "n2t_client.h"
 #include "n2t_gui_config.h"
 #include "n2t_gui_input.h"
+#include "n2t_gui_wayland_scroll.h"
 #include "n2t_paste.h"
 #include "n2t_gui_render.h"
 #include <errno.h>
@@ -14,6 +15,7 @@
 #include <string.h>
 #ifdef __EMSCRIPTEN__
 #include "wasm/n2t_wasm_ws.h"
+#include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
 #else
 #include <fcntl.h>
@@ -28,7 +30,7 @@
 
 typedef struct {
     bool enabled, pending;
-    Uint64 start, last, gap, sent, rtt, input, response;
+    Uint64 start, last, gap, sent, rtt, input, response, received;
     unsigned frames;
     n2t_gui_stats text;
 } viewer_stats;
@@ -70,6 +72,10 @@ typedef struct {
     SDL_MouseButtonFlags pressed;
     SDL_FPoint pointer;
     bool ready, dirty, hovering, pending_move, submitted_input;
+    bool wayland, pinching;
+    uint16_t finger_axes;
+    SDL_FPoint pinch_origin;
+    float pinch_scale;
     n2t_gui_clipboard clipboard;
     n2t_gui_mapped_event move_event;
 } app;
@@ -86,7 +92,7 @@ static SDL_AppResult failure(const char *where, int rc)
     return SDL_APP_FAILURE;
 }
 
-static int update_stats(app *a, Uint64 now)
+static int update_stats(app *a, Uint64 now, Uint64 received)
 {
     viewer_stats *s = &a->stats;
     Uint64 elapsed = now - s->start;
@@ -101,8 +107,13 @@ static int update_stats(app *a, Uint64 now)
         snprintf(text->ping, sizeof text->ping, "Ping  %6.1f ms", s->rtt / 1e6);
     else strcpy(text->ping, "Ping      -- ms");
     if (s->response)
-        snprintf(text->input, sizeof text->input, "Input %6.1f ms", s->response / 1e6);
-    else strcpy(text->input, "Input     -- ms");
+        snprintf(text->input, sizeof text->input, "In>Frm %6.1fms", s->response / 1e6);
+    else strcpy(text->input, "In>Frm     --ms");
+    double rate = s->start && elapsed ? (received - s->received) * 1e9 / elapsed : 0;
+    if (rate >= 1e6) snprintf(text->rx, sizeof text->rx, "Rx %7.2f MB/s", rate / 1e6);
+    else if (rate >= 1e3) snprintf(text->rx, sizeof text->rx, "Rx %7.2f kB/s", rate / 1e3);
+    else snprintf(text->rx, sizeof text->rx, "Rx %7.0f  B/s", rate);
+    s->received = received;
     s->response = 0;
     s->frames = 0;
     s->start = now;
@@ -146,7 +157,8 @@ static void submitted(app *a, const n2t_gui_mapped_event *e)
     if (!a->stats.enabled) return;
     if ((e->opcode == N2T_OP_KEY_EVENT && e->key.action != N2T_KEY_ACTION_RELEASE &&
          (e->scancode < SDL_SCANCODE_LCTRL || e->scancode > SDL_SCANCODE_RGUI)) ||
-        e->opcode == N2T_OP_TEXT_INPUT || e->opcode == N2T_OP_SCROLL_EVENT ||
+        e->opcode == N2T_OP_TEXT_INPUT ||
+        (e->opcode == N2T_OP_SCROLL_EVENT && (e->scroll.dx || e->scroll.dy)) ||
         (e->opcode == N2T_OP_POINTER_EVENT && e->pointer.action == N2T_POINTER_ACTION_PRESS))
         a->stats.input = e->timestamp ? e->timestamp : SDL_GetTicksNS();
 }
@@ -294,6 +306,20 @@ static void invalidate_clipboard(app *a)
     a->clipboard.pushed = NULL;
 }
 
+static void clear_gestures(app *a)
+{
+    a->finger_axes = 0;
+    a->pinching = false;
+    a->pinch_scale = 0;
+}
+
+static void clear_hover(app *a)
+{
+    a->hovering = false;
+    if (a->desktop && a->pressed) return; /* The desktop retains pointer capture. */
+    clear_gestures(a);
+}
+
 static int leave(app *a)
 {
     int rc = a->session ? n2t_client_session_detach(a->client, a->session) : 0;
@@ -306,7 +332,7 @@ static int leave(app *a)
     a->detached = true;
     a->pressed = 0;
     a->origin.read_only = a->cfg.read_only;
-    a->hovering = false;
+    clear_hover(a);
     a->dirty = true;
     SDL_SetWindowTitle(a->window, a->cfg.title);
     return rc;
@@ -394,6 +420,8 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             int rc = n2t_gui_renderer_scene(r, m);
             if (rc) return rc;
             if (a->input_epoch != m.input_epoch) {
+                /* A focus-on-press may still need the matching button release. */
+                clear_gestures(a);
                 invalidate_clipboard(a);
                 if (a->clipboard_bound) a->clipboard.host_changed = false;
                 a->pending_move = false;
@@ -473,7 +501,8 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             a->dirty = true;
             if (writable(a)) return sync_viewer(a);
             a->pressed = 0;
-            a->hovering = a->pending_move = false;
+            clear_hover(a);
+            a->pending_move = false;
         }
         return 0;
     }
@@ -604,6 +633,40 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 }
 #undef DECODE
 
+static int send_scroll(app *a, n2t_gui_mapped_event *e)
+{
+    unsigned flags = e->scroll.modifiers;
+    /* Continuations and stops must not reclaim the pointer from a newer writer. */
+    bool position = (flags & N2T_SCROLL_PINCH_BEGIN) ||
+                    (!(flags & (N2T_SCROLL_PINCH_UPDATE | N2T_SCROLL_PINCH_END)) &&
+                     (e->scroll.dx || e->scroll.dy));
+    if (position && !a->desktop) {
+        /* Direct SCROLL_EVENT carries only deltas. */
+        n2t_pointer_event pos = {.x = e->scroll_x, .y = e->scroll_y,
+                                 .action = N2T_POINTER_ACTION_MOVE,
+                                 .modifiers = e->scroll_pointer_mods};
+        int rc = n2t_client_send_pointer(a->client, a->root, &pos);
+        if (rc) return rc;
+    }
+    int rc = a->desktop ? desktop_event(a, e) : n2t_client_send_scroll(a->client, a->root, &e->scroll);
+    if (rc) return rc;
+    if (position) {
+        a->pointer = (SDL_FPoint){e->scroll_x, e->scroll_y};
+        a->hovering = true;
+    }
+    if (flags & N2T_SCROLL_PINCH_BEGIN) {
+        a->pinching = true;
+        a->finger_axes = 0;
+    }
+    if (flags & N2T_SCROLL_FINGER) {
+        n2t_gui_wayland_scroll_flags(&a->finger_axes, true, true,
+                                     flags & (N2T_SCROLL_STOP_X | N2T_SCROLL_STOP_Y),
+                                     e->scroll.dx, e->scroll.dy);
+    }
+    if (!a->desktop) submitted(a, e);
+    return 0;
+}
+
 static int send_event(app *a, n2t_gui_mapped_event *e)
 {
     n2t_client *c = a->client;
@@ -620,24 +683,27 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
             e->outside_canvas = true;
         } else if (!n2t_gui_viewer_event(e, content, a->desktop ? 0 : a->geometry.width,
                                         a->desktop ? 0 : a->geometry.height)) {
-            if (wheel || !e->outside_canvas || !a->hovering || a->pressed) return 0;
+            if (wheel) {
+                if (a->desktop && !a->pressed) return 0;
+                /* Stop only previously forwarded axes at the last valid pointer. */
+                unsigned stops = e->scroll.modifiers & a->finger_axes;
+                e->scroll_x = a->pointer.x;
+                e->scroll_y = a->pointer.y;
+                if (stops) {
+                    e->scroll = (n2t_scroll_event){
+                        .modifiers = N2T_SCROLL_FINGER | stops | e->scroll_pointer_mods};
+                    return send_scroll(a, e);
+                }
+                if (!(e->scroll.modifiers & N2T_SCROLL_PINCH_END)) return 0;
+                if (a->desktop) return send_scroll(a, e);
+                wheel = false;
+                e->opcode = N2T_OP_POINTER_EVENT;
+                e->pointer.modifiers = e->scroll_pointer_mods;
+            } else if (!e->outside_canvas || !a->hovering || a->pressed) return 0;
             e->pointer = (n2t_pointer_event){.action = N2T_POINTER_ACTION_LEAVE,
                                              .modifiers = e->pointer.modifiers};
         }
-        if (wheel) {
-            if (a->desktop) return desktop_event(a, e);
-            /* SCROLL_EVENT carries only deltas. The server routes by the last pointer. */
-            n2t_pointer_event pos = {.x = e->scroll_x, .y = e->scroll_y,
-                                     .action = N2T_POINTER_ACTION_MOVE,
-                                     .modifiers = n2t_gui_map_mods(SDL_GetModState())};
-            int rc = n2t_client_send_pointer(c, id, &pos);
-            if (rc) return rc;
-            a->pointer = (SDL_FPoint){pos.x, pos.y};
-            a->hovering = true;
-            rc = n2t_client_send_scroll(c, id, &e->scroll);
-            if (!rc) submitted(a, e);
-            return rc;
-        }
+        if (wheel) return send_scroll(a, e);
         uint16_t button = e->pointer.button;
         if (button > 32) return 0;
         if (button) {
@@ -649,12 +715,15 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
             else if (e->pointer.action == N2T_POINTER_ACTION_RELEASE)
                 a->pressed &= ~mask;
         }
-        a->hovering = e->pointer.action != N2T_POINTER_ACTION_LEAVE;
-        if (a->hovering) a->pointer = (SDL_FPoint){e->pointer.x, e->pointer.y};
+        if (e->pointer.action == N2T_POINTER_ACTION_LEAVE) clear_hover(a);
+        else {
+            a->hovering = true;
+            a->pointer = (SDL_FPoint){e->pointer.x, e->pointer.y};
+        }
         int rc = a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
         if (!rc && !a->desktop) submitted(a, e);
         if (rc || !a->hovering || !e->outside_canvas || a->pressed) return rc;
-        a->hovering = false;
+        clear_hover(a);
         e->pointer.action = N2T_POINTER_ACTION_LEAVE;
         e->pointer.button = 0;
         return a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
@@ -662,7 +731,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
     if (a->desktop) {
         if (e->opcode == N2T_OP_FOCUS_EVENT && !e->focus.focused) {
             a->pressed = 0;
-            a->hovering = false;
+            clear_hover(a);
         }
         return desktop_event(a, e);
     }
@@ -697,7 +766,7 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
                 if (rc) return rc;
             }
             a->pressed = 0;
-            a->hovering = false;
+            clear_hover(a);
         }
         int rc = n2t_client_send_focus(c, id, e->focus.focused);
         if (!rc && e->focus.focused && !a->clipboard.host_changed) {
@@ -772,6 +841,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
     app *a = appstate;
     if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return SDL_APP_SUCCESS;
     if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        a->pinching = false;
         a->stats_key = false;
         a->stats.input = 0;
     }
@@ -798,7 +868,10 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
     }
 #endif
     n2t_gui_mapped_event e;
-    if (!n2t_gui_translate_event(event, SDL_GetWindowPixelDensity(a->window), &e))
+    float density = SDL_GetWindowPixelDensity(a->window);
+    bool native_scroll = n2t_gui_wayland_scroll_event(event, density, &e);
+    if (!native_scroll &&
+        !n2t_gui_translate_event(event, density, a->wayland ? &a->pinch_scale : NULL, &e))
         return SDL_APP_CONTINUE;
     if (e.quit) return SDL_APP_SUCCESS;
     if (e.opcode == N2T_OP_FOCUS_EVENT) invalidate_clipboard(a);
@@ -812,20 +885,30 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         if (e.pointer.action == N2T_POINTER_ACTION_ENTER ||
             e.pointer.action == N2T_POINTER_ACTION_LEAVE) {
             SDL_GetMouseState(&e.pointer.x, &e.pointer.y);
-            float scale = SDL_GetWindowPixelDensity(a->window);
-            e.pointer.x *= scale;
-            e.pointer.y *= scale;
+            e.pointer.x *= density;
+            e.pointer.y *= density;
         }
     } else if (e.opcode == N2T_OP_SCROLL_EVENT) {
-        e.scroll.modifiers |= n2t_gui_map_mods(SDL_GetModState());
-#if SDL_VERSION_ATLEAST(3, 4, 0)
-        if (event->type == SDL_EVENT_PINCH_UPDATE) {
-            SDL_GetMouseState(&e.scroll_x, &e.scroll_y);
-            float scale = SDL_GetWindowPixelDensity(a->window);
-            e.scroll_x *= scale;
-            e.scroll_y *= scale;
+        unsigned flags = e.scroll.modifiers;
+        const unsigned keys = N2T_MOD_SHIFT | N2T_MOD_CTRL | N2T_MOD_ALT | N2T_MOD_SUPER;
+        e.scroll_pointer_mods = native_scroll ? flags & keys : n2t_gui_map_mods(SDL_GetModState());
+        bool gestures = n2t_client_get_info(a->client)->caps & N2T_CAP_SCROLL_GESTURES;
+        if (flags & (N2T_SCROLL_PINCH_BEGIN | N2T_SCROLL_PINCH_UPDATE | N2T_SCROLL_PINCH_END)) {
+            if (flags & N2T_SCROLL_PINCH_BEGIN)
+                a->pinching = !gestures;
+            else if (!a->pinching && (gestures || a->desktop))
+                return SDL_APP_CONTINUE;
+            if (!gestures || (flags & N2T_SCROLL_PINCH_BEGIN))
+                SDL_GetMouseState(&a->pinch_origin.x, &a->pinch_origin.y);
+            e.scroll_x = a->pinch_origin.x * density;
+            e.scroll_y = a->pinch_origin.y * density;
+            if (flags & N2T_SCROLL_PINCH_END) a->pinching = false;
         }
-#endif
+        if (!gestures && flags) {
+            if (!e.scroll.dx && !e.scroll.dy) return SDL_APP_CONTINUE;
+            e.scroll.modifiers &= keys;
+        }
+        e.scroll.modifiers |= e.scroll_pointer_mods;
     }
     if (e.opcode == N2T_OP_POINTER_EVENT && e.pointer.action == N2T_POINTER_ACTION_MOVE) {
         a->move_event = e;
@@ -896,7 +979,7 @@ static int handshake(app *a)
 {
     n2t_gui_config *cfg = &a->cfg;
     enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri);
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES;
 #ifdef N2T_GUI_GPU_LINK
     if (a->gpu) caps |= N2T_CAP_GPU_LINK;
 #endif
@@ -927,6 +1010,9 @@ static void viewer_ready(app *a)
 {
     if (n2t_client_get_info(a->client)->role == N2T_CLIENT_ROLE_SPECTATOR)
         a->origin.read_only = a->cfg.read_only = true;
+    if (a->wayland && !a->origin.read_only &&
+        (n2t_client_get_info(a->client)->caps & N2T_CAP_SCROLL_GESTURES))
+        n2t_gui_wayland_scroll_init(a->window);
     a->ready = a->dirty = true;
 }
 
@@ -956,6 +1042,7 @@ static void reset_viewer(app *a)
     a->clipboard.outstanding = 0;
     a->clipboard.host_changed = false;
     cancel_handshake(a);
+    n2t_gui_wayland_scroll_quit();
     a->deadline = a->stable = 0;
     a->stats = (viewer_stats){.enabled = a->stats.enabled};
     n2t_client_destroy(a->client);
@@ -971,7 +1058,8 @@ static void reset_viewer(app *a)
     a->pressed = 0;
     a->pending_move = a->submitted_input = false;
     a->origin.read_only = a->cfg.read_only;
-    a->hovering = a->ready = false;
+    clear_hover(a);
+    a->ready = false;
     a->dirty = true;
     SDL_ClearComposition(a->window);
 }
@@ -1027,7 +1115,13 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     *cfg = (n2t_gui_config){.connect_uri = argv[1], .surface_id = (uint32_t)strtoul(argv[2], NULL, 10),
                             .read_only = !strcmp(argv[3], "1"), .title = "n2t",
                             .width = (int)w, .height = (int)h, .theme = n2t_theme_env(),
-                            .font_path = "/mono.ttf", .font_size = 16};
+                            .font_path = "/mono.ttf", .font_size = N2T_GUI_DEFAULT_FONT_SIZE};
+    EM_ASM({
+        if (Module['styleStatus']) {
+            const path = UTF8ToString($4);
+            Module['styleStatus']($0, $1, $2, $3, () => FS.readFile(path));
+        }
+    }, cfg->theme.bg, cfg->theme.fg, cfg->theme.base[8], cfg->font_size, cfg->font_path);
     SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas");
 #else
     a->close_fd = -1;
@@ -1056,6 +1150,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 #endif
     a->origin = n2t_origin_parse(cfg->connect_uri, cfg->read_only);
     if (!SDL_Init(SDL_INIT_VIDEO)) return failure("SDL startup", 0);
+    a->wayland = !strcmp(SDL_GetCurrentVideoDriver(), "wayland");
     /* Avoid initializing a second, accelerated framebuffer for X11 software rendering. */
     const char *driver = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
 #ifdef N2T_GUI_GPU_LINK
@@ -1069,11 +1164,9 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_DEFAULT);
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #ifndef __EMSCRIPTEN__
-    /* A direct viewer cannot route keys until the first surface is configured. */
-    if (a->close_fd < 0 && !cfg->read_only && !strncmp(cfg->connect_uri, "unix://", 7)) {
+    /* A local writer needs a surface or desktop scene to route its first key. */
+    if (!cfg->read_only && !strncmp(cfg->connect_uri, "unix://", 7))
         flags |= SDL_WINDOW_HIDDEN;
-        a->show_by = SDL_GetTicks() + 1000;
-    }
 #endif
     if (!SDL_CreateWindowAndRenderer(cfg->title, cfg->width, cfg->height, flags,
                                      &a->window, &a->sdl) ||
@@ -1097,10 +1190,14 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 #endif
     a->renderer = n2t_gui_renderer_create(a->sdl, path, size, &cfg->theme);
     if (!a->renderer) return failure("renderer", 0);
+#ifndef __EMSCRIPTEN__
+    /* Managed writers also wait for the tab manager to assign keyboard focus. */
+    if (flags & SDL_WINDOW_HIDDEN) a->show_by = SDL_GetTicks() + (a->desktop ? 2000 : 1000);
+#endif
     a->dirty = true;
 #ifdef __EMSCRIPTEN__
     enum n2t_client_role role = cfg->read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri);
+    uint64_t caps = n2t_gui_viewer_caps(cfg->connect_uri) | N2T_CAP_SCROLL_GESTURES;
     int rc = n2t_wasm_ws_open(&a->client, cfg->connect_uri, role, caps);
     if (rc) return failure("connection setup", rc);
 #endif
@@ -1216,12 +1313,14 @@ SDL_AppResult SDL_AppIterate(void *appstate)
         a->next_upload = SDL_GetTicks() + 250;
         if (n2t_gui_renderer_retry_uploads(a->renderer)) a->dirty = true;
     }
-    if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS())))
+    if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS(), n2t_client_received_bytes(c))))
         return transport_error(a, "ping", rc);
     rc = n2t_client_flush(c, 0);
     if (rc && rc != -EAGAIN) return transport_error(a, "flush", rc);
 #ifndef __EMSCRIPTEN__
-    if (a->show_by && (a->root || a->desktop || a->retry || SDL_GetTicks() >= a->show_by)) {
+    /* Only the first transition from epoch 1 is unambiguous. Later changes can remove focus. */
+    if (a->show_by && (a->root || (a->desktop_has_layers && a->input_epoch == 2) ||
+                       a->retry || SDL_GetTicks() >= a->show_by)) {
         a->show_by = 0;
         if (!SDL_ShowWindow(a->window)) return failure("show viewer", 0);
         a->dirty = true;
@@ -1260,6 +1359,7 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
     }
     cancel_handshake(a);
 #endif
+    n2t_gui_wayland_scroll_quit();
     if (a->window) SDL_StopTextInput(a->window);
     n2t_client_destroy(a->client);
     free(a->sessions);

@@ -1,4 +1,5 @@
 #include "managed.hpp"
+#include "../../../gui/n2t_gui_defaults.h"
 #include "n2t_client.h"
 #include <fstream>
 #include <sstream>
@@ -70,6 +71,58 @@ struct Errors {
         return s;
     }
 };
+void report(const fs::path &root)
+{
+    fs::create_directory(root);
+    auto opener = root / "xdg-open";
+    std::ofstream(opener) << "#!/bin/sh\ntest \"$#\" = 1 && echo \"$1\" > opened\n";
+    check(chmod(opener.c_str(), 0755));
+    fs::create_symlink(opener, root / "open");
+    Process cli({binary, "--report"});
+    cli.cwd = root;
+    cli.vars = {{"PATH", root}, {"HOME", root}, {"XDG_STATE_HOME", root},
+                {"XDG_RUNTIME_DIR", root}, {"XDG_CONFIG_HOME", root},
+                {"XDG_CURRENT_DESKTOP", "private-value"}, {"DISPLAY", "private-value:1"},
+                {"WAYLAND_DISPLAY", "/private-value"}, {"USER", "private-value"}};
+    Errors errors;
+    auto body = cli.capture("", 5);
+    for (auto field : {"Steps to reproduce", "Expected", "Actual", "n2t build: SHA-256",
+                       "Protocol:", "OS:",
+                       "Kernel:", "Architecture:", "Desktop:", "Wayland", "X11"})
+        REQUIRE(body.find(field) != string::npos);
+    REQUIRE(body.find("private-value") == string::npos && body.find(root) == string::npos);
+    REQUIRE(errors.text().empty() && !fs::exists(root / "n2t") && !fs::exists(root / "opened"));
+
+    Fd master(check(posix_openpt(O_RDWR | O_NOCTTY)));
+    check(grantpt(master));
+    check(unlockpt(master));
+    Fd tty(check(open(ptsname(master), O_RDWR | O_NOCTTY)));
+    cli.dup_fds = {{tty, STDIN_FILENO}};
+    REQUIRE(cli.capture("", 5) == body && errors.text().empty());
+    cli.dup_fds.clear();
+    auto answer = [&](string line) {
+        auto pid = cli.spawn(tty);
+        string preview;
+        while (preview.find("[y/N]") == string::npos && readable(master, 5000)) {
+            char buf[1024];
+            auto n = check(read(master, buf, sizeof buf));
+            if (!n)
+                break;
+            preview.append(buf, n);
+        }
+        REQUIRE(write(master, line.data(), line.size()) == ssize_t(line.size()));
+        REQUIRE(wait_child(pid) == 0);
+        REQUIRE(preview.find("[y/N]") != string::npos);
+    };
+    answer("\n");
+    REQUIRE(!fs::exists(root / "opened"));
+    answer("y\n");
+    string url;
+    REQUIRE(std::ifstream(root / "opened") >> url);
+    REQUIRE(url.find("https://github.com/hugoocoto/n2t/issues/new?body=") == 0);
+    REQUIRE(url.find("Steps%20to%20reproduce") != string::npos);
+    REQUIRE(url.find("private-value") == string::npos);
+}
 J installed()
 {
     return catalog_page(obj())["rows"];
@@ -85,6 +138,26 @@ void discovery(const fs::path &root)
     auto old = env("N2T_PLUGIN_PATH");
     set("N2T_PLUGIN_PATH", first);
     set("XDG_DATA_HOME", data);
+    auto original = binary;
+    auto key = string(64, 'a') + "-" + string(64, '0');
+    auto release = root / "n2t/bin" / key;
+    auto staged = release / "plugins";
+    fs::create_directories(staged);
+    for (auto file : {"n2t-sdl", "sdl.n2t.json"})
+        fs::copy_file(fs::path(old) / file, staged / file);
+    binary = release / "n2t";
+    fails([] { local_viewer("sdl"); }, "Cannot select local viewer");
+    unsetenv("N2T_PLUGIN_PATH");
+    REQUIRE(local_viewer("sdl")["path"] == (staged / "n2t-sdl").string());
+    check(chmod(staged.c_str(), 0777));
+    fails([] { local_viewer("sdl"); }, "unsafe ownership");
+    check(chmod(staged.c_str(), 0755));
+    binary = root / "n2t";
+    REQUIRE(!cached_release());
+    binary = root / "n2t/bin" / ("z" + key.substr(1)) / "n2t";
+    REQUIRE(!cached_release());
+    binary = original;
+    set("N2T_PLUGIN_PATH", first);
     auto marker = box.root / "probed";
     auto script = [&](fs::path file, string body) {
         std::ofstream(file) << "#!/bin/sh\n" << body << "\n";
@@ -573,6 +646,35 @@ string group_checkpoint()
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+string draw_text(const uint8_t *data, size_t len)
+{
+    n2t_draw_iter it;
+    REQUIRE(!n2t_draw_iter_init(&it, data, len));
+    n2t_draw_command cmd;
+    string text;
+    int rc;
+    while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
+        if (cmd.header.opcode == N2T_DRAW_TEXT_RUN) {
+            auto run = cmd.body.text_run.text;
+            text.append(run.data, run.len);
+        } else if (cmd.header.opcode == N2T_DRAW_CELL_GRID_DELTA) {
+            auto cells = cmd.body.cell_grid_delta.cells;
+            while (cells.len) {
+                n2t_cell cell;
+                int n = n2t_decode_cell(&cell, cells.data, cells.len);
+                REQUIRE(n > 0);
+                text.append(cell.grapheme.data, cell.grapheme.len);
+                cells.data += n;
+                cells.len -= n;
+            }
+        } else
+            continue;
+        text += '\n';
+    }
+    REQUIRE(rc == 0);
+    return text;
+}
+
 int gui(Args args)
 {
     if (env("N2T_DESKTOP") != "0") {
@@ -646,9 +748,12 @@ int gui(Args args)
                                             (label ? label : picker ? "picker" : "app"));
                     REQUIRE(n2t_client_poll_frame(c, &h, &data, &len, &fd) == 1 && fd < 0);
                     REQUIRE(h.opcode != N2T_OP_ERROR);
-                    if (label && h.opcode == N2T_OP_DRAW_LIST && h.target_id == label_stream &&
-                        (picker || memmem(data, len, "Commands", 8)) && memmem(data, len, label, strlen(label)))
-                        matched = true;
+                    if (label && h.opcode == N2T_OP_DRAW_LIST && h.target_id == label_stream) {
+                        auto text = draw_text(data, len);
+                        if ((picker || text.find("Commands") != string::npos) &&
+                            text.find(label) != string::npos)
+                            matched = true;
+                    }
                     if (h.opcode == N2T_OP_FRAME_COMMIT) {
                         n2t_frame_commit frame{};
                         REQUIRE(n2t_decode_frame_commit(&frame, data, len) == int(len));
@@ -2616,6 +2721,7 @@ static void config_subcommand_test()
     REQUIRE(cfg["remote_persistent"] == unconfigured.get("remote_persistent", true));
     REQUIRE(cfg["term.hide_mouse"] == unconfigured.get("term.hide_mouse", true));
     REQUIRE(cfg["term.copy_on_select"] == true);
+    REQUIRE(cfg["term.font_size"] == to_string(N2T_GUI_DEFAULT_FONT_SIZE));
     REQUIRE(cfg["window.width"] == "1280" && cfg["window.height"] == "800");
     REQUIRE(cfg["tabs.height"] == "32" && cfg["tabs.position"] == "bottom");
     REQUIRE(grid(cfg) == grid(unconfigured));
@@ -2641,7 +2747,8 @@ static void config_subcommand_test()
     /* Verify background_fps parsing in cli.lua (integer and false). */
     std::ofstream(expected) << R"LUA(return {
   prefix = "C-b", leader = "Ctrl+F1", timeout = 0, background_fps = 7,
-  term = { shell = "/my shell", cursor_style = "underline", cursor_blink = true, copy_on_select = false },
+  term = { font_path = "DejaVu Sans Mono", font_size = 17, shell = "/my shell",
+           cursor_style = "underline", cursor_blink = true, copy_on_select = false },
   apps = {
     game = { cmd = { "game" }, background_fps = 0 },
     music = { cmd = { "music" }, background_fps = false },
@@ -2652,7 +2759,12 @@ static void config_subcommand_test()
     REQUIRE(custom["prefix"] == "Ctrl+F1" && custom["timeout"] == 0);
     Env vars;
     REQUIRE(custom["term.copy_on_select"] == false);
+    viewer_env(custom);
+    REQUIRE(env("N2T_TERM_FONT_PATH") == "DejaVu Sans Mono" && env("N2T_TERM_FONT_SIZE") == "17");
+    viewer_env(unconfigured);
+    REQUIRE(!getenv("N2T_TERM_FONT_PATH") && !getenv("N2T_TERM_FONT_SIZE"));
     app_env(vars, custom, "term");
+    REQUIRE(vars.at("N2T_TERM_FONT_SIZE") == "17");
     REQUIRE(vars.at("N2T_TERM_COPY_ON_SELECT") == "0");
     REQUIRE(vars["N2T_TERM_SHELL"] == "/my shell" && vars["N2T_TERM_CURSOR_STYLE"] == "underline" &&
             vars["N2T_TERM_CURSOR_BLINK"] == "1");
@@ -2692,7 +2804,7 @@ int main(int argc, char **argv)
             return gui(args);
         if (name == "n2t-term")
             return failed_term(args);
-        REQUIRE(argc == 2);
+        REQUIRE(argc == 3);
         binary = fs::canonical(args.front()) / "n2t";
         // A build under /tmp cannot itself be a trusted development root.
         string pattern = env("HOME") + "/.n2t-test-XXXXXX";
@@ -2705,6 +2817,7 @@ int main(int argc, char **argv)
                 fs::remove_all(path, ec);
             }
         } fixtures{pattern};
+        report(fixtures.path / "report");
         auto plugins = fixtures.path / "plugins", remote_plugins = fixtures.path / "remote";
         fs::copy(binary.parent_path() / "plugins", plugins, fs::copy_options::recursive);
         fs::copy_file(binary.parent_path() / "n2t-commands", plugins / "n2t-commands",
@@ -2716,7 +2829,8 @@ int main(int argc, char **argv)
         auto vt = fs::path("ghostty-vt/lib/libghostty-vt.so.1");
 #endif
         fs::create_directories(fixtures.path / vt.parent_path());
-        fs::copy_file(binary.parent_path() / vt, fixtures.path / vt);
+        fs::copy_file(args.back(), fixtures.path / vt);
+        REQUIRE(fs::file_size(fixtures.path / vt) == fs::file_size(args.back()));
         fs::create_directory(remote_plugins);
         for (auto name : {"board.n2t.json", "n2t-board", "term.n2t.json", "tabs.n2t.json", "n2t-tabs",
                           "commands.n2t.json", "n2t-commands", "n2t-term",

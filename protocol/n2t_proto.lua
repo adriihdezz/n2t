@@ -47,6 +47,7 @@ local p = {
         VISIBILITY = 8388608,
         GPU_LINK = 16777216,
         GPU_REPAIR = 33554432,
+        SCROLL_GESTURES = 67108864,
     },
     pixel_format = {
         RGBA8 = 1,
@@ -75,6 +76,14 @@ local p = {
         CTRL = 2,
         ALT = 4,
         SUPER = 8,
+    },
+    scroll = {
+        FINGER = 16,
+        STOP_X = 32,
+        STOP_Y = 64,
+        PINCH_BEGIN = 128,
+        PINCH_UPDATE = 256,
+        PINCH_END = 512,
     },
     cell_style = {
         BOLD = 1,

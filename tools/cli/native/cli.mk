@@ -33,7 +33,7 @@ test-cli-native: $(TEST_DIR)/test_cli_native $(BUILD_DIR)/n2t $(addprefix $(BUIL
 	for v in $$(env | sed -n 's/^\(N2T_[A-Za-z0-9_]*\)=.*/\1/p'); do \
 		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \
 	done; \
-	XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg" $(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))"
+	XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg" $(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)"
 
 # Keep native CLI title handling outside the shared SDL and browser callbacks.
 $(OBJ_DIR)/gui/main.o: private DEP_CFLAGS += -DSDL_MAIN_HANDLED -DSDL_AppIterate=n2t_gui_iterate

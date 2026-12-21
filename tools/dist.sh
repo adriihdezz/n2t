@@ -13,7 +13,7 @@ inputs=(
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}
     plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
-    contrib/{foot,tmux}.lua
+    contrib/{foot,nvim-yank,tmux}.lua
     {gui,gui/wasm,libn2t,server}/*.{c,h}
     plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,web,wl}/*.[ch]
     plugins/connect/*.[ch] plugins/connect/connect.mk
@@ -22,7 +22,8 @@ inputs=(
     gui/wasm/{README.md,index.html} plugins/{web,x11}/README.md
     protocol/n2t.json protocol/n2t_proto.{c,h,lua,zig}
     tests/*.{c,h,lua,qml,sh} tests/native/*.{cpp,hpp,mk,sh}
-    tools/{dist.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
+    tools/{dist.sh,binary-launch.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
+    tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
     tools/cli/n2t_config.lua tools/bench/*.{c,lua,md,mk,patch,sh}
     tools/{bench,cli}/native/*.{c,cpp,hpp,mk} tools/cli/native/*.h
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}
@@ -73,7 +74,6 @@ trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/$name"
 mkdir -- "$root"
 tar --no-recursion --hard-dereference -cf - "${inputs[@]}" | tar -xf - -C "$root"
-revision=ebb232093749521599599e4f9455b6cad84d7ac8
 if [[ ${1:-} == package ]]; then
     (
         cd -- "$tmp"
@@ -84,11 +84,48 @@ if [[ ${1:-} == package ]]; then
         find "$name" -print | sort | zip -qX -MM -@ "$name.zip"
         sha256sum "$name.zip" > "$name.zip.sha256"
         sha256sum -c "$name.zip.sha256"
-        hash=$(cut -d' ' -f1 "$name.zip.sha256")
+        archive="$name.zip"
+        bundle=${N2T_GHOSTTY_BUNDLE:-}
+        ids=
+        if [[ -n $bundle ]]; then
+            [[ $bundle == /* && -d $bundle ]] || { echo "Invalid Ghostty bundle: $bundle" >&2; exit 1; }
+            mkdir ghostty
+            shopt -s nullglob
+            for item in "$bundle"/*; do
+                id=${item##*/}
+                case $id in
+                    licenses|*LICENSE*|*NOTICE*|*COPYING*) cp -a "$item" ghostty/; continue ;;
+                esac
+                [[ $id =~ ^[a-z0-9_]+(-[a-z0-9_]+)+$ && -f $item/include/ghostty/vt.h ]] ||
+                    { echo "Invalid Ghostty prefix: $item" >&2; exit 1; }
+                ext=so
+                [[ $id != darwin-* ]] || ext=dylib
+                [[ -f $item/lib/libghostty-vt.$ext ]] || { echo "Missing libghostty-vt in $item" >&2; exit 1; }
+                mkdir -p "ghostty/$id/lib"
+                cp -a "$item/include" "ghostty/$id/"
+                cp -a "$item"/lib/libghostty-vt{.so*,*.dylib} "ghostty/$id/lib/"
+                ids+=" $id"
+            done
+            if [[ -n $ids ]]; then
+                while IFS= read -r -d '' link; do
+                    if [[ $(readlink "$link") == */* || ! -f $link ]]; then
+                        echo "Unsafe Ghostty link: $link" >&2
+                        exit 1
+                    fi
+                done < <(find ghostty -type l -print0)
+                chmod -R u=rwX,go=rX ghostty
+                find ghostty -exec touch -h -t 198001010000 {} +
+                cp "$archive" payload.zip
+                archive=payload.zip
+                find ghostty -print | sort | zip -qyX -MM -@ "$archive"
+            fi
+        fi
+        hash=$(sha256sum "$archive" | cut -d' ' -f1)
         cat > n2t <<EOF
 #!/bin/sh
 set -eu
 HASH="$hash"
+BUNDLES="$ids"
 GHOSTTY_REV="$revision"
 EOF
         cat >> n2t <<'EOF'
@@ -101,7 +138,7 @@ os=$(uname -s 2>/dev/null || :)
 case "${PREFIX:-${prefix:-}}" in
     /data/data/com.termux/*) os=Android ;;
 esac
-if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2>/dev/null || :)" = Android ]; then
+if [ -n "${TERMUX_VERSION:-}${__ANDROID__:-}" ] || [ "$(uname -o 2>/dev/null || :)" = Android ]; then
     os=Android
 fi
 if [ "${1:-}" = --headless ]; then
@@ -118,8 +155,84 @@ if [ "$target" = term ]; then
         --connect|--connect=*) app=n2t-term ;;
     esac
 fi
-if [ -x "$CACHE/build/$app" ] && [ -f "$CACHE/.built" ]; then
-    exec "$CACHE/build/$app" "$@"
+override=${GHOSTTY:-}
+detect_platform() {
+    arch=$(uname -m 2>/dev/null || :)
+    case "$arch" in
+        amd64|x86_64) arch=x86_64 ;;
+        arm64|aarch64) arch=aarch64 ;;
+    esac
+    id=
+    case "$os" in
+        Linux)
+            libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 || :)
+            case "$libc" in
+                *glibc*|*GLIBC*) id=linux-$arch-gnu ;;
+                *musl*) id=linux-$arch-musl ;;
+            esac ;;
+        Darwin) id=darwin-$arch ;;
+        FreeBSD) id=freebsd-$arch ;;
+        OpenBSD) id=openbsd-$arch ;;
+        Android) id=android-$arch ;;
+    esac
+}
+EOF
+        binaries=${N2T_BINARY_DIR:-}
+        if [[ -n $binaries ]]; then
+            tag=${N2T_BINARY_TAG:-nightly}
+            [[ $binaries == /* && -d $binaries && $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+                { echo "Invalid binary directory or release tag" >&2; exit 1; }
+            echo "binary_url=https://github.com/hugoocoto/n2t/releases/download/$tag" >> n2t
+            echo 'detect_platform
+app_sha=
+case "$id" in' >> n2t
+            found=
+            for id in linux-{x86_64,aarch64}-{gnu,musl}; do
+                app="$binaries/n2t-$id.tar.gz"
+                runtime="$binaries/n2t-runtime-$id.tar.gz"
+                [[ -e $app || -e $runtime ]] || continue
+                [[ -f $app && -s $app && -f $runtime && -s $runtime ]] ||
+                    { echo "Incomplete binary pair for $id" >&2; exit 1; }
+                app_sha=$(sha256sum < "$app")
+                runtime_sha=$(sha256sum < "$runtime")
+                min_libc=2.41
+                [[ $id != linux-x86_64-gnu ]] || min_libc=2.39
+                [[ $id != *-musl ]] || min_libc=1.2.6
+                printf '    %s) app_sha=%s; runtime_sha=%s; min_libc=%s ;;\n' \
+                    "$id" "${app_sha%% *}" "${runtime_sha%% *}" "$min_libc" >> n2t
+                found=1
+            done
+            [[ $found ]] || { echo "Missing binary archives in $binaries" >&2; exit 1; }
+            echo 'esac' >> n2t
+            cat "$name/tools/binary-launch.sh" >> n2t
+        fi
+        cat >> n2t <<'EOF'
+HAVE_GHOSTTY=0
+ext=so
+[ "$os" = Darwin ] && ext=dylib
+if [ -n "$override" ] && [ -f "$override/lib/libghostty-vt.$ext" ]; then
+    HAVE_GHOSTTY=1
+    override=$(CDPATH= cd -P -- "$override" && pwd -P)
+    GHOSTTY=$override
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(printf %s "$override" | sha256sum)
+    elif command -v shasum >/dev/null 2>&1; then
+        digest=$(printf %s "$override" | shasum -a 256)
+    else
+        digest=$(printf %s "$override" | sha256 -q)
+    fi
+    CACHE=$CACHE-${digest%% *}
+else
+    override=
+fi
+dest=$CACHE
+cache_ready() {
+    [ -x "$dest/build/$app" ] && [ -f "$dest/.built" ] &&
+        [ -f "$dest/build/ghostty-vt/lib/libghostty-vt.$ext" ] &&
+        IFS= read -r previous < "$dest/.built" && [ "$previous" = "$override" ]
+}
+if cache_ready; then
+    exec "$dest/build/$app" "$@"
 fi
 case "$os" in
     Darwin|FreeBSD|OpenBSD) make_bin=gmake ;;
@@ -128,21 +241,11 @@ esac
 CC_BIN="${CC:-cc}"
 CXX_BIN="${CXX:-c++}"
 PC_BIN="${PKG_CONFIG:-pkg-config}"
-HAVE_GHOSTTY=0
-ext=so
-[ "$os" = Darwin ] && ext=dylib
-if [ -n "${GHOSTTY:-}" ] && [ -f "$GHOSTTY/lib/libghostty-vt.$ext" ]; then
-    HAVE_GHOSTTY=1
-fi
+rejected_install=0
 missing_tools=""
 for t in unzip "$make_bin" "$CC_BIN" "$CXX_BIN" "$PC_BIN"; do
     command -v "$t" >/dev/null 2>&1 || missing_tools="$missing_tools $t"
 done
-if [ "$HAVE_GHOSTTY" -eq 0 ]; then
-    for t in zig git; do
-        command -v "$t" >/dev/null 2>&1 || missing_tools="$missing_tools $t"
-    done
-fi
 missing_pkgs=""
 if command -v "$PC_BIN" >/dev/null 2>&1; then
     check_lua() {
@@ -171,6 +274,86 @@ if [ "$os" = Android ] && command -v "$CC_BIN" >/dev/null 2>&1; then
         'int main(void) { posix_spawn_file_actions_t a; return posix_spawn_file_actions_init(&a); }' |
         "$CC_BIN" -x c - -landroid-spawn -o /dev/null 2>/dev/null || missing_pkgs="$missing_pkgs libandroid-spawn"
 fi
+if [ -z "$missing_tools$missing_pkgs" ]; then
+    caller_umask=$(umask)
+    umask 077
+    mkdir -p "$CACHE_ROOT"
+    stage=$(mktemp -d "$CACHE_ROOT/.source.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    CACHE=$stage/${dest##*/}
+    mkdir "$CACHE"
+fi
+if [ "$HAVE_GHOSTTY" -eq 0 ] && [ -z "$missing_tools$missing_pkgs" ]; then
+    detect_platform
+    bundled=
+    case "$BUNDLES " in
+        *" $id "*)
+            bundled="$CACHE/ghostty/$id"
+            unzip -q "$0" "ghostty/$id/*" -d "$CACHE" ;;
+    esac
+    # Link and load on the host to catch incompatible libc and library versions.
+    probe_ghostty() {
+        "$CC_BIN" -I"$includedir" -x c - -x none "$libdir/libghostty-vt.$ext" \
+            -Wl,-rpath,"$libdir" -o "$CACHE/probe" <<'C' || return 1
+#include <ghostty/vt.h>
+#include <stdio.h>
+int main(void) {
+    bool kitty = false;
+    unsigned major, minor, patch;
+    const char *version = ghostty_version();
+    puts(version);
+    return ghostty_build_info(GHOSTTY_BUILD_INFO_KITTY_GRAPHICS, &kitty) || !kitty ||
+           sscanf(version, "%u.%u.%u", &major, &minor, &patch) != 3 ||
+           GHOSTTY_VT_VERSION_MAJOR != 1 || GHOSTTY_VT_VERSION_MINOR < 1 ||
+           major != GHOSTTY_VT_VERSION_MAJOR || minor < GHOSTTY_VT_VERSION_MINOR ||
+           (minor == GHOSTTY_VT_VERSION_MINOR && patch < GHOSTTY_VT_VERSION_PATCH);
+}
+C
+        "$CACHE/probe"
+    }
+    for source in bundle env libghostty-vt ghostty-vt /usr/local /usr /opt/homebrew; do
+        includedir= libdir=
+        case "$source" in
+            bundle) candidate=$bundled ;;
+            env) candidate=${PREFIX:-${prefix:-}} ;;
+            libghostty-vt|ghostty-vt)
+                candidate=$("$PC_BIN" --variable=prefix "$source" 2>/dev/null || :)
+                includedir=$("$PC_BIN" --variable=includedir "$source" 2>/dev/null || :)
+                libdir=$("$PC_BIN" --variable=libdir "$source" 2>/dev/null || :) ;;
+            *) candidate=$source ;;
+        esac
+        [ -n "$candidate" ] || continue
+        includedir=${includedir:-$candidate/include}
+        libdir=${libdir:-$candidate/lib}
+        [ -f "$includedir/ghostty/vt.h" ] && [ -f "$libdir/libghostty-vt.$ext" ] || continue
+        if ! version=$(probe_ghostty 2>/dev/null); then
+            [ "$candidate" = "$bundled" ] || rejected_install=1
+            printf 'n2t: incompatible libghostty-vt in %s, skipping\n' "$candidate" >&2
+            continue
+        fi
+        if [ "$candidate" = "$bundled" ]; then
+            commit=${version##*+}
+            case "$GHOSTTY_REV" in
+                "$commit"*) [ "${#commit}" -ge 7 ] || continue ;;
+                *) echo "n2t: skipping unpinned bundled libghostty-vt $version" >&2; continue ;;
+            esac
+        fi
+        printf 'n2t: using libghostty-vt %s from %s\n' "$version" "$candidate" >&2
+        GHOSTTY=$candidate
+        HAVE_GHOSTTY=1
+        break
+    done
+    rm -f "$CACHE/probe"
+fi
+# Defer fallback dependencies until the host can probe the bundled library.
+extra=
+if [ "$HAVE_GHOSTTY" -eq 0 ] && { [ -z "$BUNDLES" ] || [ -z "$missing_tools$missing_pkgs" ]; }; then
+    extra=" git zig"
+    for t in zig git; do
+        command -v "$t" >/dev/null 2>&1 || missing_tools="$missing_tools $t"
+    done
+fi
 if [ -n "$missing_tools$missing_pkgs" ]; then
     [ -n "$missing_tools" ] && printf 'n2t: missing required tools:%s\n' "$missing_tools" >&2
     [ -n "$missing_pkgs" ] && printf 'n2t: missing required packages:%s\n' "$missing_pkgs" >&2
@@ -188,11 +371,12 @@ if [ -n "$missing_tools$missing_pkgs" ]; then
                 fi
             done ;;
     esac
-    extra=
-    [ "$HAVE_GHOSTTY" -eq 1 ] || extra=" git zig"
     desktop=
     case "$manager" in
         termux)
+            if [ "$HAVE_GHOSTTY" -eq 0 ] && [ "$rejected_install" -eq 0 ]; then
+                extra=" libghostty-vt"
+            fi
             install="pkg install unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libandroid-spawn" ;;
         pacman)
             install="sudo pacman -S base-devel unzip pkgconf lua lz4 zstd libsodium jsoncpp libpng"
@@ -200,7 +384,7 @@ if [ -n "$missing_tools$missing_pkgs" ]; then
         apt-get)
             install="sudo apt-get update && sudo apt-get install -y unzip build-essential pkg-config liblua5.4-dev liblz4-dev libzstd-dev libsodium-dev libjsoncpp-dev libpng-dev"
             desktop=" libsdl3-dev libsdl3-ttf-dev libpoppler-glib-dev libcairo2-dev libfontconfig-dev"
-            if [ "$HAVE_GHOSTTY" -eq 0 ] && ! apt-cache show zig >/dev/null 2>&1; then
+            if [ -n "$extra" ] && ! apt-cache show zig >/dev/null 2>&1; then
                 extra=" git"
                 command -v zig >/dev/null 2>&1 || echo "n2t: install Zig separately or set GHOSTTY to a libghostty-vt prefix." >&2
             fi ;;
@@ -235,11 +419,8 @@ if [ -n "$missing_tools$missing_pkgs" ]; then
     fi
     exit 1
 fi
-rm -rf "$CACHE"
-mkdir -p "$CACHE"
-trap 'rm -rf "$CACHE"' EXIT HUP INT TERM
 printf 'n2t: first run: extracting and building in %s...\n' "$CACHE" >&2
-unzip -q "$0" -d "$CACHE"
+unzip -q "$0" 'n2t-source/*' -d "$CACHE"
 SRC="$CACHE/n2t-source"
 if [ "$HAVE_GHOSTTY" -eq 0 ]; then
     mkdir -p "$SRC/thirdparty/ghostty"
@@ -248,16 +429,37 @@ if [ "$HAVE_GHOSTTY" -eq 0 ]; then
     git -C "$SRC/thirdparty/ghostty" checkout -q FETCH_HEAD
 else
     mkdir -p "$CACHE/build"
-    ln -s "$(cd "$GHOSTTY" && pwd)" "$CACHE/build/ghostty-vt"
+    if [ "$GHOSTTY" = "${bundled:-}" ]; then
+        ln -s "../ghostty/$id" "$CACHE/build/ghostty-vt"
+    elif [ -z "$override" ] && { [ "$includedir" != "$GHOSTTY/include" ] || [ "$libdir" != "$GHOSTTY/lib" ]; }; then
+        mkdir "$CACHE/build/ghostty-vt"
+        ln -s "$includedir" "$CACHE/build/ghostty-vt/include"
+        ln -s "$libdir" "$CACHE/build/ghostty-vt/lib"
+    else
+        ln -s "$(cd "$GHOSTTY" && pwd)" "$CACHE/build/ghostty-vt"
+    fi
 fi
 JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 (cd "$SRC" && "$make_bin" -j"$JOBS" "$target" BUILD_DIR=../build GHOSTTY=../build/ghostty-vt) >&2
-touch "$CACHE/.built"
+printf '%s\n' "$override" > "$CACHE/.built"
+# The CLI embeds its physical build directory. Publish a link without moving it.
 trap - EXIT HUP INT TERM
-exec "$CACHE/build/$app" "$@"
+link=${stage##*/}/${dest##*/}
+if ! ln -s "$link" "$CACHE_ROOT/" 2>/dev/null; then
+    if cache_ready; then
+        rm -rf "$stage"
+    else
+        # Replace a broken cache link atomically, retaining any in-use files.
+        mkdir "$stage/publish"
+        ln -s "$link" "$stage/publish/"
+        mv -f "$stage/publish/${dest##*/}" "$CACHE_ROOT/"
+    fi
+fi
+umask "$caller_umask"
+exec "$dest/build/$app" "$@"
 exit $?
 EOF
-        cat "$name.zip" >> n2t
+        cat "$archive" >> n2t
         zip -qA n2t
         chmod 755 n2t
         sha256sum n2t > n2t.sha256

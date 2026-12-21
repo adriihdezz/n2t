@@ -710,7 +710,9 @@ or CLIPBOARD_SET as the body, with its opcode as kind. For
 SCROLL_EVENT prefix the payload with x:f32 and y:f32 in output
 pixels. Validate finite coordinates and deltas, modifiers, UTF-8
 and Unicode scalar selection bounds. Pointer buttons are 1 through
-32 on transitions and zero otherwise.
+32 on transitions and zero otherwise. For a gesture-capable owner,
+position the pointer on pinch begin or finger motion if the target
+or local coordinates changed before forwarding the scroll frame.
 
 Route CLIPBOARD_SET to the focused leaf only while the output has
 native focus and write permission on both root and leaf. Ignore SET
@@ -798,6 +800,7 @@ CAPABILITIES.
 0x800000 VISIBILITY      PLUGIN only
 0x1000000 GPU_LINK       trusted local PLUGIN or VIEWER
 0x2000000 GPU_REPAIR     trusted local PLUGIN with GPU_LINK
+0x4000000 SCROLL_GESTURES VIEWER, SPECTATOR or PLUGIN
 ```
 
 At minor zero both peers MUST omit the seven management bits.
@@ -1055,8 +1058,25 @@ The modifiers and style fields are bitmasks.
  key_action     RELEASE=0  PRESS=1  REPEAT=2
  pointer_action MOVE=0  PRESS=1  RELEASE=2  ENTER=3  LEAVE=4
  modifier       SHIFT=1  CTRL=2  ALT=4  SUPER=8
+ scroll         FINGER=16  STOP_X=32  STOP_Y=64
+                PINCH_BEGIN=128  PINCH_UPDATE=256  PINCH_END=512
  cell_style     BOLD=1  ITALIC=2  UNDERLINE=4  STRIKETHROUGH=8
 ```
+
+Only SCROLL_EVENT (including its DESKTOP_INPUT form) may add scroll
+flags to modifiers. Negotiate SCROLL_GESTURES independently on each
+connection. Reject unnegotiated or unknown flags and nonfinite deltas.
+FINGER identifies touchpad scrolling. STOP_X and STOP_Y require FINGER
+and mark the axes that stopped. A finger frame with both deltas zero
+requires at least one stop.
+
+Pinch frames require CTRL, exactly one pinch phase, zero dx and no
+finger or stop flags. Begin and end require zero dy. For updates, set
+dy to `log(current_scale / previous_scale) / log(1.15)`, starting
+from scale one. When forwarding to a peer without SCROLL_GESTURES,
+strip scroll flags, omit pinch boundaries and stop-only frames, and
+retain updates as ordinary Ctrl+scroll. Apply this conversion before
+sending any corresponding INPUT_SOURCE.
 
 SHARE_POLICY.read_only, CURSOR_PRESENCE.visible,
 FOCUS_EVENT.focused and VISIBILITY_EVENT.visible use Boolean

@@ -51,6 +51,7 @@ pub const Cap = enum(u64) {
     VISIBILITY = 8388608,
     GPU_LINK = 16777216,
     GPU_REPAIR = 33554432,
+    SCROLL_GESTURES = 67108864,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -84,6 +85,15 @@ pub const Modifier = enum(u16) {
     CTRL = 2,
     ALT = 4,
     SUPER = 8,
+};
+
+pub const Scroll = enum(u16) {
+    FINGER = 16,
+    STOP_X = 32,
+    STOP_Y = 64,
+    PINCH_BEGIN = 128,
+    PINCH_UPDATE = 256,
+    PINCH_END = 512,
 };
 
 pub const CellStyle = enum(u16) {

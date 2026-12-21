@@ -1,0 +1,6 @@
+#ifndef N2T_GUI_DEFAULTS_H
+#define N2T_GUI_DEFAULTS_H
+
+#define N2T_GUI_DEFAULT_FONT_SIZE 29
+
+#endif

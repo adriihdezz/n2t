@@ -222,8 +222,8 @@ void ssh_tests()
         // Only the authenticated master can open channels once the private key is gone.
         CHECK(fs::remove(f.root / "user"));
         write_file(f.shell, "#!/bin/sh\nexec cat\n", true);
-        f.command({"term", "--shell", f.shell, "--detach"});
-        auto row = f.term(0, true);
+        f.command({"term", "--shell", f.shell, "--name", "control-persist", "--detach"});
+        auto row = f.term(0, true, "control-persist");
         auto id = row["id"].asString();
         CHECK(f.command({"attach", id}) == id + " False close");
         CHECK(f.command({"attach", id, "--read-only"}) == id + " True close");
@@ -479,8 +479,8 @@ printf '\033[48;2;255;128;0mUPDATED\033[0m\r\n'
 exec cat
 )sh",
                    true);
-        auto [writer, w] = f.open({"term", "--shell", f.shell});
-        auto row = f.term(1, true);
+        auto [writer, w] = f.open({"term", "--name", "reconnect", "--shell", f.shell});
+        auto row = f.term(1, true, "reconnect");
         auto id = row["id"].asString();
         auto bridge = [&] { return std::stoi(read_file(f.remote / "bridge.pid")); };
         auto first = bridge();
@@ -524,9 +524,8 @@ printf '\r\033[48;2;255;128;0mREADY\033[0m\r\n'
 exec cat
 )sh",
                    true);
-        auto [initial, w] = f.open({"term", "--temporary", "--shell", f.shell});
-        auto row = f.single();
-        CHECK(row["persistent"] == false);
+        auto [initial, w] = f.open({"term", "--name", "preview", "--temporary", "--shell", f.shell});
+        auto row = f.term(1, false, "preview");
         focus(w);
         shortcut('d');
         CHECK(initial.wait(10) == 0 && windows().empty());

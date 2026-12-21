@@ -204,6 +204,69 @@ int pressure_send_fd(n2t_transport *transport, int fd)
     return -EAGAIN;
 }
 
+static void test_initial_return(void)
+{
+    n2t_session session = {0};
+    room r = {.private_id = 1, .session = &session};
+    n2t_surface root = {.surface_id = 5, .generation = 7, .owner_client_id = 2,
+                        .width = 8, .height = 8};
+    view leaf = {.surface = &root, .room = &r};
+    admission auth = {.grant.view_id = 9};
+    client owner = {.id = 2, .limit = 4096, .kind = N2T_CONN_RAW};
+    client manager = {.id = 3, .auth = &auth, .next = &owner};
+    n2t_server server = {.clients = &manager};
+    n2t_desktop d = {.id = 1, .size = {8, 8, 1}, .focused = true,
+                     .bootstrap_manager = 9, .bootstrap_generation = 7};
+    client output = {.id = 1, .desktop = &d, .auth = &auth, .views = &leaf, .server = &server};
+    CHECK(!n2t_frame_writer_init(&owner.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_sharing_set_client(&r.sharing, output.id, N2T_CLIENT_ROLE_VIEWER, 0, 0));
+    CHECK(!n2t_sharing_attach(&r.sharing, 5, output.id));
+    uint8_t body[16];
+    int n = n2t_encode_key_event(body, sizeof body, &(n2t_key_event){40, 0, N2T_KEY_ACTION_PRESS});
+    CHECK(n > 0);
+    n2t_desktop_input input = {1, 1, N2T_OP_KEY_EVENT, {body, n}};
+    n2t_buf *box = outbox(&owner);
+    enum { REPLACED, SWITCHED, BLURRED, EXPIRED, DISCONNECTED, MATCH };
+    d.epoch = 1;
+    CHECK(!desktop_input(&output, input) && d.return_until);
+    CHECK(n2t_encode_key_event(body, sizeof body, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}) == n);
+    CHECK(desktop_input(&output, input) == -EACCES && !d.return_until);
+    CHECK(n2t_encode_key_event(body, sizeof body, &(n2t_key_event){40, 0, N2T_KEY_ACTION_PRESS}) == n);
+    CHECK(desktop_input(&output, input) == -EACCES && !d.return_until);
+    for (int scenario = REPLACED; scenario <= MATCH; ++scenario) {
+        d.current = (layout){0};
+        d.bootstrap_generation = 7;
+        d.bootstrap_manager = 9;
+        d.epoch = 1;
+        CHECK(!desktop_input(&output, input) && d.return_until && !box->len);
+        d.manager = manager.id;
+        d.epoch = scenario == BLURRED ? 3 : 2;
+        d.current = (layout){.count = 1, .focus = {1, 5, 7}, .stack = {{
+            .id = 1, .surface_id = 5, .mode = N2T_VIEW_MODE_WRITER,
+            .dst_w = 8, .dst_h = 8, .clip_w = 8, .clip_h = 8}}};
+        root.generation = d.current.focus.generation = scenario == REPLACED ? 8 : 7;
+        auth.grant.view_id = scenario == SWITCHED ? 10 : 9;
+        output.dead = scenario == DISCONNECTED;
+        if (scenario == EXPIRED) test_ms = d.return_until;
+        initial_return(&output);
+        CHECK(!d.return_until && (box->len != 0) == (scenario == MATCH));
+        output.dead = false;
+    }
+    for (int i = 0; i < 2; i++) {
+        n2t_header h;
+        n2t_key_event key;
+        CHECK(n2t_decode_header(&h, n2t_buf_peek(box), box->len) == N2T_HEADER_SIZE);
+        CHECK(h.opcode == N2T_OP_KEY_EVENT && h.target_id == 5 && h.payload_len == (unsigned)n);
+        CHECK(!n2t_buf_consume(box, N2T_HEADER_SIZE));
+        CHECK(n2t_decode_key_event(&key, n2t_buf_peek(box), n) == n && key.hid_usage == 40);
+        CHECK(key.action == (i ? N2T_KEY_ACTION_RELEASE : N2T_KEY_ACTION_PRESS));
+        CHECK(!n2t_buf_consume(box, n));
+    }
+    CHECK(!desktop_input(&output, input) && !d.return_until && !box->len);
+    n2t_sharing_free(&r.sharing);
+    n2t_frame_writer_free(&owner.writer);
+}
+
 static void test_desktop_ping(void)
 {
     n2t_desktop desktop = {.size = {12, 8, 1}, .epoch = 6};
@@ -1371,6 +1434,7 @@ int main(void)
     test_stderr_budget();
     test_launch_args();
     test_desktop_limit();
+    test_initial_return();
     test_desktop_ping();
     test_preview_visibility();
     test_desktop_resize_visibility();

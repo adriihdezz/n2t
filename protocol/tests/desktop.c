@@ -88,6 +88,8 @@ typedef struct {
     bool ever_focused;
     uint64_t ack;
     n2t_pointer_event pointer;
+    n2t_scroll_event scroll;
+    unsigned scroll_sources;
     n2t_resize_event size;
     n2t_input_source source;
 } app;
@@ -187,6 +189,7 @@ static void drain_app(app *a)
         case N2T_OP_INPUT_SOURCE: {
             DECODE(input_source);
             a->source = m;
+            a->scroll_sources += m.kind == N2T_OP_SCROLL_EVENT;
             if (!m.kind)
                 a->cancels++;
             break;
@@ -214,9 +217,12 @@ static void drain_app(app *a)
             a->edits++;
             break;
         }
-        case N2T_OP_SCROLL_EVENT:
+        case N2T_OP_SCROLL_EVENT: {
+            DECODE(scroll_event);
+            a->scroll = m;
             a->scrolls++;
             break;
+        }
         default:
             fprintf(stderr, "app got %s\n", n2t_opcode_name(h.opcode));
             assert(0);
@@ -228,7 +234,8 @@ static void drain_app(app *a)
 static app create(const char *name, uint64_t ui)
 {
     app a = {.c = connect_peer((n2t_grant){.role = N2T_CLIENT_ROLE_PLUGIN,
-                                           .caps = N2T_CAP_INPUT_CONTEXT | N2T_CAP_POINTER_SOURCE,
+                                           .caps = N2T_CAP_INPUT_CONTEXT | N2T_CAP_POINTER_SOURCE |
+                                                   (ui ? 0 : N2T_CAP_SCROLL_GESTURES),
                                            .view_id = ui ? 99 + ui : 0,
                                            .desktop_view_id = ui,
                                            .desktop_ui = !!ui})};
@@ -440,7 +447,8 @@ static desktop scoped_output(uint64_t id, bool ro, uint32_t scope)
         .view_id = id,
         .session_id = scope,
         .role = ro ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER,
-        .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE,
+        .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
+                N2T_CAP_COMPOSE | N2T_CAP_SCROLL_GESTURES,
         .writer = !ro,
         .raw = true});
     step(d.out);
@@ -852,6 +860,14 @@ static void spectator_ui(void)
     assert(!d.errors && ui.keys == 1 && ui.text == 1 && ui.edits == 1 && ui.scrolls == 1 &&
            ui.moves == 1);
 
+    INPUT((&d), SCROLL_EVENT, desktop_scroll, 500, 300, 0, 0, N2T_SCROLL_PINCH_BEGIN | N2T_MODIFIER_CTRL);
+    INPUT((&d), SCROLL_EVENT, desktop_scroll, 500, 300, 0, .5f, N2T_SCROLL_PINCH_UPDATE | N2T_MODIFIER_CTRL);
+    INPUT((&d), SCROLL_EVENT, desktop_scroll, 500, 300, 0, 0, N2T_SCROLL_PINCH_END | N2T_MODIFIER_CTRL);
+    output(&d);
+    drain_app(&ui);
+    assert(!d.errors && ui.scrolls == 2 && ui.scroll_sources == 2 &&
+           ui.scroll.modifiers == N2T_MODIFIER_CTRL && ui.scroll.dy == .5f);
+
     /* Remove the focused UI while it holds pointer capture and a key. */
     layout(&d, stack, 1, 0, true, 0);
     layout(&d, stack, 1, shared.root, true, N2T_MGMT_CODE_DENIED);
@@ -1238,6 +1254,38 @@ int main(int argc, char **argv)
     drain_app(&b);
     assert(x.focus == child && b.last == child && b.moves == 2 && b.pointer.x == 50 &&
            b.pointer.y == 50);
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_PINCH_BEGIN | N2T_MODIFIER_CTRL);
+    output(&x);
+    drain_app(&b);
+    assert(b.moves == 3 && b.last == child && b.pointer.x > 50 && b.pointer.y == 50 && b.scrolls == 1 &&
+           b.scroll.modifiers == (N2T_SCROLL_PINCH_BEGIN | N2T_MODIFIER_CTRL));
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_PINCH_END | N2T_MODIFIER_CTRL);
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y);
+    output(&x);
+    drain_app(&b);
+    assert(b.scrolls == 3 && b.scroll_sources == 3 &&
+           b.scroll.modifiers == (N2T_SCROLL_FINGER | N2T_SCROLL_STOP_Y));
+    /* Output resize can invalidate the end before the manager resizes the placement. */
+    before = x.rev;
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_PINCH_BEGIN | N2T_MODIFIER_CTRL);
+    output(&x);
+    OK(n2t_client_desktop_output_size(x.out, &(n2t_desktop_output_size){1001, 600, 1.25f}));
+    output(&x);
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_PINCH_END | N2T_MODIFIER_CTRL);
+    output(&x);
+    manager(&x);
+    drain_app(&b);
+    assert(x.rev > before && x.focus == child && b.last == child && b.scrolls == 4 && b.moves == 4 &&
+           b.pointer.action == N2T_POINTER_ACTION_LEAVE);
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 1, 1, N2T_SCROLL_FINGER);
+    INPUT((&x), SCROLL_EVENT, desktop_scroll, 510, 300, 0, 0, N2T_SCROLL_FINGER | N2T_SCROLL_STOP_X);
+    output(&x);
+    OK(n2t_client_desktop_output_size(x.out, &(n2t_desktop_output_size){1000, 600, 1.25f}));
+    output(&x);
+    manager(&x);
+    drain_app(&b);
+    assert(b.last == child && b.scrolls == 6 && b.moves == 6 &&
+           b.pointer.action == N2T_POINTER_ACTION_LEAVE);
     INPUT((&x), KEY_EVENT, key_event, 7, 0, N2T_KEY_ACTION_PRESS);
     output(&x);
     drain_app(&b);

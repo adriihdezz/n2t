@@ -140,7 +140,7 @@ static bool draw_fields(void)
             }
         }
         const char *name = ui.mode == SECRET ? "Answer (hidden)" : i ? "Host" : "User";
-        if (label(2, y - 1, name, i == ui.focus ? ui.theme.base[14] : ui.theme.base[4]) ||
+        if (label(2, y - 1, name, i == ui.focus ? ui.theme.accent : ui.theme.fg) ||
             box(2, y, w - 4, ui.theme.status_bg)) return false;
         char mask[COLS];
         const char *visible = f->text + f->scroll;
@@ -151,7 +151,7 @@ static bool draw_fields(void)
             memset(mask, '*', count);
             visible = mask;
         } else count = n2t_utf8_fit(visible, len - f->scroll, width);
-        if (n2t_grid_span(&ui.draw, 3 * cw, y * ch, visible, count, ui.theme.fg))
+        if (n2t_grid_span(&ui.draw, 3 * cw, y * ch, visible, count, ui.theme.status_fg))
             return false;
         if (i == ui.focus && n2t_grid_fill(&ui.draw, (3 + col) * cw,
                                           y * ch, 2, ch, ui.theme.cursor)) return false;
@@ -160,10 +160,10 @@ static bool draw_fields(void)
     const char *hint = "Esc   Cancel";
     if (ui.mode == LOGIN) hint = "Tab   Next field     Enter   Connect";
     if (ui.top + PAGE < ui.lines) hint = more;
-    if (label(2, 13, ui.error ? ui.error : hint, ui.error ? ui.theme.base[8] : ui.theme.base[4]) ||
-        (ui.mode != NOTICE && (box(w - 25, 12, 10, ui.theme.status_bg) ||
+    if (label(2, 13, ui.error ? ui.error : hint, ui.error ? ui.theme.base[8] : ui.theme.fg) ||
+        (ui.mode != NOTICE && (box(w - 25, 12, 10, ui.theme.selection) ||
          label(w - 23, 12, "Cancel", ui.theme.fg))) ||
-        box(w - 13, 12, 11, ui.theme.base[14]) ||
+        box(w - 13, 12, 11, ui.theme.accent) ||
         label(w - 11, 12, action[ui.mode], ui.theme.bg))
         return false;
     return true;
@@ -174,15 +174,10 @@ static bool draw(n2t_confirm_result *result)
     int w = ui.cols, cw = ui.grid.cw, ch = ui.grid.ch;
     const char *head[] = {"Connect over SSH", "SSH authentication",
                           "SSH confirmation", "SSH notice"};
+    n2t_ui_begin(&ui.popup, &ui.draw, w * cw, ROWS * ch);
     int columns = w - 2;
-    if (ui.mode == CONFIRM) {
-        n2t_ui_begin(&ui.popup, &ui.draw, w * cw, ROWS * ch);
-        columns = w - (16 + cw - 1) / cw;
-    } else {
-        n2t_draw_builder_reset(&ui.draw);
-        if (n2t_draw_builder_clear(&ui.draw, &(n2t_draw_clear){ui.theme.selection}) ||
-            label(2, 1, head[ui.mode], ui.theme.base[14])) return false;
-    }
+    if (ui.mode == CONFIRM) columns = w - (16 + cw - 1) / cw;
+    else if (label(2, 1, head[ui.mode], ui.theme.accent)) return false;
 
     char *page = ui.page;
     ui.lines = 0;
@@ -215,8 +210,8 @@ static bool draw(n2t_confirm_result *result)
         for (int i = ui.lines - ui.top; i <= PAGE; ++i) *page++ = '\n';
         strcpy(page, ui.top + PAGE < ui.lines ? more : "");
         *result = n2t_ui_confirm_modal(&ui.popup, head[CONFIRM], ui.page, ui.yes);
-        if (n2t_ui_end(&ui.popup)) return false;
     } else if (!draw_fields()) return false;
+    if (n2t_ui_end(&ui.popup)) return false;
     n2t_bytes data;
     return !n2t_draw_builder_finish(&ui.draw, &data) &&
            !n2t_gui_renderer_apply_draw_list(ui.gui, 1, data.data, data.len) &&
@@ -317,11 +312,8 @@ cancel:
     return false;
 }
 
-static bool start(SDL_Window *window, SDL_Renderer *renderer)
+static bool start(SDL_Window *window, SDL_Renderer *renderer, const char *path, float size)
 {
-    const char *path = NULL;
-    float size = 16;
-    if (!n2t_gui_terminal_font(&path, &size)) return false;
     ui.gui = n2t_gui_renderer_create(renderer, path, size, &ui.theme);
     if (!ui.gui || n2t_draw_builder_init(&ui.draw)) return false;
     if (!SDL_SetRenderLogicalPresentation(renderer, ui.cols * ui.grid.cw, ROWS * ui.grid.ch,
@@ -337,8 +329,8 @@ static bool start(SDL_Window *window, SDL_Renderer *renderer)
         SDL_DestroyProperties(props);
         if (!ok) return false;
     }
+    n2t_ui_init(&ui.popup, &ui.theme, ui.grid.cw, ui.grid.ch);
     if (ui.mode == CONFIRM) {
-        n2t_ui_init(&ui.popup, &ui.theme, ui.grid.cw, ui.grid.ch);
         ui.page = malloc(strlen(ui.prompt) + PAGE + 1 + sizeof more);
         if (!ui.page) return false;
     }
@@ -390,6 +382,9 @@ int main(int argc, char **argv)
 #endif
     SDL_SetHintWithPriority(SDL_HINT_EVENT_LOGGING, "0", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_IME_IMPLEMENTED_UI, "composition,candidates", SDL_HINT_OVERRIDE);
+    const char *path = NULL;
+    float size = N2T_GUI_DEFAULT_FONT_SIZE;
+    if (!n2t_gui_terminal_font(&path, &size)) return fatal("invalid font settings");
     if (!SDL_Init(SDL_INIT_VIDEO)) return fatal("video initialization failed");
     if (!strcmp(SDL_GetCurrentVideoDriver(), "x11")) SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     const char *title[] = {"n2t  ·  Connect", "n2t  ·  SSH authentication",
@@ -397,15 +392,22 @@ int main(int argc, char **argv)
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
     // Wayland's software renderer can clip the first frame to the initial window size.
-    ui.grid = n2t_grid_env();
+    ui.grid.cw = n2t_grid_dimension(getenv("N2T_TERM_CELL_W"));
+    ui.grid.ch = n2t_grid_dimension(getenv("N2T_TERM_CELL_H"));
+    if ((!ui.grid.cw || !ui.grid.ch) &&
+        !n2t_gui_measure_font(path, size, &ui.grid.cw, &ui.grid.ch))
+        ui.grid = n2t_grid_env();
     ui.theme = n2t_theme_env();
     SDL_Rect bounds;
     bool ok = SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &bounds);
-    if (ok) ui.cols = SDL_min(COLS, (bounds.w - 24) / ui.grid.cw);
-    ok = ok && ui.cols >= 40 && ROWS * ui.grid.ch <= bounds.h &&
-         SDL_CreateWindowAndRenderer(title[ui.mode], ui.cols * ui.grid.cw, ROWS * ui.grid.ch,
-                                     SDL_WINDOW_HIDDEN, &window, &renderer) &&
-         start(window, renderer);
+    if (ok) {
+        ui.cols = SDL_clamp((bounds.w - 24) / ui.grid.cw, 40, COLS);
+        int w = ui.cols * ui.grid.cw, h = ROWS * ui.grid.ch;
+        float scale = SDL_min(1.0f, SDL_min((bounds.w - 24) / (float)w, bounds.h / (float)h));
+        ok = scale > 0 && SDL_CreateWindowAndRenderer(title[ui.mode], w * scale, h * scale,
+                                                      SDL_WINDOW_HIDDEN, &window, &renderer) &&
+             start(window, renderer, path, size);
+    }
     if (ok) {
         ok = answer();
         if (!ok) n2t_log_msg(N2T_LOG_ERROR, "response write failed");

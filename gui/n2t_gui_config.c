@@ -26,7 +26,7 @@ int n2t_gui_config_defaults(n2t_gui_config *cfg)
 {
     *cfg = (n2t_gui_config){
         .resize_policy = N2T_RESIZE_POLICY_ACTIVE_CLIENT,
-        .width = 1280, .height = 800, .font_size = 29.0f,
+        .width = 1280, .height = 800, .font_size = N2T_GUI_DEFAULT_FONT_SIZE,
         .title = strdup("n2t"),
         .theme = n2t_theme_env(),
     };

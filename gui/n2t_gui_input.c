@@ -92,7 +92,7 @@ static uint32_t pixel_size(Sint32 size, float scale)
 }
 
 bool n2t_gui_translate_event(const SDL_Event *ev, float content_scale,
-                             n2t_gui_mapped_event *out)
+                             float *wayland_pinch, n2t_gui_mapped_event *out)
 {
     if (!out) return false;
     *out = (n2t_gui_mapped_event){0};
@@ -173,12 +173,28 @@ bool n2t_gui_translate_event(const SDL_Event *ev, float content_scale,
         break;
     }
 #if SDL_VERSION_ATLEAST(3, 4, 0)
+    case SDL_EVENT_PINCH_BEGIN:
+    case SDL_EVENT_PINCH_END: {
+        bool begin = ev->type == SDL_EVENT_PINCH_BEGIN;
+        if (wayland_pinch) {
+            if (!begin && !*wayland_pinch) return false;
+            *wayland_pinch = begin ? 1 : 0;
+        }
+        out->opcode = N2T_OP_SCROLL_EVENT;
+        out->scroll.modifiers = N2T_MOD_CTRL | (begin ? N2T_SCROLL_PINCH_BEGIN : N2T_SCROLL_PINCH_END);
+        break;
+    }
     case SDL_EVENT_PINCH_UPDATE: {
         float scale = ev->pinch.scale;
-        if (!isfinite(scale) || scale <= 0.0f || scale == 1.0f) return false;
+        if (!isfinite(scale) || scale <= 0) return false;
+        /* SDL 3.4 Wayland forwards absolute scale since gesture begin. */
+        float previous = wayland_pinch ? *wayland_pinch : 1;
+        if (!previous || scale == previous) return false;
+        if (wayland_pinch) *wayland_pinch = scale;
         out->opcode = N2T_OP_SCROLL_EVENT;
-        out->scroll.dy = logf(scale) / logf(1.15f);
-        out->scroll.modifiers = N2T_MOD_CTRL;
+        out->scroll.dy = wayland_pinch ? log((double)scale / previous) / log(1.15)
+                                       : logf(scale) / logf(1.15f);
+        out->scroll.modifiers = N2T_MOD_CTRL | N2T_SCROLL_PINCH_UPDATE;
         break;
     }
 #endif
@@ -193,6 +209,7 @@ bool n2t_gui_translate_event(const SDL_Event *ev, float content_scale,
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (wayland_pinch && ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) *wayland_pinch = 0;
         out->opcode = N2T_OP_FOCUS_EVENT;
         out->focus.focused = ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         break;

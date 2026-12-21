@@ -280,16 +280,28 @@ separately. Xvfb readback excludes physical display latency.
 ## Local GPU link and key response
 
 [smoke-gpu.sh](smoke-gpu.sh) runs a private server, Wayland bridge and
-offscreen GLES viewer at 1920×1080. It needs SDL3 development files and
-compatible EGL devices for DMA-BUF sharing. On the Intel/Mesa test host
+offscreen GLES viewer at 1920×1080. It needs SDL3 and Wayland client development
+files and compatible EGL devices for DMA-BUF sharing. On the Intel/Mesa test host
 we set `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json`
 in the environment. The smoke test checks changing pixels without bridge
 readbacks, the first marker seen by a late read-only viewer on a paused image,
 raster delivery during motion and a fresh GPU activation after disconnect.
-The join includes a one-second bridge stall and a failed read. The test
-then simulates texture allocation failure, fails one viewer import and
-drops one release. Each fault must
-trigger bridge readback, changing viewer pixels and a fresh GPU activation.
+The bridge stays stopped for one second after the writer observes GPU socket
+revocation. Neither viewer may upload a raster before the injected read failure.
+Both viewers check all 1920×1080 content pixels on repair and after adding a
+257×301 subsurface, changing a 7×13 inset and removing the subsurface. One
+viewer rejects the first partial upload. Any redraw before retry must retain
+the previous image, and the retry must succeed before the next change.
+The resumed viewer also checks the first uploaded image. Expected frame IDs
+come from Wayland buffer attachments. The comparisons exclude the waiting
+screen and any empty root drawn before the first upload.
+Blue and the low seven bits of green encode the 15-bit frame ID. Red tracks
+F4 independently and must match on the first resumed frame.
+The test simulates texture allocation failure, a rejected viewer import, a failed
+release send, one `GL_CONTEXT_LOST_KHR` after the bridge copy and a lost
+release acknowledgement. The real context stays usable for readback.
+Each fault must trigger bridge readback and changing raster frames that
+respond to F4. The new marker color must survive GPU reactivation.
 The `--keys` build omits fault injection. To exercise NVIDIA on a hybrid
 host with the corresponding GLVND file, set
 `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json`

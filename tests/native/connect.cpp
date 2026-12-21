@@ -2,13 +2,14 @@
 #define ssh_tests ordinary_ssh_tests
 #include "ssh_cli.cpp"
 #undef ssh_tests
+#include "../../gui/n2t_gui_defaults.h"
 #include <SDL3/SDL.h>
 #include <fcntl.h>
 #include <sstream>
 
 namespace smoke
 {
-static void dialog(Process &p, const string &name)
+static void dialog(Process &p, const string &name, unsigned accent = overview_accent)
 {
     wait_for(
         [&] {
@@ -22,12 +23,8 @@ static void dialog(Process &p, const string &name)
                    attr.map_state == IsViewable;
         },
         name);
-    if (name == "Connect" || name.rfind("SSH ", 0) == 0) {
-        wait_for([] {
-            auto color = capture(only_window(), 672, 242, 1, 1).front();
-            return color == 0xd3869b || color == 0x282828;
-        }, "initial action button");
-    }
+    wait_for([&] { return pixels(name == "SSH confirmation" ? 0x282828 : accent) > 100; },
+             "initial dialog frame");
     focus(only_window());
     sleep_for(100ms);
 }
@@ -47,9 +44,69 @@ static void paste(const string &text)
     serve();
 }
 
+static void appearance()
+{
+    Fixture f;
+    f.env["N2T_THEME"] = "accent=00ff00ff,bg=112233ff";
+    std::istringstream metrics(run({build / "n2t-gui", "--measure-font"}, f.env, f.cwd).out);
+    int cw, ch;
+    CHECK(metrics >> cw >> ch);
+    auto title = [&] {
+        Process p({build / "n2t-connect", "--login"}, f.env, f.cwd);
+        dialog(p, "Connect", green);
+        auto w = only_window();
+        XWindowAttributes attr{};
+        CHECK(XGetWindowAttributes(display, w, &attr) && attr.height == 15 * ch);
+        auto image = capture(w, 0, ch, 20 * cw, ch);
+        CHECK(image.front() == 0x112233);
+        CHECK(std::any_of(image.begin(), image.end(), [&](auto c) { return c != image.front(); }));
+        tap(XK_Escape);
+        CHECK(p.wait() == 0);
+        return image;
+    };
+    auto standalone = title();
+    f.env["N2T_TERM_CELL_W"] = to_string(cw);
+    f.env["N2T_TERM_CELL_H"] = to_string(ch);
+    CHECK(title() == standalone);
+    f.env["N2T_TERM_FONT_SIZE"] = to_string(N2T_GUI_DEFAULT_FONT_SIZE);
+    CHECK(title() == standalone);
+    f.env["N2T_TERM_FONT_PATH"] = "monospace";
+    f.env["N2T_TERM_FONT_SIZE"] = "16";
+    CHECK(title() != standalone);
+}
+
+static void scaled_login()
+{
+    Fixture f;
+    // 80 by 15 cells make a square taller than the test display.
+    f.env["N2T_TERM_CELL_W"] = "12";
+    f.env["N2T_TERM_CELL_H"] = "64";
+    Process p({build / "n2t-connect", "--login"}, f.env, f.cwd);
+    dialog(p, "Connect");
+    XWindowAttributes attr{};
+    CHECK(XGetWindowAttributes(display, only_window(), &attr));
+    CHECK(attr.width == attr.height && attr.height == DisplayHeight(display, DefaultScreen(display)));
+    // Click Cancel at column 60, row 12.5 in logical coordinates.
+    CHECK(XTestFakeMotionEvent(display, -1, attr.x + attr.width * 3 / 4,
+                               attr.y + attr.height * 5 / 6, 0));
+    CHECK(XTestFakeButtonEvent(display, 1, True, 0));
+    CHECK(XTestFakeButtonEvent(display, 1, False, 0));
+    XSync(display, False);
+    CHECK(p.wait() == 0);
+}
+
+static void compact_grid(Fixture &f)
+{
+    f.env["N2T_TERM_CELL_W"] = "10";
+    f.env["N2T_TERM_CELL_H"] = "20";
+    f.env["N2T_TERM_FONT_SIZE"] = "16";
+}
+
 static void login()
 {
     Fixture f;
+    compact_grid(f);
+    f.env["N2T_THEME"] = "bg=ffffffff,fg=000000ff,status_bg=000000ff,status_fg=ffffffff";
     auto output = f.root / "login";
     int fd = open(output.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     CHECK(fd >= 0);
@@ -63,11 +120,15 @@ static void login()
     XClearArea(display, w, 300, 260, 80, 20, False);
     focus(w);
     wait_for([&] { return capture(w, 300, 260, 80, 20) == footer; }, "footer after focus");
+    type("a");
+    wait_for([&] {
+        auto typed = capture(w, 32, 80, 8, 20);
+        return std::any_of(typed.begin(), typed.end(), [](auto c) { return c != 0; });
+    }, "text on field background");
     XResizeWindow(display, w, 800, 400);
     XFlush(display);
-    wait_for([] { return capture(only_window(), 675, 325, 1, 1).front() == 0xd3869b; },
+    wait_for([] { return capture(only_window(), 675, 325, 1, 1).front() == overview_accent; },
              "resized Connect button");
-    type("a");
     paste("ñ");
     type("b");
     tap(XK_Tab);
@@ -107,6 +168,8 @@ static void login()
 static void prompt(string mode, string name, int status, string output, char shortcut = 0)
 {
     Fixture f;
+    compact_grid(f);
+    f.env["N2T_THEME"] = "cursor=00ff00ff";
     if (!mode.empty())
         f.env["SSH_ASKPASS_PROMPT"] = mode;
     int fd[2];
@@ -123,7 +186,7 @@ static void prompt(string mode, string name, int status, string output, char sho
             return capture(only_window(), 3 * 10, 10 * 20, 74 * 10, 20);
         };
         // X11 maps the window before SDL presents the first frame.
-        wait_for([&] { return field().front() == 0xd4be98; }, "password cursor");
+        wait_for([&] { return field().front() == green; }, "password cursor");
         auto empty = field();
         type("iiii");
         auto masked = field();
@@ -331,6 +394,8 @@ void ssh_tests()
 {
     CHECK(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11", SDL_HINT_OVERRIDE));
     CHECK(SDL_Init(SDL_INIT_VIDEO));
+    test("GUI font metrics and theme", appearance);
+    test("scaled login", scaled_login);
     test("editable invalid login", login);
     test("masked askpass", [] { prompt("", "SSH authentication", 0, "añbw\n"); });
     SDL_Quit();

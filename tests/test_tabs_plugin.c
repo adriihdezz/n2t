@@ -6,6 +6,7 @@
 #include "n2t_scene.h"
 #include "n2t_utf8.h"
 #include <assert.h>
+#include "badge.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -20,9 +21,10 @@
 #include <unistd.h>
 
 #define check_strip(state, width, ...) \
-    verify_strip(state, width, 0x262522ff, (const char *[]){__VA_ARGS__, NULL})
+    verify_strip(state, width, 0x262522ff, n2t_theme_env().tab_fg, (const char *[]){__VA_ARGS__, NULL})
 
-static void verify_strip(tabs_state *s, int width, uint32_t active, const char **labels)
+static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t badge_fg,
+                         const char **labels)
 {
     n2t_draw_builder draw;
     n2t_bytes payload;
@@ -32,8 +34,12 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, const char *
     assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
     n2t_draw_command c;
     int right = 0, accents = 0, markers = 0, badges = 0, borders = 0, separators = 0;
-    int active_x = -1, active_w = 0;
+    int active_x = -1, active_w = 0, badge_end = 0;
+    n2t_draw_clip_push clip = {0};
+    n2t_theme theme = n2t_theme_env();
     while (n2t_draw_iter_next(&it, &c) > 0) {
+        if (c.header.opcode == N2T_DRAW_CLIP_PUSH)
+            clip = c.body.clip_push;
         if (c.header.opcode == N2T_DRAW_FILL_RECT) {
             n2t_draw_fill_rect r = c.body.fill_rect;
             assert(r.x >= 0 && r.x + r.w <= (unsigned)width);
@@ -50,7 +56,8 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, const char *
                 assert(r.w == 1);
                 separators++;
             } else if (r.color == s->origin.color) {
-                assert(!r.x && r.w == strlen(labels[0]) * 15 + (width == 136 ? 10 : 20));
+                assert(!r.x);
+                badge_end = r.w;
                 badges++;
             } else if (r.color != N2T_ORIGIN_RO_COLOR) {
                 assert(r.color == 0x161615ff && r.w == (unsigned)width);
@@ -60,19 +67,29 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, const char *
                 markers++;
             }
         }
-        if (c.header.opcode != N2T_DRAW_TEXT_RUN) continue;
-        n2t_draw_text_run t = c.body.text_run;
+        /* TEXT_RUN uses viewer metrics and can disappear inside a smaller producer clip. */
+        assert(c.header.opcode != N2T_DRAW_TEXT_RUN);
+        if (c.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+        char label[sizeof s->origin.label];
+        n2t_draw_text_run t = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), label);
+        assert(it.depth == 1 && clip.x == t.x && clip.y == t.y && (int)clip.h == n2t_grid_env().ch);
+        if (badge_end) {
+            assert(clip.x == (width <= 136 ? 5 : 10));
+            assert(2 * clip.x + (int)clip.w == badge_end && t.color == badge_fg);
+            assert((int)clip.w == n2t_utf8_width(t.text.data, t.text.len) * 15);
+            badge_end = 0;
+        }
         const char *expected = *labels++;
         assert(expected && t.text.len == strlen(expected));
         assert(!memcmp(t.text.data, expected, t.text.len));
         assert(t.x >= right);
         right = t.x + n2t_utf8_width(t.text.data, t.text.len) * 15;
-        assert(right <= width);
+        assert(right <= width && right <= clip.x + (int)clip.w);
         if (!strcmp(expected, "◆")) assert(t.color == 0xa9b665ff);
-        else if (!strcmp(expected, "[RO]")) assert(--markers == 0);
+        else if (!strcmp(expected, "[RO]")) assert(--markers == 0 && t.color == badge_fg);
         else if (*expected >= '1' && *expected <= '9')
             assert(t.color == (t.x >= active_x && t.x < active_x + active_w ?
-                               0xf5eedbff : 0x928374ff));
+                               theme.tab_fg : 0x928374ff));
     }
     assert(!*labels && !markers && accents == 1 && borders == 1);
     assert(badges == (s->origin.kind != N2T_ORIGIN_LOCAL || s->origin.read_only));
@@ -167,7 +184,7 @@ static void unit(void)
     assert(s.origin.color == 0x237A57FF);
     check_strip(&s, 900, "1 work", "2 abcdefghij界long", "◆", "3 work", "◆");
     assert(!setenv("N2T_THEME", "tab_active=4b5f9bff", 1));
-    verify_strip(&s, 900, 0x4b5f9bff,
+    verify_strip(&s, 900, 0x4b5f9bff, n2t_theme_env().tab_fg,
                  (const char *[]){"1 work", "2 abcdefghij界long", "◆", "3 work", "◆", NULL});
     assert(!unsetenv("N2T_THEME"));
     s.origin.read_only = true;
@@ -192,6 +209,18 @@ static void unit(void)
     strcpy(s.rows[2].name, "界界界界界界界界界界");
     check_strip(&s, 250, "TCP", "3 界", "[RO]", "◆");
     check_strip(&s, 136, "TCP", "[RO]", "◆");
+    s.origin = n2t_origin_parse("ssh://user@long.example.org", true);
+    assert(!setenv("N2T_THEME", "base07=000000ff,tab_active=ffffffff", 1));
+    verify_strip(&s, 250, 0xffffffff, n2t_theme_gogh().tab_fg,
+                 (const char *[]){"SSH", "3 界", "[RO]", "◆", NULL});
+    assert(!setenv("N2T_THEME", "tab_fg=fedcbaff", 1));
+    check_strip(&s, 250, "SSH", "3 界", "[RO]", "◆");
+    check_strip(&s, 115, "S…", "[RO]", "◆");
+    s.origin = n2t_origin_parse("wss://dev", true);
+    check_strip(&s, 115, "W…", "[RO]", "◆");
+    strcpy(s.origin.label, "界éé");
+    check_strip(&s, 136, "界…", "[RO]", "◆");
+    assert(!unsetenv("N2T_THEME"));
     s.origin.read_only = false;
     assert(!tabs_direction(&s, 0, "right", true, &g, &col) && !tabs_writable(&s, 0));
     assert(!tabs_modal(&s, 0, "stop") && !s.prompt.session);
@@ -375,9 +404,12 @@ static void visible(n2t_client *output, tabs_id id, bool require_strip)
         while (n2t_draw_iter_next(&it, &c) > 0) {
             if (c.header.opcode == N2T_DRAW_FILL_RECT && c.body.fill_rect.color == id.session)
                 app_seen = true;
-            if (c.header.opcode == N2T_DRAW_TEXT_RUN && c.body.text_run.color == 0xa9b665ff &&
-                c.body.text_run.text.len == 3 && !memcmp(c.body.text_run.text.data, "◆", 3))
-                strip_seen = true;
+            if (c.header.opcode == N2T_DRAW_CELL_GRID_DELTA) {
+                char label[sizeof(((n2t_origin *)0)->label)];
+                n2t_draw_text_run t = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), label);
+                if (t.color == 0xa9b665ff && t.text.len == 3 && !memcmp(label, "◆", 3))
+                    strip_seen = true;
+            }
         }
     }
 }
@@ -674,8 +706,13 @@ static void wait_label(n2t_client *output, const char *label)
         n2t_draw_command c;
         assert(!n2t_draw_iter_init(&it, data.data, data.len));
         while (n2t_draw_iter_next(&it, &c) > 0) {
-            if (c.header.opcode != N2T_DRAW_TEXT_RUN) continue;
-            n2t_string text = c.body.text_run.text;
+            char badge[sizeof(((n2t_origin *)0)->label)];
+            n2t_string text;
+            if (c.header.opcode == N2T_DRAW_CELL_GRID_DELTA)
+                text = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), badge).text;
+            else if (c.header.opcode == N2T_DRAW_TEXT_RUN)
+                text = c.body.text_run.text;
+            else continue;
             if (text.len == strlen(label) && !memcmp(text.data, label, text.len)) {
                 next(output, N2T_OP_FRAME_COMMIT);
                 assert(!n2t_client_flush(output, 5000));
@@ -1097,6 +1134,10 @@ static void test_pointer_tabs(void)
     strcpy(s.rows[0].name, "work");
     strcpy(s.rows[1].name, "helium");
     strcpy(s.rows[2].name, "dev");
+    n2t_pointer_event press_badge = {.x = 39, .button = 1, .action = N2T_POINTER_ACTION_PRESS};
+    assert(!tabs_pointer(&s, 115, &press_badge) && !s.pressing);
+    press_badge.x++;
+    assert(!tabs_pointer(&s, 115, &press_badge) && s.pressing && tabs_same(s.drag_id, a));
     n2t_pointer_event drag = {.x = 180, .button = 1, .action = N2T_POINTER_ACTION_PRESS};
     assert(!tabs_pointer(&s, 900, &drag));
     drag.action = N2T_POINTER_ACTION_MOVE;

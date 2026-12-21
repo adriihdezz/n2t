@@ -46,6 +46,7 @@ struct n2t_client {
     n2t_transport *transport;
     n2t_client_info info;
     n2t_frame_reader rx;
+    uint64_t received_bytes;
     n2t_frame_writer tx;
     n2t_buf wire, fragments, draw, prefix;
     uint32_t gpu_target, gpu_id;
@@ -71,6 +72,11 @@ int n2t_client_write_fd(const n2t_client *c)
 }
 
 bool n2t_client_want_write(const n2t_client *c) { return c && (c->tx.buf.len || c->first); }
+
+uint64_t n2t_client_received_bytes(const n2t_client *c)
+{
+    return c->received_bytes;
+}
 
 const n2t_client_info *n2t_client_get_info(const n2t_client *c)
 {
@@ -788,6 +794,7 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **payload,
     if (rc <= 0) return rc;
     rc = n2t_frame_reader_pop(&c->rx, h, payload, len);
     if (rc != 1) return rc;
+    c->received_bytes += N2T_HEADER_SIZE + *len;
     if (c->gpu_id || h->opcode == N2T_OP_GPU_READY) {
         n2t_gpu_ready ready;
         if (h->opcode != N2T_OP_GPU_READY || h->target_id != c->gpu_target ||

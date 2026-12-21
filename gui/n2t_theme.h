@@ -1,6 +1,7 @@
 #ifndef N2T_THEME_H
 #define N2T_THEME_H
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +58,27 @@ static inline n2t_theme n2t_theme_gogh(void)
     } };
     n2t_theme_apply_base(&t);
     return t;
+}
+
+static inline double n2t_linear_channel(uint32_t channel)
+{
+    double c = (channel & 255) / 255.0;
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+static inline double n2t_luminance(uint32_t color)
+{
+    return 0.2126 * n2t_linear_channel(color >> 24) +
+           0.7152 * n2t_linear_channel(color >> 16) +
+           0.0722 * n2t_linear_channel(color >> 8);
+}
+
+static inline uint32_t n2t_badge_fg(uint32_t fg, uint32_t bg)
+{
+    /* All origin and read-only fills are dark and support 4.5:1 with Gogh tab text. */
+    if ((fg & 255) == 255 && n2t_luminance(fg) + 0.05 >= 4.5 * (n2t_luminance(bg) + 0.05))
+        return fg;
+    return n2t_theme_gogh().tab_fg;
 }
 
 static inline n2t_theme n2t_theme_parse(const char *s)

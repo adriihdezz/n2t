@@ -414,7 +414,7 @@ static int draw_prompt(const n2t_picker *p, n2t_draw_builder *b)
         before -= cells;
     }
     unsigned cursor_x = bar.x + before * cw;
-    TRY(write_run(&bar, p->query + start, strlen(p->query + start), p->theme.fg));
+    TRY(write_run(&bar, p->query + start, strlen(p->query + start), p->theme.status_fg));
     return rect(b, cursor_x, 0, cw > 1 ? 2 : 1, ch, p->theme.cursor);
 }
 

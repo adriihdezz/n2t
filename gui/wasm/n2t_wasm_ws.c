@@ -34,6 +34,7 @@ int n2t_wasm_ws_ready(n2t_client *client)
 struct n2t_client {
     EMSCRIPTEN_WEBSOCKET_T socket;
     n2t_frame_reader rx;
+    uint64_t received_bytes;
     n2t_frame_writer tx;
     n2t_client_info info;
     double deadline;
@@ -90,6 +91,7 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **p, size_
 {
     *fd = -1;
     int rc = n2t_frame_reader_pop(&c->rx, h, p, len);
+    if (rc == 1) c->received_bytes += N2T_HEADER_SIZE + *len;
     if (rc == 1 && ((h->flags & N2T_FLAG_HAS_FD) || *len > c->info.max_payload_len))
         return -EPROTO;
     return rc;
@@ -179,6 +181,11 @@ int n2t_wasm_ws_ready(n2t_client *c)
 #define SEND(op, type, msg) \
     uint8_t buf[32]; \
     return queue(c, N2T_OP_##op, id, buf, n2t_encode_##type(buf, sizeof buf, msg))
+
+uint64_t n2t_client_received_bytes(const n2t_client *c)
+{
+    return c->received_bytes;
+}
 
 const n2t_client_info *n2t_client_get_info(const n2t_client *c)
 {

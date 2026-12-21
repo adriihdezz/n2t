@@ -83,7 +83,7 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t root_surface_id, int 
                              int viewport_h);
 
 typedef struct {
-    char fps[32], frame[32], ping[32], input[32];
+    char fps[32], frame[32], ping[32], input[32], rx[32];
 } n2t_gui_stats;
 
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */

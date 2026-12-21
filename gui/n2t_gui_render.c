@@ -80,7 +80,7 @@ typedef struct n2t_gui_surface {
 #endif
     child *children;
     cursor *cursors;
-    bool drawing, has_pending_list, has_retry_list;
+    bool drawing, has_list, has_pending_list, has_retry_list;
     struct n2t_gui_surface *next;
 } surface;
 
@@ -98,6 +98,7 @@ struct n2t_gui_renderer {
     bool trace_present;
 #endif
     SDL_Texture *canvas;
+    bool has_content;
     n2t_theme theme;
     bool ttf;
     TTF_Font *font, *bold, *italic, *bold_italic;
@@ -713,6 +714,7 @@ static void commit_draw_lists(surface *s)
 {
     if (!s->has_pending_list) return;
     replace_list(&s->list, &s->pending_list);
+    s->has_list = true;
     s->has_pending_list = false;
 }
 
@@ -1019,6 +1021,7 @@ static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool rep
     s->retry_pixels = NULL;
     if (s->has_retry_list) {
         replace_list(&s->list, &s->retry_list);
+        s->has_list = true;
         s->has_retry_list = false;
     }
     return true;
@@ -1536,6 +1539,9 @@ static bool commands(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect boun
         }
         SDL_Rect clip = clips[it.depth];
         if (!clip.w) continue;
+        if (cmd.header.opcode != N2T_DRAW_CLIP_PUSH && cmd.header.opcode != N2T_DRAW_CLIP_POP &&
+            cmd.header.opcode != N2T_DRAW_BLIT_SURFACE)
+            r->has_content = true;
         bool ok;
         switch (cmd.header.opcode) {
         case N2T_DRAW_CLIP_PUSH:
@@ -1657,9 +1663,12 @@ static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Re
     if (ok && !f->overlay) {
         if (s->cursors) f->cursors = true;
         if (s->texture) {
+            f->r->has_content = true;
             SDL_FRect dst = {(float)ox, (float)oy, s->texture->w, s->texture->h};
             ok = SDL_RenderTexture(out, s->texture, NULL, &dst);
         }
+        /* An explicit empty DRAW_LIST publishes a cleared layer. */
+        if (s->has_list && !s->list.len) f->r->has_content = true;
         if (ok && s->list.len) ok = commands(f, s, ox, oy, bounds, depth);
     }
     for (child *c = s->children; ok && c; c = c->next) {
@@ -1748,17 +1757,47 @@ int n2t_gui_renderer_fixed(n2t_gui_renderer *r, uint32_t id, SDL_Rect rect, int 
     return SDL_SetRenderDrawColorFloat(out, c.r, c.g, c.b, c.a) && ok ? 0 : -EIO;
 }
 
-static int waiting(SDL_Renderer *r, n2t_theme theme, int w, int h, const char *status)
+static bool viewer_text(n2t_gui_renderer *r, SDL_Rect clip, int x, int y, const char *text,
+                        uint32_t fg)
 {
-    int scale = w >= 480 && h >= 120 ? 2 : 1;
-    int x = (w / scale - (int)strlen(status) * 8) / 2;
-    int y = h / scale / 2;
-    bool ok = color(r, theme.bg) && SDL_RenderClear(r) &&
-              SDL_SetRenderScale(r, scale, scale) && color(r, theme.accent) &&
-              SDL_RenderDebugText(r, x, y - 14, "n2t") && color(r, theme.fg) &&
-              SDL_RenderDebugText(r, x, y + 4, status);
-    if (!SDL_SetRenderScale(r, 1, 1) || !ok) return -EIO;
-    return 0;
+    n2t_draw_text_run run = {.color = fg, .text = {text, (uint32_t)strlen(text)}};
+    return text_run(r, run, x, y, clip);
+}
+
+static int waiting(n2t_gui_renderer *r, int w, int h, const char *status)
+{
+    SDL_Rect bounds = {0, 0, w, h};
+    int ch = r->grid.ch;
+    int cols = n2t_utf8_width(status, strlen(status));
+    int x = cols > w / r->grid.cw ? 0 : (w - cols * r->grid.cw) / 2;
+    int step = ch + ch / 2;
+    if (h < ch + step) step = 0;
+    int y = SDL_max(0, (h - ch - step) / 2);
+    bool ok = color(r->sdl, r->theme.bg) && SDL_RenderClear(r->sdl) &&
+              SDL_SetRenderClipRect(r->sdl, &bounds) &&
+              (!step || viewer_text(r, bounds, x, y, "n2t", r->theme.accent)) &&
+              viewer_text(r, bounds, x, y + step, status, r->theme.fg);
+    return SDL_SetRenderClipRect(r->sdl, NULL) && ok ? 0 : -EIO;
+}
+
+static int draw_stats(n2t_gui_renderer *r, int w, int h, const n2t_gui_stats *stats)
+{
+    const char *rows[] = {stats->fps, stats->frame, stats->ping, stats->input, stats->rx};
+    int cols = 0;
+    for (size_t i = 0; i < SDL_arraysize(rows); ++i) {
+        int width = n2t_utf8_width(rows[i], strlen(rows[i]));
+        cols = SDL_max(cols, width);
+    }
+    int pad = r->grid.cw / 2;
+    int width = cols * r->grid.cw + 2 * pad;
+    int height = SDL_arraysize(rows) * r->grid.ch + 2 * pad;
+    SDL_Rect box = {SDL_max(0, w - width - pad), pad, width, height};
+    SDL_Rect clip = intersect((SDL_Rect){0, 0, w, h}, box.x, box.y, box.w, box.h);
+    bool ok = SDL_SetRenderClipRect(r->sdl, &clip) && fill(r->sdl, clip, r->theme.status_bg);
+    for (size_t i = 0; ok && i < SDL_arraysize(rows); ++i)
+        ok = viewer_text(r, clip, box.x + pad, box.y + pad + i * r->grid.ch,
+                         rows[i], r->theme.status_fg);
+    return SDL_SetRenderClipRect(r->sdl, NULL) && ok ? 0 : -EIO;
 }
 
 static int render_fitted(n2t_gui_renderer *r, uint32_t id, int w, int h)
@@ -1766,8 +1805,10 @@ static int render_fitted(n2t_gui_renderer *r, uint32_t id, int w, int h)
     if (!r || !id || w <= 0 || h <= 0) return -EINVAL;
     surface *s = lookup(r, id, false);
     if (s && (oversized(s->width, s->height) ||
-              exceeds_texture_limit(r->sdl, s->width, s->height)))
-        return waiting(r->sdl, r->theme, w, h, "Surface too large");
+              exceeds_texture_limit(r->sdl, s->width, s->height))) {
+        r->has_content = true;
+        return waiting(r, w, h, "Surface too large");
+    }
     int rc;
     if (s && s->width && (s->width != (uint32_t)w || s->height != (uint32_t)h)) {
         SDL_Rect rect = n2t_gui_fit_canvas(w, h, s->width, s->height);
@@ -1793,22 +1834,15 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
     SDL_Rect content = n2t_gui_content(w, h, origin);
     if (content.h) {
         if (!SDL_SetRenderViewport(out, &content)) return -EIO;
-        int rc = status ? waiting(out, r->theme, w, content.h, status) :
+        /* Count visible layers and embedded surfaces, but not cursor overlays. */
+        r->has_content = false;
+        int rc = status ? waiting(r, w, content.h, status) :
                  root ? render_fitted(r, root, w, content.h) : n2t_gui_renderer_desktop(r);
+        if (!rc && !status && !r->has_content)
+            rc = waiting(r, w, content.h, "Waiting for a frame...");
+        if (!rc && stats && *stats->fps) rc = draw_stats(r, w, content.h, stats);
         if (!SDL_SetRenderViewport(out, NULL)) return -EIO;
         if (rc) return rc;
-    }
-    if (stats && *stats->fps && content.h) {
-        int scale = w >= 480 && content.h >= 120 ? 2 : 1;
-        int x = SDL_max(0, w / scale - 136), y = content.y / scale + 4;
-        bool ok = SDL_SetRenderScale(out, scale, scale) &&
-                  fill(out, (SDL_Rect){x, y, 132, 40}, 0x101820ff) &&
-                  color(out, 0xffffffff) &&
-                  SDL_RenderDebugText(out, x + 6, y + 4, stats->fps) &&
-                  SDL_RenderDebugText(out, x + 6, y + 12, stats->frame) &&
-                  SDL_RenderDebugText(out, x + 6, y + 20, stats->ping) &&
-                  SDL_RenderDebugText(out, x + 6, y + 28, stats->input);
-        if (!SDL_SetRenderScale(out, 1, 1) || !ok) return -EIO;
     }
     /* Paint trusted pixels last, outside the destination viewport. */
     if (content.y) {

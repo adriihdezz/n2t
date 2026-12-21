@@ -418,7 +418,7 @@ static pid_t reap(pid_t group, int options, int *result) {
 static int loop(int signals) {
     uint32_t last = 0;
     for (;;) {
-        int rc;
+        int rc = 0;
         while (!quit && (rc = receive(0)) > 0) {}
         if (quit) return 0;
         if (rc < 0) return rc;

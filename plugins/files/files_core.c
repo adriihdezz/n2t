@@ -696,7 +696,7 @@ int n2t_files_render(n2t_files *files, n2t_draw_builder *draw, uint32_t raster_p
     TRY(n2t_grid_fill(draw, x, ch, 1, h - ch, files->theme.border));
     TRY(n2t_draw_builder_clip_push(draw, &(n2t_draw_clip_push){x, 0, w, h}));
     const char *title = item && item->depth ? item->label : files->list.label;
-    TRY(n2t_grid_text(draw, x + files->grid.cw, 0, title, files->theme.fg));
+    TRY(n2t_grid_text(draw, x + files->grid.cw, 0, title, files->theme.status_fg));
     TRY(n2t_grid_text(draw, x + files->grid.cw, ch, status, files->theme.fg));
     const char *line = files->text;
     for (uint32_t y = top; line && *line && y < h; y += ch) {

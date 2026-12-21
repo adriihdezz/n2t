@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "n2t_proto.h"
+#include "n2t_gui_defaults.h"
 #include "n2t_theme.h"
 
 typedef struct n2t_gui_config {

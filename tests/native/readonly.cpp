@@ -71,7 +71,7 @@ struct Traffic {
         case N2T_OP_CLIPBOARD_SET: {
             n2t_clipboard_set msg{};
             CHECK(n2t_decode_clipboard_set(&msg, data, size) == size);
-            clipboard |= string(msg.mime.data, msg.mime.len) == "text/plain" &&
+            clipboard |= string(msg.mime.data, msg.mime.len) == "text/plain;charset=utf-8" &&
                          string((const char *)msg.data.data, msg.data.len) == "allowed";
             inputs++;
             break;
@@ -166,7 +166,7 @@ exec tee "$HOME/input"
         CHECK(poll(&p, 1, 5000) == 1);
         proxies.push_back(std::make_unique<Proxy>(listener.fd, server));
         auto &peer = *proxies.back();
-        wait([&] { return peer.events.acks > 0; });
+        wait([&] { return peer.events.acks > 0 && windows().size() == before.size() + 1; });
         peer.window = new_window(before);
         return peer;
     }

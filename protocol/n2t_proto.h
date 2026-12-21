@@ -59,6 +59,7 @@ enum n2t_cap {
     N2T_CAP_VISIBILITY = 8388608,
     N2T_CAP_GPU_LINK = 16777216,
     N2T_CAP_GPU_REPAIR = 33554432,
+    N2T_CAP_SCROLL_GESTURES = 67108864,
 };
 
 enum n2t_pixel_format {
@@ -92,6 +93,15 @@ enum n2t_modifier {
     N2T_MODIFIER_CTRL = 2,
     N2T_MODIFIER_ALT = 4,
     N2T_MODIFIER_SUPER = 8,
+};
+
+enum n2t_scroll {
+    N2T_SCROLL_FINGER = 16,
+    N2T_SCROLL_STOP_X = 32,
+    N2T_SCROLL_STOP_Y = 64,
+    N2T_SCROLL_PINCH_BEGIN = 128,
+    N2T_SCROLL_PINCH_UPDATE = 256,
+    N2T_SCROLL_PINCH_END = 512,
 };
 
 enum n2t_cell_style {
