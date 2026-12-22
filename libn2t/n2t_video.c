@@ -115,6 +115,71 @@ int n2t_video_available(void)
     return 1;
 }
 
+static int parse_fd(const char *s)
+{
+    if (*s < '0' || *s > '9') return -1;
+    unsigned value = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9' || value > (unsigned)(INT_MAX - 9) / 10) return -1;
+        value = value * 10 + (unsigned)(*s - '0');
+    }
+    return (int)value;
+}
+
+static int cloexec_from_six(void)
+{
+#if defined(SYS_close_range) && !defined(N2T_VIDEO_NO_CLOSE_RANGE)
+    if (!syscall(SYS_close_range, 6u, ~0u, 0))
+        return 0;
+    if (errno != ENOSYS && errno != EPERM && errno != EINVAL)
+        return -1;
+#endif
+#ifdef SYS_getdents64
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+        char buf[4096];
+        for (;;) {
+            long n = syscall(SYS_getdents64, dir, buf, sizeof buf);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(dir);
+                return -1;
+            }
+            if (!n) break;
+            for (long off = 0; off < n;) {
+                if (n - off < 20) {
+                    close(dir);
+                    return -1;
+                }
+                unsigned short reclen;
+                memcpy(&reclen, buf + off + 16, sizeof reclen);
+                if (reclen < 20 || off + reclen > n) {
+                    close(dir);
+                    return -1;
+                }
+                const char *name = buf + off + 19;
+                if (memchr(name, 0, reclen - 19)) {
+                    int fd = parse_fd(name);
+                    if (fd >= 6 && fd != dir && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF) {
+                        close(dir);
+                        return -1;
+                    }
+                }
+                off += reclen;
+            }
+        }
+        close(dir);
+        return 0;
+    }
+#endif
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 1048576) return -1;
+    for (int fd = 6; fd < max; ++fd)
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF)
+            return -1;
+    return 0;
+}
+
 int n2t_video_reset(n2t_video *v)
 {
     shutdown_video(v);
@@ -150,14 +215,15 @@ int n2t_video_reset(n2t_video *v)
         int null = open("/dev/null", O_RDWR);
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent || null < 0 || dup2(null, 0) < 0 ||
             dup2(null, 1) < 0 || dup2(null, 2) < 0 || dup2(sock, VIDEO_SOCKET) < 0 ||
-            dup2(shm, VIDEO_MEMORY) < 0 || (exe != 5 && dup3(exe, 5, O_CLOEXEC) < 0))
-            _exit(126);
-#ifdef SYS_close_range
-        if (syscall(SYS_close_range, 6u, ~0u, 0))
+            dup2(shm, VIDEO_MEMORY) < 0 || (exe != 5 && dup3(exe, 5, O_CLOEXEC) < 0) ||
+            cloexec_from_six())
             _exit(126);
         /* /proc/self/exe still resolves to the helper for private $ORIGIN libraries. */
-        fexecve(5, (char *[]){"./n2t-video", NULL}, env);
+#if defined(SYS_execveat) && defined(AT_EMPTY_PATH)
+        syscall(SYS_execveat, 5, "", (char *[]){"./n2t-video", NULL}, env, AT_EMPTY_PATH);
+        if (errno == ENOSYS)
 #endif
+            fexecve(5, (char *[]){"./n2t-video", NULL}, env);
         _exit(127);
     }
     int pidfd = -1;

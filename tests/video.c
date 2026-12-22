@@ -71,7 +71,8 @@ int main(int argc, char **argv)
 {
     const char *base = strrchr(argv[0], '/');
     if (base && !strcmp(base, "/n2t-video")) {
-        if (getenv("N2T_VIDEO_DECODER") || getenv("VIDEO_TEST_SENTINEL") || fcntl(99, F_GETFD) >= 0 || fcntl(5, F_GETFD) >= 0) return 2;
+        if (getenv("N2T_VIDEO_DECODER") || getenv("VIDEO_TEST_SENTINEL") ||
+            fcntl(99, F_GETFD) >= 0 || fcntl(512, F_GETFD) >= 0 || fcntl(5, F_GETFD) >= 0) return 2;
         if (access("hang", F_OK)) raise(SIGSEGV);
         unsigned job[6];
         struct pollfd fd = {3, POLLIN, 0};
@@ -228,7 +229,7 @@ int main(int argc, char **argv)
         assert(n2t_video_decode(v, 128, 96, rgba, "bad", 3) < 0 || finish(v, &out, &len) == -1);
         assert(n2t_video_fd(v) == -1);
         assert(!unlink("n2t-video") && !link("check", "n2t-video"));
-        assert(dup2(0, 99) == 99 && !setenv("VIDEO_TEST_SENTINEL", "1", 1));
+        assert(dup2(0, 99) == 99 && dup2(0, 512) == 512 && !setenv("VIDEO_TEST_SENTINEL", "1", 1));
         assert(!close(creat("hang", 0600)));
         for (unsigned h = 64; h <= 68; h += 2) {
             assert(!n2t_video_reset(v));
@@ -255,6 +256,7 @@ int main(int argc, char **argv)
         assert(n2t_video_backend(queued) == UNKNOWN);
         n2t_video_stop(queued);
         close(99);
+        close(512);
     }
     n2t_video_stop(v);
     /* Observe without collecting a zombie on behalf of the library. */

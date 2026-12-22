@@ -585,7 +585,11 @@ test-video-gop: $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/n2t-video
 			END { if (n != 305) exit 1 }' types; \
 	done
 
-test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video $(TEST_DIR)/test_server $(BUILD_DIR)/video-test/check
+$(BUILD_DIR)/video-test/check-fallback: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_NO_CLOSE_RANGE -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid -o $@
+
+test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video $(TEST_DIR)/test_server $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video_color.c -o $(BUILD_DIR)/video-test/color $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
 	$(BUILD_DIR)/video-test/color
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
@@ -596,6 +600,9 @@ test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-v
 	(cd "$$dir" && ./test_server video && ./test_server feedback && ./test_server motion && ./test_server delayed && ./test_server invalid && ./test_server limited && \
 		export N2T_VIDEO_OVERLAP=1 && ./test_server overlap && ./test_server overlap-fail && \
 		./test_server overlap-timeout && ./check failures); \
+	unlink "$$dir/n2t-video"; rm -f "$$dir/hang"; cp $(BUILD_DIR)/video-test/n2t-video "$$dir"; \
+	cp --remove-destination $(BUILD_DIR)/video-test/check-fallback "$$dir/check"; \
+	(cd "$$dir" && ./check failures); \
 	unlink "$$dir/n2t-video"; cp "$$dir/check" "$$dir/n2t-video"; \
 	(cd "$$dir" && ./test_server blur && ./test_server resize && ./test_server timeout)
 
