@@ -509,6 +509,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   unpin ID_OR_NAME                Make temporary
   toggle ID_OR_NAME               Toggle persistence
   stop ID_OR_NAME                 Stop session
+  --version                       Print the release version and Git revision when available
   --report                        Print a local bug report and optionally open GitHub
   -c, --continue                  Reopen the last closed or detached app viewer
 

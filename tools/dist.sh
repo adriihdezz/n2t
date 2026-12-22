@@ -7,7 +7,7 @@ umask 022
 cd "$(dirname "$0")/.."
 # Select inputs without recursing into local state.
 inputs=(
-    .gitignore LICENSE Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md
+    .gitignore .release-please-manifest.json LICENSE Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md
     examples/{demo,layout}/*.[ch] examples/{demo,layout}/*.n2t.json examples/demo/demo_lua.lua
     examples/external-{app,picker,viewer}/README.md
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}

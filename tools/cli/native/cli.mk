@@ -14,6 +14,15 @@ $(CLI_OBJ)/%.o: $(CLI_SRC)/%.cpp $(CLI_SRC)/cli.mk $(CONFIG) | check-jsoncpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(INCLUDES) $(CLI_CFLAGS) $(N2T_LIB_CFLAGS) $(WARNINGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
+$(CLI_OBJ)/main.o: private CLI_CFLAGS += -I$(CLI_OBJ)
+$(CLI_OBJ)/main.o: $(CLI_OBJ)/version.h
+$(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
+	@mkdir -p $(@D)
+	@version=$$(awk -F'"' '$$2 == "." {print $$4}' $<); test -n "$$version" || exit 1; \
+	rev=$$(test -e .git && git describe --always --dirty --exclude '*' 2>/dev/null || true); \
+	printf '#define N2T_CLI_VERSION "%s"\n' "$$version$${rev:+ ($$rev)}" > $@.tmp
+	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
+
 -include $(CLI_COMMON:.o=.d) $(CLI_OBJ)/destination.d $(CLI_OBJ)/main.d $(CLI_OBJ)/test_cli.d
 
 $(BUILD_DIR)/n2t_config.lua: tools/cli/n2t_config.lua

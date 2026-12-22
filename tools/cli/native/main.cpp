@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "version.h"
 #include "n2t_log.h"
 #include "n2t_proto.h"
 #include <cctype>
@@ -110,6 +111,10 @@ static int report()
 int main(int argc, char **argv)
 {
     using namespace cli;
+    if (argc == 2 && string(argv[1]) == "--version") {
+        std::cout << "n2t " N2T_CLI_VERSION "\n";
+        return 0;
+    }
     if (argc >= 2 && string(argv[1]) == "bridge")
         return n2t_bridge_main(argc - 1, argv + 1);
     std::error_code ec;

@@ -82,7 +82,7 @@ jobs:
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
                 clang make pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
-              cp -R /src/* .
+              cp -R /src/* /src/.release-please-manifest.json .
               make -j4 CC=clang CXX=clang++ GHOSTTY="$PREFIX" headless-apps "$@"
             ' bash $PORTABLE_TESTS
 

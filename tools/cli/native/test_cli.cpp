@@ -85,6 +85,14 @@ void report(const fs::path &root)
                 {"XDG_CURRENT_DESKTOP", "private-value"}, {"DISPLAY", "private-value:1"},
                 {"WAYLAND_DISPLAY", "/private-value"}, {"USER", "private-value"}};
     Errors errors;
+    Process version({binary, "--version"});
+    version.vars = cli.vars;
+    J manifest;
+    std::ifstream(N2T_SOURCE_DIR "/.release-please-manifest.json") >> manifest;
+    auto line = version.capture("", 5);
+    auto release = "n2t " + manifest["."].asString();
+    REQUIRE(line == release + "\n" || line.find(release + " (") == 0);
+    REQUIRE(errors.text().empty() && !fs::exists(root / "n2t"));
     auto body = cli.capture("", 5);
     for (auto field : {"Steps to reproduce", "Expected", "Actual", "n2t build: SHA-256",
                        "Protocol:", "OS:",
