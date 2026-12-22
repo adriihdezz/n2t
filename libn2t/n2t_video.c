@@ -284,11 +284,16 @@ void n2t_video_stage(const char *event, uint32_t stream, uint64_t sequence)
             (unsigned long long)sequence, now.tv_sec * 1000000000ULL + now.tv_nsec);
 }
 
+int n2t_video_trace_enabled(void)
+{
+    const char *enabled = getenv("N2T_VIDEO_TRACE");
+    return enabled && !strcmp(enabled, "1");
+}
+
 void n2t_video_trace(const char *event, uint32_t stream, uint64_t sequence, uint64_t base,
                      const n2t_video *codec)
 {
-    const char *enabled = getenv("N2T_VIDEO_TRACE");
-    if (!enabled || strcmp(enabled, "1")) return;
+    if (!n2t_video_trace_enabled()) return;
     fprintf(stderr, "n2t-video %s %u %llu %s %llu %s\n", event, stream,
             (unsigned long long)sequence, !strcmp(event, "exact") ? "exact" : base ? "P" : "IDR",
             (unsigned long long)base, codec ? n2t_video_backend_name(codec) : "-");

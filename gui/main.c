@@ -1173,7 +1173,13 @@ static int handshake(app *a)
     const char *prefix = getenv("N2T_ZSTD_PREFIX");
     if ((caps & N2T_CAP_DRAW_ZSTD) && prefix && !strcmp(prefix, "1"))
         caps |= N2T_CAP_ZSTD_PREFIX;
-    return n2t_client_handshake(a->client, role, caps, "n2t-gui");
+    int rc = n2t_client_handshake(a->client, role, caps, "n2t-gui");
+#ifdef __linux__
+    if (!rc && n2t_video_trace_enabled())
+        fprintf(stderr, "n2t-select viewer offered=%d accepted=%d\n",
+                !!(caps & N2T_CAP_H264), !!(n2t_client_get_info(a->client)->caps & N2T_CAP_H264));
+#endif
+    return rc;
 }
 
 /* Only the worker touches the client until SDL joins it. */

@@ -46,6 +46,7 @@ unsigned n2t_video_upload_colorspace(const n2t_video *);
 int n2t_video_is_idr(const n2t_video *);
 const char *n2t_video_backend_name(const n2t_video *);
 void n2t_video_stage(const char *event, uint32_t stream, uint64_t sequence);
+int n2t_video_trace_enabled(void);
 void n2t_video_trace(const char *event, uint32_t stream, uint64_t sequence, uint64_t base,
                      const n2t_video *codec);
 

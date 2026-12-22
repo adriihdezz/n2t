@@ -14,6 +14,11 @@ trial = subprocess.run([sys.argv[1], "bench-video-auto" if fallback else "produc
 if trial.returncode:
     sys.exit(trial.stdout + trial.stderr)
 lines = trial.stderr.splitlines()
+if not fallback:
+    assert "n2t-select viewer offered=1 accepted=1" in lines
+assert "n2t-select server offered=1 accepted=1" in lines
+assert any(line.startswith("n2t-select stream=") and
+           "broad=1 motion=3 blocked=2 pressure=1 prepare=1" in line for line in lines)
 server = [line for line in lines if line.startswith("n2t-video encode ")]
 gui = [line for line in lines if not line.startswith("n2t-video encode ")]
 first = "nvidia" if fallback else "software"

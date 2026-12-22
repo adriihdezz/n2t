@@ -146,6 +146,27 @@ SDL advertises supported NV12 and IYUV textures to its local helper through a ta
 * Set `N2T_VIDEO_TRACE=1` on the relevant server and viewer processes before launch to follow stream, sequence, IDR/P base, exact repair and backend. `N2T_VIDEO_STAGES=1` adds monotonic timestamps for encode, encoded, queued, decode, decoded, upload, uploaded, presented, ack and acked events and encoder input format. Wayland also logs input dispatch, flush, damage and render timing. Match stream and sequence across hosts. Subtract timestamps only within the same clock domain. SSH client settings do not automatically configure a running destination server.
 * If motion remains exact, check visibility, writer focus, dimensions, opacity and pressure before blaming a driver. Check both helper locations and permissions. `make test-video` exercises helper paths on a prepared build. Successful fallback alone does not establish hardware acceleration.
 
+### Trace a remote X11 window
+
+Use the updated native CLI and SDL viewer. On the app host, use a fresh manager and server. Check `n2t server status` first. Starting an already running service keeps its old environment. Avoid stopping active sessions.
+
+```sh
+N2T_VIDEO_TRACE=1 n2t server start
+tail -n 0 -F "${XDG_STATE_HOME:-$HOME/.local/state}/n2t/n2t.log" | grep --line-buffered -E 'n2t-(select|video) '
+```
+
+From a local terminal, replace `dev` and the player command as needed. Play a moving scene in the focused window.
+
+```sh
+N2T_VIDEO_TRACE=1 n2t --host dev x11 -- vlc movie.mp4 2>viewer.trace
+# In another local terminal
+tail -F viewer.trace
+```
+
+The foreground viewer inherits CLI stderr. The destination manager captures server stderr as `daemon STDERR` in its own log, sometimes combining records with escaped newlines. Search anywhere on the line. Keep logs private.
+
+Look for `n2t-select` on both hosts. `offered=1 accepted=1` confirms H.264 negotiation. On the server, `writer=1` means an eligible raster update. Broad changes build `motion` to 3, and consecutive blocked exact updates build `blocked` to 2. With no active encoder, check `pressure` and `prepare` for the start decision. Exact replay can keep up even during broad motion. Confirm actual delivery with `n2t-video encode` and matching `present` records.
+
 ### Experiments and historical results
 
 Leave tuning variables unset for default behavior. `N2T_VIDEO_DECODER=vaapi` or `software` changes the first decoder tried only at 1920 × 1080. `N2T_NVENC_RGB=1` experiments with packed input and can fall back to conventional conversion. Server `N2T_VIDEO_OVERLAP=1` tries starting a warm prediction after half a previous ACK interval. `adaptive` estimates ACK time minus encode time and `early` subtracts another 2 ms, floored at zero. The [timed experiment](remote-game-benchmark.md#timed-adaptive-wake) wakes at the adaptive deadline without waiting for another commit. These modes can overlap computation with an outstanding prediction under favorable queue and timing conditions. They do not authorize a second unacknowledged video commit.
