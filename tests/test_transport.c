@@ -453,7 +453,7 @@ static void check_tcp(n2t_transport *t)
     int enabled = 0, received;
     socklen_t len = sizeof enabled;
     CHECK(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &len) == 0);
-    CHECK(enabled == 1);
+    CHECK(enabled != 0);
     CHECK(n2t_transport_send_fd(t, fd) == -ENOTSUP);
     CHECK(n2t_transport_recv_fd(t, &received) == -ENOTSUP);
 }

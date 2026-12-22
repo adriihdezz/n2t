@@ -2,6 +2,7 @@
 #include "n2t_video.h"
 #ifdef __linux__
 #include "n2t_video_internal.h"
+#include "n2t_fd_internal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -186,7 +187,7 @@ int n2t_video_reset(n2t_video *v)
         close(helper);
         return -1;
     }
-    int mem = memfd_create("n2t-video", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    int mem = n2t_memfd_create("n2t-video", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (mem < 0 || ftruncate(mem, VIDEO_CAPACITY) ||
         fcntl(mem, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL))
         goto fail;
@@ -219,7 +220,11 @@ int n2t_video_reset(n2t_video *v)
         syscall(SYS_execveat, 5, "", (char *[]){"./n2t-video", NULL}, env, AT_EMPTY_PATH);
         if (errno == ENOSYS)
 #endif
+#ifdef __ANDROID__
+            execve("/proc/self/fd/5", (char *[]){"./n2t-video", NULL}, env);
+#else
             fexecve(5, (char *[]){"./n2t-video", NULL}, env);
+#endif
         _exit(127);
     }
     int pidfd = -1;
