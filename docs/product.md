@@ -1,6 +1,6 @@
 # The n2t product
 
-This is the intended experience and the design that should guide new work. The [guide](guide.md) describes the software you can run today. In the full source tree the [roadmap](../ROADMAP.md) tracks the work between the two. Command examples below describe the target interface. They do not promise that today's CLI accepts every example.
+This is the intended experience and the design that should guide new work. The [guide](guide.md) describes the software you can run today. In the full source tree the [roadmap](https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md) tracks the work between the two. Command examples below describe the target interface. They do not promise that today's CLI accepts every example.
 
 ## What success looks like
 
@@ -172,7 +172,7 @@ Multiple viewers can connect to the same host. Each gets an independent desktop 
 
 ### Responsiveness and failures
 
-In the [M7.1 post-review retest](paper/n2t-paper.typ), the Running picker reached selection over delayed SSH in **794.58 ms** (one sample, **3.62×** faster than initial M7). Local echo p50 was **0.472 ms** with Zstd off. Physical display and live WAN checks remain open.
+In the [M7.1 post-review retest](https://github.com/hugoocoto/n2t/blob/main/docs/paper/n2t-paper.typ), the Running picker reached selection over delayed SSH in **794.58 ms** (one sample, **3.62×** faster than initial M7). Local echo p50 was **0.472 ms** with Zstd off. Physical display and live WAN checks remain open.
 
 A disconnected viewer can show a generic connection status. It must not invent a successful tab switch, replay old keystrokes or apply an action to a replacement process. A failed picker should be restartable without killing the user's shell. Failure of an optional app must leave other sessions and desktop controls usable. Diagnostics should identify the failing component, host and operation.
 

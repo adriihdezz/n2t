@@ -55,7 +55,8 @@ unzip -q "$root/pkg/n2t-source.zip" -d "$root"
 src=$root/n2t-source
 for file in LICENSE thirdparty/{README.md,fstr.LICENSE,utf8proc/LICENSE.md} \
     contrib/nvim-yank.lua tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh} \
-    docs/{expected-behavior,guide,product,research}.md examples/{demo,layout}/* \
+    docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md \
+    tools/bench/{game-codecs,game-transport}.py examples/{demo,layout}/* \
     gui/n2t_origin.h plugins/x11/README.md tools/bench/README.md tools/{bench,cli}/native/*.c \
     docs/rfc/{LICENSE,*.typ} protocol/n2t* protocol/tests/*.{c,lua,zig,sh} libn2t/*.h \
     examples/external-*/{README.md,n2t-*} plugins/{commands,tabs}/*.[ch] plugins/*/*.n2t.json gui/*.n2t.json; do

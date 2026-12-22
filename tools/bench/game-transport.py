@@ -1,4 +1,4 @@
-"""Replay a private 60 Hz Annex B trace. See docs/remote-game-transport.md."""
+"""Replay a private 60 Hz Annex B trace. See docs/remote-game-streaming.md#historical-ssh-credit-replay."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib

@@ -27,7 +27,7 @@ jobs:
           if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
             BASE=origin/main
           fi
-          npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund @commitlint/cli@21.3.0
+          npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund @commitlint/cli@21.3.0 @commitlint/config-conventional@21
           echo "module.exports = { extends: ['@commitlint/config-conventional'], defaultIgnores: false }" > "$RUNNER_TEMP/commitlint.cjs"
           "$RUNNER_TEMP/node_modules/.bin/commitlint" --config "$RUNNER_TEMP/commitlint.cjs" \
             --from "$BASE" --to "$HEAD_SHA" --verbose

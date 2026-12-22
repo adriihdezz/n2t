@@ -1,8 +1,15 @@
-# Remote games on n2t
+# Remote game streaming over SSH
 
-Research decision record · 21 December 2026 · original base `592bcc8` · stabilized baseline `7250856` · no production or protocol changes
+The 21 December 2026 design used `592bcc8` and stabilized baseline `7250856`.
+The original experiments made no protocol or production changes. The
+[production pipeline](pipelines.md) now supports optional H.264 over SSH.
 
-**Measure the active writer on two machines before changing transport.** Run the game, its native bridge and the server on A with a generic viewer on B. Keep n2t in charge of the session, input and composition. Start with today's raster path at SDR 1080p60. The first candidate is low-delay video for the moving surface over the same SSH connection. Test a stalled second viewer, 720p60, 1080p120 and higher resolution separately.
+**Two-host playback works. Sustained 1080p60 remains open.** In
+[four RGB minute runs](remote-game-benchmark.md#host-source-timing-and-four-rgb-minute-runs),
+all 80 inputs matched. The viewer recorded 43.33–44.23 distinct fps after
+presentation, with worst one-second bins of 11–37 fps. Source gaps already
+exceeded 16.67 ms at the median. Measure source pacing before changing
+transport. SDL return times exclude physical scanout.
 
 ## What the single-host experiments establish
 
@@ -11,8 +18,8 @@ The experiments used `bd12b7e`. Its production code matches `7250856`. Each prob
 | Measured on one laptop | Result | What remains open |
 |---|---|---|
 | [Active writer and deterministic pan](remote-game-benchmark.md) | Two software-rendered pairs gave 14.0–14.4 distinct fps over Unix and 7.4–7.6 over private SSH pipes. Per-run p95 key-to-matching-pixel was 209–215 ms and 504–583 ms respectively. | Even Unix fell far short of 60 Hz. Synchronous readback before SDL presentation, shared CPU and different raster paths confound the comparison. |
-| [H.264 batch checks](remote-game-codecs.md) | Both VA-API and NVENC encoded 120 synthetic frames at a target 12 Mbit/s. Both hardware decoders handled each stream. With a 200 kbit buffer, mean SSIM was 0.9482 and 0.9913 respectively by encoder. | Test RGB conversion, HUD quality, device copies and per-frame delay under game load. |
-| [Byte-verified SSH replay](remote-game-transport.md) | A separate 180-frame NVENC stream used a 400 kbit buffer. With a 50 ms credit delay from receipt, two slots met the 40 ms receipt budget for 6/180 frames and four for 180/180 in each of three runs. A 250 ms reader stall reduced four slots to 133–134/180. | The fixture drains every frame at nominal 60 Hz release times. It excludes TCP, n2t snapshot skipping, decoding and display. |
+| [H.264 batch checks](#historical-h264-batch-tests) | Both VA-API and NVENC encoded 120 synthetic frames at a target 12 Mbit/s. Both hardware decoders handled each stream. With a 200 kbit buffer, mean SSIM was 0.9482 and 0.9913 respectively by encoder. | Test RGB conversion, HUD quality, device copies and per-frame delay under game load. |
+| [Byte-verified SSH replay](#historical-ssh-credit-replay) | A separate 180-frame NVENC stream used a 400 kbit buffer. With a 50 ms credit delay from receipt, two slots met the 40 ms receipt budget for 6/180 frames and four for 180/180 in each of three runs. A 250 ms reader stall reduced four slots to 133–134/180. | The fixture drains every frame at nominal 60 Hz release times. It excludes TCP, n2t snapshot skipping, decoding and display. |
 
 One of two additional same-machine host/viewer runs missed marker 5. It remains an unattributed failure because the game had no trace. In a [separate traced run](remote-game-benchmark.md#trace-a-missing-marker), the game polled key 6 and successfully updated its surface at ticks 197 and 205. The viewer jumped from tick 192 (5) to 207 (7). A missing viewer marker alone cannot establish input loss or identify the stage that skipped the response. A later unpaired SSH integration check matched 20/20 at 10.8 fps and 349 ms p95. This variation makes paired repeats essential.
 
@@ -28,7 +35,7 @@ With the [n2t-backed SSH source](remote-game-benchmark.md#n2t-backed-ssh-results
 
 The [matched local GUI trials](remote-game-benchmark.md#production-gui-at-the-remote-game-input-cadence) measured software video against lossless replay. The [production selector](guide.md#optional-linux-h264-replay) requires three broad changes less than 350 ms apart and blocked exact replay on the last two. The [local NVIDIA comparison](remote-game-benchmark.md#automatic-nvidia-selection-on-the-laptop) showed 10.1–10.3 fps. The [production LAN run](remote-game-benchmark.md#debian-nvidia-lan-run-live-rk7tqyt9) and [short SSH trials](#what-the-current-h264-experiments-test) confirmed two-host playback. Sustained 60 distinct presentations per second and paired comparisons against lossless replay remain open.
 
-**Follow the [remote video priorities](../ROADMAP.md#remote-video-priorities).** Establish source cadence and presentation timing first. Repeat on wired LAN and at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Optical response remains unmeasured.
+**Follow the [remote video priorities](https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md#remote-video-priorities).** Establish source cadence and presentation timing first. Repeat on wired LAN and at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](#comparison-to-run-on-authorized-test-hosts). Optical response remains unmeasured.
 
 ### What the current H.264 experiments test
 
@@ -81,7 +88,7 @@ Use two clocks for the player experience. Measure the age of the image currently
 
 These are arithmetic bounds for one commit per frame. RTT alone understates a cycle that also includes serialization and receiver work. More outstanding frames in transit may be necessary. More waiting frames at the encoder or display simply add age. Measure in-flight data separately from work waiting to start.
 
-**Check against n2t's own evidence.** I pooled the three 30-action runs per case in the [P7.2 SSH data](paper/bench-results/p7.2-ssh-benchmark.json), using nearest-rank percentiles. On the emulated 40 ms, 20 Mbit/s path, terminal draw commands took 71.1 ms median and 91.5 ms p95, versus 529.1 and 541.6 ms for the full-frame adapter. Downstream encrypted bytes per action averaged 28,664 versus 1,107,264. This supports retaining compact representations where they work. The [benchmark design](paper/n2t-paper.typ#L242) places the **producer** across the link in the raster case. Its 64 × 64 patch timings cannot stand in for remote gameplay. Neither test timed scanout.
+**Check against n2t's own evidence.** I pooled the three 30-action runs per case in the [P7.2 SSH data](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/p7.2-ssh-benchmark.json), using nearest-rank percentiles. On the emulated 40 ms, 20 Mbit/s path, terminal draw commands took 71.1 ms median and 91.5 ms p95, versus 529.1 and 541.6 ms for the full-frame adapter. Downstream encrypted bytes per action averaged 28,664 versus 1,107,264. This supports retaining compact representations where they work. The [benchmark design](https://github.com/hugoocoto/n2t/blob/main/docs/paper/n2t-paper.typ#L242) places the **producer** across the link in the raster case. Its 64 × 64 patch timings cannot stand in for remote gameplay. Neither test timed scanout.
 
 ## Preserve the n2t model
 
@@ -163,3 +170,184 @@ Trace input capture, server receipt, game response marker, buffer commit, conver
 **Promotion rule.** Reject a candidate that leaks private pixels, loses authorized input, shows mixed generations, breaks fallback or stalls the writer behind a spectator. Among the survivors compare p50/p95/p99 matched response, worst freeze, time-weighted image age, on-time distinct fps, delivered quality, directional wire traffic, queue depth, CPU/GPU usage and energy. Require a reproducible gain at matched quality and no material regression for ordinary n2t apps. Decide the acceptable tradeoff between cadence and latency before analyzing results. Keep the simpler route when the difference falls inside measurement uncertainty.
 
 **Remaining attribution question.** At 1080p60, does the current remote writer spend more time waiting for credit, serializing pixels, waiting for the game, or waiting for the display? Use repeated traces with matched source pacing to isolate the limiting stage.
+
+## Historical H.264 batch tests
+
+21 December 2026 · baseline `bd12b7e` · offscreen Linux research only
+
+**Try NVENC with a one-frame buffer and VA-API decode first on this pair of GPUs.** It kept the synthetic stream close to 25 kB per frame and scored well against the source. Keep Intel encoding in the comparison, especially when the producer already runs on Intel. The cost of moving pixels to another GPU could reverse the choice. Neither path has passed a remote gameplay test.
+
+### What worked here
+
+FFmpeg n9.1 on one hybrid laptop. The Intel PCI device at 00:02.0 was reported as Alder Lake-P GT1 by lspci and ADL GT2 by Mesa. On its renderD128 node, Intel iHD 26.3.5 advertised H.264 High, Main and Constrained Baseline with VLD, EncSlice and EncSliceLP. The other GPU was a GeForce RTX 2050, driver 620.85.02, CUDA device 0. Check the actual render node on each host. The [Intel driver notes](https://github.com/intel/media-driver#known-issues-and-limitations) describe extra firmware requirements for low-power rate control. We left low-power mode off.
+
+Each trial below is a fresh encode of 120 synthetic frames followed by a separate hardware decode to CPU NV12. Both same-device and cross-vendor streams worked. Only compressed bytes crossed between the stages. FFprobe separately decoded the elementary stream to check dimensions and picture types. All pictures were 1920 × 1080 I or P, with key flags at indices 0 and 60. The hardware decoder had to supply VA-API or CUDA surfaces to [FFmpeg hwdownload](https://ffmpeg.org/ffmpeg-filters.html#hwdownload). A further hardware decode compared all 120 downloaded images with the original by frame index using [SSIM](https://ffmpeg.org/ffmpeg-filters.html#ssim).
+
+| Encoder | Decoder | Encode wall s | Decode + download wall s | Stream bytes | Mean / worst SSIM All |
+|---|---|---:|---:|---:|---:|
+| VA-API | VA-API | 1.154 / 1.254 | 0.625 / 0.925 | 3,000,256 | .9482 / .9371 |
+| VA-API | NVDEC via CUDA | 1.136 / 1.356 | 0.781 / 1.023 | 3,000,256 | .9482 / .9371 |
+| NVENC | VA-API | 1.208 / 1.668 | 0.679 / 0.813 | 3,000,005 | .9913 / .9843 |
+| NVENC | NVDEC via CUDA | 1.189 / 1.437 | 0.933 / 1.089 | 3,000,005 | .9913 / .9843 |
+
+Times show first / repeat unpaced runs on a shared host. Sizes and scores repeated exactly. Each process finished within the two seconds of source time. Wall times include process and device startup, file I/O and drain. Encode also includes test pattern generation, NV12 packing and upload. Probe and quality passes are excluded. This checks batch throughput only. It cannot resolve submission delay, internal lookahead, concurrent performance or p99 latency. The source starts in 4:2:0, bypassing RGB conversion and much of the risk to colored text. The 0.90 per-frame check in the script catches gross mismatches on this pattern. It is no acceptance threshold for games.
+
+#### Buffer sensitivity
+
+Requested High profile, IP only, GOP 60, 12 Mbit/s CBR. At 60 Hz one average frame is 200,000 bits. [NVIDIA's low-latency guidance](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html#recommended-nvenc-settings-for-various-use-cases) motivates testing this VBV size. NVENC used P4, ultra-low-latency tuning, zero lookahead and output delay settings. VA-API used [async depth](https://ffmpeg.org/ffmpeg-codecs.html#VAAPI-encoders) one. These controls do not establish equal internal buffering.
+
+| Encoder | Requested VBV bits | p95 / max picture bytes | Mean / worst SSIM All | Ideal max serialization at 20 Mbit/s |
+|---|---:|---:|---:|---:|
+| VA-API | 200,000 | 25,000 / 25,256 | .9482 / .9371 | 10.10 ms |
+| VA-API | 400,000 | 25,000 / 45,642 | .9725 / .9656 | 18.26 ms |
+| NVENC | 200,000 | 25,000 / 25,005 | .9913 / .9843 | 10.00 ms |
+| NVENC | 400,000 | 25,976 / 34,264 | .9955 / .9925 | 13.71 ms |
+
+VA-API decode throughout this sweep. Each maximum was the first picture. Serialization is an estimate from bytes divided by 2,500 bytes/ms, before SSH overhead and queuing. The larger Intel buffer improved similarity but the largest picture alone exceeded 16.67 ms on that model link. A VBV setting does not cap packet bytes. Test scene cuts and forced refresh separately.
+
+#### Copy control
+
+I reran the [existing transfer probe](../tools/bench/README.md#gpu-transfer-experiment) on the same laptop. Both renderers passed the corner and slot checks. Mesa logged failed screen probes for the NVIDIA PCI ID before completing on Intel. After eight warmups the probe retained 64 samples per path in ABBA order. All percentiles here use nearest rank.
+
+| Renderer | CPU readback + upload p50 / p95 ms | GPU copy + reused import p50 / p95 ms |
+|---|---:|---:|
+| Mesa Intel ADL GT2 | 11.797 / 16.435 | 2.922 / 3.347 |
+| RTX 2050 | 4.833 / 8.571 | 0.372 / 0.507 |
+
+These intervals include the ready message and offscreen SDL draw through GPU completion. They exclude the release, game rendering and scanout. The test reuses an imported image with rebinding. The [live local path](research.md#live-gpu-delivery) imports afresh. Neither measures DMA-BUF to encoder interop. Do not add these times to the codec table.
+
+### Reproduce
+
+Use a private working directory and a shared lock on a hybrid host. From the repository root, set `D` to the private coordination directory. The [probe](../tools/bench/game-codecs.py) needs Python 3, ffmpeg and ffprobe with the selected backends. Each FFmpeg process has a 30 s timeout. JSON includes frame sizes, key indices, SSIM samples and monotonic wall durations. A device or validation failure exits nonzero.
+
+```sh
+set -eu
+work=$(mktemp -d "$D/codecs.XXXXXXXX")
+export HOME="$work" XDG_RUNTIME_DIR="$work" XDG_CACHE_HOME="$work" TMPDIR="$work"
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+ls -l /dev/dri/by-path
+vainfo --display drm --device /dev/dri/renderD128
+nvidia-smi --query-gpu=name,driver_version --format=csv
+for enc in vaapi nvenc; do
+    for dec in vaapi cuda; do
+        flock "$D/gpu.lock" timeout 100 python3 tools/bench/game-codecs.py "$enc" "$dec" \
+            > "$work/$enc-$dec.json"
+    done
+    flock "$D/gpu.lock" timeout 100 python3 tools/bench/game-codecs.py "$enc" vaapi \
+        --vbv 400k > "$work/$enc-400.json"
+done
+make -j2 BUILD_DIR="$work/build" bench-gpu
+for vendor in 50_mesa 10_nvidia; do
+    EGL_PLATFORM=surfaceless SDL_VIDEODRIVER=offscreen \
+    __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/$vendor.json" \
+        flock "$D/gpu.lock" timeout 45 "$work/build/bench/gpu" > "$work/$vendor.json"
+done
+```
+
+For transport replay I also generated a separate three-second Annex B stream. Its nominal schedule is frame index × 1/60 s. Sizes are measured, timestamps are synthetic. Run in the same shell.
+
+```sh
+cd "$work"
+flock "$D/gpu.lock" timeout 30 ffmpeg -nostdin -v warning -xerror -cpucount 2 \
+    -threads 2 -chroma_sample_location left -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=3 \
+    -vf format=nv12 -c:v h264_nvenc -gpu 0 -preset p4 -tune ull -rc cbr -rc-lookahead 0 \
+    -zerolatency 1 -delay 0 -profile:v high -g 60 -bf 0 -b:v 12M -maxrate 12M \
+    -bufsize 400k -f h264 frames180.h264
+ffprobe -v error -show_entries packet=size -of csv=p=0 frames180.h264
+```
+
+### Original follow-up plan
+
+First record a two-host active writer trace with the same deterministic pan and input marker for each arm. The [server](../server/n2t_server.c) currently sends remote replay tiles with optional Zstd in `send_replay_tile`. Keep that control and its credit settings. Log time waiting for credit separately. Two outstanding frames with a 50 ms credit cycle can sustain at most 40 fps regardless of codec.
+
+1. In a research build, negotiate one opaque, fully authorized moving rectangle on the existing SSH connection. Feed a bounded worker from the complete committed raster. Keep the server headless and codec-optional. Send one length-bounded access unit with surface, geometry generation and sequence per admitted picture. Start with SPS/PPS and IDR. Decode to a texture in the ordinary viewer. Keep input, chrome, cursor and commands on existing paths. Use explicit SDR BT.709 matrix, transfer and primaries with limited-range NV12, validating RGB conversion and reconstruction on color patches and fine HUD text.
+2. Keep at most one replaceable waiting source. Finish started messages and preserve reference chains. On decoder failure or resize discard stale generations and require a fresh authorized base. On revoke stop display immediately. Restore complete lossless pixels on pause, missing capability or failure before any lossless delta. Check reconnect while paused and a stuck spectator with independent credit.
+3. Only if staging dominates, compare a same-device branch at the [Wayland bridge](../plugins/wl/wl_dmabuf.c) before `glReadPixels`. Copy only authorized pixels to a dedicated slot, convert on GPU and release after the last encoder read. Verify modifier, stride, orientation, synchronization and slot generation. Keep descriptors local and retain raster fallback. One full RGBA pass at this rate is 498 MB/s of payload, NV12 about 187 MB/s. Actual memory traffic and hidden copies need measurement.
+
+**Proposed gates before promotion.** Reject any private pixel, stale generation, lost input, broken fallback or writer blocked by a spectator. Require correct marker IDs and readable HUD edges at the agreed quality. For settled 60 Hz motion on clean LAN target at least 57 distinct frames/s within one refresh of their scheduled playout, no growing backlog and no worse p95 or p99 matched input response than tiles. Fix playout offset before trials and count freezes and late frames. Repeat at 40 ms RTT and 20 Mbit/s, accounting for all wire bytes. Require a reproducible gain in on-time cadence or matched latency at comparable quality. Keep tiles when uncertain.
+
+Use [30 alternating pairs](research.md#research-proposals-for-n2t-after-m7) per finalist and profile, resampling by run. Trace source commit, conversion, upload, submission to packet, credit, receive, decode to ready texture and presentation separately. Use the viewer clock for input to matched response, then verify optically. This host-only probe measured none of those end-to-end outcomes, simultaneous game load, power or the Debian endpoint.
+
+## Historical SSH credit replay
+
+Research on `bd12b7e`, 21 December 2026. **Measure credit and queue age on SSH first.** On a fixed 1080p60 trace, delaying credit by 50 ms made an otherwise fast private SSH pipe miss 174 of 180 receipt deadlines with two slots. Four slots restored cadence. A stopped reader still produced a quarter-second gap. These are isolated replay results. No video protocol, network benchmark or gameplay latency claim follows from them.
+
+### Viewer path at bd12b7e
+
+* The [desktop launcher](../tools/cli/native/tabs.cpp#L1107) targets a scoped [remote window](../tools/cli/native/main.cpp#L145). The [transport](../libn2t/n2t_transport.c#L933) gives `ssh -T` pipes and can reuse a master. Remote `_view` runs the [bridge](../tools/n2t_bridge.c#L43) to a Unix socket. It polls both directions with separate 65,536-byte buffer limits. The desktop coordinator can have another bridge. Check which connection carries each event before attributing delays.
+* [SSH channels](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.2) have byte windows. Channels on one master still share an underlying [ordered TCP stream in each direction](https://www.rfc-editor.org/rfc/rfc9293.html#section-2.2). A lost downstream byte can delay downstream focus or pixels. An upstream key can still arrive promptly. Measure dispatch and its visible consequence separately.
+* [Viewer credit](rfc/n2t-protocol.typ#L919) starts at one per attachment. A replay occupies a slot through tiles and commit. The [GUI](../gui/main.c#L623) queues a cumulative ACK granting two before presentation. Zero pauses new commits. The [server](https://github.com/hugoocoto/n2t/blob/bd12b7e1913d2421889bfc7d847253831e383760/server/n2t_server.c#L1231) caps outstanding sequences at 64 and marks blocked views dirty for a subsequent snapshot. Its [ACK interval](https://github.com/hugoocoto/n2t/blob/bd12b7e1913d2421889bfc7d847253831e383760/server/n2t_server.c#L1308) uses client drain state and can include multiple surfaces. Trace individual reservations through ACK receipt instead.
+* The [replay loop](https://github.com/hugoocoto/n2t/blob/bd12b7e1913d2421889bfc7d847253831e383760/server/n2t_server.c#L997) budgets raw work even when compression succeeds. The [quarter budget](https://github.com/hugoocoto/n2t/blob/bd12b7e1913d2421889bfc7d847253831e383760/server/n2t_server.c#L726) applies to spectators with both remote replay and Zstd. The 1 MiB high-water check limits admission. At 20 Mbit/s, 1 MiB queued ahead would cost 419 ms, a full bridge buffer another 26 ms if distinct. Neither occupancy was measured. Sample oldest waiting age and bytes at producer, encoder, server outbox, bridge, SSH, socket and decoder. Separate bytes already in flight and avoid counting the same bytes twice.
+
+### Reproduce the offline control
+
+Use a private working directory, Python 3, FFmpeg with ffprobe, OpenSSH client, keygen and an account usable by local sshd. The [driver](../tools/bench/game-transport.py) follows the [visible benchmark](../tools/bench/native/visible.cpp#L82) with disposable keys, pinned host, forced sender, no agent, PAM, forwarding, TTY or listener. It relaxes StrictModes only inside that private inetd fixture. Each launch creates fresh pipes. Use an existing trace to skip GPU work.
+
+```sh
+bench="$PWD/tools/bench/game-transport.py"
+work=$(mktemp -d)
+cd "$work" || exit 1
+# Optional trace generation on a reserved offscreen NVENC device
+flock "${D:?set private coordination directory}/gpu.lock" timeout 60 ffmpeg -nostdin -v warning -xerror -cpucount 2 -threads 2 \
+  -chroma_sample_location left -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=3 \
+  -vf format=nv12 -c:v h264_nvenc -gpu 0 -preset p4 -tune ull -rc cbr -rc-lookahead 0 \
+  -zerolatency 1 -delay 0 -profile:v high -g 60 -bf 0 -b:v 12M -maxrate 12M \
+  -bufsize 400k -f h264 frames180.h264
+for i in 1 2 3; do
+  timeout 50 python3 "$bench" frames180.h264 > "run-$i.jsonl" || exit 1
+done
+```
+
+Set `D` to the private coordination directory for the lock. A CPU-only alternative replaces everything from `-vf` onward with `-c:v libx264 -threads 2 -preset veryfast -tune zerolatency -g 60 -sc_threshold 0 -b:v 12M -maxrate 12M -bufsize 400k -f h264 frames180.h264`. Compare identical bytes within a trial. The codec worker supplied the NVENC trace used here. All 180 sizes matched its independent CSV. FFmpeg n9.1, OpenSSH 10.6p2, 4,506,727 encoded bytes, SHA-256 `48acd87251835b2703d2c2a403a22e875336af6ff9977873932ad20470e628ee`. Regeneration can vary.
+
+#### Measured on private pipes
+
+The sender schedules frame i at i/60 seconds after startup, sends a 16-byte timestamp prefix and the exact access unit, then reuses that slot only after receiving its 8-byte receipt timestamp and reaching that timestamp plus the specified delay. Both processes use the same monotonic clock. The delay emulates a credit constraint alone. The fixed window applies from frame zero. No n2t framing, coalescing, decode, TCP, bandwidth shaping or playout. Byte mismatch fails the run. OpenSSH can log a proxy child hangup on teardown even after successful transfer and zero client exit.
+
+JSONL begins with the hash and sizes. Each case records start time and pairs of send start and complete receipt in ms from that origin. Age includes waiting since nominal release. Round age to the nearest nanosecond for the inclusive deadline check. The **40 ms receipt target** is a proposed diagnostic budget, allowing roughly 10 ms beyond an average 25 kB frame on the modeled link below. Keep late frames in the denominator. The benchmark drains all frames to expose debt. A live n2t dirty snapshot can skip intermediate states.
+
+Ranges across three fixed-order runs, nearest-rank p95 per run. Some runs overlapped a CPU-trace replay. Treat differences below a few ms cautiously.
+
+| SSH pipe case | Within 40 ms / 180 | p95 age, ms | Longest receipt gap, ms |
+|---|---:|---:|---:|
+| Two slots, no added delay | 180 | 1.66–2.03 | 17.30–17.74 |
+| Two slots, 50 ms | 6 | 1532.95–1542.12 | 34.99–38.32 |
+| Four slots, 50 ms | 180 | 1.87–1.99 | 17.61–17.95 |
+| Four slots, 50 ms, reader sleeps 250 ms before frame 60 | 133–134 | 184.33–185.51 | 250.29–250.71 |
+| Concurrent independent SSH timestamp records, four slots, 50 ms | 180 | 0.94–1.06 | 17.08–18.39 |
+
+The two concurrent senders started within 0.21 ms. Each media prefix doubles as an in-band timing marker, read with the frame. The independent stream carries just the prefixes and has a dedicated reader. This demonstrates isolation from a stopped application reader. It cannot separate the effects of scheduling, smaller records and distinct connections. Test a separate reader on the same connection before adding a second network path.
+
+#### Calculated link sensitivity on the same sizes
+
+For each frame start serialization at the latest of nominal release, link free and slot free. Add bytes / 2500 ms at 20 Mbit/s, then 20 ms propagation. Ordered release waits for every earlier arrival. Credit returns 20 ms later. This ideal payload-only model omits overhead, competing flows, congestion response, processing and ACK serialization. With mean credit cycle C seconds, W slots sustain at most W/C fps. A 50 ms cycle needs three slots at 60 fps with no slack.
+
+| Slots | Within 40 ms / 180 | p95 age, ms | Max gap, ms |
+|---:|---:|---:|---:|
+| 1 | 1 | 5699.35 | 52.26 |
+| 2 | 2 | 1447.35 | 41.72 |
+| 3 | 180 | 37.85 | 24.28 |
+| 4 or 6 | 180 | 30.32 | 18.86 |
+| 6, one ordered hold | 178 | 30.39 | 56.10 |
+
+Delay completion of zero-based frame 75 by exactly 40 ms as a sensitivity test. Both reliable media options release frames 75–77 together at 1319.95 ms. A downstream control record immediately after 75 on that stream also waits. On an independent connection its ordering constraint disappears, though bottleneck contention remains.
+
+With unordered delivery and identical repair time, 76 and 77 could instead complete at 1296.52 and 1313.32 ms. Only 75 misses receipt, so 179/180 arrive on time. **Decode dependencies can erase the gain.** With no repair and a strict chain through frame 119, losing 75 makes 45 pictures unusable until the next independent refresh at 120, leaving 135/180. These are counterfactuals using clean arrival times. Neither is measured WebRTC or QUIC behavior. Verify reference maps, decoder output and recovery. A flat p95 can hide the entire stall.
+
+### Comparison to run on authorized test hosts
+
+Keep SSH for session, focus, lease, reliable ordered input transitions and fallback. Bind any optional path to the authenticated viewer, permitted pixels, geometry, generation and expiry. Reject stale traffic, stop presenting revoked content immediately and never assume direct access around a jump host. Preserve a complete authorized lossless base even on pause.
+
+| Path for identical encoded units | Control to include | Failure to distinguish |
+|---|---|---|
+| One SSH connection | Interleave small downstream markers at message boundaries. Compare another channel on the same master. | A channel window or blocked reader versus TCP recovery affecting all channels. Finish partial writes or reset. |
+| Separate reliable media | Second SSH transport with multiplexing disabled, verify two underlying connections. Keep aggregate capacity fixed. | Does control recover while ordered video still freezes? Two competing congestion controllers can take excess share. |
+| WebRTC media | Feed the same H.264 units to [RTP fragmentation](https://www.rfc-editor.org/rfc/rfc6184.html#section-5.8) and verify reconstructed NAL content. Log pacing, jitter buffer, [negotiated NACK and retransmission](https://www.rfc-editor.org/rfc/rfc8834.html#section-6.1), refresh requests and actual congestion feedback. | Separate direct ICE, [TURN and TCP relay](https://www.rfc-editor.org/rfc/rfc8835.html#section-3.4) cases. A relay or playout delay can dominate. Exclude forced re-encoding from fixed-trace comparisons. |
+| QUIC DATAGRAM | Negotiate [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html#section-5), fragment within path limits in the application, cap reassembly bytes and expiry per viewer, report missing fragments and decoder capacity. | No automatic repair or explicit datagram flow control. Streams and datagrams share connection congestion control. A transport ACK cannot grant decoder credit. |
+
+1. Replay the exact hash at nominal release times. Equalize total directional wire budgets including headers, encryption, control, repair and redundancy. Record packet counts and competing flow goodput. Run clean LAN and 40 ms / 20 Mbit/s first, then vary RTT 5–80 ms, capacity 10–100 Mbit/s, jitter, reverse load, isolated 1% and 3% loss, seeded bursts, UDP blockage and relay. Replay the same time-based impairment schedule, since packet boundaries differ. Repeat with live adaptation separately.
+2. Record credit waits, per-stage queue age, first and last packet, complete receipt, usable decode, display and matched input on the viewer clock. Track loss and transit trends using [arrival feedback](https://www.rfc-editor.org/rfc/rfc8888.html#section-2) where available. Pace under the transport congestion controller. During live adaptation, if the oldest admitted frame waits to be sent for more than one refresh for three consecutive frames, cut offered rate and keep one replaceable pre-encode source. Never discard arbitrary references. Repair if detection, round trip and decode fit, or if restoring a reference saves subsequent pictures. Otherwise request an independent refresh. Charge all repair to the budget.
+3. Run the full fixed-trace sweep at windows 1, 2, 3, 4 and 6. Choose the smallest window with at least 99% on-time receipts and p95 queueing after admission of at most one refresh, if any. Report pre-admission credit wait separately. A long wait at one slot can fall sharply at three. Test stalled reads, withheld ACKs and slow decode separately for 250 ms and 2 s on writer and spectator. Keep the input schedule running. Count late, missing, duplicate and corrupt frames separately. Include freezes through trial end in time-weighted age, record last good to first fresh frame and flag unrecovered runs as censored failures. Check paused reconnect, resize, revocation and UDP-to-SSH fallback. Never replay old input.
+4. Follow the [paired comparison protocol](research.md#research-proposals-for-n2t-after-m7) with 30 alternating pairs per finalist and profile. Compare with the active-player marker benchmark and validate optical response separately. Separate cold and warm SSH. Report p50/p95/p99, worst gap, missed actions, distinct on-time fps, quality, bytes and CPU per viewer. Bootstrap paired differences by run.
+
+**Proposed promotion thresholds.** Reject incorrect pixels, lost authorized input, stale generations, broken fallback or a spectator blocking the writer. Require matched quality, no more than 1 percentage point loss in on-time displayed frames and no more than 5 ms regression in p95 matched response for player and terminal controls. Require at least one refresh (16.7 ms) lower p95 matched response or 5 percentage points more on-time displayed frames on a target profile, with the paired 95% interval clearing the gain threshold. Prefer SSH when inconclusive. Try separate reliable delivery first for control stalls, WebRTC for loss-driven media stalls and native QUIC when explicit expiry or recovery scheduling still matters.

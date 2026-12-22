@@ -1,10 +1,10 @@
-# Contributing to n2t by email
+# Contributing to n2t
 
-Hugo maintains n2t locally; GitHub is a public mirror and contributor pull requests are closed automatically. Release Please opens the version PRs. Send patches by email / mailing list (`git format-patch` / `git send-email`). This workflow leaves the [GPLv3 license](LICENSE) unchanged.
+Submit changes only through GitHub pull requests against `main`. The [GPLv3 license](LICENSE) applies to all contributions.
 
 ## Designing a change
 
-Read the [product vision](docs/product.md) before adding a feature that crosses process boundaries. In the full tree, identify the relevant [roadmap item](ROADMAP.md). Record what runs on the destination host, what input and drawing cross the connection, and what happens to other viewers sharing the app.
+Read the [product vision](docs/product.md) before adding a feature that crosses process boundaries. In the full tree, identify the relevant [roadmap item](https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md). Record what runs on the destination host, what input and drawing cross the connection, and what happens to other viewers sharing the app.
 
 For new integration points, demonstrate how a separately distributed component could use the interface. Include a local example, an SSH example and a failure case. Keep existing clients usable during migration and label proposed protocol changes separately from implemented messages. Update the affected `docs/guide.md`, `ROADMAP.md`, `docs/paper/n2t-paper.typ` and `docs/rfc/n2t-protocol.typ` alongside behavior or wire changes.
 
@@ -38,21 +38,14 @@ See [Packaging](docs/guide.md#packaging) for release archive contents and manife
 
 For performance-sensitive work, run `make -j4 benchmarks` and compare the affected native workload on both versions with identical hardware, build flags and inputs. Report the command, environment, sample count and before/after numbers with units, such as median latency and peak memory. Investigate noise and fix regressions before submission.
 
-## Send a patch
+## Submit a change
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for every commit, for example `fix(term): restore the cursor after reconnect`. CI checks all commits in each push and pull request with commitlint’s conventional preset, including merge commits.
 
-Stage only intended files by name. Never force-add build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately on a linear branch off `main`. `git format-patch` skips merge commits and their conflict resolutions. Export only from a clean working tree:
+Stage only intended files by name. Never force-add build outputs, local settings or reports. Review `git diff --cached` and commit each logical change separately on a linear branch off `main`.
 
-```sh
-changes=$(git status --porcelain) && test -z "$changes" &&
-    git diff --stat origin/main..HEAD &&
-    git diff --check origin/main..HEAD &&
-    git format-patch --stdout origin/main..HEAD > ../n2t.patch
-```
+Open a focused GitHub pull request against `main`. Include the base commit, problem, approach, test commands and results, any skipped checks and performance evidence. List affected [expected behavior](docs/expected-behavior.md) row IDs with the host and result for each.
 
-Review the patch for private data. Attach `n2t.patch` unchanged to an email to <hugo.coto@outlook.com> with a short `[PATCH] subject`. Include the base commit, problem, approach, test commands and results, any skipped checks and performance evidence. Reply in the same thread with a complete replacement series for revisions.
+### Review a pull request
 
-## Review and apply locally
-
-The maintainer reviews the attachment before applying it with `git am`, checks `git diff --check`, and runs `make -j4 test` alongside any affected regression tests and benchmarks before merging.
+Before merging, the maintainer reviews the changes, runs `git diff --check origin/main...HEAD` and runs `make -j4 test` alongside any affected regression tests and benchmarks.

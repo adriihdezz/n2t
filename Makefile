@@ -437,11 +437,19 @@ docs:
 
 DOC_COMMIT_FILES := README.md ROADMAP.md CONTRIBUTING.md \
 	docs/product.md docs/guide.md docs/expected-behavior.md docs/research.md \
+	docs/pipelines.md docs/remote-game-benchmark.md docs/remote-game-streaming.md \
+	docs/code-size.md docs/endurance.md docs/gpu-coverage.md \
+	docs/recovery-audit.md docs/recovery-review.md docs/stabilization.md \
+	docs/paper/codec-comparison.typ docs/paper/sdk-results.typ docs/paper/refs.bib \
+	docs/paper/bench-results/codec-comparison.json docs/paper/bench-results/sdkbench.json \
+	docs/paper/bench-results/pathbench.json docs/paper/bench-results/gpu-fixed.json \
+	docs/paper/bench-results/p7.2-benchmark.json docs/paper/bench-results/p7.2-ssh-benchmark.json \
+	docs/paper/bench-results/visible-fills.json \
 	docs/paper/n2t-paper.typ docs/paper/n2t-paper.pdf \
 	docs/rfc/n2t-protocol.typ docs/rfc/n2t-protocol.pdf \
 	gui/wasm/README.md plugins/web/README.md thirdparty/README.md \
 	tools/bench/README.md \
-	site .github/workflows/pages.yml .github/workflows/close-prs.yml .github/workflows/release.yml
+	site .github/workflows/pages.yml .github/workflows/release.yml
 
 .PHONY: commit
 commit:

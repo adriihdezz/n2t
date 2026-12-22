@@ -19,7 +19,7 @@ library. The test target uses the configured Ghostty build when available
 and falls back to `build/ghostty-vt`. Override with
 `make test-bench-native BENCH_GHOSTTY=/path/to/prefix`.
 
-The test target checks the [archived path summaries](../../docs/paper/bench-results/), frame hashes, CPU and
+The test target checks the [archived path summaries](https://github.com/hugoocoto/n2t/tree/main/docs/paper/bench-results), frame hashes, CPU and
 traffic calculations, burst and snapshot checks, replay timing and input
 probes, per-commit sizes and both P7.2 tables. Exact archived Zstd sizes
 require the recorded library version. For live text replay and corruption
@@ -114,7 +114,7 @@ build/bench/zstd_replay "$pair/new/pipe-server" --pipes --probe-input --defer-de
 For delayed ACKs, compare against the preceding scheduler from
 [deferred-baseline.patch](deferred-baseline.patch) in a separate compatible
 source copy. Run `build/bench/pathbench --baseline OLD --new NEW --costs --defer-ack`
-with the two server paths. Check the [recorded results](../../docs/paper/bench-results/deferred-ack.json)
+with the two server paths. Check the [recorded results](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/deferred-ack.json)
 for both pixel equality and per-commit bytes. Duplicate tiles can pass a pixel check.
 
 For a standalone TCP compression comparison, run
@@ -316,7 +316,7 @@ for link in 0 1; do
 done
 ```
 
-For Helium, put [playback.html](playback.html) next to a local VP9 clip.
+For Helium, put [playback.html](https://github.com/hugoocoto/n2t/blob/main/tools/bench/playback.html) next to a local VP9 clip.
 The benchmark launches `helium` from PATH with a fresh temporary profile.
 
 ```sh
@@ -339,7 +339,7 @@ rm "$video/clip.webm" "$video/playback.html"
 rmdir "$video"
 ```
 
-To repeat the [immediate-copy comparison](../../docs/paper/bench-results/gpu-immediate.json),
+To repeat the [immediate-copy comparison](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/gpu-immediate.json),
 use two builds of the same revision, one with [the scheduling patch](immediate-gpu.patch)
 applied via `git apply tools/bench/immediate-gpu.patch` in a separate checkout.
 Keep `N2T_GPU_LINK=1` in both arms. Pass the corresponding absolute build
@@ -369,7 +369,7 @@ separately. For Helium, include consecutive marker gaps with both ends
 inside the same window relative to the first deadline. Use [−2, 0) seconds
 for idle playback and [1.5, 5.5) for measured input in both arms. Never
 join runs. Pool samples for the median and nearest-rank p95 and check
-the direction of change per pair. The [earlier trials](../../docs/paper/bench-results/gpu-final.json)
+the direction of change per pair. The [earlier trials](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/gpu-final.json)
 waited for the preceding response before scheduling another key.
 
 For timing diagnostics, repeat one GPU run with `N2T_GPU_TRACE=1` and
@@ -405,7 +405,7 @@ from Helium's video frame callback and `getVideoPlaybackQuality()`.
 Logging and pixel reads add overhead. Drops include playback losses and
 cannot isolate decoder failures.
 
-Compare [startup and settled playback](../../docs/paper/bench-results/gpu-startup.json)
+Compare [startup and settled playback](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/gpu-startup.json)
 in [0, 4) and [8, 12) seconds. Zero each stream at its own first sample.
 This excludes launch to first pixel and does not synchronize clocks.
 Keep consecutive gaps with both ends in the window. Report maximum and
@@ -413,7 +413,7 @@ nearest-rank p95 in ms, and gap count divided by summed gap seconds for Hz.
 Subtract quality counters at the first callbacks at or after each boundary.
 Cold here means a new process and profile. System caches may be warm.
 
-To repeat the [traced trials](../../docs/paper/bench-results/gpu-startup-trace.json),
+To repeat the [traced trials](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/gpu-startup-trace.json),
 apply `git apply tools/bench/startup-trace.patch` in a separate checkout.
 Repeat the startup loop with `N2T_GPU_TRACE=1` and a fresh results directory.
 The harness compiles the patched probe and includes its records in stderr.
@@ -448,7 +448,7 @@ rm -- "$clip"
 ```
 
 The center marker alternates red and green in response to XTEST keys.
-Its blue byte advances with the canvas frame or the [video callback](playback.html)
+Its blue byte advances with the canvas frame or the [video callback](https://github.com/hugoocoto/n2t/blob/main/tools/bench/playback.html)
 counter. The player runs muted and loops. After six warmups, the probe checks
 each expected response and polls during 50–70 ms pauses. `visible_fps` counts
 observed counter transitions over elapsed time. `gap_p95_ms` measures the

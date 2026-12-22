@@ -15,10 +15,11 @@
 
 #unnumbered(outlined: false)[Abstract]
 
-This draft defines an ordered exchange between a session server,
-plugins that produce surfaces, and viewers that display them.
-Commands, cell updates, and raster tiles share a frame format.
-Multiple viewers may attach to one retained scene.
+A plugin draws into a canvas called a surface. A session server
+keeps the latest committed drawing commands and pixels for each
+surface. Viewers can join later, see that state and receive updates
+at different rates. Authorized viewers can send input back through
+the server. This draft defines the messages on both connections.
 
 #unnumbered(outlined: false)[Status of This Memo]
 
@@ -32,35 +33,68 @@ interoperability requirements implemented by `server/n2t_server.c`
 @Server. For wire changes, update the schema, regenerate bindings,
 revise this RFC and update the checks in `protocol/tests/check.sh`.
 
-The #link("../../docs/product.md")[desktop service] builds on the
-version 1.0 surface, input, in-session composition and retained delivery
-operations. Version 1.1 adds optional destination-scoped catalog, lease,
-session and continuation operations. Version 1.2 adds per-viewer desktops,
-source-specific input, optional draw prefixes, local SHM replay and
-an optional local GPU link.
+#unnumbered(outlined: false)[Versions and Scope]
+
+Version 1.0 covers surfaces, input, composition within a session
+and retained delivery. Version 1.1 adds optional destination-scoped
+catalog, lease, session and continuation operations. Version 1.2
+adds per-viewer desktops, source-specific input, visibility reports
+and GPU links. It supports H.264 for remote viewers and opaque
+RGB8 tiles for remote viewers and spectators. Peers can negotiate
+draw prefixes and SHM_REPLAY even below minor 2.
+
 Use only negotiated operations within the connection’s grant.
-Plugin installation, shortcut registration and the
-bundled SDL viewer’s private tab coordination remain outside this wire
-specification. Future extensions require separate specification and
-interoperability tests.
+Plugin installation, shortcut registration and the bundled SDL
+viewer’s private tab coordination are outside this specification.
+Future extensions require separate specification and interoperability
+tests.
 
 #toc()
 
-= Terminology
+= Overview
 
-A peer is a client connecting to the server. A surface is an
-addressable canvas. A session can contain several surfaces. A viewer
-attachment selects a surface for display and tracks its delivery
-window. A snapshot replays the retained state of a surface. A commit
-publishes staged drawing and raster updates to one surface.
+A session groups surfaces. The plugin that creates a surface is
+its owner. Each peer connects to the server and negotiates a
+version, capabilities and payload limit (see @setup). The example
+below uses the basic session operations after both handshakes.
+
+#artwork(caption: [A viewer joins after the first commit])[ ```
+ Owner                    Server                    Viewer
+   |-- SESSION_CREATE ----->|                          |
+   |<- SESSION_CREATE (id) -|                          |
+   |-- SURFACE_CREATE ----->|                          |
+   |<- SURFACE_CREATE (id) -|                          |
+   |-- RASTER_TILE -------->| stage pixels             |
+   |-- FRAME_COMMIT 1 ----->| retain pixels            |
+   |                        |<-- SESSION_ATTACH -------|
+   |                        |--- SURFACE_CONFIGURE --->|
+   |                        |--- RASTER_TILE --------->|
+   |                        |--- FRAME_COMMIT 1 ------>|
+   |                        |<-- FRAME_ACK 1 ----------|
+   |<---- KEY_EVENT --------|<-- KEY_EVENT ------------|
+``` ]
+
+Each arrow represents one message (a wire frame). A display
+update can span several messages. RASTER_TILE stages pixels and
+FRAME_COMMIT publishes the staged changes to one surface.
+The example omits titles and assumes the viewer can send input.
+
+An attachment selects a surface for display. Its delivery window
+limits how many commits can await acknowledgment (FRAME_ACK).
+A slow viewer can catch up with a snapshot of the latest state
+without asking the owner to redraw (see @updates).
+
+For message layouts, see @opcodes. For connection setup, start
+with the transport binding in @transports, then follow @setup.
+
+== Conventions and lifetime
 
 MUST and MUST NOT express requirements. SHOULD expresses a
 recommendation and MAY permits an option. On a fatal error, close
-the connection and release its resources. The server drops a
-disconnected viewer's attachments. It destroys a disconnected
-producer's surfaces, including their pending and committed data.
-Sessions and the other peers' surfaces can outlive a disconnect.
-The server keeps session state in memory.
+the connection and release its resources. On disconnect, the
+server drops the peer's attachments and destroys its surfaces,
+including pending and committed data. Sessions and other peers' surfaces
+can survive. The server keeps session state in memory.
 
 = Frame Format
 
@@ -124,7 +158,7 @@ and exhausted object quotas can leave a connection open. Failure
 handling for SHM_ATTACH is fatal. ERROR has no fatality field.
 Transport failures can close the connection without an n2t ERROR.
 
-= Message Opcodes
+= Message Opcodes <opcodes>
 
 Each entry gives the opcode, message name and target, followed
 by fields in wire order. A dash denotes an empty payload.
@@ -234,15 +268,19 @@ uses a Boolean read_only field.
     sequence:u64 width:u32 height:u32
 ```
 
-Owners send drawing, raster, shared-memory submissions and
-commits. The server sends raster, drawing and commits to
-viewers, and SHM_RELEASE to the submitting owner. Viewers
-send FRAME_ACK to the server. With SHM_REPLAY the server can also
-send SHM_ATTACH and SHM_DAMAGE and the viewer sends SHM_RELEASE.
-Only the server sends GPU_LINK and GPU_READY, in pairs to the
-owner and viewer as described in @gpu-link. Only the owner sends
-GPU_RETIRED to the server.
-Ordinary surface owners do not receive FRAME_ACK. For an authorized private desktop UI stream,
+Owners send DRAW_LIST, RASTER_TILE and FRAME_COMMIT to the server.
+The server sends these messages to viewers. Only the server sends
+H264_FRAME to a viewer. The viewer replies to a video commit with
+FRAME_ACK on success or H264_FAILED on decode failure.
+
+For shared memory, the owner sends SHM_ATTACH and SHM_DAMAGE and
+the server returns SHM_RELEASE. With SHM_REPLAY the server sends
+the same two messages to the viewer, which returns SHM_RELEASE.
+Only the server sends GPU_LINK and GPU_READY to the owner and
+viewer (@gpu-link). Only the owner returns GPU_RETIRED.
+
+Viewers send FRAME_ACK to the server. Ordinary owners do
+not receive it. For an authorized private desktop UI stream,
 the server forwards a validated viewer FRAME_ACK to the owning
 producer, replacing the output-local stream ID with the producer’s
 surface ID. The producer may use the acknowledged sequence to gate
@@ -342,10 +380,9 @@ publication history or delivery acknowledgment.
 
 == Catalog and session management (minor 1)
 
-All targets and flags are zero. The managed list and attach
-operations are distinct from the original lifecycle messages.
-The wire order below uses the same fixed-width integers, strings
-and byte counts as the rest of the protocol.
+These operations use global targets and zero flags. Managed
+listing and attachment are separate from SESSION_LIST and
+SESSION_ATTACH.
 
 ```
  0x0600  MGMT_ERROR  global
@@ -456,8 +493,8 @@ reason uses release_reason. Error code uses mgmt_code.
 
 === Correlation and errors
 
-Increase request_id from a nonzero value and reconnect before
-wrap. Each request gets one terminal reply while connected.
+Start request_id above zero, increase it with each request and
+reconnect before it wraps. Each request gets one terminal reply while connected.
 Use the request ID and expected type, even with interleaved
 events and out-of-order replies. The following table abbreviates
 `SESSION_` on both sides.
@@ -550,8 +587,8 @@ launch_id and prefix.
 
 The server assigns one empty desktop to each admitted output.
 A trusted host binds a PLUGIN manager to that output on a separate
-channel. The channel selects the desktop. A supplied client role,
-desktop ID or launch UUID alone grants no access. The output and
+channel. The channel selects the desktop. A role, desktop ID or
+launch UUID alone grants no access. The output and
 manager each accept payloads of at least 65,536 octets. Both
 advertise the required capabilities before use.
 
@@ -747,7 +784,7 @@ and last-loss focus notifications. Discard queued repeats and paired
 text across epochs and reset native composition. Never replay input
 on reconnect.
 
-= Handshake State Machine
+= Handshake State Machine <setup>
 
 Complete transport setup before HELLO. Both HELLO and HELLO_ACK
 start with the ASCII octets N2T0 (4e 32 54 30), interpreted as
@@ -810,13 +847,18 @@ CAPABILITIES.
 ```
 
 At minor zero both peers MUST omit the seven management bits.
-Below minor two omit the three desktop bits, VISIBILITY, GPU_LINK and GPU_REPAIR.
+Below minor two omit DESKTOP_OUTPUT, DESKTOP_LAYOUT, INPUT_CONTEXT,
+VISIBILITY, GPU_LINK and GPU_REPAIR. H264 and RGB8_REPLAY require
+minor two, REMOTE_REPLAY and RASTER_TILE.
+
 GPU_LINK requires SHM and excludes REMOTE_REPLAY. It also requires
-VISIBILITY and GPU_REPAIR for a PLUGIN or SHM_REPLAY for a VIEWER. INPUT_CONTEXT
-requires a PLUGIN and at least 14 payload octets. DESKTOP_OUTPUT
+VISIBILITY and GPU_REPAIR for a PLUGIN or SHM_REPLAY for a VIEWER.
+INPUT_CONTEXT requires a PLUGIN and at least 14 payload octets. DESKTOP_OUTPUT
 requires an admitted VIEWER or SPECTATOR. DESKTOP_LAYOUT requires
-a bound PLUGIN. For minor one and later, intersect the offer with the implementation and
-the verified grant. Omit dependent bits without prerequisites.
+a bound PLUGIN.
+
+For minor one and later, intersect the offer with the implementation
+and the verified grant. Omit dependent bits without prerequisites.
 If any management bit is set, both advertised limits MUST be at
 least 256 octets. Never probe a peer with a missing bit. Poll the
 managed list if only watch is missing.
@@ -879,7 +921,7 @@ VIEWER role, named "A" (22 payload octets, 34 total, in hex).
  02  01 00 00 00  41
 ```
 
-= Surface Updates and Composition
+= Surface Updates and Composition <updates>
 
 Rectangles use surface pixels measured from the top left. Scale
 is device pixels per logical pixel. Colors use 0xRRGGBBAA.
@@ -924,15 +966,20 @@ its own bounds to draw execution and recursive rendering.
 
 == Optional H.264 Raster Replay
 
-A version 1.2 VIEWER may offer H264 with REMOTE_REPLAY and RASTER_TILE. Only
-after negotiation may the server substitute H264_FRAME for an
-opaque full raster on the focused writer’s stream. The payload is
-sequence and base_sequence (u64 each), width and height (u32 each), then packet (bytes).
-Both dimensions MUST match the configured surface, be positive,
+With H264 negotiated, the server may replace an opaque full
+raster on the focused writer’s stream with H264_FRAME. See
+@rendering for the layout of both video messages. Both use zero
+flags and the same surface or desktop stream ID as the commit.
+
+=== Video references and ordering
+
+The width and height MUST match the configured surface, be positive,
 even and at most 4096, with at most 4096 × 2160 pixels. The
 nonempty packet plus 28 bytes MUST fit the negotiated payload
 limit. It contains one Annex B H.264 access unit without B frames.
-A zero base_sequence requires SPS and PPS followed by an IDR.
+A zero base_sequence requires SPS and PPS followed by an IDR
+(an independently decodable picture).
+
 At most 59 P frames may follow an IDR. Each P frame MUST reference
 only the preceding successfully decoded and acknowledged video frame
 on this stream in the same surface generation. Its base_sequence MUST
@@ -940,31 +987,73 @@ equal the last acknowledged sequence and its sequence MUST be strictly
 greater. The server may coalesce intervening unencoded source commits
 (for example, 10 to 13 with base 10). Entry, stream switch, resize,
 failure and lossless replay invalidate the reference and require a new
-IDR. A missing or mismatched reference is a decode failure, even if
+IDR.
+
+A missing or mismatched reference is a decode failure, even if
 the codec can conceal errors. Validate decoded geometry before applying opaque
-pixels. The very next message on the connection MUST be a
+pixels.
+
+The very next message after H264_FRAME on the connection MUST be a
 FRAME_COMMIT on the same stream with matching sequence and only
 END_OF_FRAME set. Control messages may precede or follow the pair,
 including while the viewer is decoding and the ACK is outstanding.
 
-Only one video commit may be outstanding on a stream, with no
-other outstanding commits. After successful decode and commit,
-send FRAME_ACK as usual. On failure discard the frame and send
-H264_FAILED with its sequence (u64), width and height (u32 each)
-instead of ACK. Both H264 messages use zero flags and the same
-surface or desktop stream ID as the commit. Failure MUST match
-the outstanding video exactly. It releases that slot without
-advancing the acknowledged base or changing the window.
+While a video commit is outstanding, no other commit may be
+outstanding on that stream, even with a larger window.
+The reference server can encode the next picture while waiting
+for an ACK. It waits for the ACK and checks credit and the
+reference again before sending that picture.
 
-On failure, inactivity or return to lossless replay the server
+=== Feedback and exact repair
+
+After successful decode and commit, send FRAME_ACK. On decode
+failure discard the picture and send H264_FAILED instead. On a
+live stream the sequence, width and height MUST match the sole
+outstanding video. Failure frees its slot without advancing the
+acknowledged base or changing the window.
+
+The reference server tolerates late feedback after retirement.
+When no live stream matches the ID, it accepts a late H264_FAILED
+that matches a saved stream ID, sequence and dimensions, then
+clears that record. Without a saved match it ignores the report
+only on a desktop connection with a stream ID no greater than
+the last assigned stream ID. Neither case changes credit on a
+replacement stream.
+
+On failure, inactivity or return to lossless replay, the server
 sends a complete exact raster before any deltas, even if the
-producer stopped committing. This repair can repeat the last
-sequence and MUST be applied and acknowledged again. A zero
-credit window delays repair until credit resumes.
+owner has stopped committing. Zero credit delays this repair.
+The viewer MUST apply and acknowledge the repair even if its
+sequence repeats the last acknowledged sequence.
+
+#artwork(caption: [Two paths to exact repair with a window of one])[ ```
+ Server                                        Viewer
+   |--- H264_FRAME + FRAME_COMMIT 10 ----------->|
+   |<-- FRAME_ACK 10, window 1 ------------------|
+   |    idle, no new owner commit                |
+   |--- exact raster + FRAME_COMMIT 10 --------->|
+   |<-- FRAME_ACK 10, window 1 ------------------| repair done
+   |                                             |
+   |--- H264_FRAME (IDR) + FRAME_COMMIT 11 ----->|
+   |<-- H264_FAILED 11 --------------------------| slot free
+   |--- exact raster + FRAME_COMMIT 11 --------->|
+   |<-- FRAME_ACK 11, window 1 ------------------| repair done
+``` ]
+
+=== Reference implementation (informative)
+
 The reference server allows one fresh IDR retry per view after
 H264_FAILED. It counts only new qualifying pressure after repair
 acknowledgment and three seconds from failure. A second failure
 keeps the view lossless.
+
+The reference decoder in `video/main.c` uses BT.709 coefficients
+for BT.709 and BT.601 for BT.470BG, SMPTE 170M or an unspecified
+matrix. JPEG range is full and MPEG range is limited. For an
+unspecified range it assumes limited except for full-range
+YUVJ420P. The helper passes the matrix and range to the GUI for
+YUV upload or uses them for RGB conversion. It rejects unsupported
+matrix and range values. These choices impose no wire requirements.
 
 == Viewer Flow Control
 
@@ -974,14 +1063,17 @@ commit, including a raster replay still being written. Geometry
 and title can precede the first commit. A surface with no commit
 can be attached without consuming credit.
 
-FRAME_ACK.sequence cumulatively acknowledges the outstanding
-commits through that sent sequence. To change only the window,
-repeat the last acknowledged sequence. Each ACK replaces the
-absolute window with max_in_flight. The server tracks at most
-64 outstanding commits per attachment. A zero window pauses
-new frames while a started replay can finish and control
-traffic can continue. A replay becomes ACKable when its commit
-is queued.
+A commit becomes eligible for acknowledgment once queued.
+FRAME_ACK.sequence acknowledges all outstanding commits through
+the named sent sequence. A repeated sequence acknowledges a
+pending same-sequence repair once its commit is queued. Otherwise
+repeating the last acknowledged sequence changes only the window.
+
+Each ACK replaces the absolute window with max_in_flight. The
+server tracks at most 64 outstanding commits per attachment.
+Zero pauses new frames. A started replay can finish and control
+traffic can continue.
+
 See @rendering for private UI ACK forwarding.
 
 #artwork(caption: [Coalescing when a viewer has no credit])[ ```
@@ -1025,19 +1117,20 @@ For immediate delivery it sends only layers written in that
 commit, in draw then raster order, followed by FRAME_COMMIT
 even if neither layer changed.
 
-For a raster update the server can send just the
-regions covering tile and shared-memory writes if the previous
-surface commit had a raster still valid at this size, the
-attachment has acknowledged exactly that commit, and no sent
-commits remain outstanding. The preceding commit can be draw-only
-and sequence numbers can have gaps. Otherwise the server sends
-the entire raster, including on the first raster update after
-a size change.
+A partial raster update (damage) covers tile and shared-memory
+writes. It needs an exact base. The previous surface commit must
+have a raster valid at the current size. The attachment must have
+acknowledged that commit with no sent commits outstanding. The
+previous commit can be draw-only and sequence numbers can have
+gaps. Without this base the server sends the entire raster,
+including on the first raster update after a size change.
 
 For eligible deferred delivery the server uses the overall bounds
 of the latest commit's writes. Skipping a commit breaks the base
-match and requires a full raster. The reference server tracks up
-to eight rectangles. For eligible immediate delivery it compares regions of
+match and requires a full raster.
+
+The reference server tracks up to eight rectangles. For eligible
+immediate delivery it compares regions of
 1024 through 65536 pixels with the base image, dropping identical
 regions and trimming unchanged edges. It shares the comparison
 across viewers. For each viewer it then merges regions
@@ -1064,46 +1157,60 @@ command group, it sends ERROR and closes that viewer connection.
 
 == Viewer Tile Encoding
 
-For snapshots and damage alike, the reference server requires
-negotiated ZSTD to try level 1 compression. The usual minimum
-is 4096 packed pixel octets per tile. One exception applies
-when a raw tile can hold at least 1024 pixels and comparison
-shrinks a region from at least 1024 pixels to fewer than 1024.
-For tiles of the selected cover group containing that crop, the
-minimum falls to 64 pixel octets. This does not lower the minimum
-for snapshots or the overall bounds fallback.
+Viewers MUST accept raw tiles even with ZSTD negotiated and MUST
+decode flagged pixels to exactly stride times h octets. Compression
+affects only the pixels field.
 
-On a server transport without the LOCAL flag,
-including plain TCP, encrypted TCP and WebSocket over TCP, no
-hint is needed. On a Unix socket the server also requires
-negotiated REMOTE_REPLAY. Without it, replay stays raw even
-when an SSH bridge forwards the stream.
+With RGB8_REPLAY negotiated, a server may send a full replay tile
+as RGB8 with stride three times its width and both compression
+flags clear. Every source pixel in that tile MUST have alpha 255.
+Receivers restore alpha 255. A replay may mix tile formats.
+Damage against an acknowledged base stays RGBA8.
 
-Only the pixels field changes encoding. The server sets
-COMPRESSED_ZSTD only for a single frame no larger than seven
-eighths of the raw pixel length. Otherwise it sends raw pixels
-with both compression flags clear, including on scratch allocation
-or compression failure. LZ4 alone does not enable compressed
-replay. Viewers MUST accept raw tiles even when ZSTD was negotiated
-and MUST decode flagged pixels to exactly stride times h octets.
+=== Reference sender policy
 
-Version 1.2 VIEWER and SPECTATOR peers may negotiate RGB8_REPLAY
-with REMOTE_REPLAY and RASTER_TILE. Only then may a server send
-a full replay tile as RGB8 with stride three times its width and
-both compression flags clear. Every source pixel in that tile MUST
-have alpha 255. Receivers restore alpha 255. A replay may mix tile
-formats. Damage against an acknowledged base stays RGBA8.
+#artwork(caption: [Choosing the pixels field of one inline tile])[ ```
+ Start with packed RGBA8
+   |
+   +-- Zstd eligible and saves at least 1/8?
+   |     yes: keep compressed RGBA8 as candidate
+   |      no: keep raw RGBA8 as candidate
+   |
+   v
+ RGB8 eligible and smaller than candidate?
+   | no ----------------------------------> send candidate
+   v yes
+ All pixels opaque and buffer available?
+   | no ----------------------------------> send candidate
+   v yes
+ Send packed RGB8 with compression flags clear
+``` ]
 
-The reference sender considers RGB8 for initial full replays and
-exact video repairs with no acknowledged or outstanding frame.
-After the usual Zstd attempt, it checks opacity only if packed RGB8
-would be strictly smaller than the selected raw or compressed RGBA8
-payload. It reuses the compression buffer and charges the original
-RGBA8 size against the work budget.
+For snapshots and damage, the server tries level 1 Zstd only
+with ZSTD negotiated. Non-local transports (including plain TCP,
+encrypted TCP and WebSocket over TCP) need no further hint.
+Unix sockets also require REMOTE_REPLAY, even for an SSH bridge.
+LZ4 alone does not enable compressed replay.
 
-These thresholds are sender policy. They do not change frame
-credit, ACKs or commit ordering. Between tiles the reference
-server adds the pixel bytes saved during this replay call to
+The usual Zstd minimum is 4096 packed pixel octets. It falls to
+64 for tiles in a selected cover group if a raw tile can hold
+at least 1024 pixels and comparison cropped a region in that
+group from at least 1024 pixels to fewer than 1024. Snapshots
+and the overall bounds fallback keep the usual minimum.
+
+The server sets COMPRESSED_ZSTD only for a single frame no larger
+than seven eighths of the raw pixel length. If allocation or
+compression fails, raw RGBA8 remains the candidate.
+
+The RGB8 test is independent of ZSTD and has no minimum tile
+size. It applies to negotiated initial full replays and exact
+video repairs with no valid acknowledged base or outstanding
+frame. The server checks opacity only when packed RGB8 is strictly
+smaller than the candidate. It reuses compression storage when
+available and charges the original RGBA8 size to the work budget.
+
+Tile choice leaves credit, ACKs and commit order unchanged.
+Between tiles the server adds the pixel bytes saved during this replay call to
 queued output when testing the replay budget. This limits
 work per call even for highly compressible rasters. The general
 1 MiB output high-water mark remains unchanged.
@@ -1227,11 +1334,10 @@ fields in order.
     col:u16 row:u16 fg:u32 bg:u32 style:u16 grapheme:string
 ```
 
-= Transport Bindings
+= Transport Bindings <transports>
 
-The n2t header and payload have the same encoding on all
-bindings. Each binding supplies its own framing or setup as
-shown in @bindings.
+All bindings carry the same n2t header and payload. See @bindings
+for transport setup and outer framing.
 
 #artwork(caption: [Transport setup and framing])[ ```
  Binding       Setup               What follows
@@ -1415,10 +1521,11 @@ metadata or file descriptors. Peers on this binding MUST omit
 SHM, SHM_REPLAY and GPU_LINK even though the local socket can pass
 descriptors. See @RFC4254 and @Relays.
 
-The native GUI offers REMOTE_REPLAY and DRAW_ZSTD with ZSTD
-and DRAW_LIST for SSH, TCP, WS and WSS connections. The picker
-does the same for SSH previews. Both omit the two optional bits
-on direct Unix connections. The GUI offers ZSTD_PREFIX on
+For SSH, TCP, WS and WSS, the native GUI offers REMOTE_REPLAY,
+DRAW_ZSTD and RGB8_REPLAY alongside ZSTD, DRAW_LIST and RASTER_TILE.
+The picker offers REMOTE_REPLAY and DRAW_ZSTD with ZSTD and DRAW_LIST
+for SSH previews. Both omit REMOTE_REPLAY and DRAW_ZSTD on direct
+Unix connections. The GUI offers ZSTD_PREFIX on
 remote paths only with `N2T_ZSTD_PREFIX=1`. The bridge does not
 modify negotiation.
 

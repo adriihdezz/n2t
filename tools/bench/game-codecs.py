@@ -1,4 +1,4 @@
-"""Offscreen 1080p60 H.264 smoke test. See docs/remote-game-codecs.md."""
+"""Offscreen 1080p60 H.264 smoke test. See docs/remote-game-streaming.md#historical-h264-batch-tests."""
 import argparse
 import json
 from pathlib import Path

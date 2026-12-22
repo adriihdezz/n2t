@@ -1,8 +1,8 @@
 # Expected behavior
 
 ## How to use this file
-- For every PR or change, list all affected row IDs, including shared UI and lifecycle cases.
-- Before shipping, check each ID and record the result and host in the PR.
+- For every change, list all affected row IDs, including shared UI and lifecycle cases.
+- Before shipping, check each ID and record the result and host in the GitHub pull request against `main`.
 - Add rows for new behavior and keep existing IDs stable when editing expectations.
 
 Use standard SDL and a writable local desktop unless stated otherwise. `<leader>` means press and release Ctrl+Space, then press the suffix within three seconds. Uppercase suffixes use Shift. Check session identity, viewers and persistence with `n2t list --json` on the same host.

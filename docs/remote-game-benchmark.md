@@ -1,8 +1,10 @@
-# Remote game raster baseline
+# Remote game benchmarks for raster and H.264 over SSH
 
-Run the [driver](../tools/bench/remote-game.py) with the [SDL scene and probe](../tools/bench/remote-game.c) to measure an **active writer**. Machine A runs the synthetic game under n2t-wl and the server. Machine B runs n2t-gui and injects keys. The SSH arm uses the ordinary n2t SSH transport and bridge. No spectator, codec, desktop capture or production patch is involved.
+Start with the [raster control](#reproduce) or [production H.264](#two-host-production-h264-measurement). The [streaming report](remote-game-streaming.md) separates live results from prototype and replay evidence.
 
 ## Reproduce
+
+Run the [driver](../tools/bench/remote-game.py) with the [SDL scene and probe](../tools/bench/remote-game.c) to measure an **active writer**. Machine A runs the synthetic game under n2t-wl and the server. Machine B runs n2t-gui and injects keys. The SSH arm uses the ordinary n2t SSH transport and bridge. No spectator, codec, desktop capture or production patch is involved.
 
 Use a Linux checkout at the same revision on each machine, with the normal n2t build dependencies, dynamically linked SDL3, Mesa software GLES, Python 3, pkg-config, cc and OpenSSH. Run as an ordinary user. From the repository root, with a short absolute private TMPDIR on an executable filesystem, build the binaries and run the controls. Pass a prebuilt Ghostty prefix to make if needed. The driver also accepts `--build PATH`.
 
@@ -84,13 +86,129 @@ Stream IDs and sequences can repeat across trials, so never combine runs.
 The remote GUI reserves four extra rows for its origin bar. Two complementary
 rows of black and white blocks carry a 16-bit tick and five input bits.
 The game checks keyboard focus for each received key and freezes the pan
-350 ms after T to let the viewer drain and observe idle repair. The original
+350 ms after T by default to let the viewer drain and observe idle repair. The original
 raster controls retain RGB markers and run without GUI helper discovery.
+
+For a minute of production measurement set `N2T_BENCH_SECONDS=60` on
+both host and viewer, or once for loopback. The only other value is the
+default `5`. The 20 inputs remain A through T. Their spacing changes from
+250 ms to 3 s, with T at 57 s and the freeze 3.1 s after T. Both runs
+allow one second to drain after the window. Keep the one-second response
+deadline and 250 ms injection lag limit in mind when reviewing failures.
+
+For a timed RGB minute, build both endpoints as above before starting A.
+Use the default GOP 60 helper. Run from the checkout root with fresh
+private log files for each trial.
+For the control change `timed` to `adaptive` on both machines.
+
+**A** — send B the printed temporary directory and leave the host running.
+
+```sh
+N2T_BENCH_SECONDS=60 N2T_VIDEO_OVERLAP=timed N2T_VIDEO_STAGES=1 N2T_NVENC_RGB=1 \
+  python3 tools/bench/remote-game.py host --production --game-trace game.log 2>server.log
+```
+
+**B** — replace the remote directory and config path before running.
+
+```sh
+N2T_BENCH_SECONDS=60 N2T_VIDEO_OVERLAP=timed N2T_VIDEO_STAGES=1 N2T_VIDEO_DECODER=nvidia \
+  python3 tools/bench/remote-game.py viewer --production --host game-a \
+  --config /private/bench/ssh.conf --remote /tmp/tmp01234567 >viewer.json 2>gui.log
+```
+
+Stop A after B exits and run the offline comparison above. It checks the
+server log’s `n2t-bench-seconds` marker against the viewer duration.
+Only historical five-second runs may omit the marker. Viewer input times
+must never decrease and deadlines must increase and precede or equal submission.
+
+The probe reads pixels before presentation in both modes. Five-second
+`before_present` samples retain the original timestamp. Minute-long
+`after_present` samples timestamp distinct ticks after a successful
+`SDL_RenderPresent` return. This includes time blocked in that call.
+The offscreen renderer cannot measure physical scanout or panel latency.
+Compare latency only within the same timing mode.
+
+Viewer and comparison JSON include `measurement.marker_timing`,
+`distinct_fps` over the byte snapshot window, `distinct_per_second`,
+`worst_second_fps` and all tied `worst_seconds` (zero-based). Bins start
+at the first snapshot, include empty seconds and exclude the right edge.
+The final bin ends at the earlier of the last snapshot or nominal window
+end. Comparison reads duration from viewer JSON. Its `video.timed_events`
+counts server `n2t-timed` lines across the whole trace. Enable stage
+logging to distinguish zero submissions from missing instrumentation.
 
 **Either host, local checks** — run `python3 tools/bench/remote-game.py check`
 for deterministic correlation checks and `make test-game-production` for the
 software helper, server and GUI socketpair marker test. These need no SSH.
 
+
+### Host source timing and four RGB minute runs
+
+On A, combine `--production --game-trace game.log` with
+`N2T_BENCH_SECONDS=60 N2T_VIDEO_STAGES=1` as above. Set stages to 0
+to disable timing. Key rows and five-second runs keep four fields.
+Timed rows use `surface tick marker done_ns due_ns wake_ns events_ns drawn_ns`.
+All timestamps use the game's SDL clock. The nominal deadline comes from
+the original 60 Hz schedule. Wake is sampled after any delay, events after
+polling and the freeze check, drawn after pan and stamp, and done on return
+from `SDL_UpdateWindowSurface`.
+
+`comparison.json` reports `source_timing` across all completed game surfaces,
+including startup. It is null without timed rows. With partial coverage,
+`count` and `missing` count timed and untimed surfaces. Skipped ticks have
+no samples. Each span reports nearest-rank p50 and p95 in milliseconds
+and `over_budget`, the count strictly above 1/60 s. The consecutive spans
+are `wake_lag`, `events`, `pan_stamp` and `update`. The totals are `work`
+(wake to done) and `deadline_to_done` (due to done). Trace writes can
+affect subsequent ticks. Update completion does not establish when the
+compositor consumed the frame. Never subtract viewer times from game times.
+
+These four saved runs used RGB and stage logging before source timing was
+added. Source fps and completion gaps use `cadence.window.source` between
+the first and last matched ticks in the viewer window. Viewer fps and
+the slowest one-second bin use `measurement`. All four matched 20/20 inputs.
+
+| Run | Overlap | Source fps | Source gap p50 / p95 (ms) | Viewer fps | Worst second (fps) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| live-5v15twll | adaptive | 46.56 | 21.27 / 27.04 | 44.00 | 36 |
+| live-9j5hhgir | adaptive | 47.47 | 20.74 / 26.49 | 43.83 | 11 |
+| live-h05ljsfs | timed | 45.80 | 21.69 / 27.33 | 44.23 | 37 |
+| live-0c9ij1p9 | timed | 45.46 | 21.90 / 27.17 | 43.33 | 32 |
+
+The median source gap exceeded the 16.67 ms budget in every run.
+These historical gaps include scheduling and any blocking in the game.
+They cannot isolate individual stages or establish an overlap winner.
+
+### Minute probe smoke test
+
+This dummy SDL viewer draws advancing marker blocks and handles the real
+probe’s injected events. It tests local presentation and scheduling only.
+The mock keeps drawing through the drain. Require every bin to advance
+and reject any hold of a second or longer, including at the window edges.
+
+```bash
+set -e
+d=$(mktemp -d)
+cc -O2 -DPROBE -DPRODUCTION -DN2T_BENCH_SECONDS=60 -shared -fPIC tools/bench/remote-game.c \
+  $(pkg-config --cflags --libs sdl3) -ldl -o "$d/probe.so"
+cc -O2 tools/bench/test-minute-probe.c $(pkg-config --cflags --libs sdl3) -o "$d/mock"
+timeout 75 env SDL_VIDEO_DRIVER=dummy LD_PRELOAD="$d/probe.so" "$d/mock" >"$d/trace"
+python3 - "$d" <<'PY'
+import os, runpy, sys
+from types import SimpleNamespace
+driver = runpy.run_path("tools/bench/remote-game.py")
+os.chdir(sys.argv[1])
+args = SimpleNamespace(mode="viewer", seconds=60, stability_check=False)
+r = driver["report"](args, SimpleNamespace(returncode=0), False, production=True)
+assert r["complete"], r.get("error")
+m, s = r["measurement"], r["summary"]
+bins = m["distinct_per_second"]
+assert m["marker_timing"] == "after_present" and len(bins) == 60 and min(bins) > 0
+assert s["matched"] == 20 and s["longest_hold_ms"] < 1000
+assert r["raw"]["frame"][-1][0] > r["raw"]["bytes"][-1][0]
+print(len(bins), min(bins), s["matched"], s["longest_hold_ms"])
+PY
+```
 
 ### Production SSH loopback
 
@@ -198,7 +316,7 @@ The 1920 × 1080 scene pans 13 pixels per scheduled tick across a deterministic 
 
 ## Two-machine LAN baseline
 
-On 21 December 2026, the viewer matched **50 of 60 inputs** within the deadline across three untraced runs. Among those 50 matches, pooled response was **580.1 ms p50 and 693.9 ms p95**. The 1080p60 scene delivered 3.2–4.4 distinct fps. Every trial failed the all-inputs criterion despite normal GUI exits. The [raw results](paper/bench-results/remote-game-lan.json) include both game traces, comparison reports, loads, stderr and exit codes.
+On 21 December 2026, the viewer matched **50 of 60 inputs** within the deadline across three untraced runs. Among those 50 matches, pooled response was **580.1 ms p50 and 693.9 ms p95**. The 1080p60 scene delivered 3.2–4.4 distinct fps. Every trial failed the all-inputs criterion despite normal GUI exits. The [raw results](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/remote-game-lan.json) include both game traces, comparison reports, loads, stderr and exit codes.
 
 Both machines built `a617240` with the working-tree benchmark driver identified by hash in the results. Debian 13.8 hosted the game on a Ryzen 5 3600 with SDL 3.2.10 and gigabit Ethernet. The Arch Linux viewer used a Core i5-12450H, SDL 3.4.22 and Wi-Fi. Ten pings before the trials ranged from 3.1 to 57.1 ms. Each run opened a fresh SSH connection. Mesa warned about forcing software rendering. A separate viewer probe logged OpenGL ES 2 and llvmpipe on its first valid frame.
 
@@ -217,7 +335,7 @@ In the two traced runs, the game polled all 40 keys in order and updated the sur
 
 ## H.264 over SSH prototype
 
-On 21 December 2026, a standalone [video probe](../tools/bench/game-video.c) ran on the same wired Debian host and Wi-Fi laptop. It shares the [pan](../tools/bench/game-scene.h), input schedule and summary calculations with the raster benchmark. **59 of 60 responses matched**, with pooled p50 of **42.5 ms** and p95 of **70.5 ms** across the three VA-API trials. The [raw results](paper/bench-results/game-video-lan.json) retain the failed trials and development runs.
+On 21 December 2026, a standalone [video probe](../tools/bench/game-video.c) ran on the same wired Debian host and Wi-Fi laptop. It shares the [pan](../tools/bench/game-scene.h), input schedule and summary calculations with the raster benchmark. **59 of 60 responses matched**, with pooled p50 of **42.5 ms** and p95 of **70.5 ms** across the three VA-API trials. The [raw results](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/game-video-lan.json) retain the failed trials and development runs.
 
 | Viewer | Matched | Distinct fps | Longest hold ms | Matched p50 / p95 ms | Down Mbit/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -234,7 +352,7 @@ The marker uses 16 tick bits and five input bits, with complementary rows of 16 
 
 ### n2t-backed SSH results
 
-The [integrated traces](paper/bench-results/game-video-n2t-ssh.json) preserve numeric viewer samples, settings and summaries from the supplied `n2t.json` and `pacing.json` captures with original file hashes. Each batch contains three five-second input windows. Quantiles pool matched responses or within-window gaps. Rates span trials and holds include window edges.
+The [integrated traces](https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/game-video-n2t-ssh.json) preserve numeric viewer samples, settings and summaries from the supplied `n2t.json` and `pacing.json` captures with original file hashes. Each batch contains three five-second input windows. Quantiles pool matched responses or within-window gaps. Rates span trials and holds include window edges.
 
 | SSH source | Matched | Distinct fps | Response p50 / p95 ms | Gap p95 ms | Max hold ms | Down Mbit/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -364,7 +482,105 @@ python3 tools/bench/remote-game.py compare --game-trace game.log --viewer-json v
 
 The JSON lists each missed marker’s game poll tick, successful surface ticks and sampled viewer ticks. Empty viewer ticks mean the probe never sampled the marker. A sampled miss arrived after the viewer deadline. The comparison checks both key sequences against 1–20, surface coverage for every marker and every viewer tick against the game surface at that tick. It exits 1 for a failed viewer trial or failed checks, and 2 for unreadable or malformed inputs. A consistent trace cannot turn a failed trial into a pass.
 
-To repeat the stress variant, copy `remote-game.py`, `remote-game.c` and `game-scene.h` into a private directory. In the copy of `inject`, change `due += 250000000` to `due += 100000000` and `i <= 24` to `i <= 30` to retain one second of drain. Run the copied driver with the same build. The input window becomes two seconds. Check injection lag separately against 100 ms because the driver still uses 250 ms.
+### Matched cadence
+
+Run the same `compare` command above, adding both endpoint logs for production.
+`cadence.full` uses the first and last viewer ticks in the trace.
+`cadence.window` first selects viewer samples in the half-open interval
+between the two `raw.bytes` timestamps. Both include every successful
+surface from the first through last selected tick. Exact tick joins must
+agree on marker, including zero. A missing or mismatched surface makes
+`cadence` null. Duplicate or decreasing ticks and backwards frame or
+game timestamps are malformed. Fewer than two samples give a null range.
+Without byte snapshots only the full range is available.
+
+* `source_skips` counts scheduled ticks without a logged surface.
+  `downstream_omissions` counts logged surfaces absent at the viewer.
+  This assumes a complete game trace. Omissions cannot identify the
+  responsible stage or distinguish coalescing from loss.
+* Each stream reports `count`, elapsed `span_ns` on its own clock and
+  `fps` as (count − 1) divided by elapsed seconds. `gap_ms` uses nearest
+  ranks between consecutive samples. `longest_hold_ms` is the maximum
+  gap. Both omit partial edge holds, unlike the viewer summary. Equal
+  timestamps retain zero gaps and a zero span gives null fps. Nanosecond
+  units preserve recorded precision without implying clock accuracy.
+* `relative_age_ms` subtracts the smallest viewer minus surface timestamp
+  difference in that range from each joined difference. This cancels a
+  constant clock offset and removes the fastest sample's unknown latency.
+  Drift and timestamp resolution still affect the result. It measures
+  variation through viewer sampling, before physical display.
+
+Five archived RGB production loopbacks under `build/hw-check/live-*`
+used NVIDIA RGBA input. Replay each directory's `game.log`, `viewer.json`,
+`server.log` and `gui.log`. Input window gap columns show p95 / p99 /
+longest hold in ms. Counts and fps list source / viewer.
+
+| Run suffix | Counts | Skips / omissions | fps | Source gaps | Viewer gaps | Relative age p95 / p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 3zw1ys20 | 292 / 266 | 9 / 26 | 58.38 / 53.11 | 21.49 / 24.87 / 25.69 | 26.53 / 36.25 / 41.93 | 23.36 / 32.28 |
+| 2_21f5h3 | 277 / 257 | 24 / 20 | 55.38 / 51.31 | 24.82 / 27.41 / 27.96 | 26.94 / 35.27 / 38.08 | 24.37 / 32.13 |
+| q8cva6ka | 298 / 280 | 3 / 18 | 59.54 / 55.89 | 20.73 / 23.51 / 25.13 | 25.47 / 39.57 / 42.80 | 25.54 / 33.41 |
+| 68_jbj0u | 290 / 260 | 11 / 30 | 58.02 / 51.98 | 21.37 / 22.98 / 25.01 | 27.15 / 37.53 / 43.63 | 27.27 / 34.52 |
+| 6xjofhah | 297 / 259 | 3 / 38 | 59.55 / 51.87 | 20.33 / 22.61 / 24.05 | 26.59 / 34.52 / 45.34 | 31.30 / 36.04 |
+
+The windows cover 1,504 scheduled ticks, 50 source skips, 1,454 surfaces,
+132 omissions and 1,322 samples. Full ranges include startup and cover
+1,991 ticks, 141 skips, 1,850 surfaces, 347 omissions and 1,503 samples.
+Full viewer holds reached 350.79–428.81 ms across runs. Even in the
+windows both streams exceeded the 16.67 ms budget at p95. These short
+runs include backpressure and cannot establish standalone rendering
+speed or sustained 60 fps.
+
+To repeat the stress variant, copy `remote-game.py`, `remote-game.c` and `game-scene.h` into a private directory. In the copy of `inject`, replace `INPUT_INTERVAL` in the due increment with `100000000` to retain one second of drain. Run the copied driver with the same build. The input window becomes two seconds. Check injection lag separately against 100 ms because the driver still uses 250 ms.
+
+### Headless source control
+
+On main at `38b9e82`, the unchanged production game ran its 1920×1080
+pan and tick stamp at the usual 60 Hz target without injected keys.
+Bash commands from the repository root (expect timeout status 124)
+
+```bash
+mkdir -p build
+d=$(mktemp -d build/source-only.XXXXXX)
+cc -O2 -DPRODUCTION tools/bench/remote-game.c $(pkg-config --cflags --libs sdl3) -o "$d/game"
+readelf -d "$d/game" | grep NEEDED
+time env -i SDL_VIDEO_DRIVER=dummy SDL_FRAMEBUFFER_ACCELERATION=0 \
+  N2T_BENCH_GAME_TRACE="$d/game.trace" timeout 65s "$d/game"
+python3 - "$d/game.trace" <<'PY'
+import sys
+from math import ceil
+S = 10**9
+rows = [(int(i), int(t)) for e,i,m,t,*stages in map(str.split, open(sys.argv[1])) if e == "surface"]
+assert all(a[1] < b[1] for a,b in zip(rows, rows[1:]))
+start = rows[0][1] + 3*S
+assert rows[-1][1] >= start + 60*S
+ids, times = zip(*[(i,t-start) for i,t in rows if start <= t < start + 60*S])
+assert all(a < b for a,b in zip(ids, ids[1:]))
+g = sorted((b-a)/1e6 for a,b in zip(times, times[1:]))
+print(len(ids), len(g)*S/(times[-1]-times[0]), ids[-1]-ids[0]+1-len(ids))
+print([g[ceil(p*len(g)/100)-1] for p in (95,99,100)])
+print(min((sum(t//S == s for t in times), s) for s in range(60)))
+PY
+```
+
+On an i5-12450H with SDL 3.4.22, the 60 seconds starting three seconds
+after the first successful surface contained **3,600 distinct ticks
+(181–3780), 60.00 ticks/s and zero skips**. Nearest-rank surface gaps
+were 17.77 ms p95, 18.80 ms p99 and 22.89 ms maximum. The worst aligned
+one-second bin had 59 updates (first at offset 27 s). Jitter moved
+updates across bin boundaries. Whole-run CPU including startup and
+timeout was 15.310 s user plus 0.278 s system over 65.017 s wall,
+or 24.0% of one logical CPU.
+
+Only SDL3 and libc were direct dependencies. A separate launch with
+the same settings showed no codec or SSH libraries in the process maps
+and no children at one second. The dummy software surface has no
+compositor, viewer, codec or SSH path. Replaying the five production
+windows above gave 55.38–59.55 source ticks/s, 20.33–24.82 ms source
+p95 and 51.31–55.89 viewer ticks/s. The pan kept pace here despite
+occasional gaps over budget. Different durations, input, host load
+and downstream backpressure prevent attributing the difference to
+any one stage. Neither run measures physical display timing.
 
 ## Local production video benchmark
 
@@ -563,7 +779,7 @@ The baseline below uses `N2T_VIDEO_OVERLAP=1`. The server replaced the fixed 500
 wait of half the last predicted frame’s send-to-ACK time. An IDR ACK
 resets the wait to zero so decoder startup does not set the pace.
 
-For split production runs set `N2T_VIDEO_OVERLAP` (0, 1, adaptive or early) and
+For split production runs set `N2T_VIDEO_OVERLAP` (0, 1, adaptive, early or timed) and
 `N2T_VIDEO_STAGES` (0 or 1) on both drivers. Set `N2T_NVENC_RGB` (0 or 1)
 on the host only. All three default to 0. For loopback, prefix the production
 command above with the same assignments. For split trials use the
@@ -615,7 +831,7 @@ python3 tools/bench/remote-game.py host --production --build "$run" \
   --game-trace "$run/game.log" 2>"$run/server.log"
 ```
 
-**B** — prepare the GUI before A starts the 180-second host timer.
+**B** — prepare the GUI before A starts the host timer (180 s by default, 235 s for the minute run).
 Replace the config path and remote directory. Use one fresh writer.
 
 ```sh
@@ -676,6 +892,32 @@ p95 in milliseconds. Missing counts cover keys seen on that endpoint
 with absent, repeated or reversed boundaries. Entirely unlogged keys are
 invisible. Use one fresh writer per log and retain the video verification
 and repair checks.
+
+When complete pairs exist, `stages.ack_residual` reports P and nonstartup
+IDR frames separately across the full trace. Skip the first verified
+presentation per stream even if its timestamps are missing. Join each
+remaining presentation by **(stream, sequence)** and compute
+`(server acked − queued) − (viewer ack − decode)` before taking the
+median and nearest-rank p95 in ms. Omit pairs with missing or repeated
+boundaries or reversed local intervals. Empty groups are absent.
+`count` includes signed samples below zero, also counted in `negative`.
+
+Constant clock offsets cancel. Queueing, transport in both directions,
+endpoint scheduling, logging and clock rate differences can affect the
+residual. Work can start before the queue timestamp or the ACK can
+travel before the viewer stamps submission, so negative values are
+possible. The residual cannot isolate network RTT. The calculation
+reads existing logs and sends no probes.
+
+Across the five short RGB runs listed under cadence, per-run P medians
+were 4.483–5.228 ms and later IDR medians were 11.353–14.991 ms
+(only 4–5 later IDRs per run). Across the four minute runs above,
+the corresponding ranges were 4.342–5.750 and 11.453–13.144 ms.
+No complete pair was negative. The runs differ in source cadence and
+may have different network conditions. Concurrent streams can compete
+for bandwidth and scheduling time even when their frame keys are
+distinct. These ranges cannot establish a causal effect of frame type
+or overlap mode.
 
 With `N2T_VIDEO_STAGES=1`, the Wayland bridge also emits separate
 `n2t-wl-input` lines on stderr. Compare `dispatch_ns` (first input event
@@ -800,6 +1042,73 @@ exact repair. Early increased the overlap fraction in both pairs. Input
 latency and byte differences changed sign across pairs. Two shared-CPU
 pairs with 20 inputs per run give little evidence about tail latency and
 do not measure network, hardware codec or physical display delays.
+
+#### Timed adaptive wake
+
+On Linux, `N2T_VIDEO_OVERLAP=timed` uses the adaptive delay above. If an
+otherwise eligible broad-motion commit arrives early, the server shortens
+its existing poll timeout to the threshold. A newer qualifying commit
+replaces the pending sequence. The server checks the writer, current
+sequence, outstanding reference, credit, queue and sample freshness again
+before submitting once. The ACK cancels the wake. Encoding leaves the
+original ACK deadline and send window intact.
+
+With `N2T_VIDEO_STAGES=1`, count lines beginning with `n2t-timed ` on
+server stderr. Each records stream and sequence after a successful timed
+submission. Ordinary commit-triggered starts only contribute to the
+existing stage trace. The starts column counts all encodes before the
+preceding ACK over consecutive video frame intervals.
+
+We ran `build/video-test/test_gui matched-auto` at 1080p with software
+encode and decode and stages enabled, repeating the four-run order once
+because source cadence varied. Local logs are in `build/timed.cSaldV/`.
+
+| Run | Timed starts | Starts / intervals | Source fps | Video fps | Input p50 ms | Input p95 ms | Age p95 ms | H.264 bytes | Viewer total bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| adaptive1 | 0 | 99/139 | 50.51 | 14.63 | 139.11 | 208.62 | 145.29 | 3454398 | 15905126 |
+| timed1 | 0 | 101/140 | 50.92 | 14.81 | 134.30 | 175.60 | 140.81 | 3426549 | 15877337 |
+| timed2 | 0 | 107/142 | 54.52 | 16.18 | 136.57 | 167.66 | 133.36 | 3332485 | 15783393 |
+| adaptive2 | 0 | 150/241 | 60.04 | 30.08 | 72.44 | 89.83 | 87.59 | 6013761 | 18470609 |
+| adaptive3 | 0 | 108/150 | 48.98 | 15.24 | 156.37 | 189.07 | 140.83 | 3814438 | 16265826 |
+| timed3 | 0 | 104/145 | 48.01 | 14.48 | 145.94 | 175.29 | 134.94 | 3705669 | 16156757 |
+| timed4 | 0 | 106/145 | 47.27 | 14.25 | 138.71 | 183.75 | 140.88 | 3776143 | 16227231 |
+| adaptive4 | 0 | 103/144 | 48.09 | 14.37 | 137.11 | 175.93 | 145.29 | 3626757 | 16077785 |
+
+All eight runs returned 20/20 inputs on time, with exact repair and zero
+failed commits. Neither timed pair recorded a timed start. Software
+encoding often took longer than the ACK wait, leaving zero adaptive
+delay. These runs give no evidence of a benefit from waking early.
+The pressure test exercises a positive 12 ms delay with a controlled clock.
+Keep timed opt-in pending measurements with longer ACK waits.
+
+#### Controlled ACK check with the software encoder
+
+On Linux we ran 10 alternating pairs with the timed changes in the
+working tree on main (`38b9e82`). The ignored directory
+`build/ackprobe.al2U/` holds the server diff, fixture, runner and raw
+logs. To reproduce, copy `tests/test_server.c` under `build/`, link it
+like `tests/bin/test_server` and place the software-only
+`build/video-test/n2t-video` beside the executable. Run its `overlap`
+scenario with `N2T_VIDEO_OVERLAP=timed N2T_VIDEO_STAGES=1`. Modify
+`video_replay` to keep the 128×96 updates and exact peer, ACK frame 4
+immediately, wait 35 ms before ACKing prediction 5 and commit 7 as soon
+as prediction 6 arrives.
+
+* Withhold ACK 6. Check `quiet(v)`, call `n2t_server_step(server, 55)`
+  once, check again, sleep 12 ms and check again before releasing ACK 6.
+  All 10 trials produced exactly one `n2t-timed 1 7` before release.
+  Stage timestamps put submission 32.89–34.68 ms after queueing 6 and
+  12.33–12.59 ms before ACK 6. The viewer stayed quiet and the server
+  queued 7 only after ACK 6.
+* For cancellation, release ACK 6 immediately after the first quiet
+  check. All 10 controls started encoding 7 after ACK 6 with zero timed
+  events. In both cases check for one nonempty H.264 frame 7 with base
+  6 and its commit, ACK it, then check for silence after 60 ms.
+
+All 20 runs passed. This checks submission order and wire references.
+The server defers reading the helper result until ACK, so the trace
+cannot establish when encoding finished. This manual timing check
+measures neither decoded quality nor end-to-end latency.
 
 ### Software GOP 60 versus on-demand IDRs
 

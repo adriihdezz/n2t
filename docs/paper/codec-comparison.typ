@@ -4,12 +4,12 @@ Damage selection eliminates pixels before the encoder spends CPU on them.
 A join still needs a full image, and a scroll can change most of a surface.
 How much work is worth spending on the remaining bytes?
 
-The #link("../../tools/bench/native/codec.cpp")[comparison script] used an
+The historical Python comparison used an
 earlier revision of this paper's source and PDF, its first page rendered
 as 792 × 1024 RGBA8, and a ten-byte greeting. The
-#link("bench-results/codec-comparison.json")[archive] identifies the inputs
-by SHA-256. Running `build/bench/codec_compare` reads the current
-source and PDF, so revisions change the workload. It requires the native benchmark build,
+#link("https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/codec-comparison.json")[archive] identifies the inputs
+by SHA-256. Running the #link("https://github.com/hugoocoto/n2t/blob/main/tools/bench/native/codec.cpp")[native replacement] (`build/bench/codec_compare`) reads the current
+source and PDF, so revisions change the workload. It requires
 zlib, libzstd, liblz4, pdftoppm and ImageMagick. Text and PDF test bulk
 redundancy. The PDF plugin opens documents on the producer and sends
 rendered pixels. n2t has no general file transfer opcode.
@@ -95,7 +95,7 @@ bytes, server CPU, viewer decode time and input-to-commit p50 and p95
 alongside pixel equality. The payload experiment measures no session
 latency.
 
-In an #link("bench-results/zstd-replay.json")[archived loopback TCP test], we
+In an #link("https://github.com/hugoocoto/n2t/blob/main/docs/paper/bench-results/zstd-replay.json")[archived loopback TCP test], we
 counted server-to-viewer application bytes including framing over five
 rounds per viewer after warm-up. For the 1024 × 768 striped raster, Zstd
 compressed all 20 tiles, reducing the raw total from 15,729,500 to 123,535

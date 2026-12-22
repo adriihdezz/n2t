@@ -26,7 +26,7 @@ inputs=(
     tools/{dist.sh,binary-launch.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
     tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
     tools/cli/n2t_config.lua tools/bench/*.{c,h,lua,md,mk,patch,sh}
-    tools/bench/{calibrate-video,test-calibrate-video,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
+    tools/bench/{calibrate-video,test-calibrate-video,game-codecs,game-transport,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
     tools/{bench,cli}/native/*.{c,cpp,hpp,mk} tools/cli/native/*.h
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}
     thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE}
@@ -44,6 +44,7 @@ else
     out=${DIST_DIR:-build/dist}
     inputs+=(
         .gitmodules ROADMAP.md docs/rfc/n2t-protocol.pdf
+        docs/{code-size,endurance,gpu-coverage,recovery-audit,recovery-review,stabilization}.md
         docs/paper/{*.typ,refs.bib,n2t-paper.pdf}
         docs/paper/bench-results/{*.json,*.typ,p7.2-benchmark.pdf,p7.2-ssh-benchmark.pdf}
     )

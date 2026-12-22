@@ -1,20 +1,28 @@
 # n2t guide
 
-A networked graphical environment. A C server retains surfaces and sessions, apps send draw commands and raster tiles, and SDL3 viewers render them locally or over SSH.
+n2t runs terminals and graphical apps in tabs. The server keeps sessions on the host. A viewer displays them locally or over SSH.
 
-This guide covers the current build. See the [product vision](product.md) for design goals and the [roadmap](../ROADMAP.md) for active work.
+[Quick start](#quick-start) · [Headless](#termux-and-headless-hosts) · [Source builds](#building-from-source) · [Shortcuts](#tabs-and-picker) · [Persistence and SSH](#persistence-and-ssh) · [Development](#development-and-verification)
 
-See [Display pipelines](pipelines.md) to identify the capture, upload and viewer paths and diagnose fallback.
+See the [product vision](product.md), [roadmap](https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md) and [display pipelines](pipelines.md) for design goals, active work and graphics diagnostics.
 
 ## Quick start
 
-Download `n2t` and `n2t.sha256` from the same [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) or [versioned release](https://github.com/hugoocoto/n2t/releases). On Linux, run these commands in the download directory.
+Follow the [Linux desktop walkthrough](../README.md#quick-start) for the rolling nightly. For a fixed version, replace `nightly` in the download URL with the exact [release tag](https://github.com/hugoocoto/n2t/releases).
+
+If you downloaded `n2t` and `n2t.sha256` manually from the same release, run this in the directory containing both files. The checksum names `n2t` relative to your working directory.
 
 ```sh
-sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t
+sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t term --name work
 ```
 
-When the release includes a compatible pair of archives, the launcher needs ordinary shell tools, `sha256sum`, `tar`, `gzip` and `curl` for HTTPS downloads. It runs without a compiler, `unzip` or sudo. Check the [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) for the current app targets. The launcher checks both CPU and libc. A bundled Ghostty library alone does not imply a precompiled app.
+After `n2t: OK`, the launcher prepares the app and opens **work**. Run `echo hello` there. Press **Ctrl+Space**, release, then press **d**. Back in the download directory, run `./n2t attach work` to see the same shell and output. Exiting the shell ends the session. Bare `./n2t` opens the desktop picker.
+
+Examples below use `n2t` for a CLI on your PATH. Use `./n2t` in the download directory or `build/n2t` from a checkout.
+
+### Linux builds
+
+When the release includes a compatible pair of archives, the launcher needs ordinary shell tools, `sha256sum`, `tar`, `gzip` and `curl` for HTTPS downloads. Downloaded archives need no compiler, `unzip` or sudo. The launcher needs `unzip` to extract embedded app and runtime archives. Check the [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) for the current app targets. The launcher checks both CPU and libc. A bundled Ghostty library alone does not imply a precompiled app.
 
 | Linux target IDs, when included | Baseline libc |
 | --- | --- |
@@ -29,11 +37,65 @@ All GNU builds, including plain and [H.264 builds](../video/README.md), use the 
 - **System requirements.** The app archive includes the CLI, server, helpers and plugins. The runtime supplies Lua, Ghostty, SDL3, SDL3_ttf and supporting libraries. The host supplies libc, fonts, graphics drivers and desktop display and audio libraries. PDF needs system Poppler GLib and Cairo. The X11 bridge uses Xvfb. CEF is separate.
 - **Source fallback.** If the target or libc is unsupported or an archive cannot be downloaded, the launcher uses the embedded source. Run `N2T_FROM_SOURCE=1 ./n2t` to force a local build. Setting `GHOSTTY=/path/to/ghostty-vt ./n2t` also selects source and supplies a library prefix.
 
+### Termux and headless hosts
+
+Use `./n2t --headless` or set `N2T_HEADLESS=1` for the core and terminal without desktop libraries. With no further arguments the launcher shows CLI help. Android and Termux select this mode automatically. From a checkout, use `make term` or `make headless-apps`.
+
+On Termux, install the build tools and libraries below. The launcher finds Ghostty under `$PREFIX`. Run the verified launcher from your Termux home directory.
+
+```sh
+pkg install openssh unzip make clang pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
+```
+
+To display the phone's shell on a laptop, follow the [SSH setup](#ssh-connections-and-recovery). For a server-only build see [private installations](#private-installations).
+
 ### Building from source
 
-The source path needs `unzip` and can use bundled or installed Ghostty libraries without Git or Zig. See the [package lists](../README.md#dependencies) for Linux.
+The launcher needs `unzip` for source builds. Use a path without spaces because the default build passes unquoted paths to Zig and the compiler.
 
-Build and run on Linux with GNU Make, C and C++17 compilers, pkg-config, and development packages for JsonCpp, Lua, LZ4, Zstd, libsodium, SDL3, SDL3_ttf, libpng, Poppler GLib and Cairo. Unicode support ships with the source. Install Fontconfig development files for automatic font fallback in native windows. Use a source path without spaces because the default build passes unquoted paths to Zig and the compiler.
+The launcher tries the bundled `libghostty-vt` for your system, then checks installed libraries for compatibility and Kitty graphics support. If none works, it needs Git and Zig 0.17.x to fetch and build the pinned Ghostty source. To override detection, run `GHOSTTY=/path/to/ghostty-vt ./n2t` with a compatible prefix containing `include/` and `lib/`.
+
+The lists below cover a first desktop build with a compatible library. They include the optional Wayland and X11 bridges, which Make detects automatically. If dependencies are missing, `./n2t` suggests an install command for the detected package manager. It never runs the command.
+
+<details>
+<summary>Arch Linux</summary>
+
+```sh
+sudo pacman -S --needed base-devel unzip pkgconf lua jsoncpp lz4 zstd libsodium \
+  sdl3 sdl3_ttf fontconfig libpng poppler-glib cairo \
+  wayland wayland-protocols libxkbcommon pixman mesa libdrm \
+  xorg-server-xvfb libx11 libxdamage libxtst libxrandr libxext
+```
+
+</details>
+
+<details>
+<summary>Debian / Ubuntu (SDL3 ≥ 3.2)</summary>
+
+```sh
+sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
+  liblz4-dev libzstd-dev libsodium-dev libsdl3-dev libsdl3-ttf-dev \
+  libfontconfig-dev libpng-dev libpoppler-glib-dev libcairo2-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev \
+  libgbm-dev libegl-dev libgles2-mesa-dev libdrm-dev \
+  xvfb libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev
+```
+
+</details>
+
+<details>
+<summary>Manual build &amp; dependency breakdown</summary>
+
+- **Core (`make core`)**: C11 & C++17 compiler, `pkg-config`, `lua` (5.3+), `jsoncpp`, `liblz4`, `libzstd`, `libsodium`.
+- **Terminal (`make term`)** requires `libpng` for [inline Kitty images](#terminal-settings). By default, Make builds `libghostty-vt` with Zig 0.17.x from the Ghostty submodule. For `n2t-source.zip`, [fetch the pinned source with Git](#building-from-source) or [link an existing prefix](#private-installations).
+- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `poppler-glib` and `cairo`. Install `fontconfig` for automatic font fallback.
+- **Optional bridges**:
+  - `n2t-wl` (Wayland): `wayland`, `wayland-protocols`, `libxkbcommon`, `pixman` (+ `mesa`/`libdrm` for DMA-BUF).
+  - `n2t-x11` (X11): `xorg-server-xvfb`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.
+
+Run `make check-program-deps` to verify prerequisites before compiling from source.
+
+</details>
 
 Manual builds use Zig 0.17.x to build Ghostty unless you [link a compatible installation](#private-installations). The full tarball and `git clone --recursive` include the pinned source in `thirdparty/ghostty`.
 
@@ -185,6 +247,12 @@ On Linux, `n2t-image`, `n2t-pdf`, the server-facing `n2t-picker`, `n2t-tabs` and
 
 Image and PDF prompts allow file reads until you select a file. PDF can retain read access to that file for live reload.
 
+### Reporting a bug
+
+Run `./n2t --report` to preview a Markdown template with the CLI build fingerprint, protocol version, OS, kernel, CPU architecture and desktop/display details. The installed CLI prepares it offline without starting a session. In a desktop terminal, answer `y` to open a prefilled [GitHub issue](https://github.com/hugoocoto/n2t/issues/new). Add reproduction steps, review the details and submit it yourself.
+
+To save the template without a prompt, run `./n2t --report > report.md`.
+
 ### Logs and crash reports
 
 Check the host running the failing process. Server and plugin logs for remote sessions are on the remote host. The log is `$XDG_STATE_HOME/n2t/n2t.log`, defaulting to `~/.local/state/n2t/n2t.log`. Fatal signal reports go to `crash.log` in the same directory.
@@ -322,6 +390,8 @@ Viewers attached to the same app share its content. Each viewer controls its own
 When viewers use different font or cell sizes, the running app keeps its grid. The viewer fits the shared canvas proportionally with nearest-neighbor scaling and maps pointer and scroll positions back to surface coordinates. Start a new session to use a new grid.
 
 ### Persistence and SSH
+
+Persistence keeps a running app alive between viewers. Stopping the server, exiting the app or rebooting the host ends the live session.
 
 If you used the retired system monitor, remove its `monitor` entry from the `persistent` table in `cli.lua`. Lua checks ID syntax. The catalog reports stale settings for unavailable apps.
 

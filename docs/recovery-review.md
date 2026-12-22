@@ -1,7 +1,9 @@
 # Recovery review, 21 December 2026
 
+For current priorities and run limits, follow the [stabilization checklist](stabilization.md).
+
 **Keep the freeze.** Final integration `f1be0ac` contains all four queue
-tips. The [baseline workloads](endurance-results.md) completed, but the
+tips. The [baseline workloads](endurance.md#baseline-results) completed, but the
 strict endurance check failed. The integrated revision has no eight-hour run.
 
 ## Final integration
@@ -242,7 +244,7 @@ including the assertion that the spectator sent no input.
 
 ## Final independent endurance review
 
-The observer's raw files matched the [baseline report](endurance-results.md)
+The observer's raw files matched the [baseline report](endurance.md#baseline-results)
 captures byte for byte. Both harnesses printed their final PASS. The strict
 checker and the variant accepting positive focus counts both exited 1.
 They check service status before parsing terminal steps. The GPU and
@@ -349,5 +351,4 @@ subscription failed the SDL check despite correct X11 counts and edits.
 Two isolated 64-step runs with extracted Neovim passed, as did 128
 faster-polling reconnects including 14 observed root starts. Each step
 had the exact X11 and SDL sequence, one edit and the expected pixel.
-The stopped spectator caught up in all three runs. These short checks
-leave the eight-hour repeat and the freeze in place.
+The stopped spectator caught up in all three runs. These short checks left long-term stability unresolved.

@@ -31,7 +31,7 @@
         <div class="hero-top">
           <img class="hero-logo" src="assets/logo.svg" alt="n2t" />
           <h1>One persistent workspace for your terminals <span class="hl">and graphical apps.</span></h1>
-          <p class="hero-lead">Pin your tabs on a Linux host. Close your laptop and pick up where you left off on another machine.</p>
+          <p class="hero-lead">Start a build on a Linux desktop. Detach and check it from your laptop over SSH. Pinned tabs survive disconnects while the server and apps keep running. A reboot ends them.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart">Install &amp; Try n2t</a>
             <a class="btn" href="https://github.com/hugoocoto/n2t">View on GitHub</a>
@@ -279,27 +279,25 @@ Mem  [<span class="t-dir">||||||</span>             3.2G/16G]
       <div class="wrap">
         <div class="eyebrow">Quickstart &amp; docs</div>
         <h2 class="sec-title">Start your first session</h2>
-        <p class="sec-sub">Pre-alpha nightly build from main. Download the single-file executable ZIP (<code>./n2t</code> to run, <code>unzip n2t</code> for source), or clone from GitHub and build with <code>make programs</code>.</p>
+        <p class="sec-sub">Try the pre-alpha nightly on a Linux desktop with <code>curl</code>, <code>sha256sum</code>, <code>tar</code> and <code>gzip</code>. Run this in a writable directory. Expect <code>n2t: OK</code>, then a terminal named <strong>work</strong>. The launcher verifies the app and runtime or tries a source build if unavailable.</p>
         <div class="start-grid">
           <div class="code-wrap">
             <div class="code-head">
               <span>quickstart.sh</span>
               <button type="button" id="copy-btn" aria-live="polite">Copy</button>
             </div>
-<pre class="code-block" id="clone-cmd"><span class="t-dim"># Option 1: Single-file executable ZIP (checks deps, builds once, then runs)</span>
-curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t &amp;&amp;
-chmod +x n2t &amp;&amp; ./n2t term --name work
-<span class="t-dim"># Run `unzip n2t` anytime to extract the full source tree</span>
-
-<span class="t-dim"># Option 2: Clone and build from Git</span>
-git clone --recursive https://github.com/hugoocoto/n2t &amp;&amp;
-cd n2t &amp;&amp; make -j4 programs &amp;&amp; ./build/n2t term --name work
-
-<span class="t-dim"># Detach with Ctrl+Space, then d · Reconnect with: n2t attach work</span></pre>
+<pre class="code-block" id="clone-cmd">mkdir n2t-nightly &amp;&amp; cd ./n2t-nightly &amp;&amp;
+base=https://github.com/hugoocoto/n2t/releases/download/nightly &amp;&amp;
+curl -fLO "$base/n2t" &amp;&amp;
+curl -fLO "$base/n2t.sha256" &amp;&amp;
+sha256sum -c n2t.sha256 &amp;&amp;
+chmod +x n2t &amp;&amp;
+./n2t term --name work</pre>
           </div>
           <div class="doc-list">
+            <p>Run <code>echo hello</code> in <strong>work</strong>. Press Ctrl+Space, release, then press d. In your original terminal inside <code>n2t-nightly</code>, run <code>./n2t attach work</code> to see hello again. Bare <code>./n2t</code> opens the picker.</p>
             <a class="doc-link" href="https://github.com/hugoocoto/n2t/releases/tag/nightly">Nightly (Executable ZIP)</a>
-            <a class="doc-link" href="https://github.com/hugoocoto/n2t#dependencies">Dependencies &amp; README</a>
+            <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#building-from-source">Build from source</a>
             <a class="doc-link" href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md">User &amp; Developer Guide</a>
             <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/paper/n2t-paper.pdf">Technical Paper (PDF)</a>
             <a class="doc-link" href="https://raw.githubusercontent.com/hugoocoto/n2t/main/docs/rfc/n2t-protocol.pdf">Protocol 1.2 RFC (PDF)</a>

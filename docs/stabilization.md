@@ -27,9 +27,9 @@ long-term memory or descriptor stability.
 ## Earlier workloads and cancellation
 
 - **Completed workloads, failed verification.** On `169ffcb`, the
-  [baseline](endurance-results.md) completed 1,000 reconnects and 96 Intel
+  [baseline](endurance.md#baseline-results) completed 1,000 reconnects and 96 Intel
   rounds. Strict focus checks failed, terminal cleanup failed and observer
-  errors remained unresolved. The [instrumentation fixes](endurance-verification.md)
+  errors remained unresolved. The [instrumentation fixes](endurance.md#instrumentation-and-leak-checks)
   cannot fill those gaps retrospectively.
 - **Cancelled.** The eight-hour attempt on `bd12b7e` started at 21:43 CET
   and was stopped at 21:47 CET. The terminal retained exit status 130.
@@ -48,3 +48,12 @@ to NVIDIA. Physical scanout, AMD and older drivers, real device loss or
 reset, VRAM exhaustion, discrete GPU unavailability during suspend and
 sustained hybrid use remain open. A stalled producer can still delay a
 joining viewer indefinitely.
+
+## Before lifting the freeze
+
+- [ ] Repeat bounded workloads. Check strict focus, memory, descriptors,
+  spectator catch-up, observer errors and clean exits. Report the duration
+  covered and keep long-term stability open.
+- [ ] Repeat integrated faults on NVIDIA and verify forced raster on each
+  setup. Record gaps against the [hardware limits](#hardware-limits).
+- [ ] Review remaining risks and leak coverage before a release candidate.

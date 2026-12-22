@@ -1,5 +1,7 @@
 # Hybrid GPU coverage, 21 December 2026
 
+For current priorities and run limits, follow the [stabilization checklist](stabilization.md).
+
 On this laptop both matching device pairs activated GPU delivery. Both
 cross-device pairs rejected GPU frames and stayed responsive over raster.
 All four pairs also worked with forced raster. These short offscreen checks

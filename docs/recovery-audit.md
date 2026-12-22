@@ -1,5 +1,7 @@
 # Recovery audit
 
+For current priorities and run limits, follow the [stabilization checklist](stabilization.md).
+
 The [managed Linux desktop](guide.md#wayland-apps-and-favorites) now tries GPU delivery automatically for the standard Wayland bridge and a compatible local writer. Standalone peers still opt in. Raster remains available with `N2T_GPU_LINK=0`.
 
 ## Reproduce the integration checks
