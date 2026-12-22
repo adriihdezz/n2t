@@ -935,18 +935,22 @@ static size_t send_replay_tile(client *c, view *v, n2t_raster_tile tile)
     }
     /* Keep the winning RGBA encoding intact until every alpha is known. */
     uint32_t rgb = raw / 4 * 3;
-    if (!v->acked && !v->count && (c->caps & N2T_CAP_RGB8_REPLAY) && compressed &&
+    if (!v->acked && !v->count && (c->caps & N2T_CAP_RGB8_REPLAY) &&
         rgb < tile.pixels.len) {
         uint32_t i = 3;
         while (i < raw && rgba[i] == 255)
             i += 4;
         if (i >= raw) {
-            for (i = 0; i < raw / 4; ++i)
-                memcpy(compressed + 3 * i, rgba + 4 * i, 3);
-            tile.format = N2T_PIXEL_FORMAT_RGB8;
-            tile.stride = tile.w * 3;
-            tile.pixels = (n2t_bytes){compressed, rgb};
-            flags = 0;
+            if (!compressed)
+                compressed = malloc(rgb);
+            if (compressed) {
+                for (i = 0; i < raw / 4; ++i)
+                    memcpy(compressed + 3 * i, rgba + 4 * i, 3);
+                tile.format = N2T_PIXEL_FORMAT_RGB8;
+                tile.stride = tile.w * 3;
+                tile.pixels = (n2t_bytes){compressed, rgb};
+                flags = 0;
+            }
         }
     }
     append_replay_tile(c, v->stream, flags, &tile);
