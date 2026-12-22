@@ -406,15 +406,18 @@ static int finish_video(app *a)
     a->exact_stream = 0;
     if (pixels) n2t_video_stage("upload", id, m.sequence);
     if (pixels && n2t_gui_renderer_video_target(a->renderer, id, m.width, m.height) &&
-        SDL_GetRenderOutputSize(a->sdl, &w, &h) && w > 0 && h > n2t_gui_origin_height(&a->origin) &&
+        SDL_GetRenderOutputSize(a->sdl, &w, &h) &&
         !(format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format, pixels, a->video_bytes,
                                                   n2t_video_backend_name(a->decoder))
                  : n2t_gui_renderer_commit_video(a->renderer, id, pixels, n2t_video_backend_name(a->decoder)))) {
         n2t_video_stage("uploaded", id, m.sequence);
-        a->stats.pending = a->stats.enabled;
+        bool visible = w > 0 && h > n2t_gui_origin_height(&a->origin);
+        a->stats.pending = a->stats.enabled && visible;
         if (!present_size(a, w, h)) {
-            n2t_video_stage("presented", id, m.sequence);
-            n2t_video_trace("present", id, m.sequence, a->video_base, a->decoder);
+            if (visible) {
+                n2t_video_stage("presented", id, m.sequence);
+                n2t_video_trace("present", id, m.sequence, a->video_base, a->decoder);
+            }
             int rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
             if (!rc) {
                 n2t_video_stage("ack", id, m.sequence);

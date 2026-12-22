@@ -195,6 +195,18 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
     return 0;
 }
 
+static int output_override, output_w, output_h;
+static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
+{
+    if (output_override < 0) return false;
+    if (output_override > 0) {
+        *w = output_w;
+        *h = output_h;
+        return true;
+    }
+    return SDL_GetRenderOutputSize(sdl, w, h);
+}
+
 #define n2t_client_desktop_input desktop_copy
 #define SDL_SetClipboardText set_clipboard
 #define n2t_client_get_info(c) (paired || (viewer_caps & N2T_CAP_H264) ? n2t_client_get_info(c) : \
@@ -203,6 +215,7 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
 #define SDL_HasClipboardText() has_text
 #define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
 #define SDL_Delay record_delay
+#define SDL_GetRenderOutputSize viewer_output_size
 #define n2t_client_step viewer_step
 #define n2t_client_poll_frame viewer_poll
 #define SDL_AppIterate n2t_gui_iterate
@@ -212,6 +225,7 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
 #undef main
 #undef n2t_client_poll_frame
 #undef n2t_client_step
+#undef SDL_GetRenderOutputSize
 #undef SDL_Delay
 #undef SDL_GetKeyboardFocus
 #undef n2t_client_get_info
@@ -3222,6 +3236,70 @@ static void test_video(SDL_Renderer *gpu)
     expect_pixel(shot, 0, 0, 0x00ffffff);
     expect_pixel(shot, 1, 0, 0x00ffffff);
     SDL_DestroySurface(shot);
+
+    /* Minimized or collapsed windows must acknowledge valid video frames instead of
+     * reporting H264_FAILED, while a genuine output query error still fails. */
+    for (int step = 0; step < 3; ++step) {
+        uint64_t seq = 10 + (uint64_t)step;
+        uint64_t base = step ? seq - 1 : 0;
+        for (size_t j = 0; j < sizeof rgba; j += 4) {
+            rgba[j] = step == 0 ? 0 : 255;
+            rgba[j + 1] = 255;
+            rgba[j + 2] = 0;
+            rgba[j + 3] = 255;
+        }
+        CHECK(!n2t_video_encode_frame(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8,
+                                      rgba, sizeof rgba, step != 0));
+        while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+        CHECK(rc == 1 && n2t_video_is_idr(encoder) == (step == 0));
+        expected_video_base = base;
+        output_override = step == 2 ? -1 : 1;
+        output_w = step == 0 ? 0 : WIDTH;
+        output_h = step == 0 ? 0 : N2T_GUI_ORIGIN_HEIGHT;
+        a.stats.enabled = step < 2;
+        a.stats.start = SDL_GetTicksNS();
+        a.stats.frames = 0;
+        n2t_h264_frame m = {seq, base, WIDTH, HEIGHT, {packet, bytes}};
+        int mlen = n2t_encode_h264_frame(buf, sizeof buf, &m);
+        CHECK(mlen > 0);
+        video_message(fd, N2T_OP_H264_FRAME, ROOT, buf, mlen);
+        n2t_frame_commit c = {seq};
+        video_message(fd, N2T_OP_FRAME_COMMIT, ROOT, buf, n2t_encode_frame_commit(buf, sizeof buf, &c));
+        Uint64 end = SDL_GetTicks() + 5000;
+        ssize_t n;
+        do {
+            CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && SDL_GetTicks() < end);
+            n = read(fd, buf, sizeof buf);
+            if (n < 0) { CHECK(errno == EAGAIN); SDL_Delay(1); }
+        } while (n < 0);
+        n2t_header rh;
+        CHECK(n > 0 && n2t_decode_header(&rh, buf, n) == N2T_HEADER_SIZE && rh.target_id == ROOT);
+        CHECK(n == N2T_HEADER_SIZE + rh.payload_len && !rh.flags);
+        if (step < 2) {
+            n2t_frame_ack ack;
+            CHECK(rh.opcode == N2T_OP_FRAME_ACK &&
+                  n2t_decode_frame_ack(&ack, buf + N2T_HEADER_SIZE, rh.payload_len) == 12);
+            CHECK(ack.sequence == seq && ack.max_in_flight == 2);
+            CHECK(a.decoder && a.decoder_stream == ROOT && !a.stats.frames && !a.stats.pending);
+        } else {
+            n2t_h264_failed fail;
+            CHECK(rh.opcode == N2T_OP_H264_FAILED &&
+                  n2t_decode_h264_failed(&fail, buf + N2T_HEADER_SIZE, rh.payload_len) == 16);
+            CHECK(fail.sequence == seq && fail.width == WIDTH && fail.height == HEIGHT);
+            CHECK(!a.decoder && !a.decoder_stream);
+        }
+        if (step == 1) {
+            output_override = 0;
+            a.stats.enabled = false;
+            shot = snapshot(a.renderer, a.sdl);
+            uint32_t color = pixel(shot, WIDTH / 2, HEIGHT / 2);
+            CHECK((color >> 24) > 230 && ((color >> 16) & 255) > 230 && ((color >> 8) & 255) < 25);
+            SDL_DestroySurface(shot);
+        }
+    }
+    output_override = 0;
+    a.stats.enabled = false;
+    memset(rgba, 255, sizeof rgba);
 
     CHECK(!n2t_gui_renderer_configure(a.renderer, TILES, WIDTH, HEIGHT));
     expected_video_base = 0;
