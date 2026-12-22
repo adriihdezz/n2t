@@ -737,7 +737,17 @@ static void test_ssh(void)
     CHECK(!n2t_transport_ssh_spawn("", "cmd") && errno == EINVAL);
     CHECK(!n2t_transport_ssh_spawn("host", "") && errno == EINVAL);
     CHECK(!n2t_transport_ssh_spawn("host", "cmd") && errno == ENOENT);
-    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    /* macOS can briefly report a pending child after a failed spawn. */
+    pid_t rc = waitpid(-1, NULL, WNOHANG);
+    for (int i = 0; rc == 0 && i < 10; ++i) {
+        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+        rc = waitpid(-1, NULL, WNOHANG);
+    }
+    if (rc != -1 || errno != ECHILD) {
+        fprintf(stderr, "waitpid after failed ssh spawn returned %ld (errno=%d)\n",
+                (long)rc, errno);
+        exit(EXIT_FAILURE);
+    }
 
     CHECK(symlink(self, ssh_path) == 0);
     n2t_transport *t = n2t_transport_ssh_spawn("test.invalid", "remote cmd");
