@@ -187,20 +187,30 @@ static uint64_t clock_ns(clockid_t clock)
 #define STAMP(field) ((void)0)
 #endif
 
-static int configure_rgb(struct SwsContext *scale, const AVFrame *source)
+static int yuv_colorspace(const AVFrame *source)
 {
-    int matrix;
+    unsigned cs;
     switch (source->colorspace) {
     case AVCOL_SPC_UNSPECIFIED:
     case AVCOL_SPC_BT470BG:
-    case AVCOL_SPC_SMPTE170M: matrix = SWS_CS_ITU601; break;
-    case AVCOL_SPC_BT709: matrix = SWS_CS_ITU709; break;
+    case AVCOL_SPC_SMPTE170M: cs = N2T_VIDEO_BT601_LIMITED; break;
+    case AVCOL_SPC_BT709: cs = N2T_VIDEO_BT709_LIMITED; break;
     default: return -1;
     }
-    if (source->color_range != AVCOL_RANGE_UNSPECIFIED && source->color_range != AVCOL_RANGE_MPEG &&
-        source->color_range != AVCOL_RANGE_JPEG) return -1;
-    const int *coeff = sws_getCoefficients(matrix);
-    return sws_setColorspaceDetails(scale, coeff, source->color_range == AVCOL_RANGE_JPEG,
+    if (source->color_range == AVCOL_RANGE_JPEG ||
+        (source->color_range == AVCOL_RANGE_UNSPECIFIED && source->format == AV_PIX_FMT_YUVJ420P))
+        cs |= N2T_VIDEO_BT601_FULL;
+    else if (source->color_range != AVCOL_RANGE_UNSPECIFIED && source->color_range != AVCOL_RANGE_MPEG)
+        return -1;
+    return (int)cs;
+}
+
+static int configure_rgb(struct SwsContext *scale, const AVFrame *source)
+{
+    int cs = yuv_colorspace(source);
+    if (cs < 0) return -1;
+    const int *coeff = sws_getCoefficients((cs & N2T_VIDEO_BT709_LIMITED) ? SWS_CS_ITU709 : SWS_CS_ITU601);
+    return sws_setColorspaceDetails(scale, coeff, !!(cs & N2T_VIDEO_BT601_FULL),
                                    coeff, 1, 0, 1 << 16, 1 << 16);
 }
 
@@ -240,16 +250,15 @@ static unsigned process(struct session *s, struct video_job j, uint8_t *map, AVF
         else profile.downloaded = profile.decoded;
 #endif
         unsigned format = cpu->format == AV_PIX_FMT_NV12 ? N2T_VIDEO_NV12 :
-                          cpu->format == AV_PIX_FMT_YUV420P ? N2T_VIDEO_IYUV : 0;
+                          cpu->format == AV_PIX_FMT_YUV420P || cpu->format == AV_PIX_FMT_YUVJ420P ? N2T_VIDEO_IYUV : 0;
         unsigned request = map[VIDEO_BACKEND_OFFSET] ^ VIDEO_REQUEST;
-        if (j.format == N2T_PIXEL_FORMAT_RGBA8 && !(request & ~VIDEO_FORMATS) && (request & format) &&
-            (out->color_range == AVCOL_RANGE_UNSPECIFIED || out->color_range == AVCOL_RANGE_MPEG) &&
-            (out->colorspace == AVCOL_SPC_UNSPECIFIED || out->colorspace == AVCOL_SPC_SMPTE170M ||
-             out->colorspace == AVCOL_SPC_BT470BG)) {
+        int cs = yuv_colorspace(out);
+        if (j.format == N2T_PIXEL_FORMAT_RGBA8 && !(request & ~VIDEO_FORMATS) &&
+            (request & format) && cs >= 0) {
             int bytes = w * h * 3 / 2;
             if (av_image_copy_to_buffer(map, bytes, (const uint8_t *const *)cpu->data, cpu->linesize,
                                         cpu->format, w, h, 1) != bytes) return 0;
-            map[VIDEO_HINT_OFFSET] = VIDEO_REPLY | format;
+            map[VIDEO_HINT_OFFSET] = (uint8_t)(VIDEO_REPLY | format | ((unsigned)cs << VIDEO_COLORSPACE_SHIFT));
             STAMP(converted);
             return bytes;
         }

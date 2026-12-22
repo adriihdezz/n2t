@@ -25,7 +25,7 @@ struct n2t_video {
     int fd;
     void *map;
     int64_t deadline;
-    unsigned expected, formats, upload;
+    unsigned expected, formats, upload, colorspace;
 };
 
 static int64_t now_ms(void)
@@ -318,6 +318,7 @@ static int begin(n2t_video *v, struct video_job j, const void *data, size_t byte
     else if (!video_copy_opaque(v->map, data, bytes)) return -1;
     v->formats = formats;
     v->upload = 0;
+    v->colorspace = N2T_VIDEO_BT601_LIMITED;
     if (j.decode) {
         uint8_t *map = v->map;
         map[VIDEO_BACKEND_OFFSET] = VIDEO_REQUEST | formats;
@@ -362,6 +363,11 @@ unsigned n2t_video_upload_format(const n2t_video *v)
     return v->upload;
 }
 
+unsigned n2t_video_upload_colorspace(const n2t_video *v)
+{
+    return v->colorspace;
+}
+
 int n2t_video_encode(n2t_video *v, unsigned w, unsigned h, unsigned fmt, const void *data, size_t bytes)
 {
     return n2t_video_encode_frame(v, w, h, fmt, data, bytes, 0);
@@ -382,8 +388,11 @@ int n2t_video_finish(n2t_video *v, const void **data, size_t *bytes)
     if (n != sizeof(size)) goto invalid;
     if (size && v->expected) {
         unsigned tag = ((uint8_t *)v->map)[VIDEO_HINT_OFFSET];
-        if (tag == (VIDEO_REPLY | N2T_VIDEO_NV12) || tag == (VIDEO_REPLY | N2T_VIDEO_IYUV)) {
-            v->upload = tag ^ VIDEO_REPLY;
+        if ((tag & VIDEO_REPLY) && !(tag & ~(VIDEO_REPLY | VIDEO_FORMATS | VIDEO_COLORSPACE_MASK))) {
+            unsigned fmt = tag & VIDEO_FORMATS;
+            if (fmt != N2T_VIDEO_NV12 && fmt != N2T_VIDEO_IYUV) goto invalid;
+            v->upload = fmt;
+            v->colorspace = (tag & VIDEO_COLORSPACE_MASK) >> VIDEO_COLORSPACE_SHIFT;
             if (!(v->formats & v->upload)) goto invalid;
             v->expected = v->expected / 8 * 3;
         } else if (tag < NVIDIA || tag > SOFTWARE) goto invalid;

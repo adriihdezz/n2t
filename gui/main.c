@@ -399,6 +399,7 @@ static int finish_video(app *a)
     uint32_t id = a->video_stream;
     const void *pixels = a->video_pixels;
     unsigned format = pixels ? n2t_video_upload_format(a->decoder) : 0;
+    unsigned colorspace = pixels ? n2t_video_upload_colorspace(a->decoder) : 0;
     a->video_pixels = NULL;
     a->video_stream = 0;
     a->video_commit = false;
@@ -407,7 +408,7 @@ static int finish_video(app *a)
     if (pixels) n2t_video_stage("upload", id, m.sequence);
     if (pixels && n2t_gui_renderer_video_target(a->renderer, id, m.width, m.height) &&
         SDL_GetRenderOutputSize(a->sdl, &w, &h) &&
-        !(format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format, pixels, a->video_bytes,
+        !(format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format, colorspace, pixels, a->video_bytes,
                                                   n2t_video_backend_name(a->decoder))
                  : n2t_gui_renderer_commit_video(a->renderer, id, pixels, n2t_video_backend_name(a->decoder)))) {
         n2t_video_stage("uploaded", id, m.sequence);

@@ -190,8 +190,11 @@ int main(int argc, char **argv)
                     len == (format ? W * H * 3 / 2 : raw) && d >= NVIDIA && d <= SOFTWARE, "decoder result");
             if (render) {
                 if (!i) {
-                    texture = SDL_CreateTexture(renderer, n2t_gui_video_format(format), SDL_TEXTUREACCESS_STREAMING, W, H);
-                    check(texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND));
+                    SDL_PixelFormat pix = n2t_gui_video_format(format);
+                    texture = format
+                        ? n2t_gui_video_texture(renderer, pix, n2t_gui_video_colorspace(n2t_video_upload_colorspace(dec)), W, H)
+                        : SDL_CreateTexture(renderer, pix, SDL_TEXTUREACCESS_STREAMING, W, H);
+                    check(texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE));
                     printf("renderer=%s formats=%u output=%s\n", SDL_GetRendererName(renderer), formats,
                            format == N2T_VIDEO_NV12 ? "NV12" : format ? "IYUV" : "RGBA");
                 }

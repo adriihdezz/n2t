@@ -81,9 +81,12 @@ int main(int argc, char **argv)
             /* Legacy RGBA leaves the hint intact. Other replies are malformed. */
             unsigned size = job[0] * job[1] * 4;
             if (job[1] != 64) {
-                unsigned char tag = VIDEO_REPLY | (job[1] == 66 ? N2T_VIDEO_NV12 : N2T_VIDEO_IYUV);
+                unsigned char tag = job[1] == 66 ? (VIDEO_REPLY | N2T_VIDEO_NV12) :
+                                    job[1] == 68 ? (VIDEO_REPLY | N2T_VIDEO_IYUV) :
+                                    job[1] == 70 ? (VIDEO_REPLY | VIDEO_FORMATS) :
+                                    (VIDEO_REPLY | N2T_VIDEO_IYUV | 0x10);
                 if (pwrite(4, &tag, 1, VIDEO_HINT_OFFSET) != 1) return 4;
-                if (job[1] == 66) size = size / 8 * 3;
+                if (job[1] != 68) size = size / 8 * 3;
             }
             return video_send(3, &size, sizeof size) == sizeof size ? 0 : 5;
         }
@@ -145,12 +148,13 @@ int main(int argc, char **argv)
             assert(finish(fresh, &decoded, &bytes) == 1 && bytes == 128 * 96 * 3 / 2);
             unsigned fmt = n2t_video_upload_format(fresh);
             assert(fmt == N2T_VIDEO_NV12 || fmt == N2T_VIDEO_IYUV);
+            assert(n2t_video_upload_colorspace(fresh) <= N2T_VIDEO_BT709_FULL);
             const unsigned char *y = decoded, *uv = y + 128 * 96;
             assert(y[0] > 70 && y[128 * 96 - 1] < 95 && uv[0] < 110);
             assert(uv[fmt == N2T_VIDEO_NV12 ? 1 : 64 * 48] > 220);
             assert(!n2t_video_decode_upload(fresh, 128, 96, VIDEO_FORMATS ^ fmt, out, len, 0));
             assert(finish(fresh, &decoded, &bytes) == 1 && bytes == sizeof pixels);
-            assert(!n2t_video_upload_format(fresh));
+            assert(!n2t_video_upload_format(fresh) && n2t_video_upload_colorspace(fresh) == N2T_VIDEO_BT601_LIMITED);
             n2t_video_stop(fresh);
         }
         assert(!n2t_video_decode(v, 128, 96, rgba, out, len));
@@ -231,7 +235,7 @@ int main(int argc, char **argv)
         assert(!unlink("n2t-video") && !link("check", "n2t-video"));
         assert(dup2(0, 99) == 99 && dup2(0, 512) == 512 && !setenv("VIDEO_TEST_SENTINEL", "1", 1));
         assert(!close(creat("hang", 0600)));
-        for (unsigned h = 64; h <= 68; h += 2) {
+        for (unsigned h = 64; h <= 72; h += 2) {
             assert(!n2t_video_reset(v));
             assert(!n2t_video_decode_upload(v, 64, h, N2T_VIDEO_IYUV, "x", 1, 0));
             if (h == 64) {

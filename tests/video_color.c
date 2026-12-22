@@ -63,5 +63,60 @@ int main(void)
         for (int j = 0; j < 3; ++j) assert(abs(rgba[j] - cases[i][j + 2]) <= 3);
     }
     assert(configure_rgb(scale, &(AVFrame){.colorspace = AVCOL_SPC_BT2020_CL}) < 0);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_UNSPECIFIED, .color_range = AVCOL_RANGE_UNSPECIFIED}) == N2T_VIDEO_BT601_LIMITED);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_BT709, .color_range = AVCOL_RANGE_MPEG}) == N2T_VIDEO_BT709_LIMITED);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_SMPTE170M, .color_range = AVCOL_RANGE_JPEG}) == N2T_VIDEO_BT601_FULL);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_BT709, .color_range = AVCOL_RANGE_JPEG}) == N2T_VIDEO_BT709_FULL);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_BT2020_CL, .color_range = AVCOL_RANGE_MPEG}) < 0);
+    assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_BT709, .color_range = 99}) < 0);
     sws_freeContext(scale);
+
+    /* Tagged BT.709 streams must stay on the direct YUV upload path. */
+    const int ranges[] = {AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG};
+    const unsigned expected_cs[] = {N2T_VIDEO_BT709_LIMITED, N2T_VIDEO_BT709_FULL};
+    uint8_t *map = calloc(1, VIDEO_CAPACITY);
+    AVFrame *cpu = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    assert(map && cpu && pkt);
+    for (unsigned i = 0; i < 2; ++i) {
+        struct session enc = {.backend = SOFTWARE}, dec = {.backend = SOFTWARE};
+        struct video_job ej = {64, 64, N2T_PIXEL_FORMAT_RGBA8, 0, 64 * 64 * 4, 0};
+        const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
+        assert(codec);
+        enc.ctx = avcodec_alloc_context3(codec);
+        assert(enc.ctx);
+        enc.ctx->width = 64;
+        enc.ctx->height = 64;
+        enc.ctx->time_base = (AVRational){1, 60};
+        enc.ctx->framerate = (AVRational){60, 1};
+        enc.ctx->gop_size = 60;
+        enc.ctx->refs = 1;
+        enc.ctx->max_b_frames = 0;
+        enc.ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        enc.ctx->colorspace = AVCOL_SPC_BT709;
+        enc.ctx->color_range = ranges[i];
+        assert(av_opt_set(enc.ctx->priv_data, "preset", "ultrafast", 0) >= 0);
+        assert(av_opt_set(enc.ctx->priv_data, "tune", "zerolatency", 0) >= 0);
+        assert(av_opt_set(enc.ctx->priv_data, "x264-params", "scenecut=0:repeat-headers=1", 0) >= 0);
+        assert(avcodec_open2(enc.ctx, codec, NULL) >= 0);
+        memset(map, 255, ej.bytes);
+        unsigned encoded = process(&enc, ej, map, cpu, NULL, pkt);
+        av_frame_unref(cpu);
+        av_packet_unref(pkt);
+        assert(encoded > 0);
+
+        struct video_job dj = {64, 64, N2T_PIXEL_FORMAT_RGBA8, 1, encoded, 0};
+        assert(init(&dec, dj));
+        map[VIDEO_BACKEND_OFFSET] = VIDEO_REQUEST | VIDEO_FORMATS;
+        unsigned decoded = process(&dec, dj, map, cpu, NULL, pkt);
+        av_frame_unref(cpu);
+        av_packet_unref(pkt);
+        assert(decoded == 64 * 64 * 3 / 2);
+        assert(map[VIDEO_HINT_OFFSET] == (VIDEO_REPLY | N2T_VIDEO_IYUV | (expected_cs[i] << VIDEO_COLORSPACE_SHIFT)));
+        clear(&enc);
+        clear(&dec);
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&cpu);
+    free(map);
 }

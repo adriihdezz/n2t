@@ -3055,19 +3055,48 @@ static void test_video(SDL_Renderer *gpu)
             nv[j] = 90;
             nv[j + 1] = 240;
         }
-        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, nv, sizeof nv - 1, "software") == -EINVAL);
-        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, 3, nv, sizeof nv, "software") == -EINVAL);
-        CHECK(!n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, nv, sizeof nv, "software"));
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, N2T_VIDEO_BT601_LIMITED,
+                                          nv, sizeof nv - 1, "software") == -EINVAL);
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, 3, N2T_VIDEO_BT601_LIMITED,
+                                          nv, sizeof nv, "software") == -EINVAL);
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, 4,
+                                          nv, sizeof nv, "software") == -EINVAL);
+        CHECK(!n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, N2T_VIDEO_BT601_LIMITED,
+                                           nv, sizeof nv, "software"));
         SDL_PropertiesID props = SDL_GetRendererProperties(gpu);
         const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
         Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
         CHECK(SDL_SetNumberProperty(props, key, 2));
-        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_IYUV, nv, sizeof nv, "software") == -EIO);
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_IYUV, N2T_VIDEO_BT601_LIMITED,
+                                          nv, sizeof nv, "software") == -EIO);
         CHECK(SDL_SetNumberProperty(props, key, limit));
         SDL_Surface *red = snapshot(a.renderer, a.sdl);
         uint32_t color = pixel(red, 10, 10);
         CHECK((color >> 24) > 250 && ((color >> 16) & 255) < 5 && ((color >> 8) & 255) < 5);
         SDL_DestroySurface(red);
+
+        /* Verify direct YUV colorspace transitions on the same surface without resizing. */
+        memset(nv, 100, WIDTH * HEIGHT);
+        for (size_t j = WIDTH * HEIGHT; j < sizeof nv; j += 2) {
+            nv[j] = 90;
+            nv[j + 1] = 200;
+        }
+        const unsigned cs_cases[][4] = {
+            {N2T_VIDEO_BT601_LIMITED, 213, 54, 21},
+            {N2T_VIDEO_BT709_LIMITED, 227, 68, 18},
+            {N2T_VIDEO_BT709_FULL, 213, 73, 29},
+            {N2T_VIDEO_BT601_LIMITED, 213, 54, 21},
+        };
+        for (size_t c = 0; c < SDL_arraysize(cs_cases); ++c) {
+            CHECK(!n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, cs_cases[c][0],
+                                               nv, sizeof nv, "software"));
+            SDL_Surface *sample = snapshot(a.renderer, a.sdl);
+            uint32_t p = pixel(sample, 10, 10);
+            int r = (int)((p >> 24) & 255), g = (int)((p >> 16) & 255), b = (int)((p >> 8) & 255);
+            CHECK(abs(r - (int)cs_cases[c][1]) <= 4 && abs(g - (int)cs_cases[c][2]) <= 4 &&
+                  abs(b - (int)cs_cases[c][3]) <= 4 && (p & 255) == 255);
+            SDL_DestroySurface(sample);
+        }
     }
     memset(rgba, 255, sizeof rgba);
     if (gpu)

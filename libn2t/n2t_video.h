@@ -32,10 +32,17 @@ int n2t_video_decode(n2t_video *, unsigned width, unsigned height, unsigned form
  * Query is_idr after successful encode, before submitting the next job. */
 int n2t_video_encode_frame(n2t_video *, unsigned, unsigned, unsigned, const void *, size_t, int predict);
 int n2t_video_decode_frame(n2t_video *, unsigned, unsigned, unsigned, const void *, size_t, int predict);
-/* Allow packed BT.601 limited output. Zero means RGBA fallback. */
+/* Allow packed BT.601 or BT.709 YUV output. Zero means RGBA fallback. */
 enum { N2T_VIDEO_NV12 = 1, N2T_VIDEO_IYUV = 2 };
+enum {
+    N2T_VIDEO_BT601_LIMITED = 0,
+    N2T_VIDEO_BT709_LIMITED = 1,
+    N2T_VIDEO_BT601_FULL = 2,
+    N2T_VIDEO_BT709_FULL = 3,
+};
 int n2t_video_decode_upload(n2t_video *, unsigned, unsigned, unsigned formats, const void *, size_t, int predict);
 unsigned n2t_video_upload_format(const n2t_video *);
+unsigned n2t_video_upload_colorspace(const n2t_video *);
 int n2t_video_is_idr(const n2t_video *);
 const char *n2t_video_backend_name(const n2t_video *);
 void n2t_video_stage(const char *event, uint32_t stream, uint64_t sequence);

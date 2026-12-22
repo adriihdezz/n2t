@@ -75,7 +75,8 @@ bool n2t_gui_renderer_video_target(n2t_gui_renderer *r, uint32_t id, uint32_t w,
 #include "n2t_gui_video.h"
 void n2t_gui_renderer_discard_video(n2t_gui_renderer *r, uint32_t id);
 int n2t_gui_renderer_commit_yuv(n2t_gui_renderer *r, uint32_t id, unsigned format,
-                                const void *pixels, size_t bytes, const char *backend);
+                                unsigned colorspace, const void *pixels, size_t bytes,
+                                const char *backend);
 #endif
 int n2t_gui_renderer_commit_video(n2t_gui_renderer *r, uint32_t id, const void *rgba, const char *backend);
 uint64_t n2t_gui_renderer_stream_generation(n2t_gui_renderer *r, uint32_t id);

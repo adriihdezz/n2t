@@ -40,6 +40,8 @@ enum backend n2t_video_backend(const n2t_video *v);
 #define VIDEO_REQUEST 0x80
 #define VIDEO_REPLY 0x40
 #define VIDEO_FORMATS (N2T_VIDEO_NV12 | N2T_VIDEO_IYUV)
+#define VIDEO_COLORSPACE_SHIFT 2
+#define VIDEO_COLORSPACE_MASK (3u << VIDEO_COLORSPACE_SHIFT)
 #define VIDEO_SOCKET 3
 #define VIDEO_MEMORY 4
 

@@ -69,6 +69,7 @@ typedef struct n2t_gui_surface {
     uint32_t width, height;
     n2t_buf list, pending_list, retry_list;
     SDL_Texture *texture, *scaled;
+    SDL_Colorspace texture_colorspace;
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
     SDL_Surface *retry_pixels; /* Committed and immutable until uploaded or superseded. */
     SDL_Rect raster_dirty;
@@ -1005,7 +1006,8 @@ static bool exceeds_texture_limit(SDL_Renderer *sdl, uint32_t w, uint32_t h)
 }
 
 static bool upload_texture(SDL_Renderer *sdl, surface *s, int w, int h, const void *pixels,
-                           SDL_PixelFormat format, int pitch, SDL_Rect rect, bool report)
+                           SDL_PixelFormat format, SDL_Colorspace colorspace, SDL_BlendMode blend,
+                           int pitch, SDL_Rect rect, bool report)
 {
     if (!rect.w) rect = (SDL_Rect){0, 0, w, h};
     if (exceeds_texture_limit(sdl, w, h)) return false;
@@ -1014,23 +1016,33 @@ static bool upload_texture(SDL_Renderer *sdl, surface *s, int w, int h, const vo
 #ifdef N2T_GUI_GPU_LINK
     if (s->gpu_visible) texture = NULL; /* Keep the last GPU frame intact through repair. */
 #endif
-    if (!texture || texture->format != format || texture->w != w || texture->h != h) {
+    if (!texture || texture->format != format || s->texture_colorspace != colorspace ||
+        texture->w != w || texture->h != h) {
+#ifdef __linux__
+        texture = format != SDL_PIXELFORMAT_RGBA32
+            ? n2t_gui_video_texture(sdl, format, colorspace, w, h)
+            : SDL_CreateTexture(sdl, format, SDL_TEXTUREACCESS_STREAMING, w, h);
+#else
         texture = SDL_CreateTexture(sdl, format, SDL_TEXTUREACCESS_STREAMING, w, h);
-        if (!texture || !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+#endif
+        if (!texture || !SDL_SetTextureBlendMode(texture, blend) ||
             !SDL_UpdateTexture(texture, NULL, pixels, pitch)) {
             if (texture) SDL_DestroyTexture(texture);
             goto failed;
         }
         SDL_DestroyTexture(s->texture);
         s->texture = texture;
+        s->texture_colorspace = colorspace;
 #ifdef N2T_GUI_GPU_LINK
         s->gpu_visible = false;
 #endif
     } else if (format != SDL_PIXELFORMAT_RGBA32) {
-        if (!SDL_UpdateTexture(texture, NULL, pixels, pitch)) goto failed;
+        if (!SDL_SetTextureBlendMode(texture, blend) ||
+            !SDL_UpdateTexture(texture, NULL, pixels, pitch)) goto failed;
     } else {
         const uint8_t *src = (const uint8_t *)pixels + rect.y * pitch + rect.x * 4;
-        if (!SDL_UpdateTexture(texture, &rect, src, pitch)) goto failed;
+        if (!SDL_SetTextureBlendMode(texture, blend) ||
+            !SDL_UpdateTexture(texture, &rect, src, pitch)) goto failed;
     }
     return true;
 
@@ -1047,7 +1059,8 @@ failed:
 static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool report)
 {
     SDL_Surface *p = s->retry_pixels;
-    if (!upload_texture(sdl, s, p->w, p->h, p->pixels, SDL_PIXELFORMAT_RGBA32, p->pitch, rect, report)) return false;
+    if (!upload_texture(sdl, s, p->w, p->h, p->pixels, SDL_PIXELFORMAT_RGBA32,
+                        SDL_COLORSPACE_SRGB, SDL_BLENDMODE_BLEND, p->pitch, rect, report)) return false;
     s->texture_path = s->committed_path;
     s->backend[0] = 0;
     s->video_visible = false;
@@ -1131,17 +1144,18 @@ void n2t_gui_renderer_discard_video(n2t_gui_renderer *r, uint32_t id)
 }
 
 int n2t_gui_renderer_commit_yuv(n2t_gui_renderer *r, uint32_t id, unsigned format,
-                                const void *pixels, size_t bytes, const char *backend)
+                                unsigned colorspace, const void *pixels, size_t bytes,
+                                const char *backend)
 {
     surface *s = lookup(r, id, false);
     if (!s || !pixels || (format != N2T_VIDEO_NV12 && format != N2T_VIDEO_IYUV) ||
-        !(n2t_gui_video_formats(r->sdl) & format)) return -EINVAL;
+        colorspace > N2T_VIDEO_BT709_FULL || !(n2t_gui_video_formats(r->sdl) & format)) return -EINVAL;
     unsigned w = s->width, h = s->height;
     if (!w || !h || w > 4096 || h > 4096 || ((w | h) & 1) || w * h > 4096 * 2160 ||
         bytes != w * h * 3 / 2) return -EINVAL;
-    /* SDL defaults YUV textures to BT.601 limited. */
     SDL_PixelFormat fmt = n2t_gui_video_format(format);
-    if (!upload_texture(r->sdl, s, w, h, pixels, fmt, w, (SDL_Rect){0}, true)) return -EIO;
+    SDL_Colorspace cs = n2t_gui_video_colorspace(colorspace);
+    if (!upload_texture(r->sdl, s, w, h, pixels, fmt, cs, SDL_BLENDMODE_NONE, w, (SDL_Rect){0}, true)) return -EIO;
     clear_raster(s);
     snprintf(s->backend, sizeof s->backend, "%s", backend);
     s->video_visible = true;
@@ -1155,7 +1169,8 @@ int n2t_gui_renderer_commit_video(n2t_gui_renderer *r, uint32_t id, const void *
     if (!s || !rgba) return -EINVAL;
     if (oversized(s->width, s->height)) return -E2BIG;
     int w = s->width, h = s->height;
-    if (!upload_texture(r->sdl, s, w, h, rgba, SDL_PIXELFORMAT_RGBA32, w * 4, (SDL_Rect){0}, true)) return -EIO;
+    if (!upload_texture(r->sdl, s, w, h, rgba, SDL_PIXELFORMAT_RGBA32,
+                        SDL_COLORSPACE_SRGB, SDL_BLENDMODE_NONE, w * 4, (SDL_Rect){0}, true)) return -EIO;
 
     /* Only the texture owns this frame. Exact repair rebuilds the CPU raster. */
     clear_raster(s);

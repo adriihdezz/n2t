@@ -136,7 +136,7 @@ Trace `broad_motion`, `video_pressure`, `begin_video`, `video_deadline` and the 
 
 The [helper](../video/main.c) tries NVIDIA, VA-API and software independently at each end. A fresh decoder needs an independent frame. A missing prediction reference cannot be recreated by switching devices. Default NVIDIA and software encoding use CPU-converted YUV420P, VA-API uses NV12. Hardware decode still downloads to host memory.
 
-SDL advertises supported NV12 and IYUV textures to its local helper through a tagged request in shared memory. The helper can return a tagged matching 4:2:0 buffer for limited-range BT.601-compatible or unspecified metadata. The parent validates requested format and byte count. Other formats, incompatible metadata and legacy replies use RGBA. This private exchange does not change the H.264 wire format. Exact repair restores RGBA.
+SDL advertises supported NV12 and IYUV textures to its local helper through a tagged request in shared memory. The helper can return a tagged matching 4:2:0 buffer with BT.601 or BT.709 limited or full range metadata, defaulting unspecified metadata to limited BT.601. The parent validates requested format, colorspace and byte count. Other formats, incompatible metadata and legacy replies use RGBA. This private exchange does not change the H.264 wire format. Exact repair restores RGBA.
 
 ## Build, deployment and diagnostics
 
