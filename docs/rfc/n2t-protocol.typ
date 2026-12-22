@@ -228,6 +228,10 @@ uses a Boolean read_only field.
     link_id:u32
  0x020a  GPU_RETIRED  surface
     link_id:u32
+ 0x020b  H264_FRAME   surface
+    sequence:u64 base_sequence:u64 width:u32 height:u32 packet:bytes
+ 0x020c  H264_FAILED  surface
+    sequence:u64 width:u32 height:u32
 ```
 
 Owners send drawing, raster, shared-memory submissions and
@@ -801,6 +805,8 @@ CAPABILITIES.
 0x1000000 GPU_LINK       trusted local PLUGIN or VIEWER
 0x2000000 GPU_REPAIR     trusted local PLUGIN with GPU_LINK
 0x4000000 SCROLL_GESTURES VIEWER, SPECTATOR or PLUGIN
+0x8000000 H264            VIEWER
+0x10000000 RGB8_REPLAY    VIEWER or SPECTATOR
 ```
 
 At minor zero both peers MUST omit the seven management bits.
@@ -884,7 +890,7 @@ must cover a row of pixels. The server checks that stride times h
 is positive and within the effective limit, and that decoding
 produces exactly that many octets. Row padding counts toward the
 limit. The server retains RGBA8, with alpha 255 for RGB8 input,
-and sends RGBA8 tiles to viewers. The viewer connection
+and sends RGBA8 tiles by default. The viewer connection
 negotiates compression independently of the owner connection.
 
 The owner stages DRAW_LIST, RASTER_TILE and SHM_DAMAGE and
@@ -915,6 +921,50 @@ Siblings are ordered by increasing z, then by increasing surface
 ID. COMPOSE_REMOVE removes the placement. BLIT_SURFACE also
 requires a source ID in the same session. The renderer applies
 its own bounds to draw execution and recursive rendering.
+
+== Optional H.264 Raster Replay
+
+A version 1.2 VIEWER may offer H264 with REMOTE_REPLAY and RASTER_TILE. Only
+after negotiation may the server substitute H264_FRAME for an
+opaque full raster on the focused writer’s stream. The payload is
+sequence and base_sequence (u64 each), width and height (u32 each), then packet (bytes).
+Both dimensions MUST match the configured surface, be positive,
+even and at most 4096, with at most 4096 × 2160 pixels. The
+nonempty packet plus 28 bytes MUST fit the negotiated payload
+limit. It contains one Annex B H.264 access unit without B frames.
+A zero base_sequence requires SPS and PPS followed by an IDR.
+At most 59 P frames may follow an IDR. Each P frame MUST reference
+only the preceding successfully decoded and acknowledged video frame
+on this stream in the same surface generation. Its base_sequence MUST
+equal the last acknowledged sequence and its sequence MUST be strictly
+greater. The server may coalesce intervening unencoded source commits
+(for example, 10 to 13 with base 10). Entry, stream switch, resize,
+failure and lossless replay invalidate the reference and require a new
+IDR. A missing or mismatched reference is a decode failure, even if
+the codec can conceal errors. Validate decoded geometry before applying opaque
+pixels. The very next message on the connection MUST be a
+FRAME_COMMIT on the same stream with matching sequence and only
+END_OF_FRAME set. Control messages may precede or follow the pair,
+including while the viewer is decoding and the ACK is outstanding.
+
+Only one video commit may be outstanding on a stream, with no
+other outstanding commits. After successful decode and commit,
+send FRAME_ACK as usual. On failure discard the frame and send
+H264_FAILED with its sequence (u64), width and height (u32 each)
+instead of ACK. Both H264 messages use zero flags and the same
+surface or desktop stream ID as the commit. Failure MUST match
+the outstanding video exactly. It releases that slot without
+advancing the acknowledged base or changing the window.
+
+On failure, inactivity or return to lossless replay the server
+sends a complete exact raster before any deltas, even if the
+producer stopped committing. This repair can repeat the last
+sequence and MUST be applied and acknowledged again. A zero
+credit window delays repair until credit resumes.
+The reference server allows one fresh IDR retry per view after
+H264_FAILED. It counts only new qualifying pressure after repair
+acknowledgment and three seconds from failure. A second failure
+keeps the view lossless.
 
 == Viewer Flow Control
 
@@ -1002,7 +1052,8 @@ or inline RASTER_TILE messages at absolute surface coordinates.
 Neither raster encoding carries a delta flag or base field.
 Viewers MUST retain pixels outside the delivered rectangles.
 For inline delivery the server splits each region into tightly
-packed RGBA8 tiles with stride four times tile width. The raw payload, including
+packed RGBA8 tiles with stride four times tile width before any
+optional RGB8 conversion. The raw payload, including
 26 octets of tile metadata, fits the smaller of the peer limit
 and the replay budget. The reference server uses 256 KiB for
 SPECTATOR connections with both REMOTE_REPLAY and ZSTD and
@@ -1035,6 +1086,20 @@ with both compression flags clear, including on scratch allocation
 or compression failure. LZ4 alone does not enable compressed
 replay. Viewers MUST accept raw tiles even when ZSTD was negotiated
 and MUST decode flagged pixels to exactly stride times h octets.
+
+Version 1.2 VIEWER and SPECTATOR peers may negotiate RGB8_REPLAY
+with REMOTE_REPLAY and RASTER_TILE. Only then may a server send
+a full replay tile as RGB8 with stride three times its width and
+both compression flags clear. Every source pixel in that tile MUST
+have alpha 255. Receivers restore alpha 255. A replay may mix tile
+formats. Damage against an acknowledged base stays RGBA8.
+
+The reference sender considers RGB8 for initial full replays and
+exact video repairs with no acknowledged or outstanding frame.
+After the usual Zstd attempt, it checks opacity only if packed RGB8
+would be strictly smaller than the selected raw or compressed RGBA8
+payload. It reuses the compression buffer and charges the original
+RGBA8 size against the work budget.
 
 These thresholds are sender policy. They do not change frame
 credit, ACKs or commit ordering. Between tiles the reference

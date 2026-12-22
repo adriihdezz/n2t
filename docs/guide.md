@@ -4,6 +4,8 @@ A networked graphical environment. A C server retains surfaces and sessions, app
 
 This guide covers the current build. See the [product vision](product.md) for design goals and the [roadmap](../ROADMAP.md) for active work.
 
+See [Display pipelines](pipelines.md) to identify the capture, upload and viewer paths and diagnose fallback.
+
 ## Quick start
 
 Download `n2t` and `n2t.sha256` from the same [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) or [versioned release](https://github.com/hugoocoto/n2t/releases). On Linux, run these commands in the download directory.
@@ -14,11 +16,13 @@ sha256sum -c n2t.sha256 && chmod +x n2t && ./n2t
 
 When the release includes a compatible pair of archives, the launcher needs ordinary shell tools, `sha256sum`, `tar`, `gzip` and `curl` for HTTPS downloads. It runs without a compiler, `unzip` or sudo. Check the [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) for the current app targets. The launcher checks both CPU and libc. A bundled Ghostty library alone does not imply a precompiled app.
 
-| Linux target IDs, when included | Required libc |
+| Linux target IDs, when included | Baseline libc |
 | --- | --- |
 | `linux-x86_64-gnu` | glibc 2.39 or newer in the 2.x series |
 | `linux-aarch64-gnu` | glibc 2.41 or newer in the 2.x series |
 | `linux-x86_64-musl`, `linux-aarch64-musl` | musl 1.2.6 or newer in the 1.2.x series |
+
+All GNU builds, including plain and [H.264 builds](../video/README.md), use the higher of the baseline and the measured glibc requirement recorded in both archives. Legacy pairs without metadata use the baseline. Check the launcher’s `min_libc` for the target before copying it to an older host.
 
 - **Offline install.** Copy `n2t-<target>.tar.gz` and `n2t-runtime-<target>.tar.gz` beside `n2t` before first use. For example, use `n2t-linux-x86_64-gnu.tar.gz` and `n2t-runtime-linux-x86_64-gnu.tar.gz` on x86-64 glibc Linux. Versioned releases use these filenames. Nightly downloads include a SHA-256 suffix before `.tar.gz`. Run `grep -a 'linux-x86_64-gnu) app_sha=' ./n2t` with your target ID to find the matching app and runtime hashes, then remove the hash suffixes from the downloaded filenames.
 - **Verification and updates.** The launcher checks each archive against its embedded SHA-256 before extraction. A mismatch stops installation. If the rolling nightly changed, fetch a matching set of files. To update n2t, replace the launcher. Under `${XDG_CACHE_HOME:-$HOME/.cache}/n2t/bin/`, each app directory is keyed by both hashes and links to a runtime keyed by its own hash. An unchanged runtime needs no new download.
@@ -63,7 +67,7 @@ With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **We
 
 The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default is `$XDG_RUNTIME_DIR/n2t.sock`. If that directory variable is unset or empty, macOS tries `$TMPDIR/n2t.sock` next. The fallback is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
 
-On Linux, for local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. Smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles.
+On Linux, for local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. For exact raster replay, smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles. GPU links and optional remote H.264 have separate eligibility rules.
 
 ### Configuration
 
@@ -122,7 +126,7 @@ The Wayland bridge handles popup menus, subsurfaces, keyboard and pointer input,
 
 **Automatic local GPU delivery.** On Linux, the managed desktop tries GPU delivery for the standard Wayland bridge and a compatible local SDL viewer. It respects an explicit SDL renderer. Use `N2T_GPU_LINK=0 n2t wl -- ...` to force raster in a fresh viewer. Set the override before starting the server as well to disable GPU grants. An existing server keeps its startup environment. Save work before stopping a server because stopping it ends its apps. Standalone peers still require `N2T_GPU_LINK=1` at both ends. Treat configured development plugin directories as trusted.
 
-Use this only with trusted local programs and viewers. The bridge shares a writable copy with the sole local writer. Look for `GPU transfer` and `GPU link active` in the log. This needs compatible EGL export and GLES2 import, a DMA-BUF application and an unobstructed layer that fits inside the surface. Unsupported hardware, clipped or overlapping content and a second visible viewer use ordinary raster delivery. A joining viewer waits for the bridge to confirm the saved image is current. If the bridge stalls, the first frame waits until it recovers. Closing the second viewer allows GPU delivery to resume. SSH never receives a GPU descriptor.
+Use this only with trusted local programs and viewers. The bridge shares a writable copy with the sole local writer. Look for `GPU transfer` and `GPU link active` in the log. This needs compatible EGL export and GLES2 import, a DMA-BUF application and an unobstructed layer that fits inside the surface. Unsupported hardware, clipped or overlapping content and a second visible viewer return the bridge to raster uploads. The server then selects replay for each viewer using its negotiated capabilities. The remote active writer can qualify for H.264. A joining viewer waits for the bridge to confirm the saved image is current. If the bridge stalls, the first frame waits until it recovers. Closing the second viewer allows GPU delivery to resume. SSH never receives a GPU descriptor.
 
 A focused writable viewer exchanges UTF-8 text with Wayland apps through the session clipboard. Clearing the app’s selection or replacing it with an image cancels a pending text copy. Image data stays local.
 
@@ -215,7 +219,15 @@ The tab workflow puts independent app sessions in one SDL window. When there is 
 
 Press **Ctrl+Shift+F** to toggle performance stats in the top-right corner of the SDL window. The viewer reserves this shortcut. Once per second, **FPS** shows how many times per second the window presented new app content, **Frame** shows the latest gap between those presentations, and **Ping** shows the round trip to the connected n2t server. Ping excludes app rendering and display time. Multiple updates presented together count as one frame. An idle window shows zero FPS and a dash for frame time.
 
-**Rx** shows incoming n2t protocol bytes per second over the last sampling interval (decimal MB/s, kB/s or B/s). It counts message headers and encoded payloads as the viewer processes them, including control traffic such as ping replies. It excludes encryption and transport overhead, outgoing traffic and pixels transferred separately through local shared memory or GPU links. Large local screen changes can therefore show very little traffic.
+Among surfaces rendered with a texture, the panel selects the one with the largest configured pixel area. If none has a texture, it uses the largest draw-list surface. Ties go to the first surface drawn. **Src** shows the texture dimensions before scaling, or the configured dimensions for a draw list.
+
+The path describes the last update displayed for that surface. **Local SHM** means shared-memory damage, **Raster tiles** means pixels carried in protocol messages, and **SHM + tiles** means both in one frame. **GPU link** appears once a linked frame is displayed. A second visible viewer stops GPU delivery for that surface and triggers raster replay. GPU delivery can resume when only one viewer remains. **H.264** shows the SDL upload format and **Decode** names the local decoder. During recovery the label stays with the previous picture until its replacement is ready.
+
+**SDL** names the local renderer. **Device** shows the name it reports when available, which can be a software renderer such as llvmpipe. Short windows keep FPS and picture details first.
+
+**Listed clients** is the server’s session count at discovery, before this viewer attached. Ordinary sessions count session attachments, excluding surface-only attachments. A managed presentation can report a fixed count of one. This snapshot does not track arrivals, departures or distinct physical devices. It is omitted without a matching list entry. The viewer receives no remote GPU or encoder model.
+
+**Rx proto** shows incoming n2t protocol bytes per second over the last sampling interval (decimal MB/s, kB/s or B/s). It counts message headers and encoded payloads as the viewer processes them, including control traffic such as ping replies. It excludes outgoing traffic, encryption and transport overhead, file descriptors, shared-memory pixels and traffic on the separate GPU link. Large local screen changes can therefore show very little traffic.
 
 **In>Frm** measures the time from the latest non-modifier key press, text input, click or scroll to the next app frame presented by SDL. It uses the SDL event timestamp when available and falls back to local submission time. The overlay shows the latest completed sample each second, or a dash if none qualified. Samples expire after one second. The viewer cannot tell which input caused a frame or when the monitor displayed it. If an event produces no visible change, the timer can run until a cursor blink hundreds of milliseconds later, even when typing feels instant. For a verified pixel change, use the [key-to-pixel benchmark](../tools/bench/README.md#terminal-key-to-visible-pixel).
 
@@ -349,9 +361,11 @@ Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect
 
 The picker and its viewers reuse a private SSH connection for that exact `user@host`. OpenSSH checks your configured host keys. New approvals last only for this run, even if OpenSSH reports that it permanently added a key. On exit, the command closes the connection and removes its temporary files. If the connection drops and batch authentication fails, run `n2t connect` again.
 
-The current native viewer and overview previews automatically request lossless Zstd compression for large draw lists over SSH. Both the server and the receiving viewer or preview must support `DRAW_ZSTD`. A server or receiver from an older build keeps the connection on raw draw lists. A beta terminal can still supply draws for compression by a current server. Small lists and direct Unix connections stay raw. This works independently of OpenSSH compression.
+For initial images and exact repairs after video, the native remote viewer offers `RGB8_REPLAY`. The server can omit the alpha byte when every pixel in a tile is opaque and the result beats the usual raw or Zstd-compressed RGBA tile. Older peers, tiles with transparency and partial updates keep RGBA.
 
-To opt into prefix compression on the local GUI, run `N2T_ZSTD_PREFIX=1 build/n2t --host dev attach work`. With `ZSTD_PREFIX` negotiated, level-1 Zstd can reuse the last decoded draw list only after acknowledgment on the same surface and attachment. Resize, reconnect or an uncertain base triggers a complete, independently decodable list. The server also uses standalone delivery whenever it is as small or smaller.
+The current native viewer and overview previews automatically request lossless Zstd compression for large draw lists over SSH. Both the server and the receiving viewer or preview must support `DRAW_ZSTD`. If either peer lacks that capability, draw lists stay raw. A beta terminal can still supply draws for compression by a current server. Small lists and direct Unix connections stay raw. This works independently of OpenSSH compression.
+
+To opt into draw prefix compression for a remote connection from the native GUI, run `N2T_ZSTD_PREFIX=1 build/n2t --host dev attach work`. With `ZSTD_PREFIX` negotiated, level-1 Zstd can reuse the last decoded draw list only after acknowledgment on the same surface and attachment. Resize, reconnect or an uncertain base triggers a complete, independently decodable list. The server also uses standalone delivery whenever it is as small or smaller.
 
 If you customize `UserKnownHostsFile`, use paths without spaces. For multiple files, use absolute paths. OpenSSH's `ssh -G` output drops quotes, so `connect` rejects ambiguous paths that could cause it to read a different trust file.
 
@@ -533,7 +547,23 @@ python3 tools/ghostty-notices.py "$(dirname "$(command -v zig)")" > "$payload/NO
 N2T_GHOSTTY_BUNDLE="$payload" make package BUILD_DIR=build/candidate
 ```
 
+### Optional Linux H.264 replay
+
+The base build and source fallback need no FFmpeg or x264. For development, run `make n2t-video` on both hosts with the [helper prerequisites](../video/README.md). The server and SDL viewer discover their sibling helpers automatically. Video requires negotiated `H264`, `REMOTE_REPLAY` and `RASTER_TILE`. Older peers keep ordinary replay. Each end independently tries NVIDIA, VA-API and then software.
+
+For a packaged installation, use the video-enabled build on both machines. It bundles the codec libraries privately. No separate FFmpeg command, CUDA toolkit or matching GPU vendor is required. The server needs a working encoder and the viewer needs a decoder. An NVIDIA driver with NVENC on the server can pair with an Intel VA-API driver on the viewer, for example. Software operation needs neither GPU. Keep the ordinary package on either end to use only exact replay.
+
+When SDL advertises native support for the decoded NV12 or IYUV format, the viewer uploads compatible BT.601 limited-range frames for renderer color conversion. Unspecified range or matrix metadata is accepted. Hardware decode still downloads pixels to CPU memory. Other formats, unsupported renderers and older helpers keep the RGBA path. Exact repairs always restore RGBA.
+
+For a native build, check `pkg-config --exists libavcodec libavutil libswscale` before building the helper. A successful driver query alone does not establish codec support. Run `make bench-video-helper` to see which backend actually encoded and decoded on this host. Run [`make calibrate-video`](remote-game-benchmark.md#calibrate-the-viewer-decoder) on the viewer to compare decode, texture upload and presentation on the same capture. See [production measurements](remote-game-benchmark.md#two-host-production-h264-measurement) for testing a pair of machines. A source fallback on an older glibc host omits the helper unless you build it separately.
+
+For the visible active writer, video requires three consecutive broad changes to an opaque raster, each changing at least 96 of 256 sampled RGB positions, with gaps under 350 ms. The last two qualifying updates before entry must both find exact replay blocked by an unfinished replay, a full credit window or at least 1 MiB queued with a frame outstanding. Refill attempts do not count. If exact replay keeps up, it stays lossless.
+
+Motion can look lossy. One video commit may await acknowledgment while updates coalesce. P frames reference the last acknowledged video frame. Driver startup can take up to one second each for encoding and acknowledging an independent frame while motion continues. Predicted frames and idle motion retain a 350 ms timeout. On failure or exit, full exact repair precedes deltas even on a paused surface. Credit and transfer can delay completion. After a decode failure, the server waits for the exact repair ACK and at least three seconds from failure. Only fresh qualifying updates can trigger one IDR retry per view. A second failure keeps that view lossless. See the [matched local comparisons](remote-game-benchmark.md#production-gui-at-the-remote-game-input-cadence).
+
 ### Packaging a precompiled app
+
+For an offline single-file Linux build with optional H.264, see the [video packaging instructions](../video/README.md). Set `N2T_VIDEO=1` when staging private archives. Rebuild both archives and the launcher together. The highest glibc requirement across staged binaries and libraries sets their shared minimum and can exceed the table above. GPU drivers still come from the host.
 
 In a fresh private copy of the checkout, use the [Debian build environment](https://github.com/hugoocoto/n2t/blob/main/.github/build-linux.sh) for the target architecture. A newer build host can introduce dependencies above the launcher’s ABI minimum. Set `payload` to the absolute path of the extracted pinned Ghostty archive containing the native target and `NOTICE-ghostty.txt`. On x86-64, you can reuse `payload` from the previous example. Use Bash, Info-ZIP, GNU tar, gzip, binutils, patchelf and the desktop build dependencies.
 

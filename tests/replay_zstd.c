@@ -86,7 +86,7 @@ static void acknowledge(n2t_client *c, uint32_t id, uint64_t seq)
     barrier(c);
 }
 
-static void run(bool local, uint64_t viewer_caps, bool use)
+static void run(bool local, uint64_t viewer_caps, bool use, bool opaque)
 {
     n2t_server_config cfg = {.max_clients = 2, .max_surfaces = 1, .max_payload_len = LIMIT};
     n2t_server *s = n2t_server_create(&cfg);
@@ -105,7 +105,7 @@ static void run(bool local, uint64_t viewer_caps, bool use)
     int len = receive(owner, N2T_OP_SESSION_CREATE, 0, 0, &data);
     CHECK(n2t_decode_session_create(&session, data, len) == len);
     uint32_t room = session.session_id;
-    int blocks = use ? 34 : 1;
+    int blocks = opaque ? 4 : use ? 34 : 1;
     CHECK(n2t_client_surface_create(owner, room, W, blocks * ROWS, 1) == 0);
     n2t_surface_create surface;
     len = receive(owner, N2T_OP_SURFACE_CREATE, room, 0, &data);
@@ -124,10 +124,19 @@ static void run(bool local, uint64_t viewer_caps, bool use)
         noise[i] = state >> 24;
         pattern[i] = i / 128;
     }
+    uint8_t translucent[BLOCK], rgb[BLOCK / 4 * 3];
+    if (opaque) {
+        for (unsigned i = 0; i < BLOCK; i += 4) {
+            noise[i + 3] = pattern[i + 3] = 255;
+            memcpy(rgb + i / 4 * 3, noise + i, 3);
+        }
+        memcpy(translucent, noise, BLOCK);
+        translucent[BLOCK - 1] = 254;
+    }
     n2t_raster_tile tile = {0, 0, W, ROWS, N2T_PIXEL_FORMAT_RGBA8, W * 4, {pattern, BLOCK}};
     for (int i = 0; i < blocks; ++i) {
         tile.y = i * ROWS;
-        tile.pixels.data = i < blocks / 2 ? noise : pattern;
+        tile.pixels.data = opaque && i == 1 ? translucent : i < blocks / 2 ? noise : pattern;
         CHECK(n2t_client_send_raster_tile(owner, id, &tile, 0) == 0);
         CHECK(n2t_client_flush(owner, 3000) == 0);
     }
@@ -135,8 +144,17 @@ static void run(bool local, uint64_t viewer_caps, bool use)
     barrier(owner);
     for (int i = 0; i < blocks; ++i) {
         tile.y = i * ROWS;
-        tile.pixels.data = i < blocks / 2 ? noise : pattern;
-        expect_tile(viewer, id, tile, use && i >= blocks / 2 ? Z : 0);
+        tile.pixels.data = opaque && i == 1 ? translucent : i < blocks / 2 ? noise : pattern;
+        if (opaque && !i && (caps & N2T_CAP_RGB8_REPLAY)) {
+            len = receive(viewer, N2T_OP_RASTER_TILE, id, 0, &data);
+            n2t_raster_tile t;
+            CHECK(n2t_decode_raster_tile(&t, data, len) == len);
+            CHECK(t.format == N2T_PIXEL_FORMAT_RGB8 && t.stride == W * 3);
+            CHECK(!t.x && !t.y && t.w == W && t.h == ROWS);
+            CHECK(t.pixels.len == sizeof rgb && !memcmp(t.pixels.data, rgb, sizeof rgb));
+        } else {
+            expect_tile(viewer, id, tile, use && (opaque || i >= blocks / 2) ? Z : 0);
+        }
     }
     acknowledge(viewer, id, 1);
 
@@ -150,6 +168,15 @@ static void run(bool local, uint64_t viewer_caps, bool use)
     expect_tile(viewer, id, a, use ? Z : 0);
     expect_tile(viewer, id, b, 0);
     acknowledge(viewer, id, 2);
+    if (opaque) {
+        tile.y = ROWS * 2;
+        tile.pixels.data = noise;
+        CHECK(n2t_client_send_raster_tile(owner, id, &tile, 0) == 0);
+        CHECK(n2t_client_frame_commit(owner, id, 3) == 0);
+        barrier(owner);
+        expect_tile(viewer, id, tile, Z);
+        acknowledge(viewer, id, 3);
+    }
     n2t_server_stop(s);
     CHECK(pthread_join(thread, NULL) == 0);
     n2t_server_destroy(s);
@@ -159,11 +186,14 @@ static void run(bool local, uint64_t viewer_caps, bool use)
 
 int main(void)
 {
-    run(false, N2T_CAP_ZSTD, true);
-    run(false, 0, false);
-    run(true, 0, false);
-    run(true, N2T_CAP_ZSTD, false);
-    run(true, N2T_CAP_REMOTE_REPLAY, false);
-    run(true, N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD, true);
+    run(false, N2T_CAP_ZSTD, true, false);
+    run(false, 0, false, false);
+    run(true, 0, false, false);
+    run(true, N2T_CAP_ZSTD, false, false);
+    run(true, N2T_CAP_REMOTE_REPLAY, false, false);
+    run(true, N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD, true, false);
+    uint64_t remote = N2T_CAP_REMOTE_REPLAY | N2T_CAP_ZSTD;
+    run(true, remote, true, true);
+    run(true, remote | N2T_CAP_RGB8_REPLAY, true, true);
     puts("PASS adaptive Zstd raster replay");
 }

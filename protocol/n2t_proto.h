@@ -60,6 +60,8 @@ enum n2t_cap {
     N2T_CAP_GPU_LINK = 16777216,
     N2T_CAP_GPU_REPAIR = 33554432,
     N2T_CAP_SCROLL_GESTURES = 67108864,
+    N2T_CAP_H264 = 134217728,
+    N2T_CAP_RGB8_REPLAY = 268435456,
 };
 
 enum n2t_pixel_format {
@@ -219,6 +221,8 @@ enum n2t_opcode {
     N2T_OP_GPU_LINK = 0x0208,
     N2T_OP_GPU_READY = 0x0209,
     N2T_OP_GPU_RETIRED = 0x020a,
+    N2T_OP_H264_FRAME = 0x020b,
+    N2T_OP_H264_FAILED = 0x020c,
     N2T_OP_KEY_EVENT = 0x0301,
     N2T_OP_TEXT_INPUT = 0x0302,
     N2T_OP_POINTER_EVENT = 0x0303,
@@ -660,6 +664,26 @@ typedef struct n2t_gpu_retired {
 } n2t_gpu_retired;
 int n2t_encode_gpu_retired(uint8_t *buf, size_t len, const n2t_gpu_retired *msg);
 int n2t_decode_gpu_retired(n2t_gpu_retired *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_h264_frame {
+    uint64_t sequence;
+    uint64_t base_sequence;
+    uint32_t width;
+    uint32_t height;
+    n2t_bytes packet;
+} n2t_h264_frame;
+int n2t_encode_h264_frame(uint8_t *buf, size_t len, const n2t_h264_frame *msg);
+int n2t_decode_h264_frame(n2t_h264_frame *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_h264_failed {
+    uint64_t sequence;
+    uint32_t width;
+    uint32_t height;
+} n2t_h264_failed;
+int n2t_encode_h264_failed(uint8_t *buf, size_t len, const n2t_h264_failed *msg);
+int n2t_decode_h264_failed(n2t_h264_failed *msg, const uint8_t *buf, size_t len);
 
 /* Target: surface */
 typedef struct n2t_key_event {

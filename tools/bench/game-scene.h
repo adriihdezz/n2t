@@ -33,3 +33,34 @@ static inline void game_pan(SDL_Surface *map, SDL_Surface *screen, unsigned id)
     SDL_Rect src = {(id * 13) % W, 0, W, H};
     check(SDL_BlitSurface(map, &src, screen, NULL));
 }
+
+// Two complementary rows survive 4:2:0 and reject background or ambiguous samples.
+enum { GAME_BITS = 21, GAME_BLOCK = 32 };
+static inline void game_stamp(SDL_Surface *screen, unsigned tick, unsigned input)
+{
+    unsigned code = tick | (input << 16);
+    for (int i = 0; i < GAME_BITS; ++i) {
+        for (int row = 0; row < 2; ++row) {
+            SDL_Rect block = {i * GAME_BLOCK, row * GAME_BLOCK, GAME_BLOCK, GAME_BLOCK};
+            Uint8 v = ((code >> i) & 1) == (unsigned)row ? 0 : 255;
+            check(SDL_FillSurfaceRect(screen, &block, SDL_MapSurfaceRGB(screen, v, v, v)));
+        }
+    }
+}
+
+static inline unsigned game_read(SDL_Surface *s, int top)
+{
+    unsigned code = 0;
+    for (int i = 0; i < GAME_BITS; ++i) {
+        Uint8 r, g, b, a;
+        for (int row = 0; row < 2; ++row) {
+            check(SDL_ReadSurfacePixel(s, i * GAME_BLOCK + 16, top + row * GAME_BLOCK + 16,
+                                       &r, &g, &b, &a));
+            bool white = r > 180 && g > 180 && b > 180;
+            if (!white && (r >= 75 || g >= 75 || b >= 75)) return 0;
+            if (!row) code |= (unsigned)white << i;
+            else if (white == ((code >> i) & 1)) return 0;
+        }
+    }
+    return (code & 65535) && (code >> 16) <= 20 ? code : 0;
+}

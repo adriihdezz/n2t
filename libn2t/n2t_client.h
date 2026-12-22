@@ -120,6 +120,8 @@ int n2t_client_send_shm_attach(n2t_client *c, uint32_t surface, const n2t_shm_at
 int n2t_client_send_shm_damage(n2t_client *c, uint32_t surface, const n2t_shm_damage *damage);
 int n2t_client_send_shm_release(n2t_client *c, uint32_t surface, uint32_t buffer_id);
 int n2t_client_gpu_retired(n2t_client *c, uint32_t surface, uint32_t link_id);
+int n2t_client_h264_failed(n2t_client *c, uint32_t surface, uint64_t seq, uint32_t width,
+                           uint32_t height);
 int n2t_client_frame_commit(n2t_client *c, uint32_t surface, uint64_t seq);
 int n2t_client_frame_ack(n2t_client *c, uint32_t surface, uint64_t seq, uint32_t max_in_flight);
 

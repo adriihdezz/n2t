@@ -61,6 +61,8 @@ typedef struct cursor {
     struct cursor *next;
 } cursor;
 
+enum { FROM_TILE = 1, FROM_SHM = 2, FROM_GPU = 4 };
+
 typedef struct n2t_gui_surface {
     uint32_t id, tree;
     uint64_t generation;
@@ -70,6 +72,7 @@ typedef struct n2t_gui_surface {
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
     SDL_Surface *retry_pixels; /* Committed and immutable until uploaded or superseded. */
     SDL_Rect raster_dirty;
+    unsigned staged_path, committed_path, texture_path;
     buffer snapshot;
 #ifdef N2T_GUI_GPU_LINK
     SDL_Texture *gpu_back;
@@ -80,7 +83,8 @@ typedef struct n2t_gui_surface {
 #endif
     child *children;
     cursor *cursors;
-    bool drawing, has_list, has_pending_list, has_retry_list;
+    char backend[16];
+    bool video_visible, drawing, has_list, has_pending_list, has_retry_list;
     struct n2t_gui_surface *next;
 } surface;
 
@@ -98,7 +102,8 @@ struct n2t_gui_renderer {
     bool trace_present;
 #endif
     SDL_Texture *canvas;
-    bool has_content;
+    bool has_content, collect_stats;
+    surface *source;
     n2t_theme theme;
     bool ttf;
     TTF_Font *font, *bold, *italic, *bold_italic;
@@ -245,22 +250,29 @@ static void close_gpu(surface *s)
 }
 #endif
 
-static void clear_staging(surface *s)
+static void clear_raster(surface *s)
 {
 #ifdef N2T_GUI_GPU_LINK
     close_gpu(s);
     s->cpu_sequence = 0;
     s->gpu_visible = false;
 #endif
-    SDL_DestroyTexture(s->scaled);
-    s->scaled = NULL;
     SDL_DestroySurface(s->pixels);
     s->pixels = NULL;
     SDL_DestroySurface(s->retry_pixels);
     s->retry_pixels = NULL;
     n2t_buf_clear(&s->retry_list);
     s->has_retry_list = false;
+    s->staged_path = s->committed_path = 0;
     s->raster_dirty = (SDL_Rect){0};
+}
+
+static void clear_staging(surface *s)
+{
+    clear_raster(s);
+    s->video_visible = false;
+    SDL_DestroyTexture(s->scaled);
+    s->scaled = NULL;
 }
 
 int n2t_gui_renderer_configure(n2t_gui_renderer *r, uint32_t id, uint32_t width, uint32_t height)
@@ -559,10 +571,10 @@ int n2t_gui_renderer_apply_compose_embed(n2t_gui_renderer *r, uint32_t id,
     return 0;
 }
 
-bool n2t_gui_renderer_has_stream(n2t_gui_renderer *r, uint32_t id)
+uint64_t n2t_gui_renderer_stream_generation(n2t_gui_renderer *r, uint32_t id)
 {
     surface *s = lookup(r, id, false);
-    return s && s->tree;
+    return s && s->tree ? s->generation : 0;
 }
 
 static bool extent(uint32_t w, uint32_t h)
@@ -861,6 +873,7 @@ static bool copy_gpu_frame(SDL_Renderer *sdl, surface *s, n2t_gui_gpu_copy *copy
     }
     if (!copy(sdl, s->gpu_back, f, s->gpu_fd, finish_ns)) return false;
     s->texture = s->gpu_back;
+    s->texture_path = FROM_GPU;
     /* Only a single link guarantees a fixed rectangle over the same base. */
     if (f->sequence == 1 && s->gpu_visible) {
         SDL_DestroyTexture(dst);
@@ -911,6 +924,7 @@ bool n2t_gui_renderer_gpu_poll_with_copy(n2t_gui_renderer *r, n2t_gui_gpu_copy *
         unsigned long long copied = s->gpu_trace ? n2t_gpu_now_ns() : 0;
         if (f->sequence == 1)
             n2t_log_msg(N2T_LOG_INFO, "GPU link active for stream %u (%ux%u)", s->id, f->width, f->height);
+        s->backend[0] = 0;
         s->gpu_visible = changed = true;
         close(s->gpu_fd);
         s->gpu_fd = -1;
@@ -990,20 +1004,20 @@ static bool exceeds_texture_limit(SDL_Renderer *sdl, uint32_t w, uint32_t h)
     return SDL_max(w, h) > SDL_clamp(limit, 1, MAX_SIDE);
 }
 
-static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool report)
+static bool upload_texture(SDL_Renderer *sdl, surface *s, int w, int h, const void *pixels,
+                           SDL_PixelFormat format, int pitch, SDL_Rect rect, bool report)
 {
-    SDL_Surface *p = s->retry_pixels;
-    if (!rect.w) rect = (SDL_Rect){0, 0, p->w, p->h};
-    if (exceeds_texture_limit(sdl, p->w, p->h)) return false;
+    if (!rect.w) rect = (SDL_Rect){0, 0, w, h};
+    if (exceeds_texture_limit(sdl, w, h)) return false;
 
     SDL_Texture *texture = s->texture;
 #ifdef N2T_GUI_GPU_LINK
     if (s->gpu_visible) texture = NULL; /* Keep the last GPU frame intact through repair. */
 #endif
-    if (!texture || texture->w != p->w || texture->h != p->h) {
-        texture = SDL_CreateTexture(sdl, p->format, SDL_TEXTUREACCESS_STREAMING, p->w, p->h);
+    if (!texture || texture->format != format || texture->w != w || texture->h != h) {
+        texture = SDL_CreateTexture(sdl, format, SDL_TEXTUREACCESS_STREAMING, w, h);
         if (!texture || !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
-            !SDL_UpdateTexture(texture, NULL, p->pixels, p->pitch)) {
+            !SDL_UpdateTexture(texture, NULL, pixels, pitch)) {
             if (texture) SDL_DestroyTexture(texture);
             goto failed;
         }
@@ -1012,10 +1026,31 @@ static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool rep
 #ifdef N2T_GUI_GPU_LINK
         s->gpu_visible = false;
 #endif
+    } else if (format != SDL_PIXELFORMAT_RGBA32) {
+        if (!SDL_UpdateTexture(texture, NULL, pixels, pitch)) goto failed;
     } else {
-        const uint8_t *src = (const uint8_t *)p->pixels + rect.y * p->pitch + rect.x * 4;
-        if (!SDL_UpdateTexture(texture, &rect, src, p->pitch)) goto failed;
+        const uint8_t *src = (const uint8_t *)pixels + rect.y * pitch + rect.x * 4;
+        if (!SDL_UpdateTexture(texture, &rect, src, pitch)) goto failed;
     }
+    return true;
+
+failed:
+    if (report) {
+#ifndef __EMSCRIPTEN__
+        n2t_log_msg(N2T_LOG_WARN, "raster texture %dx%d: %s", w, h, SDL_GetError());
+#endif
+        fprintf(stderr, "n2t-gui: raster texture %dx%d: %s\n", w, h, SDL_GetError());
+    }
+    return false;
+}
+
+static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool report)
+{
+    SDL_Surface *p = s->retry_pixels;
+    if (!upload_texture(sdl, s, p->w, p->h, p->pixels, SDL_PIXELFORMAT_RGBA32, p->pitch, rect, report)) return false;
+    s->texture_path = s->committed_path;
+    s->backend[0] = 0;
+    s->video_visible = false;
     if (s->pixels) SDL_DestroySurface(p);
     else s->pixels = p;
     s->retry_pixels = NULL;
@@ -1025,15 +1060,6 @@ static bool upload_raster(SDL_Renderer *sdl, surface *s, SDL_Rect rect, bool rep
         s->has_retry_list = false;
     }
     return true;
-
-failed:
-    if (report) {
-#ifndef __EMSCRIPTEN__
-        n2t_log_msg(N2T_LOG_WARN, "raster texture %dx%d: %s", p->w, p->h, SDL_GetError());
-#endif
-        fprintf(stderr, "n2t-gui: raster texture %dx%d: %s\n", p->w, p->h, SDL_GetError());
-    }
-    return false;
 }
 
 bool n2t_gui_renderer_retry_uploads(n2t_gui_renderer *r)
@@ -1060,6 +1086,9 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
         if (s->pixels) {
             SDL_DestroySurface(s->retry_pixels);
             s->retry_pixels = s->pixels;
+            /* Restoring the CPU base after a GPU link can have no new damage. */
+            if (s->staged_path) s->committed_path = s->staged_path;
+            s->staged_path = 0;
             s->pixels = NULL;
         }
         SDL_Rect rect = s->raster_dirty;
@@ -1072,7 +1101,7 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
             }
             return 0;
         }
-    } else if (!s->pixels && s->texture) {
+    } else if (!s->pixels && s->texture && !s->video_visible) {
         SDL_DestroyTexture(s->texture);
         s->texture = NULL;
     }
@@ -1080,9 +1109,59 @@ int n2t_gui_renderer_commit_frame(n2t_gui_renderer *r, uint32_t id)
     return 0;
 }
 
+bool n2t_gui_renderer_video_target(n2t_gui_renderer *r, uint32_t id, uint32_t w, uint32_t h)
+{
+    surface *s = lookup(r, id, false);
+    return s && s->width == w && s->height == h && !s->raster_dirty.w && !s->has_pending_list;
+}
+
 static bool oversized(uint32_t w, uint32_t h)
 {
     return w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS;
+}
+
+#ifdef __linux__
+void n2t_gui_renderer_discard_video(n2t_gui_renderer *r, uint32_t id)
+{
+    surface *s = lookup(r, id, false);
+    if (!s || !s->video_visible) return;
+    SDL_DestroyTexture(s->texture);
+    s->texture = NULL;
+    s->video_visible = false;
+}
+
+int n2t_gui_renderer_commit_yuv(n2t_gui_renderer *r, uint32_t id, unsigned format,
+                                const void *pixels, size_t bytes, const char *backend)
+{
+    surface *s = lookup(r, id, false);
+    if (!s || !pixels || (format != N2T_VIDEO_NV12 && format != N2T_VIDEO_IYUV) ||
+        !(n2t_gui_video_formats(r->sdl) & format)) return -EINVAL;
+    unsigned w = s->width, h = s->height;
+    if (!w || !h || w > 4096 || h > 4096 || ((w | h) & 1) || w * h > 4096 * 2160 ||
+        bytes != w * h * 3 / 2) return -EINVAL;
+    /* SDL defaults YUV textures to BT.601 limited. */
+    SDL_PixelFormat fmt = n2t_gui_video_format(format);
+    if (!upload_texture(r->sdl, s, w, h, pixels, fmt, w, (SDL_Rect){0}, true)) return -EIO;
+    clear_raster(s);
+    snprintf(s->backend, sizeof s->backend, "%s", backend);
+    s->video_visible = true;
+    return 0;
+}
+#endif
+
+int n2t_gui_renderer_commit_video(n2t_gui_renderer *r, uint32_t id, const void *rgba, const char *backend)
+{
+    surface *s = lookup(r, id, false);
+    if (!s || !rgba) return -EINVAL;
+    if (oversized(s->width, s->height)) return -E2BIG;
+    int w = s->width, h = s->height;
+    if (!upload_texture(r->sdl, s, w, h, rgba, SDL_PIXELFORMAT_RGBA32, w * 4, (SDL_Rect){0}, true)) return -EIO;
+
+    /* Only the texture owns this frame. Exact repair rebuilds the CPU raster. */
+    clear_raster(s);
+    snprintf(s->backend, sizeof s->backend, "%s", backend);
+    s->video_visible = true;
+    return 0;
 }
 
 int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_t flags,
@@ -1119,6 +1198,7 @@ int n2t_gui_renderer_apply_raster_tile(n2t_gui_renderer *r, uint32_t id, uint16_
     SDL_Rect rect = {t->x, t->y, (int)t->w, (int)t->h};
     int rc = s ? grow(s, rect.x + rect.w, rect.y + rect.h) : -ENOMEM;
     if (!rc) rc = stage_pixels(s, rect, fmt, src, (int)t->stride);
+    if (!rc) s->staged_path |= FROM_TILE;
     free(decoded);
     return rc;
 }
@@ -1164,7 +1244,9 @@ int n2t_gui_renderer_apply_shm_damage(n2t_gui_renderer *r, uint32_t id, const n2
     if (rc < 0) return rc;
     const uint8_t *src = (const uint8_t *)s->snapshot.map.data +
                          (size_t)d->y * a->stride + (size_t)d->x * 4;
-    return stage_pixels(s, (SDL_Rect){d->x, d->y, (int)d->w, (int)d->h}, fmt, src, (int)a->stride);
+    rc = stage_pixels(s, (SDL_Rect){d->x, d->y, (int)d->w, (int)d->h}, fmt, src, (int)a->stride);
+    if (!rc) s->staged_path |= FROM_SHM;
+    return rc;
 }
 
 static bool color(SDL_Renderer *s, uint32_t c)
@@ -1662,6 +1744,12 @@ static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Re
     bool ok = SDL_SetRenderClipRect(out, &bounds);
     if (ok && !f->overlay) {
         if (s->cursors) f->cursors = true;
+        if (f->r->collect_stats && (s->texture || s->has_list)) {
+            surface *prev = f->r->source;
+            if (!prev || (s->texture && !prev->texture) ||
+                (!!s->texture == !!prev->texture && (uint64_t)s->width * s->height > (uint64_t)prev->width * prev->height))
+                f->r->source = s;
+        }
         if (s->texture) {
             f->r->has_content = true;
             SDL_FRect dst = {(float)ox, (float)oy, s->texture->w, s->texture->h};
@@ -1780,21 +1868,48 @@ static int waiting(n2t_gui_renderer *r, int w, int h, const char *status)
     return SDL_SetRenderClipRect(r->sdl, NULL) && ok ? 0 : -EIO;
 }
 
-static int draw_stats(n2t_gui_renderer *r, int w, int h, const n2t_gui_stats *stats)
+static int draw_stats(n2t_gui_renderer *r, int w, int h, n2t_gui_stats *stats)
 {
-    const char *rows[] = {stats->fps, stats->frame, stats->ping, stats->input, stats->rx};
+    surface *s = r->source;
+    stats->path[0] = stats->source[0] = stats->decoder[0] = 0;
+    if (s) {
+        SDL_Texture *t = s->texture;
+        const char *path = "Draw list";
+        if (t) {
+            switch (s->texture_path) {
+            case FROM_GPU: path = "GPU link"; break;
+            case FROM_SHM: path = "Local SHM"; break;
+            case FROM_TILE: path = "Raster tiles"; break;
+            case FROM_TILE | FROM_SHM: path = "SHM + tiles"; break;
+            }
+        }
+        if (t && *s->backend) {
+            path = t->format == SDL_PIXELFORMAT_NV12 ? "H.264 NV12" :
+                   t->format == SDL_PIXELFORMAT_IYUV ? "H.264 IYUV" : "H.264 RGBA";
+            snprintf(stats->decoder, sizeof stats->decoder, "Decode %s", s->backend);
+        }
+        snprintf(stats->path, sizeof stats->path, "%s", path);
+        snprintf(stats->source, sizeof stats->source, "Src   %ux%u",
+                 t ? (unsigned)t->w : s->width, t ? (unsigned)t->h : s->height);
+    }
+    const char *rows[] = {stats->fps, stats->path, stats->source, stats->decoder, stats->frame,
+                          stats->ping, stats->input, stats->rx, stats->renderer, stats->peers, stats->device};
+    size_t count = 0;
+    for (size_t i = 0; i < SDL_arraysize(rows); ++i)
+        if (*rows[i]) rows[count++] = rows[i];
+    int pad = r->grid.cw / 2;
+    while (count > 1 && (int)count * r->grid.ch + 3 * pad > h) --count;
     int cols = 0;
-    for (size_t i = 0; i < SDL_arraysize(rows); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         int width = n2t_utf8_width(rows[i], strlen(rows[i]));
         cols = SDL_max(cols, width);
     }
-    int pad = r->grid.cw / 2;
     int width = cols * r->grid.cw + 2 * pad;
-    int height = SDL_arraysize(rows) * r->grid.ch + 2 * pad;
+    int height = count * r->grid.ch + 2 * pad;
     SDL_Rect box = {SDL_max(0, w - width - pad), pad, width, height};
     SDL_Rect clip = intersect((SDL_Rect){0, 0, w, h}, box.x, box.y, box.w, box.h);
     bool ok = SDL_SetRenderClipRect(r->sdl, &clip) && fill(r->sdl, clip, r->theme.status_bg);
-    for (size_t i = 0; ok && i < SDL_arraysize(rows); ++i)
+    for (size_t i = 0; ok && i < count; ++i)
         ok = viewer_text(r, clip, box.x + pad, box.y + pad + i * r->grid.ch,
                          rows[i], r->theme.status_fg);
     return SDL_SetRenderClipRect(r->sdl, NULL) && ok ? 0 : -EIO;
@@ -1827,7 +1942,7 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t id, int w, int h)
 }
 
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
-                            const char *status, const n2t_origin *origin, const n2t_gui_stats *stats)
+                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats)
 {
     if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
     SDL_Renderer *out = r->sdl;
@@ -1836,8 +1951,11 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
         if (!SDL_SetRenderViewport(out, &content)) return -EIO;
         /* Count visible layers and embedded surfaces, but not cursor overlays. */
         r->has_content = false;
+        r->source = NULL;
+        r->collect_stats = stats && *stats->fps;
         int rc = status ? waiting(r, w, content.h, status) :
                  root ? render_fitted(r, root, w, content.h) : n2t_gui_renderer_desktop(r);
+        r->collect_stats = false;
         if (!rc && !status && !r->has_content)
             rc = waiting(r, w, content.h, "Waiting for a frame...");
         if (!rc && stats && *stats->fps) rc = draw_stats(r, w, content.h, stats);

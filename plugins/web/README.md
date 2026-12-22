@@ -109,17 +109,15 @@ checks stderr for stack protection failures in short-lived Chromium helpers.
 ## Viewer delivery
 
 The server retains RGBA8 pixels regardless of how CEF sent the update.
-Attach and resync use full snapshots. For immediate updates, a viewer
-that acknowledged the raster base and has no outstanding commits can
-receive just the damaged regions.
+`--no-shm` only changes the browser upload. A local Linux viewer can still
+receive sealed shared-memory snapshots for large updates. A remote viewer
+can receive raw or Zstd tiles, opaque RGB8 on eligible snapshots, or
+optional H.264 during sustained broad motion under replay pressure.
 
-The server packs these regions or a snapshot into tiles before choosing
-an encoding for each tile. On a nonlocal server transport such as TCP,
-a viewer that negotiated Zstd can receive level 1 compression for tiles
-with at least 4,096 pixel bytes and at least 12.5% savings. Other tiles
-stay raw. On a Unix socket the same policy applies only if the viewer
-negotiated both `ZSTD` and `REMOTE_REPLAY` (`0x0200`). The GUI offers
-the hint over SSH and TCP. Direct
-Unix GUI connections keep raw replay. The plugin's `--no-shm` option
-affects only uploads.
-Keyboard and pointer events stay outside the pixel codec.
+Attach and repair start from a complete image. With the previous raster
+acknowledged and no commits outstanding, the server can send changed
+regions alone. For remote Zstd replay the usual minimum is 4,096 raw
+bytes, falling to 64 for qualifying cropped regions. Direct Unix SDL
+connections normally use raw inline tiles when SHM replay is unavailable.
+Input stays separate from pixel encoding. See the [display pipelines](../../docs/pipelines.md)
+for negotiation, thresholds and recovery.

@@ -26,7 +26,38 @@ The [standalone H.264 prototype](remote-game-benchmark.md#h264-over-ssh-prototyp
 
 With the [n2t-backed SSH source](remote-game-benchmark.md#n2t-backed-ssh-results), both three-run batches matched 60/60 at 112.5/141.8 and 111.0/136.6 ms p50/p95. The adapter adds n2t input, game, Wayland and SHM replay while retaining the private video viewer. These historical batches cannot isolate integration cost or establish production performance.
 
-**Next trial.** Compare identical motion and compression-tolerant markers over tiles and H.264 through the full n2t path. Repeat on wired LAN and at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Optical response remains unmeasured.
+The [matched local GUI trials](remote-game-benchmark.md#production-gui-at-the-remote-game-input-cadence) measured software video against lossless replay. The [production selector](guide.md#optional-linux-h264-replay) requires three broad changes less than 350 ms apart and blocked exact replay on the last two. The [local NVIDIA comparison](remote-game-benchmark.md#automatic-nvidia-selection-on-the-laptop) showed 10.1–10.3 fps. The [production LAN run](remote-game-benchmark.md#debian-nvidia-lan-run-live-rk7tqyt9) and [short SSH trials](#what-the-current-h264-experiments-test) confirmed two-host playback. Sustained 60 distinct presentations per second and paired comparisons against lossless replay remain open.
+
+**Follow the [remote video priorities](../ROADMAP.md#remote-video-priorities).** Establish source cadence and presentation timing first. Repeat on wired LAN and at 40 ms RTT and 20 Mbit/s. Retain failures and trace skipped source ticks, time awaiting credit, queue age after admission and presentation separately. Sweep all five windows on fixed replay before choosing the smallest that meets the [receipt and queue targets](remote-game-transport.md#comparison-to-run-on-authorized-test-hosts). Optical response remains unmeasured.
+
+### What the current H.264 experiments test
+
+**When to start encoding.** [Salsify](https://www.usenix.org/conference/nsdi18/presentation/fouladi) jointly chose frame size and transmission time from capacity estimates. [Goel et al. §§3–4](https://www.eecg.toronto.edu/~ashvin/publications/low-latency-tomccap08.pdf#page=4) distinguish unsent TCP bytes waiting behind the congestion window from bytes already in flight. n2t’s opt-in adaptive overlap uses a different signal. It aims to start the next prediction one warm encode time before the expected viewer ACK. The send-to-ACK interval includes receiver work and cannot reveal SSH’s TCP backlog. Later commits coalesce into the latest pending state, much like replacing only the waiting update in [Costa et al. §IV-C](https://arxiv.org/pdf/1506.08637#page=13). Work in progress continues, so a short-lived marker can still disappear.
+
+**When to wake the viewer.** [Li et al. §§3–4](https://www.usenix.org/system/files/nsdi25-li-yang.pdf) separate decoding from subsequent waits for display synchronization. While awaiting pixels, the idle Linux viewer polls the decoder for up to 1 ms in place of a fixed sleep. Readiness can wake it early. The paper does not establish a polling interval or a display latency gain.
+
+**Where to convert color.** [GamingAnywhere pp. 14–16](https://gaminganywhere.org/pub/2014tomccap.pdf#page=14) profiles format conversion separately from encoding. [NVIDIA’s guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html) documents RGB input support. n2t’s optional packed input skips CPU conversion but copies 4 instead of 1.5 bytes per pixel before padding. Output remains 4:2:0. Check color fidelity and upload cost.
+
+Follow the [three-arm benchmark](remote-game-benchmark.md#ack-timed-overlap-experiment). Verify the actual encoder input, separate fallbacks and report misses and longest holds alongside matched p95. All three arms share the viewer poll, so they cannot isolate its effect. The marker probe ends before presentation.
+
+**Live SSH trials, 22 December 2026.** Each five-second production GUI window matched 20/20 synthetic inputs. Across each full session, NVIDIA encoded and decoded every verified video frame without fallback, with one exact repair per run. Times are in ms.
+
+| Trial | Wait / NVENC input | Distinct fps | Down/up Mbit/s | Response p50/p95 | Longest hold | Verified | Encode p50 | Queue to ACK p50 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `l49vt856` | Half-ACK / `yuv420p` | 36.0 | 7.039/0.008 | 74.817/124.601 | 226.758 | 210 | 14.633 | 13.107 |
+| `e5_lyp17` | Adaptive / `yuv420p` | 43.4 | 8.301/0.010 | 76.139/104.881 | 51.262 | 248 | 14.413 | 12.834 |
+| `3zw1ys20` | Adaptive / `rgba` | 53.2 | 10.409/0.011 | 68.527/85.272 | 41.927 | 303 | 8.800 | 12.712 |
+
+The half-ACK run had a 298.515 ms response outlier. With adaptive overlap, RGBA cut the observed full-session median encode time by 5.6 ms while queue-to-ACK changed by only 0.1 ms. Encoding the next frame can overlap the previous frame’s ACK wait, which includes viewer work. Downstream traffic rose. One run per arm cannot establish causality. All missed both targets of 57 distinct fps and median response below 50 ms. Response ends at matching marker pixels before presentation. Physical display latency and image quality remain unverified.
+
+**Follow-up with NVENC RGBA.** Four more five-second SSH trials reversed the wait order in the second pair. All 80 inputs matched. Each row pools 40 responses across two runs.
+
+| Wait | Trials in run order | Distinct fps | Response p50/p95 (ms) | Down/up Mbit/s |
+|---|---|---:|---:|---:|
+| Adaptive | `2_21f5h3`, `6xjofhah` | 51.4, 51.8 | 69.426/93.320 | 10.118/0.011 |
+| Early | `q8cva6ka`, `68_jbj0u` | 56.0, 52.0 | 68.725/93.498 | 10.748/0.012 |
+
+Early gained 4.6 distinct fps in the first pair and 0.2 in the second, with higher downstream traffic and no pooled p95 improvement. Full-session source rates varied from 54.2 to 57.4 surfaces/s. Only 9/80 Wayland input batches flushed before rendering. These two pairs cannot isolate either scheduling effect. No run met either target, and the marker still precedes presentation. Overlap, RGB input and stage logging remain off by default.
 
 ## What counts as a win
 
@@ -131,4 +162,4 @@ Trace input capture, server receipt, game response marker, buffer commit, conver
 
 **Promotion rule.** Reject a candidate that leaks private pixels, loses authorized input, shows mixed generations, breaks fallback or stalls the writer behind a spectator. Among the survivors compare p50/p95/p99 matched response, worst freeze, time-weighted image age, on-time distinct fps, delivered quality, directional wire traffic, queue depth, CPU/GPU usage and energy. Require a reproducible gain at matched quality and no material regression for ordinary n2t apps. Decide the acceptable tradeoff between cadence and latency before analyzing results. Keep the simpler route when the difference falls inside measurement uncertainty.
 
-**First unanswered question.** At 1080p60, does the current remote writer spend more time waiting for credit, serializing pixels, waiting for the game, or waiting for the display? That single two-host trace determines whether the first engineering change belongs in flow control, representation, capture or presentation.
+**Remaining attribution question.** At 1080p60, does the current remote writer spend more time waiting for credit, serializing pixels, waiting for the game, or waiting for the display? Use repeated traces with matched source pacing to isolate the limiting stage.

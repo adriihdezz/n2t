@@ -3,6 +3,11 @@
 #include <SDL3/SDL_main.h>
 
 #include "n2t_client.h"
+#ifdef __linux__
+#include "n2t_video.h"
+#include <poll.h>
+#define VIDEO_CAPS (N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE)
+#endif
 #include "n2t_gui_config.h"
 #include "n2t_gui_input.h"
 #include "n2t_gui_wayland_scroll.h"
@@ -37,6 +42,16 @@ typedef struct {
 
 typedef struct {
     viewer_stats stats;
+#ifdef __linux__
+    n2t_video *decoder;
+    const void *video_pixels;
+    size_t video_bytes;
+    n2t_h264_failed video;
+    uint32_t video_stream, decoder_stream;
+    bool video_commit;
+    uint64_t video_base, exact_sequence;
+    uint32_t exact_stream;
+#endif
     bool stats_key;
     n2t_gui_config cfg;
     n2t_origin origin;
@@ -62,7 +77,7 @@ typedef struct {
     bool desktop_focused, focus_pending, desktop_has_layers, clipboard_bound;
     uint64_t revision, input_epoch, focus_nonce;
     uint32_t session, root;
-    uint32_t *sessions;
+    struct { uint32_t id, clients; } *sessions;
     size_t count, next;
     Uint64 retry, next_upload;
     n2t_surface_configure geometry;
@@ -110,9 +125,29 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
         snprintf(text->input, sizeof text->input, "In>Frm %6.1fms", s->response / 1e6);
     else strcpy(text->input, "In>Frm     --ms");
     double rate = s->start && elapsed ? (received - s->received) * 1e9 / elapsed : 0;
-    if (rate >= 1e6) snprintf(text->rx, sizeof text->rx, "Rx %7.2f MB/s", rate / 1e6);
-    else if (rate >= 1e3) snprintf(text->rx, sizeof text->rx, "Rx %7.2f kB/s", rate / 1e3);
-    else snprintf(text->rx, sizeof text->rx, "Rx %7.0f  B/s", rate);
+    if (rate >= 1e6) snprintf(text->rx, sizeof text->rx, "Rx proto %4.2f MB/s", rate / 1e6);
+    else if (rate >= 1e3) snprintf(text->rx, sizeof text->rx, "Rx proto %4.2f kB/s", rate / 1e3);
+    else snprintf(text->rx, sizeof text->rx, "Rx proto %4.0f  B/s", rate);
+    const char *name = SDL_GetRendererName(a->sdl);
+    snprintf(text->renderer, sizeof text->renderer, "SDL   %s", name ? name : "unknown");
+    const char *model = NULL;
+#ifdef __linux__
+    if (name && !strncmp(name, "opengl", 6) && a->window && SDL_GL_GetCurrentWindow() == a->window) {
+        typedef const unsigned char *(*gl_string)(unsigned);
+        gl_string get_string = (gl_string)SDL_GL_GetProcAddress("glGetString");
+        if (get_string) model = (const char *)get_string(0x1F01); /* GL_RENDERER */
+    }
+#endif
+#if defined(SDL_PROP_GPU_DEVICE_NAME_STRING) && defined(SDL_PROP_RENDERER_GPU_DEVICE_POINTER)
+    SDL_GPUDevice *gpu = SDL_GetPointerProperty(SDL_GetRendererProperties(a->sdl),
+                                                SDL_PROP_RENDERER_GPU_DEVICE_POINTER, NULL);
+    if (gpu) model = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(gpu), SDL_PROP_GPU_DEVICE_NAME_STRING, NULL);
+#endif
+    text->device[0] = 0;
+    if (model) {
+        strcpy(text->device, "Device ");
+        SDL_utf8strlcpy(text->device + 7, model, 43);
+    }
     s->received = received;
     s->response = 0;
     s->frames = 0;
@@ -125,10 +160,8 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
     return n2t_client_ping(a->client, ~now);
 }
 
-static int present(app *a)
+static int present_size(app *a, int w, int h)
 {
-    int w, h;
-    if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
     a->dirty = false;
     if (w <= 0 || h <= 0) return 0;
     const char *status = a->root || (a->desktop && a->revision) ? NULL :
@@ -136,8 +169,18 @@ static int present(app *a)
         a->desktop ? "Waiting for a desktop..." :
         a->session || a->cfg.surface_id ? "Waiting for a surface..." : "Waiting for a session...";
     viewer_stats *s = &a->stats;
+    if (s->enabled) {
+        s->text.peers[0] = 0;
+        if (a->session && a->next && a->sessions[a->next - 1].id == a->session)
+            snprintf(s->text.peers, sizeof s->text.peers, "Listed clients %u", a->sessions[a->next - 1].clients);
+    }
     int rc = n2t_gui_renderer_viewer(a->renderer, a->root, w, h, status, &a->origin,
                                      s->enabled ? &s->text : NULL);
+#ifdef __linux__
+    if (!rc && a->exact_stream && !status && h > n2t_gui_origin_height(&a->origin))
+        n2t_video_trace("exact", a->exact_stream, a->exact_sequence, 0, NULL);
+    a->exact_stream = 0;
+#endif
     if (!rc && s->pending && !status && h > n2t_gui_origin_height(&a->origin)) {
         Uint64 now = SDL_GetTicksNS();
         if (s->last) s->gap = now - s->last;
@@ -149,6 +192,12 @@ static int present(app *a)
     }
     s->pending = false;
     return rc;
+}
+
+static int present(app *a)
+{
+    int w, h;
+    return SDL_GetRenderOutputSize(a->sdl, &w, &h) ? present_size(a, w, h) : -EIO;
 }
 
 static void submitted(app *a, const n2t_gui_mapped_event *e)
@@ -269,7 +318,7 @@ static int join_next(app *a)
         return 0;
     }
     a->detached = false;
-    a->session = a->sessions[a->next++];
+    a->session = a->sessions[a->next++].id;
     int rc = n2t_client_session_attach(a->client, a->session, a->cfg.read_only);
     if (!rc && a->cfg.surface_id)
         rc = n2t_client_surface_attach(a->client, a->cfg.surface_id);
@@ -291,8 +340,10 @@ static int select_session(app *a, n2t_bytes records)
         int n = n2t_decode_session_info(&s, records.data, records.len);
         if (n <= 0 || !s.session_id) return -EPROTO;
         bool match = !name || (strlen(name) == s.name.len && !memcmp(name, s.name.data, s.name.len));
-        if (match)
-            a->sessions[a->count++] = s.session_id;
+        if (match) {
+            a->sessions[a->count].id = s.session_id;
+            a->sessions[a->count++].clients = s.clients;
+        }
         records.data += n;
         records.len -= n;
     }
@@ -320,8 +371,71 @@ static void clear_hover(app *a)
     clear_gestures(a);
 }
 
+#ifdef __linux__
+static void stop_decoder(app *a)
+{
+    n2t_video_stop(a->decoder);
+    a->decoder = NULL;
+    a->decoder_stream = 0;
+    a->video_pixels = NULL;
+    a->video_stream = 0;
+    a->video_commit = false;
+}
+
+static int finish_video(app *a)
+{
+    n2t_h264_failed m = a->video;
+    if (a->decoder && !a->video_pixels) {
+        int rc = n2t_video_finish(a->decoder, &a->video_pixels, &a->video_bytes);
+        if (!rc) return 0;
+        if (rc > 0) n2t_video_stage("decoded", a->video_stream, m.sequence);
+        if (rc < 0) {
+            n2t_video_stop(a->decoder);
+            a->decoder = NULL;
+            a->video_pixels = NULL;
+        }
+    }
+    if (!a->video_commit) return 0;
+    uint32_t id = a->video_stream;
+    const void *pixels = a->video_pixels;
+    unsigned format = pixels ? n2t_video_upload_format(a->decoder) : 0;
+    a->video_pixels = NULL;
+    a->video_stream = 0;
+    a->video_commit = false;
+    int w, h;
+    a->exact_stream = 0;
+    if (pixels) n2t_video_stage("upload", id, m.sequence);
+    if (pixels && n2t_gui_renderer_video_target(a->renderer, id, m.width, m.height) &&
+        SDL_GetRenderOutputSize(a->sdl, &w, &h) && w > 0 && h > n2t_gui_origin_height(&a->origin) &&
+        !(format ? n2t_gui_renderer_commit_yuv(a->renderer, id, format, pixels, a->video_bytes,
+                                                  n2t_video_backend_name(a->decoder))
+                 : n2t_gui_renderer_commit_video(a->renderer, id, pixels, n2t_video_backend_name(a->decoder)))) {
+        n2t_video_stage("uploaded", id, m.sequence);
+        a->stats.pending = a->stats.enabled;
+        if (!present_size(a, w, h)) {
+            n2t_video_stage("presented", id, m.sequence);
+            n2t_video_trace("present", id, m.sequence, a->video_base, a->decoder);
+            int rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
+            if (!rc) {
+                n2t_video_stage("ack", id, m.sequence);
+                a->decoder_stream = id;
+            } else stop_decoder(a);
+            return rc;
+        }
+        n2t_gui_renderer_discard_video(a->renderer, id);
+    }
+    stop_decoder(a);
+    n2t_video_trace("failed", id, m.sequence, a->video_base, NULL);
+    return n2t_client_h264_failed(a->client, id, m.sequence, m.width, m.height);
+}
+#endif
+
 static int leave(app *a)
 {
+#ifdef __linux__
+    stop_decoder(a);
+    a->exact_stream = 0;
+#endif
     int rc = a->session ? n2t_client_session_detach(a->client, a->session) : 0;
     invalidate_clipboard(a);
     a->clipboard.host_changed = false;
@@ -379,6 +493,22 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
 {
     uint32_t id = h.target_id;
     n2t_gui_renderer *r = a->renderer;
+#ifdef __linux__
+    if (a->decoder_stream && a->decoder_stream == id &&
+        (h.opcode == N2T_OP_SURFACE_CONFIGURE || h.opcode == N2T_OP_SURFACE_DESTROY ||
+         h.opcode == N2T_OP_RASTER_TILE ||
+         h.opcode == N2T_OP_DRAW_LIST || h.opcode == N2T_OP_SHM_ATTACH ||
+         (h.opcode == N2T_OP_FRAME_COMMIT && !a->video_stream)))
+        stop_decoder(a);
+    if (a->video_stream && h.opcode == N2T_OP_FRAME_COMMIT) {
+        if (a->video_commit || id != a->video_stream ||
+            h.flags != N2T_FLAG_END_OF_FRAME || *fd >= 0) return -EPROTO;
+        DECODE(frame_commit);
+        if (m.sequence != a->video.sequence) return -EPROTO;
+        a->video_commit = true;
+        return 0;
+    }
+#endif
     if (a->shm_buffer && (id != a->shm_stream ||
         (h.opcode != N2T_OP_SHM_DAMAGE && h.opcode != N2T_OP_FRAME_COMMIT)))
         return -EPROTO;
@@ -387,7 +517,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         DECODE(gpu_link);
         if (!id || !m.link_id || *fd < 0 || !a->gpu ||
             !(n2t_client_get_info(a->client)->caps & N2T_CAP_GPU_LINK)) return -EPROTO;
-        if (!a->detached && (!a->desktop || n2t_gui_renderer_has_stream(r, id)) &&
+        if (!a->detached && (!a->desktop || n2t_gui_renderer_stream_generation(r, id)) &&
             n2t_gui_renderer_gpu_link(r, id, *fd)) *fd = -1;
         return 0;
     }
@@ -410,6 +540,36 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         a->desktop_focused = true;
         return a->clipboard.host_changed ? sync_clipboard(a) : 0;
     }
+    if (h.opcode == N2T_OP_H264_FRAME) {
+#ifdef __linux__
+        DECODE(h264_frame);
+        const n2t_client_info *info = n2t_client_get_info(a->client);
+        uint64_t required = VIDEO_CAPS | N2T_CAP_H264;
+        if ((info->caps & required) != required || info->minor < 2 ||
+            info->role != N2T_CLIENT_ROLE_VIEWER || h.flags || *fd >= 0 ||
+            !id || !m.sequence || !m.packet.len || len > info->max_payload_len ||
+            len > N2T_MAX_PAYLOAD_LEN || !m.width || !m.height || ((m.width | m.height) & 1) ||
+            m.width > 4096 || m.height > 4096 || m.width * m.height > 4096 * 2160) return -EPROTO;
+        if (a->detached) return 0;
+        if ((a->desktop && !n2t_gui_renderer_stream_generation(r, id)) ||
+            !n2t_gui_renderer_video_target(r, id, m.width, m.height)) return -EPROTO;
+        if (a->decoder_stream != id || a->video.width != m.width || a->video.height != m.height ||
+            (m.base_sequence && (m.base_sequence != a->video.sequence || m.sequence <= m.base_sequence)))
+            stop_decoder(a);
+        if (!m.base_sequence && !a->decoder) a->decoder = n2t_video_start();
+        if (a->decoder) n2t_video_stage("decode", id, m.sequence);
+        if (a->decoder && n2t_video_decode_upload(a->decoder, m.width, m.height, n2t_gui_video_formats(a->sdl),
+                                                 m.packet.data, m.packet.len, m.base_sequence != 0))
+            stop_decoder(a);
+        a->decoder_stream = 0;
+        a->video = (n2t_h264_failed){m.sequence, m.width, m.height};
+        a->video_base = m.base_sequence;
+        a->video_stream = id;
+        return 0;
+#else
+        return -EPROTO;
+#endif
+    }
     /* An output has no direct session or surface controls. */
     if (a->desktop) {
         switch (h.opcode) {
@@ -417,8 +577,17 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             DECODE(desktop_scene);
             if (id || h.flags || m.revision < a->revision || m.input_epoch < a->input_epoch)
                 return -EPROTO;
+#ifdef __linux__
+            uint32_t stream = a->decoder_stream;
+            uint64_t generation = stream ? n2t_gui_renderer_stream_generation(r, stream) : 0;
+#endif
             int rc = n2t_gui_renderer_scene(r, m);
             if (rc) return rc;
+#ifdef __linux__
+            if (stream && (generation != n2t_gui_renderer_stream_generation(r, stream) ||
+                !n2t_gui_renderer_video_target(r, stream, a->video.width, a->video.height)))
+                stop_decoder(a);
+#endif
             if (a->input_epoch != m.input_epoch) {
                 /* A focus-on-press may still need the matching button release. */
                 clear_gestures(a);
@@ -441,7 +610,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         case N2T_OP_RASTER_TILE:
         case N2T_OP_CURSOR_PRESENCE:
         case N2T_OP_FRAME_COMMIT:
-            if (!n2t_gui_renderer_has_stream(r, id)) return -EPROTO;
+            if (!n2t_gui_renderer_stream_generation(r, id)) return -EPROTO;
             break;
         case N2T_OP_ERROR: {
             DECODE(error);
@@ -620,8 +789,14 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             a->shm_buffer = 0;
         }
 #endif
-        if (!rc) rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
+        if (!rc && !a->detached) rc = n2t_client_frame_ack(a->client, id, m.sequence, 2);
         if (!rc && (a->desktop || a->root)) {
+#ifdef __linux__
+            if (!a->detached && id == a->root) {
+                a->exact_stream = id;
+                a->exact_sequence = m.sequence;
+            }
+#endif
             a->dirty = true;
             a->stats.pending = a->stats.enabled;
         }
@@ -983,6 +1158,10 @@ static int handshake(app *a)
 #ifdef N2T_GUI_GPU_LINK
     if (a->gpu) caps |= N2T_CAP_GPU_LINK;
 #endif
+#ifdef __linux__
+    if (!cfg->read_only && (caps & VIDEO_CAPS) == VIDEO_CAPS && n2t_video_available())
+        caps |= N2T_CAP_H264;
+#endif
     const char *prefix = getenv("N2T_ZSTD_PREFIX");
     if ((caps & N2T_CAP_DRAW_ZSTD) && prefix && !strcmp(prefix, "1"))
         caps |= N2T_CAP_ZSTD_PREFIX;
@@ -1045,6 +1224,9 @@ static void reset_viewer(app *a)
     n2t_gui_wayland_scroll_quit();
     a->deadline = a->stable = 0;
     a->stats = (viewer_stats){.enabled = a->stats.enabled};
+#ifdef __linux__
+    stop_decoder(a);
+#endif
     n2t_client_destroy(a->client);
     a->client = NULL;
     a->shm_buffer = 0;
@@ -1269,6 +1451,19 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     bool waited = false;
 #endif
     for (;;) {
+#ifdef __linux__
+        /* Keep later replay (including scene replacements) behind this commit. */
+        if (a->video_stream) {
+            bool committed = a->video_commit;
+            rc = finish_video(a);
+            if (!rc && committed) rc = flush_pending_move(a);
+            if (rc) return transport_error(a, "video", rc);
+            if (committed) {
+                if (!a->video_stream) ++received;
+                break;
+            }
+        }
+#endif
         rc = received < 128 ? n2t_client_step(c, 0) : 0;
         if (!rc) {
             rc = flush_pending_move(a);
@@ -1300,6 +1495,9 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 #endif
             if (a->desktop_closed) return SDL_APP_SUCCESS;
             if (rc) return transport_error(a, n2t_opcode_name(h.opcode), rc);
+#ifdef __linux__
+            if (a->video_commit) break;
+#endif
         } while (received < 128);
     }
 #ifdef N2T_GUI_GPU_LINK
@@ -1331,7 +1529,13 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     }
 #ifndef __EMSCRIPTEN__
     if (!received && !waited && !a->submitted_input && !n2t_client_want_write(c)) {
-        SDL_Delay(1);
+#ifdef __linux__
+        if (a->video_stream && a->decoder && !a->video_pixels) {
+            struct pollfd decoder = {n2t_video_fd(a->decoder), POLLIN, 0};
+            poll(&decoder, 1, 1);
+        } else
+#endif
+            SDL_Delay(1);
     }
 #endif
     a->submitted_input = false;
@@ -1361,6 +1565,9 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 #endif
     n2t_gui_wayland_scroll_quit();
     if (a->window) SDL_StopTextInput(a->window);
+#ifdef __linux__
+    stop_decoder(a);
+#endif
     n2t_client_destroy(a->client);
     free(a->sessions);
     n2t_gui_renderer_destroy(a->renderer);

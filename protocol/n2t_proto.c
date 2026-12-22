@@ -119,6 +119,8 @@ const char *n2t_opcode_name(uint16_t opcode)
     case N2T_OP_GPU_LINK: return "GPU_LINK";
     case N2T_OP_GPU_READY: return "GPU_READY";
     case N2T_OP_GPU_RETIRED: return "GPU_RETIRED";
+    case N2T_OP_H264_FRAME: return "H264_FRAME";
+    case N2T_OP_H264_FAILED: return "H264_FAILED";
     case N2T_OP_KEY_EVENT: return "KEY_EVENT";
     case N2T_OP_TEXT_INPUT: return "TEXT_INPUT";
     case N2T_OP_POINTER_EVENT: return "POINTER_EVENT";
@@ -1685,6 +1687,86 @@ int n2t_decode_gpu_retired(n2t_gpu_retired *msg, const uint8_t *buf, size_t len)
     n2t_gpu_retired tmp = {0};
     size_t pos = 0;
     tmp.link_id = get_u32(buf + pos);
+    pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_h264_frame(uint8_t *buf, size_t len, const n2t_h264_frame *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 28;
+    if (msg->packet.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->packet.len && !msg->packet.data) return -EINVAL;
+    total += msg->packet.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u64(buf + pos, msg->sequence);
+    pos += 8;
+    put_u64(buf + pos, msg->base_sequence);
+    pos += 8;
+    put_u32(buf + pos, msg->width);
+    pos += 4;
+    put_u32(buf + pos, msg->height);
+    pos += 4;
+    put_u32(buf + pos, msg->packet.len);
+    pos += 4;
+    if (msg->packet.len) memcpy(buf + pos, msg->packet.data, msg->packet.len);
+    pos += msg->packet.len;
+    return (int)pos;
+}
+
+int n2t_decode_h264_frame(n2t_h264_frame *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 28) return -ENOBUFS;
+    n2t_h264_frame tmp = {0};
+    size_t total = 28;
+    size_t pos = 0;
+    tmp.sequence = get_u64(buf + pos);
+    pos += 8;
+    tmp.base_sequence = get_u64(buf + pos);
+    pos += 8;
+    tmp.width = get_u32(buf + pos);
+    pos += 4;
+    tmp.height = get_u32(buf + pos);
+    pos += 4;
+    tmp.packet.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.packet.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.packet.len;
+    if (total > len) return -ENOBUFS;
+    tmp.packet.data = (buf + pos);
+    pos += tmp.packet.len;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_h264_failed(uint8_t *buf, size_t len, const n2t_h264_failed *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 16) return -ENOBUFS;
+    size_t pos = 0;
+    put_u64(buf + pos, msg->sequence);
+    pos += 8;
+    put_u32(buf + pos, msg->width);
+    pos += 4;
+    put_u32(buf + pos, msg->height);
+    pos += 4;
+    return (int)pos;
+}
+
+int n2t_decode_h264_failed(n2t_h264_failed *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 16) return -ENOBUFS;
+    n2t_h264_failed tmp = {0};
+    size_t pos = 0;
+    tmp.sequence = get_u64(buf + pos);
+    pos += 8;
+    tmp.width = get_u32(buf + pos);
+    pos += 4;
+    tmp.height = get_u32(buf + pos);
     pos += 4;
     *msg = tmp;
     return (int)pos;

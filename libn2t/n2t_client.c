@@ -49,7 +49,8 @@ struct n2t_client {
     uint64_t received_bytes;
     n2t_frame_writer tx;
     n2t_buf wire, fragments, draw, prefix;
-    uint32_t gpu_target, gpu_id;
+    uint32_t gpu_target, gpu_id, video_target;
+    uint64_t video_sequence;
     uint32_t prefix_stream;
     uint64_t prefix_seq;
     /* Bound uncommitted stream IDs to the default server surface limit. */
@@ -495,6 +496,10 @@ static int ready(n2t_client *c, size_t *need)
     if (c->info.client_id && (h.opcode == N2T_OP_SHM_ATTACH || h.opcode == N2T_OP_SHM_DAMAGE) &&
         (!(c->info.caps & N2T_CAP_SHM_REPLAY) || !h.target_id))
         return -EPROTO;
+    if (h.opcode == N2T_OP_H264_FAILED ||
+        (h.opcode == N2T_OP_H264_FRAME &&
+         (!(c->info.caps & N2T_CAP_H264) || !h.target_id || h.flags || h.payload_len <= 28)))
+        return -EPROTO;
     if ((h.opcode == N2T_OP_GPU_LINK || h.opcode == N2T_OP_GPU_READY) &&
         (!(c->info.caps & N2T_CAP_GPU_LINK) || !h.target_id || h.payload_len != 4))
         return -EPROTO;
@@ -795,6 +800,20 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **payload,
     rc = n2t_frame_reader_pop(&c->rx, h, payload, len);
     if (rc != 1) return rc;
     c->received_bytes += N2T_HEADER_SIZE + *len;
+    if (c->video_target) {
+        n2t_frame_commit commit;
+        if (h->opcode != N2T_OP_FRAME_COMMIT || h->target_id != c->video_target ||
+            h->flags != N2T_FLAG_END_OF_FRAME ||
+            n2t_decode_frame_commit(&commit, *payload, *len) != (int)*len ||
+            commit.sequence != c->video_sequence) return -EPROTO;
+        c->video_target = 0;
+    } else if (h->opcode == N2T_OP_H264_FRAME) {
+        n2t_h264_frame frame;
+        if (n2t_decode_h264_frame(&frame, *payload, *len) != (int)*len ||
+            !frame.sequence || !frame.packet.len) return -EPROTO;
+        c->video_target = h->target_id;
+        c->video_sequence = frame.sequence;
+    }
     if (c->gpu_id || h->opcode == N2T_OP_GPU_READY) {
         n2t_gpu_ready ready;
         if (h->opcode != N2T_OP_GPU_READY || h->target_id != c->gpu_target ||
@@ -1041,6 +1060,12 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
          (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
          !n2t_transport_same_user(c->transport)))
         caps &= ~(uint64_t)N2T_CAP_SHM_REPLAY;
+    uint64_t replay_base = N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE;
+    if (role != N2T_CLIENT_ROLE_VIEWER || (caps & replay_base) != replay_base)
+        caps &= ~(uint64_t)N2T_CAP_H264;
+    if ((role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
+        (caps & replay_base) != replay_base)
+        caps &= ~(uint64_t)N2T_CAP_RGB8_REPLAY;
     uint64_t gpu_base = N2T_CAP_SHM | (role == N2T_CLIENT_ROLE_PLUGIN ? N2T_CAP_VISIBILITY : N2T_CAP_SHM_REPLAY);
     if ((caps & N2T_CAP_GPU_LINK) &&
         ((caps & gpu_base) != gpu_base || (caps & N2T_CAP_REMOTE_REPLAY) ||
@@ -1061,6 +1086,8 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
     uint64_t render = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
     uint64_t draw_zstd = N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD | N2T_CAP_DRAW_ZSTD;
     if (n2t_decode_hello_ack(&ack, data, len) != (int)len || !ack.client_id ||
+        ((ack.caps & (N2T_CAP_H264 | N2T_CAP_RGB8_REPLAY)) &&
+         (ack.minor < 2 || (ack.caps & replay_base) != replay_base)) ||
         ((ack.caps & N2T_CAP_GPU_REPAIR) && !(ack.caps & N2T_CAP_GPU_LINK)) ||
         ((ack.caps & N2T_CAP_GPU_LINK) && (ack.caps & gpu_base) != gpu_base) ||
         ((ack.caps & N2T_CAP_SHM_REPLAY) && !(ack.caps & N2T_CAP_SHM)) ||
@@ -1313,6 +1340,13 @@ int n2t_client_gpu_retired(n2t_client *c, uint32_t id, uint32_t link_id)
     if (!c || !id || !link_id || !(c->info.caps & N2T_CAP_GPU_REPAIR)) return -EINVAL;
     n2t_gpu_retired m = {link_id};
     SEND(gpu_retired, GPU_RETIRED, id, 0, &m);
+}
+
+int n2t_client_h264_failed(n2t_client *c, uint32_t id, uint64_t seq, uint32_t width, uint32_t height)
+{
+    if (!c || !id || !seq || !width || !height || !(c->info.caps & N2T_CAP_H264)) return -EINVAL;
+    n2t_h264_failed m = {seq, width, height};
+    SEND(h264_failed, H264_FAILED, id, 0, &m);
 }
 
 int n2t_client_frame_commit(n2t_client *c, uint32_t id, uint64_t seq)

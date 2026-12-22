@@ -222,6 +222,20 @@ static void test_rendering(void)
     CHECK(decoded.format == tile.format && decoded.stride == 4);
     CHECK(decoded.pixels.len == 4 && decoded.pixels.data == buf + 26);
     CHECK(!memcmp(decoded.pixels.data, pixels, 4));
+    tile.format = N2T_PIXEL_FORMAT_RGB8;
+    tile.stride = tile.pixels.len = 3;
+    MESSAGE_TRIP(raster_tile, RASTER_TILE, tile, decoded, 29);
+    CHECK(decoded.format == tile.format && decoded.stride == 3 && decoded.pixels.len == 3);
+    CHECK(!memcmp(decoded.pixels.data, pixels, 3));
+
+    n2t_h264_frame video = {UINT64_MAX, 42, 1920, 1080, {pixels, sizeof pixels}}, frame;
+    MESSAGE_TRIP(h264_frame, H264_FRAME, video, frame, 32);
+    BAD_PREFIX(h264_frame, frame, 24, 32);
+    CHECK(frame.sequence == UINT64_MAX && frame.base_sequence == 42 && frame.width == 1920 && frame.height == 1080);
+    CHECK(frame.packet.data == buf + 28 && frame.packet.len == sizeof pixels);
+    n2t_h264_failed failed = {video.sequence, 1920, 1080}, feedback;
+    MESSAGE_TRIP(h264_failed, H264_FAILED, failed, feedback, 16);
+    CHECK(feedback.sequence == UINT64_MAX && feedback.width == 1920 && feedback.height == 1080);
 
     n2t_shm_attach attach = {17, UINT64_C(0x100000000), 8192, 64, 32, 256,
                              N2T_PIXEL_FORMAT_BGRA8}, attached;
@@ -533,6 +547,8 @@ static void test_opcode_names(void)
     OP(0x0208, GPU_LINK);
     OP(0x0209, GPU_READY);
     OP(0x020a, GPU_RETIRED);
+    OP(0x020b, H264_FRAME);
+    OP(0x020c, H264_FAILED);
     OP(0x0301, KEY_EVENT);
     OP(0x0302, TEXT_INPUT);
     OP(0x0303, POINTER_EVENT);

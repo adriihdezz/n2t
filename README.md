@@ -103,7 +103,7 @@ Run `make check-program-deps` to verify prerequisites before compiling from sour
 
 ## Docs
 
-[Guide](docs/guide.md) · [Technical paper](docs/paper/n2t-paper.pdf) · [Protocol RFC](docs/rfc/n2t-protocol.pdf) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[Guide](docs/guide.md) · [Display pipelines](docs/pipelines.md) · [Technical paper](docs/paper/n2t-paper.pdf) · [Protocol RFC](docs/rfc/n2t-protocol.pdf) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 ---
 

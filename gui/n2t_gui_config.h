@@ -35,7 +35,7 @@ static inline uint64_t n2t_gui_viewer_caps(const char *uri)
                     N2T_CAP_COMPOSE | N2T_CAP_SHARING | N2T_CAP_DESKTOP_OUTPUT;
 #ifndef __EMSCRIPTEN__
     if (!strncmp(uri, "unix://", 7)) return caps | N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
-    caps |= N2T_CAP_DRAW_ZSTD;
+    caps |= N2T_CAP_DRAW_ZSTD | N2T_CAP_RGB8_REPLAY;
 #else
     (void)uri;
 #endif

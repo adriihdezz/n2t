@@ -104,6 +104,40 @@ while read -r name path; do
     notice "$path"
     patchelf --set-rpath '$ORIGIN' "$runtime/lib/$name"
 done
+if [[ ${N2T_VIDEO:-0} == 1 ]]; then
+    [[ $abi == gnu ]] || { echo "Video packaging requires glibc" >&2; exit 1; }
+    # The server and staged SDL viewer each require a regular sibling executable.
+    mkdir "$runtime/video"
+    install -m755 "$build/n2t-video" "$app/"
+    strip --strip-debug "$app/n2t-video"
+    cp "$app/n2t-video" "$app/plugins/"
+    patchelf --set-rpath '$ORIGIN/runtime/video' "$app/n2t-video"
+    patchelf --set-rpath '$ORIGIN/../runtime/video' "$app/plugins/n2t-video"
+
+    ldd "$build/n2t-video" > "$stage/video-deps"
+    if grep 'not found' "$stage/video-deps" >&2; then exit 1; fi
+    awk '$2 == "=>" {print $1, $3}' "$stage/video-deps" | sort -u |
+    while read -r name path; do
+        case $name in
+            */ld-linux*|*/ld-musl*|ld-linux*|ld-musl*|libc.so.*|libc.musl-*|libm.so.*|libmvec.so.*|libdl.so.*|libpthread.so.*|\
+            librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|libBrokenLocale.so.*) continue ;;
+            libcuda.so*|libnvcuvid*|libnvidia-*|*_drv_video.so*|*_dri.so*|libvulkan_*.so*|libGLX_*.so*|libEGL_*.so*)
+                echo "Unexpected linked GPU driver: $name" >&2; exit 1 ;;
+        esac
+        install -m755 "$path" "$runtime/video/$name"
+        notice "$path"
+        patchelf --set-rpath '$ORIGIN' "$runtime/video/$name"
+    done
+    for lib in libavcodec libavutil libswscale; do
+        compgen -G "$runtime/video/$lib.so.*" >/dev/null || { echo "Missing shared $lib" >&2; exit 1; }
+    done
+    install -m644 video/README.md "$licenses/NOTICE-video.md"
+    if [[ -d /usr/share/licenses/spdx ]]; then
+        cp /usr/share/licenses/spdx/{GPL,LGPL}-*-only.txt "$licenses/"
+    elif [[ -d /usr/share/common-licenses ]]; then
+        cp /usr/share/common-licenses/GPL-2 "$licenses/"
+    fi
+fi
 if [[ -n ${N2T_LICENSE_DIR:-} ]]; then
     cp -rL "$N2T_LICENSE_DIR/." "$licenses/"
 fi
@@ -116,6 +150,27 @@ for exe in "$app"/n2t "$app"/n2t-* "$app"/plugins/n2t-* "$runtime/bin/lua"; do
 done > "$stage/check"
 if grep 'not found' "$stage/check" >&2; then exit 1; fi
 rm "$app/runtime"
+if [[ $abi == gnu ]]; then
+    libraries=("$runtime"/lib/*)
+    if [[ -d $runtime/video ]]; then libraries+=("$runtime"/video/*); fi
+    readelf -W --version-info "$app"/n2t "$app"/n2t-* "$app"/plugins/n2t-* \
+        "$runtime"/bin/* "${libraries[@]}" |
+    awk '
+        /^Version needs section/ { needs = 1; next }
+        /^(File:|Version )/ { needs = 0 }
+        needs && /Name: GLIBC_/ {
+            sub(/^.*Name: GLIBC_/, "")
+            if ($1 == "ABI_DT_RELR") minor = 36
+            else if ($1 ~ /^2[.][0-9]+([.][0-9]+)?$/) {
+                split($1, v, "[.]")
+                minor = v[2] + 0
+            } else exit 1
+            if (minor > max) max = minor
+        }
+        END { if (!max) exit 1; print "2." max }
+    ' > "$app/min-glibc"
+    cp "$app/min-glibc" "$runtime/"
+fi
 archive() {
     (cd "$1" && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - *) |
         gzip -n > "$stage/$2"

@@ -359,7 +359,7 @@ $(PLUGIN_STAGE)/n2t-sdl: $(BUILD_DIR)/n2t-gui
 $(PLUGIN_STAGE)/n2t-default-picker: $(BUILD_DIR)/n2t-picker
 $(filter-out $(PLUGIN_STAGE)/n2t-sdl $(PLUGIN_STAGE)/n2t-default-picker,$(STAGED_BINS)): $(PLUGIN_STAGE)/%: $(BUILD_DIR)/%
 $(foreach manifest,$(PLUGIN_MANIFESTS),$(eval $(PLUGIN_STAGE)/$(notdir $(manifest)): $(manifest)))
-$(STAGED_PLUGINS):
+$(STAGED_PLUGINS) $(PLUGIN_STAGE)/n2t-video:
 	@mkdir -p $(@D)
 	install -m $(if $(filter %.json,$@),644,755) $< $@
 programs: $(STAGED_PLUGINS)
@@ -480,14 +480,20 @@ smoke-viewer-close: $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server gui bo
 clean:
 	$(RM) -r $(OBJ_DIR) $(CONFIG) $(FONTCONFIG_STAMP) $(CORE_LIB) $(N2T_LIB) $(ALL_STAGED) $(PROGRAMS) $(BUILD_DIR)/n2t-web $(TESTS) \
 		$(addprefix $(BUILD_DIR)/,asan bench docs ghostty-vt n2t n2t_config.lua wasm) \
+		$(addprefix $(BUILD_DIR)/,n2t-video plugins/n2t-video video-helper video-test video-profile game-video) \
 		$(addprefix $(TEST_DIR)/,bench native smoke_host test_cli_native)
 
 .PHONY: test-clean
 test-clean:
 	@set -e; paths=$$($(MAKE) --no-print-directory -s clean RM=echo); \
 	case " $$paths " in *" $(BUILD_DIR)/obj "*) ;; *) exit 1 ;; esac; \
+	for file in n2t-video plugins/n2t-video video-helper video-test video-profile game-video; do \
+		case " $$paths " in *" $(BUILD_DIR)/$$file "*) ;; *) exit 1 ;; esac; \
+	done; \
 	for path in $$paths; do case "$$path" in \
 		"$(BUILD_DIR)"|build|build/dist*|"$(BUILD_DIR)"/dist*) exit 1 ;; \
+		"$(BUILD_DIR)"/*) ;; \
+		*/n2t-video|*/video-helper|*/video-test|*/video-profile|*/game-video) exit 1 ;; \
 	esac; done
 
 .PHONY: package dist
@@ -497,3 +503,184 @@ package:
 
 dist:
 	bash tools/dist.sh
+
+ifeq ($(SYSTEM),Linux)
+$(TEST_DIR)/test_gui: $(filter-out %/n2t_config.o %/n2t_server_entry.o,$(SERVER_CORE)) $(OBJ_DIR)/tests/gui_server_config.o
+VIDEO_PKGS := libavcodec libavutil libswscale
+ifeq ($(shell $(PKG_CONFIG) --exists $(VIDEO_PKGS) && echo yes),yes)
+test: test-gui-video test-video
+endif
+.PHONY: n2t-video test-video test-gui-video
+n2t-video: $(PLUGIN_STAGE)/n2t-video
+$(PLUGIN_STAGE)/n2t-video: $(BUILD_DIR)/n2t-video
+
+$(BUILD_DIR)/video-test/n2t-video: private VIDEO_FLAGS := -DN2T_VIDEO_TEST_ENCODER=SOFTWARE -DN2T_VIDEO_TEST_DECODER=SOFTWARE
+$(BUILD_DIR)/video-profile/n2t-video $(BUILD_DIR)/video-profile/video-helper: private VIDEO_FLAGS := -DN2T_VIDEO_PROFILE
+$(BUILD_DIR)/video-profile/n2t-video $(BUILD_DIR)/n2t-video $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video: video/main.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol $(VIDEO_FLAGS) $< -o $@ $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
+
+$(TEST_DIR)/test_gui: private DEP_LIBS += -Wl,--wrap=n2t_video_is_idr -Wl,--wrap=SDL_RenderPresent
+.PHONY: bench-gui-video bench-gui-video-auto bench-gui-video-matched
+bench-gui-video-matched: $(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-video
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	mkdir "$$dir/auto" "$$dir/lossless"; cp $^ "$$dir/auto"; cp $< "$$dir/lossless"; \
+	case "$(PAIR)" in \
+	  first) order="lossless auto" ;; \
+	  last|"") order="auto lossless" ;; \
+	  *) echo 'PAIR must be first or last' >&2; exit 1 ;; \
+	esac; status=0; \
+	for mode in $$order; do \
+	  "$$dir/$$mode/test_gui" matched-$$mode || status=1; \
+	done; exit $$status
+
+bench-gui-video-auto: $(TEST_DIR)/test_gui $(BUILD_DIR)/n2t-video
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	cp $^ "$$dir"; \
+	case "$(PAIR)" in \
+	  "") "$$dir/test_gui" bench-video-auto ;; \
+	  first|last) mkdir "$$dir/lossless"; cp $< "$$dir/lossless"; \
+	    if test "$(PAIR)" = first; then "$$dir/lossless/test_gui" bench-lossless; fi; \
+	    "$$dir/test_gui" bench-paired-auto; \
+	    if test "$(PAIR)" = last; then "$$dir/lossless/test_gui" bench-lossless; fi ;; \
+	  *) echo 'PAIR must be first or last' >&2; exit 1 ;; \
+	esac
+
+$(BUILD_DIR)/video-test/test_gui: $(TEST_DIR)/test_gui $(BUILD_DIR)/video-test/n2t-video
+	cp $< $@
+
+.PHONY: test-game-production
+test-game-production: $(BUILD_DIR)/video-test/test_gui
+	python3 tools/bench/test-production.py $<
+
+.PHONY: test-video-fallback
+test-video-fallback: $(TEST_DIR)/test_gui
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; cp $< "$$dir"; \
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol video/main.c tests/video_fault.c \
+		-Wl,--wrap=avcodec_send_frame -Wl,--wrap=avcodec_send_packet -o "$$dir/n2t-video" \
+		$$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS)); \
+	env -u N2T_VIDEO_DECODER -u N2T_NVENC_RGB python3 tools/bench/test-production.py "$$dir/test_gui" fallback
+
+test-gui-video: $(BUILD_DIR)/video-test/test_gui
+	$< video
+
+bench-gui-video: $(BUILD_DIR)/video-test/test_gui
+	$< bench-video
+
+$(BUILD_DIR)/video-test/check: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid -o $@
+
+.PHONY: test-video-gop
+test-video-gop: $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/n2t-video
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	cp $^ "$$dir"; mkdir "$$dir/bench"; \
+	$(call strict_video,SOFTWARE,SOFTWARE,$$dir/bench,-DN2T_BENCH_ON_DEMAND); \
+	mv "$$dir/bench/n2t-video" "$$dir/experimental"; cd "$$dir"; \
+	for mode in control on-demand; do \
+		./check "$$mode" >stream.h264; \
+		ffprobe -v error -show_entries frame=pict_type -of csv=p=0 stream.h264 >types; \
+		awk -v mode="$$mode" '/^[IPB]/ { key = n == 0 || n == 301 || n == 303 || (mode == "control" && n % 60 == 0); \
+			if (substr($$0,1,1) != (key ? "I" : "P")) exit 1; if (key) print mode, "IDR", n+0; n++ } \
+			END { if (n != 305) exit 1 }' types; \
+	done
+
+test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video $(TEST_DIR)/test_server $(BUILD_DIR)/video-test/check
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video_color.c -o $(BUILD_DIR)/video-test/color $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
+	$(BUILD_DIR)/video-test/color
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	cp $(BUILD_DIR)/video-test/check "$$dir"; \
+	cp $< "$$dir"; (cd "$$dir" && ./check); \
+	cp $(TEST_DIR)/test_server "$$dir"; \
+	cp $(BUILD_DIR)/video-test/n2t-video "$$dir"; \
+	(cd "$$dir" && ./test_server video && ./test_server feedback && ./test_server motion && ./test_server delayed && ./test_server invalid && ./test_server limited && \
+		export N2T_VIDEO_OVERLAP=1 && ./test_server overlap && ./test_server overlap-fail && \
+		./test_server overlap-timeout && ./check failures); \
+	unlink "$$dir/n2t-video"; cp "$$dir/check" "$$dir/n2t-video"; \
+	(cd "$$dir" && ./test_server blur && ./test_server resize && ./test_server timeout)
+
+.PHONY: bench-video-helper bench-video-pairs
+$(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-helper: tools/bench/video-helper.c gui/n2t_gui_video.h tools/bench/game-scene.h libn2t/n2t_video.c libn2t/n2t_video.h libn2t/n2t_video_internal.h protocol/n2t_proto.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol $(VIDEO_FLAGS) tools/bench/video-helper.c libn2t/n2t_video.c -pthread -o $@ $$($(PKG_CONFIG) --cflags --libs sdl3) -lm
+bench-video-helper: $(BUILD_DIR)/video-helper $(BUILD_DIR)/n2t-video
+	$< $(VIDEO_ARGS)
+
+.PHONY: bench-video-profile
+bench-video-profile: $(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-profile/n2t-video
+	$< $(VIDEO_ARGS)
+
+strict_video = $(CC) $(CFLAGS) $(4) $(WARNINGS) -Ilibn2t -Iprotocol -DN2T_VIDEO_TEST_ENCODER=$(1) -DN2T_VIDEO_TEST_DECODER=$(2) video/main.c -o "$(3)/n2t-video" $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
+.PHONY: calibrate-video
+calibrate-video: $(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-profile/n2t-video
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	mkdir "$$dir/auto"; cp $^ "$$dir/auto"; \
+	for codec in NVIDIA VAAPI software; do \
+		mkdir "$$dir/$$codec"; cp $< "$$dir/$$codec"; \
+		case $$codec in VAAPI) dec=VA ;; software) dec=SOFTWARE ;; *) dec=NVIDIA ;; esac; \
+		$(call strict_video,SOFTWARE,$$dec,$$dir/$$codec,-DN2T_VIDEO_PROFILE); \
+	done; \
+	capture="$$CAPTURE"; \
+	if test -z "$$capture"; then capture="$$dir/pan"; "$$dir/auto/video-helper" encode "$$capture"; fi; \
+	python3 tools/bench/calibrate-video.py "$$dir" "$$capture"
+
+.PHONY: test-video-profile test-video-calibration
+test-video-calibration: $(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-profile/n2t-video
+	python3 tools/bench/test-calibrate-video.py
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; cp $< "$$dir"; \
+	$(call strict_video,SOFTWARE,SOFTWARE,$$dir,-DN2T_VIDEO_PROFILE); \
+	"$$dir/video-helper" encode "$$dir/pan"; \
+	cp --remove-destination $(BUILD_DIR)/video-profile/n2t-video "$$dir"; \
+	N2T_VIDEO_DECODER=software "$$dir/video-helper" decode "$$dir/pan" >"$$dir/log"; \
+	grep '^decode ms .* jobs NVIDIA 0 VAAPI 0 software 120$$' "$$dir/log"; \
+	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_PROFILE -Ilibn2t -Iprotocol video/main.c tests/video_no_gpu.c \
+		-Wl,--wrap=av_hwdevice_ctx_create -Wl,--wrap=avcodec_open2 -o "$$dir/n2t-video" \
+		$$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS)); \
+	SDL_VIDEO_DRIVER=offscreen SDL_RENDER_DRIVER=software N2T_VIDEO_DECODER=vaapi "$$dir/video-helper" render "$$dir/pan" >"$$dir/log"; \
+	grep '^renderer=software formats=0 output=RGBA$$' "$$dir/log"; \
+	grep '^decode RGBA conversion ms ' "$$dir/log"; \
+	grep '^pipeline ms .* jobs NVIDIA 0 VAAPI 0 software 120$$' "$$dir/log"; \
+	SDL_VIDEO_DRIVER=offscreen SDL_RENDER_DRIVER=opengl LIBGL_ALWAYS_SOFTWARE=1 MESA_SHADER_CACHE_DISABLE=true \
+		N2T_VIDEO_DECODER=vaapi "$$dir/video-helper" render "$$dir/pan" >"$$dir/log"; \
+	grep '^renderer=opengl formats=[23] output=IYUV$$' "$$dir/log"; \
+	grep '^decode YUV packing ms ' "$$dir/log"; \
+	grep '^pipeline ms .* jobs NVIDIA 0 VAAPI 0 software 120$$' "$$dir/log"
+
+test-video-profile: $(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-test/n2t-video
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; cp $^ "$$dir"; \
+	if "$$dir/video-helper" >"$$dir/log" 2>&1; then exit 1; fi; \
+	grep -q 'missing or stale decode profile' "$$dir/log"; \
+	if "$$dir/video-helper" encode "$$dir/pan" >"$$dir/log" 2>&1; then exit 1; fi; \
+	grep -q 'missing or stale encode profile' "$$dir/log"; \
+	$(call strict_video,SOFTWARE,SOFTWARE,$$dir,-DN2T_VIDEO_PROFILE); \
+	N2T_NVENC_RGB=1 "$$dir/video-helper" >"$$dir/log"; cat "$$dir/log"; \
+	grep -qx 'encode input rgba 0 planar 120' "$$dir/log"; \
+	grep -q '^encode helper CPU ms p50 ' "$$dir/log"; \
+	grep -qx 'decode GPU download incl sync ms p50 0.000000 p95 0.000000' "$$dir/log"; \
+	test "$$(grep -c '^decode .* ms p50 .* p95 ' "$$dir/log")" = 7
+
+.PHONY: bench-gui-video-pairs
+bench-gui-video-pairs: $(TEST_DIR)/test_gui
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; status=0; cp $< "$$dir"; \
+	for enc in NVIDIA VA SOFTWARE; do for dec in NVIDIA VA SOFTWARE; do \
+		echo "$$enc -> $$dec"; \
+		$(call strict_video,$$enc,$$dec,$$dir); \
+		"$$dir/test_gui" matched-auto || status=1; \
+	done; done; exit $$status
+
+# Each capture is decoded by every backend. Strict helpers cannot silently fall back.
+bench-video-pairs: $(BUILD_DIR)/video-profile/video-helper
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; status=0; \
+	for codec in NVIDIA VA SOFTWARE; do \
+		mkdir "$$dir/$$codec"; cp $< "$$dir/$$codec"; \
+		$(call strict_video,$$codec,$$codec,$$dir/$$codec,-DN2T_VIDEO_PROFILE); \
+	done; \
+	for enc in NVIDIA VA SOFTWARE; do \
+		echo "encode $$enc"; \
+		"$$dir/$$enc/video-helper" encode "$$dir/pan-$$enc" || { status=1; continue; }; \
+		for dec in NVIDIA VA SOFTWARE; do \
+			echo "$$enc -> $$dec"; \
+			"$$dir/$$dec/video-helper" decode "$$dir/pan-$$enc" || status=1; \
+		done; \
+	done; exit $$status
+endif

@@ -70,7 +70,15 @@ int n2t_gui_renderer_remove_surface(n2t_gui_renderer *r, uint32_t surface_id);
 
 /* Install a complete output layout. Frame updates use its stream IDs. */
 int n2t_gui_renderer_scene(n2t_gui_renderer *r, n2t_desktop_scene scene);
-bool n2t_gui_renderer_has_stream(n2t_gui_renderer *r, uint32_t id);
+bool n2t_gui_renderer_video_target(n2t_gui_renderer *r, uint32_t id, uint32_t w, uint32_t h);
+#ifdef __linux__
+#include "n2t_gui_video.h"
+void n2t_gui_renderer_discard_video(n2t_gui_renderer *r, uint32_t id);
+int n2t_gui_renderer_commit_yuv(n2t_gui_renderer *r, uint32_t id, unsigned format,
+                                const void *pixels, size_t bytes, const char *backend);
+#endif
+int n2t_gui_renderer_commit_video(n2t_gui_renderer *r, uint32_t id, const void *rgba, const char *backend);
+uint64_t n2t_gui_renderer_stream_generation(n2t_gui_renderer *r, uint32_t id);
 int n2t_gui_renderer_desktop(n2t_gui_renderer *r);
 
 /* Both draw into the current SDL target. Only present swaps the frame. */
@@ -84,10 +92,11 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t root_surface_id, int 
 
 typedef struct {
     char fps[32], frame[32], ping[32], input[32], rx[32];
+    char path[32], source[32], decoder[32], renderer[32], device[64], peers[40];
 } n2t_gui_stats;
 
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, int w, int h,
-                            const char *status, const n2t_origin *origin, const n2t_gui_stats *stats);
+                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats);
 
 #endif

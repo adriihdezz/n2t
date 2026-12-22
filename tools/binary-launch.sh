@@ -47,7 +47,9 @@ install_asset() {
         trap 'rm -rf "$stage"' EXIT
         trap 'exit 1' HUP INT TERM
         adjacent=${0%/*}/$file
-        if [ -f "$adjacent" ]; then
+        if [ "$binary_url" = embedded ]; then
+            unzip -p "$0" "$file" > "$stage/archive" || binary_error "cannot extract $file"
+        elif [ -f "$adjacent" ]; then
             cp -- "$adjacent" "$stage/archive"
         elif ! curl -q -fsSL --proto =https --proto-redir =https --connect-timeout 10 \
             -o "$stage/archive" "$binary_url/$remote"; then

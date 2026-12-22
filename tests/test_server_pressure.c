@@ -6,7 +6,9 @@ void *pressure_calloc(size_t, size_t);
 #define clock_gettime pressure_clock_gettime
 #define n2t_transport_write pressure_transport_write
 #define n2t_transport_send_fd pressure_send_fd
+#define n2t_video_start pressure_video_start
 #include "../server/n2t_server.c"
+#undef n2t_video_start
 #undef n2t_transport_send_fd
 #undef n2t_transport_write
 #undef clock_gettime
@@ -266,6 +268,297 @@ static void test_initial_return(void)
     n2t_sharing_free(&r.sharing);
     n2t_frame_writer_free(&owner.writer);
 }
+
+#ifdef __linux__
+static unsigned video_starts;
+
+n2t_video *pressure_video_start(void)
+{
+    ++video_starts;
+    return NULL;
+}
+
+static void test_video_admission(void)
+{
+    n2t_server server = {0};
+    client c = {.server = &server};
+    uint8_t pixels[128 * 96 * 4];
+    n2t_surface f = {.width = 128, .height = 96, .committed.rgba = pixels};
+    view v = {.stream = 1, .surface = &f};
+    memset(pixels, 255, sizeof pixels);
+    uint8_t base[sizeof pixels];
+    memcpy(base, pixels, sizeof base);
+    replay_delta delta = {.base = base};
+    memset(base, 0, sizeof base / 4);
+    CHECK(!broad_motion(&f, &delta));
+    memset(base, 0, sizeof base / 2);
+    CHECK(broad_motion(&f, &delta));
+    v.attachment = &v.credit;
+    v.credit.max_in_flight = 2;
+    v.count = 1;
+    for (int i = 0; i < 10; ++i)
+        CHECK(!video_pressure(&c, &v));
+    v.count = 2;
+    CHECK(!video_pressure(&c, &v));
+    v.count = 1;
+    CHECK(!video_pressure(&c, &v));
+    c.kind = N2T_CONN_CRYPTO;
+    c.output.len = HIGH_WATER - 100;
+    c.writer.buf.len = 100;
+    CHECK(!video_pressure(&c, &v));
+    CHECK(video_pressure(&c, &v));
+    pixels[sizeof pixels - 1] = 254;
+    prepare_video(&c, &v);
+    CHECK(!video_starts && !v.encoder && !v.motion);
+    pixels[sizeof pixels - 1] = 255;
+    v.count = 0;
+    c.output.len = c.writer.buf.len = 0;
+    v.replay_seq = 1;
+    for (int i = 1; i <= 3; ++i)
+        CHECK(!video_pressure(&c, &v));
+    int64_t start = test_ms;
+    test_ms = v.retry_at;
+    CHECK(!video_pressure(&c, &v));
+    CHECK(!video_pressure(&c, &v));
+    CHECK(video_pressure(&c, &v));
+    prepare_video(&c, &v);
+    CHECK(video_starts == 1 && !v.encoder && !v.motion && !server.encoders);
+    for (int i = 0; i < 3; ++i)
+        CHECK(!video_pressure(&c, &v));
+    test_ms = start;
+    v.encoding = 3;
+    v.encode_at = v.motion_at = test_ms;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_IDLE_MS);
+    v.motion_at += 100;
+    CHECK(video_deadline(&v) == v.motion_at + VIDEO_IDLE_MS);
+    v.motion_at = test_ms + VIDEO_START_MS - 1;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_START_MS);
+    v.video_base = 2;
+    v.motion_at = test_ms + VIDEO_IDLE_MS - 1;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_IDLE_MS);
+    v.encoding = 0;
+
+    v.video_sent.sequence = 4;
+    v.video_sent_at = test_ms;
+    v.encoding = 5;
+    v.encode_at = test_ms + 100;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_IDLE_MS);
+    v.encoding = 0;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_IDLE_MS);
+    v.video_base = 0;
+    CHECK(video_deadline(&v) == v.motion_at + VIDEO_IDLE_MS);
+    v.motion_at = test_ms + VIDEO_START_MS - 1;
+    CHECK(video_deadline(&v) == test_ms + VIDEO_START_MS);
+}
+
+static void test_video_overlap(void)
+{
+    n2t_server server = {.video_overlap = OVERLAP_HALF};
+    client c = {.server = &server};
+    view v = {.encoder = (n2t_video *)&server, .motion_at = test_ms};
+    v.attachment = &v.credit;
+    const int intervals[] = {120, 80, 20};
+    for (unsigned i = 0; i < 3; ++i) {
+        v.video_sent.sequence = v.sent[0] = i + 1;
+        v.video_sent_at = test_ms - intervals[i];
+        v.count = c.in_flight = 1;
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){i + 1, 1}));
+        CHECK(v.overlap_delay == (i ? intervals[i] / 2 : 0));
+    }
+    v.video_sent.sequence = 4;
+    v.video_sent_at = test_ms;
+    v.motion_at = test_ms + 9;
+    CHECK(!video_overlap_ready(&v, OVERLAP_HALF));
+    ++v.motion_at;
+    CHECK(video_overlap_ready(&v, OVERLAP_HALF));
+    v.motion_at = test_ms + VIDEO_IDLE_MS;
+    CHECK(!video_overlap_ready(&v, OVERLAP_HALF));
+    v.motion_at = test_ms;
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.submit_at = test_ms - 8;
+    video_encoded(&v, test_ms);
+    video_feedback(&v, test_ms + 20);
+    v.video_sent_at = test_ms + 30;
+    v.motion_at = v.video_sent_at + 9;
+    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY));
+    ++v.motion_at;
+    CHECK(video_overlap_ready(&v, OVERLAP_EARLY));
+    ++v.motion_at;
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    ++v.motion_at;
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    view short_wait = v;
+    short_wait.ack_ms = short_wait.warm_ms + 1;
+    short_wait.motion_at = short_wait.video_sent_at - 1;
+    CHECK(!video_overlap_ready(&short_wait, OVERLAP_EARLY));
+    ++short_wait.motion_at;
+    CHECK(video_overlap_ready(&short_wait, OVERLAP_EARLY));
+    CHECK(!video_overlap_ready(&short_wait, OVERLAP_ADAPTIVE));
+    v.motion_at = v.video_sent_at + 40;
+    CHECK(!video_overlap_ready(&v, OVERLAP_EARLY));
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.submit_at = -1;
+    video_encoded(&v, test_ms + 60);
+    CHECK(v.warm_ms == 8 && v.warm_at == test_ms);
+    video_feedback(&v, v.video_sent_at + 90);
+    CHECK(v.ack_ms == 50);
+    video_feedback(&v, v.video_sent_at + 100);
+    CHECK(!v.ack_ms && !v.warm_ms);
+    CHECK(video_average(10, 90) == 20);
+    v.submit_at = test_ms;
+    video_encoded(&v, test_ms + 10);
+    video_feedback(&v, v.video_sent_at + 20);
+    v.video_sent_at = test_ms + 150;
+    v.motion_at = v.video_sent_at + 12;
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.ack_at = v.video_sent_at;
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.submit_at = v.video_sent_at - 2;
+    video_encoded(&v, v.video_sent_at);
+    CHECK(v.warm_ms == 8);
+    --v.motion_at;
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    ++v.motion_at;
+    CHECK(video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.warm_at = v.motion_at - VIDEO_IDLE_MS;
+    CHECK(!video_overlap_ready(&v, OVERLAP_ADAPTIVE));
+    v.video_base = 0;
+    video_feedback(&v, v.motion_at);
+    CHECK(!v.ack_ms && !v.warm_ms);
+    v.encoder = NULL;
+    stop_video(&c, &v);
+    CHECK(!v.overlap_delay);
+}
+
+static void test_video_recovery(void)
+{
+    n2t_server server = {0};
+    n2t_surface f = {.surface_id = 1, .width = 128, .height = 96};
+    owned node = {.surface = &f};
+    room r = {.server = &server, .surfaces = &node};
+    n2t_attachment a = {.last_acked_seq = 6};
+    view v = {.stream = 1, .room = &r, .surface = &f, .attachment = &a, .acked = true};
+    client c = {.server = &server, .id = 2, .ready = true, .views = &v,
+                .caps = N2T_CAP_H264 | N2T_CAP_RASTER_TILE | N2T_CAP_REMOTE_REPLAY |
+                        N2T_CAP_ZSTD | N2T_CAP_RGB8_REPLAY, .limit = HIGH_WATER};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    CHECK(!n2t_sharing_set_client(&r.sharing, c.id, N2T_CLIENT_ROLE_VIEWER, 0, 1));
+    CHECK(!n2t_sharing_attach(&r.sharing, 1, c.id));
+    CHECK(!n2t_sharing_set_focus(&r.sharing, 1, c.id, 1));
+    uint8_t base[128 * 96 * 4] = {0}, buf[16];
+    replay_delta delta = {.base = base};
+    f.committed.rgba = n2t_pixels_alloc(sizeof base);
+    CHECK(f.committed.rgba);
+    uint32_t seed = 1;
+    for (size_t i = 0; i < sizeof base; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        f.committed.rgba[i] = i % 4 == 3 ? 255 : seed >> 24;
+    }
+    n2t_header h = {.opcode = N2T_OP_H264_FAILED, .target_id = 1};
+    unsigned starts = video_starts;
+    int64_t start = test_ms;
+    for (unsigned seq = 7; seq <= 8; ++seq) {
+        f.committed_seq = seq;
+        v.video_base = seq == 7 ? 6 : 0;
+        v.video_sent = (n2t_h264_failed){seq, 128, 96};
+        v.lossy = true;
+        v.count = c.in_flight = 1;
+        if (seq == 8) CHECK(dispatch(&c, h, buf, sizeof buf) == -EPROTO);
+        CHECK(n2t_encode_h264_failed(buf, sizeof buf, &v.video_sent) == sizeof buf);
+        CHECK(!dispatch(&c, h, buf, sizeof buf));
+        CHECK(!v.video_sent.sequence && !v.video_base && !v.count && !c.in_flight);
+        CHECK(v.dirty && v.repair && a.last_acked_seq == seq - 1);
+        CHECK(v.video_disabled == (seq == 8));
+        CHECK(dispatch(&c, h, buf, sizeof buf) == -EPROTO);
+        CHECK(v.retry_at == test_ms + VIDEO_RETRY_MS);
+        test_ms = v.retry_at - 1;
+        deliver(&c, &v, REFILL, NULL);
+        CHECK(v.repair && !v.count && !a.max_in_flight);
+        size_t off = c.writer.buf.len;
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq - 1, 1}));
+        n2t_header frame;
+        const uint8_t *bytes = n2t_buf_peek(&c.writer.buf);
+        do {
+            CHECK(n2t_decode_header(&frame, bytes + off, c.writer.buf.len - off) == N2T_HEADER_SIZE);
+            off += N2T_HEADER_SIZE;
+            CHECK(frame.payload_len <= c.writer.buf.len - off);
+            off += frame.payload_len;
+        } while (frame.opcode == N2T_OP_SURFACE_CONFIGURE || frame.opcode == N2T_OP_SURFACE_TITLE);
+        CHECK(frame.opcode == N2T_OP_RASTER_TILE && !frame.flags);
+        n2t_raster_tile repair;
+        CHECK(n2t_decode_raster_tile(&repair, bytes + off - frame.payload_len, frame.payload_len) ==
+              (int)frame.payload_len);
+        CHECK(repair.format == N2T_PIXEL_FORMAT_RGB8 && repair.pixels.len == 128 * 96 * 3);
+        for (size_t i = 0; i < 128 * 96; ++i)
+            CHECK(!memcmp(repair.pixels.data + 3 * i, f.committed.rgba + 4 * i, 3));
+        CHECK(!v.repair && !v.acked && v.count == 1 && v.sent[0] == seq);
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq, 1}));
+        ++f.committed_seq;
+        deliver(&c, &v, SNAPSHOT, NULL);
+        CHECK(v.count == 1);
+        for (int i = 0; i < 3; ++i) deliver(&c, &v, UPDATE_RASTER, &delta);
+        CHECK(video_starts == starts);
+        ++test_ms;
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq, 0}));
+        for (int i = 0; i < 3; ++i) deliver(&c, &v, UPDATE_RASTER, &delta);
+        CHECK(!v.motion && v.count == 1 && video_starts == starts);
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq, 1}));
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        CHECK(video_starts == starts);
+        deliver(&c, &v, UPDATE_RASTER, &delta);
+        if (seq == 7) ++starts;
+        CHECK(video_starts == starts && !v.video_base);
+        a.max_in_flight = 0;
+    }
+    for (unsigned seq = 8; seq <= 9; ++seq) {
+        v.count = c.in_flight = 0;
+        v.lossy = v.dirty = true;
+        f.committed_seq = seq;
+        f.raster_base_seq = 8;
+        f.committed.raster_damage = (n2t_scene_rect){0, 0, 1, 1};
+        c.limit = 4096;
+        CHECK(!n2t_buf_reserve(&c.writer.buf, HIGH_WATER));
+        c.writer.buf.len = HIGH_WATER - 1024;
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){8, 1}));
+        CHECK(v.replay_seq == seq && v.offset && !v.count && v.replay.rects[0].w == 128);
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){8, 0}));
+        CHECK(!a.max_in_flight && !v.count && !c.in_flight);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){7, 1}) == -EPROTO);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){9, 1}) == -EPROTO);
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){8, 1}));
+        n2t_buf_clear(&c.writer.buf);
+        replay_pixels(&c, &v);
+        CHECK(!v.replay_seq && v.count == 1 && c.in_flight == 1);
+        CHECK(acknowledge(&c, &v, &(n2t_frame_ack){seq - 1, 1}) == -EPROTO);
+        CHECK(!acknowledge(&c, &v, &(n2t_frame_ack){seq, 1}));
+        CHECK(!v.count && !c.in_flight && a.last_acked_seq == seq);
+    }
+    test_ms = start;
+    n2t_pixels_release(f.committed.rgba);
+    n2t_sharing_free(&r.sharing);
+    n2t_frame_writer_free(&c.writer);
+}
+
+static void test_retired_video(void)
+{
+    n2t_desktop desktop = {.last_stream = 2};
+    view live = {.stream = 2};
+    client c = {.id = 1, .ready = true, .desktop = &desktop, .views = &live, .caps = N2T_CAP_H264};
+    uint8_t buf[16];
+    int n = n2t_encode_h264_failed(buf, sizeof buf, &(n2t_h264_failed){7, 128, 96});
+    CHECK(n == sizeof buf);
+    n2t_header h = {.opcode = N2T_OP_H264_FAILED, .target_id = 1};
+    CHECK(!dispatch(&c, h, buf, n));
+    h.target_id = 2;
+    CHECK(dispatch(&c, h, buf, n) == -EPROTO);
+    h.target_id = 3;
+    CHECK(dispatch(&c, h, buf, n) == -EPROTO);
+    h.target_id = 1;
+    c.caps = 0;
+    CHECK(dispatch(&c, h, buf, n) == -EPROTO);
+}
+#endif
 
 static void test_desktop_ping(void)
 {
@@ -1429,6 +1722,10 @@ int main(void)
     }
 #ifdef __linux__
     test_gpu_join();
+    test_video_admission();
+    test_video_overlap();
+    test_video_recovery();
+    test_retired_video();
 #endif
     test_draw_limits();
     test_stderr_budget();

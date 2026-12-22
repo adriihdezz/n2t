@@ -40,6 +40,29 @@ jobs:
       - name: Verify executable ZIP
         run: make package && unzip -tq ./n2t
 
+  linux-video:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install software video and GUI dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config zip unzip python3 liblua5.4-dev liblz4-dev \
+            libzstd-dev libsodium-dev libjsoncpp-dev libsdl3-dev libsdl3-ttf-dev \
+            libfontconfig-dev libavcodec-dev libavutil-dev libswscale-dev ffmpeg
+
+      - name: Test software video from the source ZIP
+        run: |
+          make package
+          unzip -q n2t-source.zip -d /tmp
+          cd /tmp/n2t-source
+          make -j4 test-video test-gui-video \
+            VIDEO_FLAGS="-DN2T_VIDEO_TEST_ENCODER=SOFTWARE -DN2T_VIDEO_TEST_DECODER=SOFTWARE"
+          make test-video-profile test-game-production test-video-gop
+
   termux:
     runs-on: ubuntu-latest
     steps:

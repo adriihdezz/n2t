@@ -2959,8 +2959,188 @@ static void isolated(void (*test)(void))
     n2t_server_destroy(server);
 }
 
-int main(void)
+static void video_replay(const char *scenario)
 {
+    enum { W = 128, H = 96, BYTES = W * H * 4 };
+    peer owner = raw(N2T_CLIENT_ROLE_PLUGIN);
+    uint32_t room = create_session(&owner), id = create_surface(&owner, room, W, H);
+    peer peers[] = {inject(N2T_CONN_RAW), inject(N2T_CONN_RAW)};
+    peer *v = peers;
+    bool limited = !strcmp(scenario, "limited"), resize = !strcmp(scenario, "resize");
+    bool blur = !strcmp(scenario, "blur"), timeout = !strcmp(scenario, "timeout");
+    bool delayed = !strcmp(scenario, "delayed");
+    bool feedback = !strcmp(scenario, "feedback"), motion = !strcmp(scenario, "motion");
+    bool overlap = !strncmp(scenario, "overlap", 7);
+    bool stalled = blur || timeout || resize;
+    for (unsigned i = 0; i < COUNT(peers); ++i) {
+        peer *p = peers + i;
+        unsigned limit = limited && !i ? W * 4 + 26 : N2T_MAX_PAYLOAD_LEN;
+        handshake_caps(p, N2T_CLIENT_ROLE_VIEWER, false, limit,
+                       N2T_CAP_REMOTE_REPLAY | (i ? 0 : N2T_CAP_H264));
+        SEND(p, SESSION_ATTACH, room, session_attach, 0);
+        EXPECT(p, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+        EXPECT(p, SURFACE_TITLE, id, surface_title, STR(""));
+    }
+    SEND(v, FOCUS_EVENT, id, focus_event, 1);
+    EXPECT(&owner, FOCUS_EVENT, id, focus_event, 1);
+    uint8_t rgba[BYTES], decoded[BYTES], compressed[256];
+    /* After a slow video ACK, keep draining cheap broad exact frames promptly. */
+    unsigned last = stalled ? 6 : limited || delayed ? 4 : motion ? 12 : 9;
+    for (unsigned seq = 1; seq <= last; ++seq) {
+        memset(rgba, 255, BYTES);
+        for (unsigned i = 0; i < BYTES; i += 4) rgba[i] = seq * 25;
+        int n = n2t_compress_zstd(compressed, sizeof compressed, rgba, BYTES);
+        CHECK(n > 0);
+        SEND_FLAGS(&owner, RASTER_TILE, id, N2T_FLAG_COMPRESSED_ZSTD, raster_tile,
+                   0, 0, W, H, N2T_PIXEL_FORMAT_RGBA8, W * 4, {compressed, n});
+        SEND(&owner, FRAME_COMMIT, id, frame_commit, seq);
+        for (int i = 1; i >= 0; --i) {
+            peer *p = peers + i;
+            if (!i && overlap && seq >= 5 && seq <= 8) {
+                n2t_h264_frame m;
+                if (seq == 5) {
+                    READ(v, H264_FRAME, id, h264_frame, m);
+                    CHECK(m.sequence == 5 && m.base_sequence == 4);
+                    EXPECT(v, FRAME_COMMIT, id, frame_commit, 5);
+                    continue;
+                }
+                quiet(v);
+                if (seq < 8) continue;
+                unsigned failed = 5;
+                if (!strcmp(scenario, "overlap")) {
+                    /* Six is already encoding. Seven coalesces into eight. */
+                    SEND(v, FRAME_ACK, id, frame_ack, 5, 2);
+                    READ(v, H264_FRAME, id, h264_frame, m);
+                    CHECK(m.sequence == 6 && m.base_sequence == 5);
+                    EXPECT(v, FRAME_COMMIT, id, frame_commit, 6);
+                    quiet(v);
+                    SEND(v, FRAME_ACK, id, frame_ack, 6, 2);
+                    READ(v, H264_FRAME, id, h264_frame, m);
+                    CHECK(m.sequence == 8 && m.base_sequence == 6);
+                    EXPECT(v, FRAME_COMMIT, id, frame_commit, 8);
+                    failed = 8;
+                }
+                if (!strcmp(scenario, "overlap-timeout")) {
+                    usleep(450000);
+                    quiet(v);
+                    SEND(v, FRAME_ACK, id, frame_ack, 5, 2);
+                } else
+                    SEND(v, H264_FAILED, id, h264_failed, failed, W, H);
+                EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                EXPECT(v, SURFACE_TITLE, id, surface_title, STR(""));
+            }
+            /* Hold exact credit through three broad changes, including after repair. */
+            if (!i && (seq == 2 || seq == 3 || (!stalled && !motion && (seq == 5 || seq == 6)))) {
+                quiet(v);
+                continue;
+            }
+            if (!i && !delayed && (seq == 4 || (!motion && seq == 7)))
+                SEND(v, FRAME_ACK, id, frame_ack, seq - 3, 1);
+            if (!i && motion && seq >= 5 && seq <= 9) {
+                quiet(v);
+                usleep(220000);
+                if (seq < 9) continue;
+                SEND(v, FRAME_ACK, id, frame_ack, 4, 2);
+                EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                EXPECT(v, SURFACE_TITLE, id, surface_title, STR(""));
+            }
+            if (!i && stalled && seq >= 4 && seq < last) {
+                quiet(v);
+                continue;
+            }
+            if (!i && (stalled ? seq == last : seq == 4 || (!motion && seq == 7))) {
+                if (resize) {
+                    SEND(&owner, SURFACE_CONFIGURE, id, surface_configure, W + 2, H, 1);
+                    EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W + 2, H, 1);
+                    quiet(v);
+                    break;
+                }
+                if (blur) {
+                    SEND(v, FOCUS_EVENT, id, focus_event, 0);
+                    EXPECT(&owner, FOCUS_EVENT, id, focus_event, 0);
+                } else if (timeout) {
+                    ping(&owner);
+                    quiet(v);
+                    for (int j = 0; j < 32; ++j) CHECK(!n2t_server_step(server, 100));
+                } else if (delayed) {
+                    /* Open exact credit after motion expires. */
+                    quiet(v);
+                    usleep(450000);
+                    SEND(v, FRAME_ACK, id, frame_ack, 1, 2);
+                } else if (!limited) {
+                    n2t_h264_frame m;
+                    READ(v, H264_FRAME, id, h264_frame, m);
+                    CHECK(m.sequence == seq && m.width == W && m.height == H && m.packet.len > 4);
+                    EXPECT(v, FRAME_COMMIT, id, frame_commit, seq);
+                    if (overlap) {
+                        SEND(v, FRAME_ACK, id, frame_ack, seq, 2);
+                        continue;
+                    }
+                    if (motion) continue;
+                    if (feedback && seq == 4) {
+                        SEND(&owner, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                        EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                        EXPECT(peers + 1, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                    } else if (feedback) {
+                        send_packet(&owner, N2T_OP_SURFACE_DESTROY, id, 0, rgba, 0);
+                        CHECK(receive_packet(v).opcode == N2T_OP_SURFACE_DESTROY);
+                        SEND(v, H264_FAILED, id, h264_failed, seq, W, H);
+                        ping(v);
+                        SEND(v, H264_FAILED, id, h264_failed, seq, W, H);
+                        goto rejected;
+                    }
+                    if (!strcmp(scenario, "invalid")) {
+                        SEND(v, H264_FAILED, id, h264_failed, seq, W + 2, H);
+                        goto rejected;
+                    }
+                    if (seq == 4)
+                        SEND(v, FRAME_ACK, id, frame_ack, seq, 1);
+                    else
+                        SEND(v, H264_FAILED, id, h264_failed, seq, W, H);
+                }
+                EXPECT(v, SURFACE_CONFIGURE, id, surface_configure, W, H, 1);
+                EXPECT(v, SURFACE_TITLE, id, surface_title, STR(""));
+            }
+            unsigned rows = limited && !i ? 1 : H;
+            for (unsigned y = 0; y < H; y += rows) {
+                n2t_header h = receive_packet(p);
+                CHECK(h.opcode == N2T_OP_RASTER_TILE && h.target_id == id);
+                n2t_raster_tile t;
+                CHECK(n2t_decode_raster_tile(&t, p->body, h.payload_len) == (int)h.payload_len);
+                CHECK(!t.x && t.y == (int)y && t.w == W && t.h == rows);
+                int bytes = W * 4 * rows;
+                CHECK(n2t_raster_decompress(h.flags, decoded + W * 4 * y, bytes,
+                                             t.pixels.data, t.pixels.len) == bytes);
+            }
+            CHECK(!memcmp(rgba, decoded, BYTES));
+            EXPECT(p, FRAME_COMMIT, id, frame_commit, seq);
+            if (i || (seq != 1 && seq != 4) || seq == last)
+                SEND(p, FRAME_ACK, id, frame_ack, seq, 2);
+            if (!i && motion && seq >= 9) ping(v);
+        }
+    }
+    SEND(v, H264_FAILED, id, h264_failed, 8, W, H);
+rejected:
+    error_reply(v, N2T_OP_H264_FAILED, -EPROTO);
+    disconnect_peer(v);
+    disconnect_peer(peers + 1);
+    disconnect_peer(&owner);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && (!strcmp(argv[1], "video") || !strcmp(argv[1], "feedback") ||
+                      !strcmp(argv[1], "overlap-timeout") ||
+                      !strcmp(argv[1], "overlap") || !strcmp(argv[1], "overlap-fail") ||
+                      !strcmp(argv[1], "motion") || !strcmp(argv[1], "invalid") ||
+                      !strcmp(argv[1], "limited") || !strcmp(argv[1], "resize") ||
+                      !strcmp(argv[1], "delayed") || !strcmp(argv[1], "timeout") || !strcmp(argv[1], "blur"))) {
+        CHECK(sodium_init() >= 0);
+        start(defaults());
+        video_replay(argv[1]);
+        n2t_server_destroy(server);
+        return 0;
+    }
     CHECK(sodium_init() >= 0);
     CHECK(mkdtemp(directory));
     snprintf(path, sizeof path, "%s/fixture", directory);

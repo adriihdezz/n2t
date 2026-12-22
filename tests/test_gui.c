@@ -7,6 +7,7 @@
 #include "n2t_compress.h"
 #include "n2t_draw.h"
 #include "n2t_grid.h"
+#include "n2t_frame.h"
 
 /* Avoid the name collision with the protocol's n2t_shm_attach typedef. */
 #define n2t_shm_attach unused_shm_attach
@@ -14,6 +15,7 @@
 #undef n2t_shm_attach
 
 #include "n2t_transport.h"
+#include "n2t_server.h"
 #ifdef N2T_GUI_GPU_LINK
 #include <drm_fourcc.h>
 #endif
@@ -40,6 +42,31 @@
 enum { ROOT = 1, TILES, SHARED, BACK, FRONT, WIDTH = 160, HEIGHT = 96 };
 
 /* Observe the callback's wait choices without wall-clock timing assertions. */
+static bool benchmark, paired, lossless, matched, missed;
+#ifdef __linux__
+#include "n2t_video_internal.h"
+#include <stdatomic.h>
+static bool automatic, production;
+static bool fail_present;
+bool __real_SDL_RenderPresent(SDL_Renderer *);
+bool __wrap_SDL_RenderPresent(SDL_Renderer *r)
+{
+    if (!fail_present) return __real_SDL_RenderPresent(r);
+    fail_present = false;
+    return false;
+}
+
+static atomic_int encoded;
+static enum backend encoder_backend;
+
+int __real_n2t_video_is_idr(const n2t_video *);
+int __wrap_n2t_video_is_idr(const n2t_video *v)
+{
+    /* The server checks IDR before sending and waits for ACK before sending again. */
+    if (benchmark) atomic_store(&encoded, n2t_video_backend(v));
+    return __real_n2t_video_is_idr(v);
+}
+#endif
 static int delays, waits, snapshot_fd, step_error, poll_error;
 static n2t_client *reply_peer;
 
@@ -47,6 +74,7 @@ static void record_delay(Uint32 ms)
 {
     CHECK(ms == 1);
     ++delays;
+    if (benchmark) SDL_Delay(ms);
 }
 
 static int viewer_step(n2t_client *c, int timeout)
@@ -63,10 +91,57 @@ static int viewer_step(n2t_client *c, int timeout)
     return n2t_client_step(c, timeout);
 }
 
+static unsigned video_commits;
+static bool video_pending;
+static uint64_t committed, packet_bytes;
+static unsigned idrs, predicted, gaps;
+static bool corrupt_video;
+static uint64_t expected_video_base;
+
 static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *len, int *fd)
 {
     if (poll_error) return poll_error;
     int rc = n2t_client_poll_frame(c, h, p, len, fd);
+    if (rc == 1 && h->opcode == N2T_OP_FRAME_COMMIT) {
+        ++video_commits;
+        if (benchmark) {
+            n2t_frame_commit m;
+            CHECK(n2t_decode_frame_commit(&m, *p, *len) == (int)*len);
+            committed = m.sequence;
+        }
+    }
+    if (rc == 1 && h->opcode == N2T_OP_H264_FRAME) {
+        n2t_h264_frame m;
+        CHECK(n2t_decode_h264_frame(&m, *p, *len) == (int)*len);
+        CHECK(m.packet.len > 1);
+        if (benchmark) {
+            CHECK(!video_pending);
+            video_pending = true;
+#ifdef __linux__
+            encoder_backend = atomic_exchange(&encoded, UNKNOWN);
+#endif
+            unsigned slice = 0;
+            for (size_t i = 3; i < m.packet.len && !slice; ++i) {
+                const uint8_t *nal = m.packet.data + i;
+                if (!nal[-3] && !nal[-2] && nal[-1] == 1 && (*nal & 31) <= 5)
+                    slice = *nal & 31;
+            }
+            CHECK(slice == (m.base_sequence ? 1u : 5u));
+            packet_bytes += m.packet.len;
+            if (m.base_sequence) {
+                CHECK(m.base_sequence == expected_video_base && m.sequence > m.base_sequence);
+                gaps += m.sequence > m.base_sequence + 1;
+                ++predicted;
+            } else ++idrs;
+        } else CHECK(m.base_sequence == expected_video_base);
+        if (!corrupt_video) return rc;
+        /* Corrupt one access unit between the real transport and decoder. */
+        static uint8_t bad[29];
+        m.packet.len = 1;
+        CHECK(n2t_encode_h264_frame(bad, sizeof bad, &m) == sizeof bad);
+        *p = bad;
+        *len = h->payload_len = sizeof bad;
+    }
     if (rc == 1 && *fd >= 0) snapshot_fd = *fd;
     return rc;
 }
@@ -122,7 +197,8 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
 
 #define n2t_client_desktop_input desktop_copy
 #define SDL_SetClipboardText set_clipboard
-#define n2t_client_get_info(c) (&(n2t_client_info){.max_payload_len = payload_limit, .caps = viewer_caps})
+#define n2t_client_get_info(c) (paired || (viewer_caps & N2T_CAP_H264) ? n2t_client_get_info(c) : \
+    &(n2t_client_info){.max_payload_len = payload_limit, .caps = viewer_caps})
 #define SDL_GetKeyboardFocus() keyboard_focus
 #define SDL_HasClipboardText() has_text
 #define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
@@ -200,12 +276,12 @@ static void test_viewer_caps(void)
     CHECK(local & N2T_CAP_DESKTOP_OUTPUT);
     CHECK(!(local & (N2T_CAP_CATALOG | N2T_CAP_SESSION_LIST | N2T_CAP_DESKTOP_LAYOUT)));
     CHECK((local & N2T_CAP_SHM) && (local & N2T_CAP_SHM_REPLAY) && (local & N2T_CAP_ZSTD));
-    CHECK(!(local & (N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD)));
+    CHECK(!(local & (N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD | N2T_CAP_RGB8_REPLAY)));
     const char *remote[] = {"ssh://host/n2t bridge", "tcp://100.64.0.1:7421",
                             "ws://localhost:7421", "wss://host/n2t"};
     for (size_t i = 0; i < SDL_arraysize(remote); ++i) {
         uint64_t caps = n2t_gui_viewer_caps(remote[i]);
-        CHECK(caps == ((local & ~(uint64_t)(N2T_CAP_SHM | N2T_CAP_SHM_REPLAY)) | N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD));
+        CHECK(caps == ((local & ~(uint64_t)(N2T_CAP_SHM | N2T_CAP_SHM_REPLAY)) | N2T_CAP_REMOTE_REPLAY | N2T_CAP_DRAW_ZSTD | N2T_CAP_RGB8_REPLAY));
     }
 }
 
@@ -706,6 +782,11 @@ static void test_dispatch_shm(app *a, n2t_client *peer, uint32_t id, uint32_t wi
     n2t_shm_release release;
     CHECK(n2t_decode_shm_release(&release, data.data, data.len) == (int)data.len);
     CHECK(release.buffer_id == attach.buffer_id);
+    if (a->detached) {
+        /* Release borrowed storage, but the server has already removed ACK credit. */
+        CHECK(!n2t_client_step(peer, 0));
+        return;
+    }
     data = receive_event(peer, id, N2T_OP_FRAME_ACK);
     n2t_frame_ack ack;
     CHECK(n2t_decode_frame_ack(&ack, data.data, data.len) == (int)data.len);
@@ -767,9 +848,13 @@ static void test_probe(app *a, n2t_client *peer)
     a->origin = n2t_origin_parse("unix://", true);
     a->sessions = malloc(sizeof *a->sessions);
     CHECK(a->sessions);
-    a->sessions[0] = 7;
+    a->sessions[0].id = 7;
+    a->sessions[0].clients = 3;
     a->count = 1;
     CHECK(!join_next(a));
+    a->stats.enabled = true;
+    CHECK(!present(a) && !strcmp(a->stats.text.peers, "Listed clients 3"));
+    a->stats.enabled = false;
     n2t_surface_configure m = {.width = 8, .height = 8, .scale = 1};
     CHECK(!configure(a, TILES, m) && !a->root);
     n2t_draw_builder b;
@@ -885,6 +970,15 @@ static void test_clipboard_wire(app *a, n2t_client *peer)
     scene.nodes = (n2t_bytes){node, sizeof node};
     len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
     CHECK(len > 0 && !dispatch(a, h, buf, len, NULL));
+#ifdef __linux__
+    a->decoder_stream = ROOT;
+    a->video = (n2t_h264_failed){1, 8, 4};
+    CHECK(!dispatch(a, h, buf, len, NULL) && a->decoder_stream == ROOT);
+    CHECK(n2t_encode_desktop_node(node, sizeof node,
+          &(n2t_desktop_node){ROOT, 2, 0, 0, 0, 8, 4, 8, 4, 1}) == 44);
+    len = n2t_encode_desktop_scene(buf, sizeof buf, &scene);
+    CHECK(len > 0 && !dispatch(a, h, buf, len, NULL) && !a->decoder_stream);
+#endif
     CHECK(desktop_copies == 1 && !a->clipboard.host_changed);
     CHECK(copy_revision == 7 && copy_epoch == 3);
     payload_limit = 54 + 3;
@@ -1011,8 +1105,8 @@ static int test_titles(app *a)
     CHECK(n2t_desktop_title_fd == pair[0]);
     CHECK(fcntl(pair[0], F_GETFD) & FD_CLOEXEC);
     CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
-    CHECK(send(pair[1], "old\n", 4, 0) == 4);
-    CHECK(send(pair[1], "new\n", 4, 0) == 4);
+    CHECK(write(pair[1], "old\n", 4) == 4);
+    CHECK(write(pair[1], "new\n", 4) == 4);
     CHECK(!close(pair[1]));
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(!strcmp(SDL_GetWindowTitle(a->window), "new"));
@@ -1091,16 +1185,17 @@ static void test_stats(app *a, n2t_client *peer)
     Uint64 received = n2t_client_received_bytes(a->client);
     CHECK(received - a->stats.received == 2 * (N2T_HEADER_SIZE + 8));
     CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received));
-    CHECK(!strcmp(a->stats.text.rx, "Rx      40  B/s"));
+    CHECK(strstr(a->stats.text.renderer, SDL_GetRendererName(a->sdl)));
+    CHECK(!strcmp(a->stats.text.rx, "Rx proto   40  B/s"));
     CHECK(strstr(a->stats.text.fps, "1.0") && strstr(a->stats.text.frame, "16.5 ms") &&
           strstr(a->stats.text.ping, "2.5 ms") && !strcmp(a->stats.text.input, "In>Frm    7.2ms"));
     CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received));
     CHECK(!strcmp(a->stats.text.input, "In>Frm     --ms"));
-    CHECK(!strcmp(a->stats.text.rx, "Rx       0  B/s"));
+    CHECK(!strcmp(a->stats.text.rx, "Rx proto    0  B/s"));
     CHECK(!update_stats(a, a->stats.start + 2 * SDL_NS_PER_SECOND, received + 2500000));
-    CHECK(!strcmp(a->stats.text.rx, "Rx    1.25 MB/s"));
+    CHECK(!strcmp(a->stats.text.rx, "Rx proto 1.25 MB/s"));
     CHECK(!update_stats(a, a->stats.start + SDL_NS_PER_SECOND, received + 2501500));
-    CHECK(!strcmp(a->stats.text.rx, "Rx    1.50 kB/s"));
+    CHECK(!strcmp(a->stats.text.rx, "Rx proto 1.50 kB/s"));
     CHECK(strstr(a->stats.text.fps, "0.0") && !strstr(a->stats.text.frame, "16.5 ms"));
     CHECK(!n2t_client_flush(a->client, 0));
     receive_event(peer, 0, N2T_OP_PING);
@@ -1126,7 +1221,7 @@ static void test_viewer_wait(app *a, n2t_client *peer)
     receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
 
     char buf[4096] = {0};
-    while (send(n2t_client_write_fd(a->client), buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+    while (write(n2t_client_write_fd(a->client), buf, sizeof buf) > 0) {}
     CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
     CHECK(!n2t_client_send_focus(a->client, ROOT, true));
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
@@ -1509,6 +1604,14 @@ static SDL_Surface *snapshot(n2t_gui_renderer *r, SDL_Renderer *out)
     return s;
 }
 
+static void check_picture_path(n2t_gui_renderer *r, const char *path)
+{
+    n2t_gui_stats stats = {.fps = "FPS"};
+    n2t_origin origin = {0};
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!strcmp(stats.path, path) && !*stats.decoder);
+}
+
 static void test_partial_shm_damage(n2t_gui_renderer *r, SDL_Renderer *out)
 {
     uint8_t rgba[WIDTH * HEIGHT * 4];
@@ -1536,14 +1639,25 @@ static void test_partial_shm_damage(n2t_gui_renderer *r, SDL_Renderer *out)
         for (int x = 0; x < WIDTH; ++x)
             expect_pixel(s, x, y, x < d.x ? 0xffffffff : 0x00ffffff);
     SDL_DestroySurface(s);
+    check_picture_path(r, "SHM + tiles");
+    ++d.sequence;
+    CHECK(!n2t_gui_renderer_apply_shm_damage(r, ROOT, &d));
+    CHECK(!n2t_gui_renderer_release_shm(r, ROOT, a.buffer_id));
+    check_picture_path(r, "SHM + tiles");
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    check_picture_path(r, "Local SHM");
+    CHECK(!n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile));
+    check_picture_path(r, "Local SHM");
+    CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
+    check_picture_path(r, "Raster tiles");
     CHECK(!n2t_gui_renderer_remove_surface(r, ROOT));
 }
 
 static void test_zstd_replay(n2t_gui_renderer *r, SDL_Renderer *out)
 {
-    uint8_t base[12 * 4 * 4], patch[4 * 4 * 4], compressed[128], payload[192];
+    uint8_t base[12 * 4 * 3], patch[4 * 4 * 4], compressed[128], payload[192];
     memset(base, 0xff, sizeof base);
-    n2t_raster_tile tile = {.w = 12, .h = 4, .stride = 48, .format = N2T_PIXEL_FORMAT_RGBA8,
+    n2t_raster_tile tile = {.w = 12, .h = 4, .stride = 36, .format = N2T_PIXEL_FORMAT_RGB8,
                             .pixels = {base, sizeof base}};
     CHECK(n2t_gui_renderer_configure(r, ROOT, 12, 4) == 0);
     CHECK(n2t_gui_renderer_apply_raster_tile(r, ROOT, 0, &tile) == 0);
@@ -1555,6 +1669,7 @@ static void test_zstd_replay(n2t_gui_renderer *r, SDL_Renderer *out)
     int n = n2t_raster_compress(flags, compressed, sizeof compressed, patch, sizeof patch);
     CHECK(n > 0 && (size_t)n < sizeof patch);
     tile.w = 4;
+    tile.format = N2T_PIXEL_FORMAT_RGBA8;
     tile.stride = 16;
     tile.pixels.data = compressed;
     tile.pixels.len = n;
@@ -1621,10 +1736,12 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(!n2t_gpu_send(pair[1], &f, fd));
     CHECK(!n2t_gui_renderer_gpu_poll_with_copy(r, software_copy));
     CHECK(!gpu_copies && !n2t_gpu_released(pair[1], 1));
+    check_picture_path(r, "Raster tiles");
     CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
     n2t_gui_renderer_gpu_base(r, ROOT, 2);
     CHECK(n2t_gui_renderer_gpu_poll_with_copy(r, software_copy));
     CHECK(gpu_copies == 1 && n2t_gpu_released(pair[1], 1) == 1);
+    check_picture_path(r, "GPU link");
     SDL_Surface *s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0xaabbccff);
     expect_pixel(s, 1, 0, 0x405060ff);
@@ -1694,12 +1811,14 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
     CHECK(SDL_SetNumberProperty(props, key, limit));
     CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
     CHECK(!n2t_gui_renderer_gpu_link(r, ROOT, pair[0]));
+    check_picture_path(r, "GPU link");
     close(pair[0]);
     close(pair[1]);
     s = snapshot(r, out);
     expect_pixel(s, 1, 0, 0xaabbccff);
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_retry_uploads(r));
+    check_picture_path(r, "Raster tiles");
     s = snapshot(r, out);
     expect_pixel(s, 0, 0, 0x102030ff);
     expect_pixel(s, 1, 0, 0x702030ff);
@@ -2366,7 +2485,7 @@ static void test_desktop(SDL_Renderer *out)
     layer.content_x = layer.visible_x = 40;
     CHECK(n2t_encode_desktop_layer(layers, 40, &layer) == 40);
     CHECK(!n2t_gui_renderer_scene(r, scene));
-    CHECK(!n2t_gui_renderer_has_stream(r, FRONT));
+    CHECK(!n2t_gui_renderer_stream_generation(r, FRONT));
     CHECK(!n2t_gui_renderer_desktop(r));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
@@ -2420,7 +2539,7 @@ static void test_desktop(SDL_Renderer *out)
     CHECK(n2t_gui_renderer_scene(r, scene) == -EPROTO);
     scene.layers.len = 0;
     CHECK(!n2t_gui_renderer_scene(r, scene));
-    CHECK(!n2t_gui_renderer_has_stream(r, ROOT));
+    CHECK(!n2t_gui_renderer_stream_generation(r, ROOT));
     n2t_gui_renderer_destroy(r);
 }
 
@@ -2436,13 +2555,14 @@ static void test_viewer_text(SDL_Renderer *out)
     unsetenv("N2T_TERM_CELL_W");
     unsetenv("N2T_TERM_CELL_H");
 
-    n2t_gui_stats stats = {"FPS", "Frame", "Ping", "In>Frm 1000.0ms", "Rx    1.25 MB/s"};
+    n2t_gui_stats stats = {.fps = "FPS", .frame = "Frame", .ping = "Ping",
+                           .input = "In>Frm 1000.0ms", .rx = "Rx proto 1.25 MB/s"};
     const char *rows[] = {stats.fps, stats.frame, stats.ping, stats.input, stats.rx};
     n2t_origin origin = n2t_origin_parse("ssh://dev", false);
     int top = n2t_gui_origin_height(&origin);
     int cw, ch;
     n2t_gui_renderer_cell_size(r, &cw, &ch);
-    int pad = cw / 2, x = WIDTH - 15 * cw - 2 * pad;
+    int pad = cw / 2, x = WIDTH - 18 * cw - 2 * pad;
     n2t_draw_builder b;
     CHECK(!n2t_draw_builder_init(&b));
     CHECK(!n2t_grid_fill(&b, 0, 0, WIDTH, HEIGHT, t.status_bg));
@@ -2472,12 +2592,15 @@ static void test_viewer_text(SDL_Renderer *out)
     expect_pixel(s, x, 0, origin.color);
     expect_pixel(s, x - pad, top + pad, t.status_bg);
     for (int j = 0; j < 5 * ch; ++j)
-        for (int i = 0; i < 15 * cw; ++i)
+        for (int i = 0; i < 18 * cw; ++i)
             expect_pixel(s, x + i, top + 2 * pad + j, pixel(reference, i, j));
     SDL_DestroySurface(s);
 
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!strcmp(stats.path, "Draw list") && !*stats.decoder);
     /* A narrow viewport clips the panel and keeps the trusted strip visible. */
     CHECK(!n2t_gui_renderer_viewer(r, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats));
+    CHECK(!*stats.path && !*stats.source && !*stats.decoder);
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, 0, top - 1, origin.color);
@@ -2488,6 +2611,653 @@ static void test_viewer_text(SDL_Renderer *out)
     SDL_DestroySurface(reference);
     n2t_gui_renderer_destroy(r);
 }
+
+#ifdef __linux__
+static void video_message(int fd, uint16_t op, uint32_t id, const void *data, int len)
+{
+    n2t_frame_writer w;
+    CHECK(len > 0 && !n2t_frame_writer_init(&w, len + N2T_HEADER_SIZE));
+    CHECK(!n2t_frame_writer_append(&w, op, op == N2T_OP_FRAME_COMMIT ? N2T_FLAG_END_OF_FRAME : 0,
+                                    id, data, len));
+    CHECK(write(fd, w.buf.data, w.buf.len) == (ssize_t)w.buf.len);
+    n2t_frame_writer_free(&w);
+}
+
+static void *video_server(void *arg)
+{
+    CHECK(!n2t_server_run(arg));
+    return NULL;
+}
+
+static n2t_client *video_client(n2t_server *s)
+{
+    n2t_transport *local, *remote;
+    CHECK(!n2t_transport_socketpair(&local, &remote));
+    CHECK(!n2t_server_add_client(s, remote, N2T_CONN_RAW));
+    return n2t_client_from_transport(local);
+}
+
+static const uint8_t *video_reply(n2t_client *c, uint16_t op, size_t *len)
+{
+    n2t_header h;
+    const uint8_t *p;
+    int fd;
+    CHECK(n2t_client_step(c, 3000) == 1);
+    CHECK(n2t_client_poll_frame(c, &h, &p, len, &fd) == 1 && fd < 0 && h.opcode == op);
+    return p;
+}
+
+static void video_event(n2t_client *owner, uint16_t op, bool active)
+{
+    size_t len;
+    const uint8_t *p = video_reply(owner, op, &len);
+    CHECK(len == 1 && *p == active);
+}
+
+#include "../tools/bench/game-scene.h"
+
+enum { MAX_FRAMES = 480, INPUTS = 20 };
+static unsigned frames = 180, seq_bits = 8;
+
+struct video_source {
+    n2t_client *owner;
+    uint32_t root;
+    SDL_Surface *map, *screen;
+    bool received_id[INPUTS + 1];
+    unsigned received, input[MAX_FRAMES + 1];
+    Uint64 start, sent[MAX_FRAMES + 1], flushed;
+};
+
+static void *produce_video(void *arg)
+{
+    struct video_source *s = arg;
+    n2t_raster_tile tile = {.w = W, .h = H, .stride = W * 4,
+        .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {s->screen->pixels, W * H * 4}};
+    for (unsigned seq = 1; seq <= frames; ++seq) {
+        Uint64 due = s->start + (seq - 1) * 1000000000ULL / 60;
+        Uint64 now = SDL_GetTicksNS();
+        if (now < due) SDL_DelayNS(due - now);
+        s->input[seq] = s->input[seq - 1];
+        while (paired) {
+            int rc = n2t_client_step(s->owner, 0);
+            CHECK(rc >= 0);
+            if (!rc) break;
+            n2t_header h;
+            const uint8_t *p;
+            size_t len;
+            int fd;
+            n2t_text_input text;
+            CHECK(n2t_client_poll_frame(s->owner, &h, &p, &len, &fd) == 1 && fd < 0);
+            if (production) {
+                n2t_key_event key;
+                CHECK(h.target_id == s->root && h.opcode == N2T_OP_KEY_EVENT);
+                CHECK(n2t_decode_key_event(&key, p, len) == (int)len);
+                CHECK(key.hid_usage == SDL_SCANCODE_A + s->received);
+                CHECK(key.action == N2T_KEY_ACTION_PRESS);
+                s->input[seq] = ++s->received;
+                continue;
+            }
+            CHECK(h.target_id == s->root && h.opcode == N2T_OP_TEXT_INPUT);
+            CHECK(n2t_decode_text_input(&text, p, len) == (int)len && text.text.len == 1);
+            unsigned id = text.text.data[0] - 'a' + 1;
+            CHECK(id > s->input[seq] && id <= INPUTS);
+            s->received_id[id] = true;
+            ++s->received;
+            s->input[seq] = id;
+        }
+        s->sent[seq] = SDL_GetTicksNS();
+        game_pan(s->map, s->screen, seq);
+        unsigned code = seq | (s->input[seq] << seq_bits);
+        if (production) game_stamp(s->screen, seq, s->input[seq]);
+        else for (unsigned bit = 0; bit < seq_bits + (paired ? 5 : 0); ++bit) {
+            SDL_Rect block = {bit * 32, 0, 32, 32};
+            Uint8 level = code & (1u << bit) ? 255 : 0;
+            CHECK(SDL_FillSurfaceRect(s->screen, &block, SDL_MapSurfaceRGB(s->screen, level, level, level)));
+        }
+        CHECK(!n2t_client_send_raster_tile(s->owner, s->root, &tile, 0));
+        CHECK(!n2t_client_frame_commit(s->owner, s->root, seq) && !n2t_client_flush(s->owner, 3000));
+    }
+    s->flushed = SDL_GetTicksNS();
+    return NULL;
+}
+
+static int compare_latency(const void *left, const void *right)
+{
+    Uint64 a = *(const Uint64 *)left, b = *(const Uint64 *)right;
+    return (a > b) - (a < b);
+}
+
+static void benchmark_video(n2t_client *owner, app *a, SDL_Surface *target)
+{
+    SDL_Surface *map = game_map(SDL_PIXELFORMAT_RGBA32);
+    SDL_Surface *screen = SDL_CreateSurface(W, H, map->format);
+    CHECK(screen && screen->pitch == W * 4);
+    if (production) {
+        game_stamp(screen, 65535, 20);
+        CHECK(game_read(screen, 0) == (65535 | (20 << 16)));
+        SDL_Rect block = {0, 0, GAME_BLOCK, GAME_BLOCK};
+        CHECK(SDL_FillSurfaceRect(screen, &block, SDL_MapSurfaceRGB(screen, 215, 215, 215)));
+        CHECK(game_read(screen, 0) == (65535 | (20 << 16)));
+        CHECK(SDL_FillSurfaceRect(screen, &block, SDL_MapSurfaceRGB(screen, 0, 0, 0)));
+        CHECK(!game_read(screen, 0));
+        game_stamp(screen, 0, 1);
+        CHECK(!game_read(screen, 0));
+        game_stamp(screen, 1, 21);
+        CHECK(!game_read(screen, 0));
+    }
+    Uint64 shown[MAX_FRAMES + 1] = {0}, latency[MAX_FRAMES], total = 0;
+    Uint64 initial = n2t_client_received_bytes(a->client), end = 0, bytes = 0;
+    unsigned presented = 0, failed = 0;
+    Uint64 sent[INPUTS + 1] = {0}, seen[INPUTS + 1] = {0}, holds[MAX_FRAMES];
+    unsigned marker[MAX_FRAMES + 1] = {0}, injected = 0, count = 0, last = 0;
+    enum backend enc[MAX_FRAMES + 1] = {0}, dec[MAX_FRAMES + 1];
+    struct video_source source = {.owner = owner, .root = a->root, .map = map,
+                                  .screen = screen, .start = SDL_GetTicksNS()};
+    pthread_t producer;
+    CHECK(!pthread_create(&producer, NULL, produce_video, &source));
+    Uint64 first = 0;
+    sent[0] = source.start;
+    for (;;) {
+        Uint64 now = SDL_GetTicksNS();
+        if (paired && injected < INPUTS &&
+            (matched ? first && now >= first + SDL_NS_PER_SECOND + injected * 250000000ULL
+                     : now - sent[injected] >= 100000000ULL)) {
+            char key[] = {(char)('a' + injected), 0};
+            SDL_Event event = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = key}};
+            if (production)
+                event = (SDL_Event){.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_A + injected}};
+            sent[++injected] = now;
+            CHECK(SDL_AppEvent(a, &event) == SDL_APP_CONTINUE);
+        }
+        CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
+        now = SDL_GetTicksNS();
+        CHECK(now - source.start < 30000000000ULL);
+        if (!a->video_stream && committed) {
+            CHECK(committed <= frames);
+            bool video = video_pending;
+            video_pending = false;
+            if (video) {
+                CHECK(committed == a->video.sequence && !shown[committed]);
+                if (!a->decoder_stream) {
+                    ++failed;
+                    expected_video_base = committed = 0;
+                    continue;
+                }
+                CHECK(a->decoder_stream == a->root);
+                expected_video_base = committed;
+                enc[committed] = encoder_backend;
+                dec[committed] = n2t_video_backend(a->decoder);
+            } else {
+                CHECK(!a->decoder_stream);
+                expected_video_base = 0;
+            }
+            unsigned code = 0;
+            const Uint8 *row = (Uint8 *)target->pixels + (N2T_GUI_ORIGIN_HEIGHT + 16) * target->pitch;
+            if (production) code = game_read(target, N2T_GUI_ORIGIN_HEIGHT);
+            else for (unsigned bit = 0; bit < seq_bits + (paired ? 5 : 0); ++bit) {
+                Uint8 green = row[4 * (bit * 32 + 16) + 1];
+                CHECK(green > 180 || green < 75);
+                if (green > 180) code |= 1u << bit;
+            }
+            unsigned id = code >> seq_bits;
+            CHECK((code & ((1u << seq_bits) - 1)) == committed && id <= injected && committed >= last);
+            if (shown[committed]) {
+                CHECK(!video && enc[committed] && marker[committed] == id);
+            } else {
+                if (last) holds[count - 1] = now - shown[last];
+                else first = now;
+                ++count;
+                shown[committed] = now;
+                marker[committed] = id;
+                if (id && !seen[id]) seen[id] = now;
+                last = committed;
+            }
+            if (committed == frames) {
+                if (!end) {
+                    end = now;
+                    bytes = n2t_client_received_bytes(a->client) - initial;
+                }
+                if (!video) break;
+            }
+            committed = 0;
+        }
+    }
+    double repair = enc[frames] ? (SDL_GetTicksNS() - end) / 1e6 : 0;
+    CHECK(!pthread_join(producer, NULL));
+    enum backend last_e = UNKNOWN, last_d = UNKNOWN;
+    for (unsigned seq = 1; seq <= frames; ++seq) {
+        if (!shown[seq]) continue;
+        CHECK(marker[seq] == source.input[seq]);
+        if (!enc[seq]) continue;
+        static const char *names[] = {"auto", "NVIDIA", "VAAPI", "software"};
+        enum backend e = enc[seq], d = dec[seq];
+        CHECK(e >= NVIDIA && e <= SOFTWARE && d >= NVIDIA && d <= SOFTWARE);
+        CHECK(automatic || (e == SOFTWARE && d == SOFTWARE));
+        printf("seq=%u encoder=%s decoder=%s", seq, names[e], names[d]);
+        if (automatic && e > NVIDIA && e > last_e) printf(" encoder_fallback=%s->%s", names[last_e], names[e]);
+        if (automatic && last_d && d != last_d) printf(" decoder_change=%s->%s", names[last_d], names[d]);
+        puts("");
+        last_e = e;
+        last_d = d;
+        latency[presented] = shown[seq] - source.sent[seq];
+        total += latency[presented++];
+    }
+    CHECK(presented + failed == idrs + predicted);
+    CHECK(lossless ? !presented : idrs && predicted && presented);
+    if (presented) printf("first_video_ms=%.2f\n", latency[0] / 1e6);
+    qsort(latency, presented, sizeof *latency, compare_latency);
+    for (int y = 0; y < H; ++y)
+        CHECK(!memcmp((char *)target->pixels + (y + N2T_GUI_ORIGIN_HEIGHT) * target->pitch,
+                      (char *)screen->pixels + y * screen->pitch, W * 4));
+    if (paired) {
+        if (matched) {
+            printf("matched cold_ms=%.2f injected=%u source=%u\n", (first - source.start) / 1e6, injected, frames);
+            missed = injected != INPUTS || source.flushed < first + 7 * SDL_NS_PER_SECOND ||
+                     source.flushed < sent[INPUTS] + SDL_NS_PER_SECOND;
+            if (missed) puts("incomplete input schedule or drain");
+        }
+        CHECK((matched || injected == INPUTS) && count >= 2 && count + !!enc[frames] <= video_commits);
+        if (production) CHECK(source.received == INPUTS && seen[INPUTS]);
+        CHECK(source.received <= injected && (!lossless || (!packet_bytes && bytes == n2t_client_received_bytes(a->client) - initial)));
+        unsigned n = count - 1, timely = 0;
+        Uint64 response[INPUTS];
+        qsort(holds, n, sizeof *holds, compare_latency);
+        for (unsigned id = 1; id <= INPUTS; ++id) {
+            if (matched && !source.received_id[id]) printf("missing_source_id=%u\n", id);
+            CHECK(!seen[id] || seen[id] >= sent[id]);
+            if (seen[id] && seen[id] - sent[id] <= 1000000000ULL)
+                response[timely++] = seen[id] - sent[id];
+            else printf("missed_id=%u\n", id);
+        }
+        CHECK(timely <= source.received);
+        if (matched && (source.received != INPUTS || timely != INPUTS)) missed = true;
+        qsort(response, timely, sizeof *response, compare_latency);
+        Uint64 all = n2t_client_received_bytes(a->client) - initial;
+        printf("paired mode=%s source_fps=%.2f received=%u presentations=%u fps=%.2f viewer_total=%llu Mbps=%.2f "
+               "hold_p50_ms=%.2f hold_p95_ms=%.2f hold_max_ms=%.2f timely=%u missed=%u ",
+               lossless ? "lossless" : "auto", frames * 1e9 / (source.flushed - source.start),
+               source.received, count, count * 1e9 / (end - source.start),
+               (unsigned long long)all, all * 8000.0 / (end - source.start),
+               holds[(n - 1) / 2] / 1e6, holds[(95 * n - 1) / 100] / 1e6, holds[n - 1] / 1e6,
+               timely, INPUTS - timely);
+        if (timely)
+            printf("input_p50_ms=%.2f input_p95_ms=%.2f ", response[(timely - 1) / 2] / 1e6,
+                   response[(95 * timely - 1) / 100] / 1e6);
+        else printf("input_p50_ms=NA input_p95_ms=NA ");
+        printf("repair_ms=%.2f repair_bytes=%llu exact=yes\n", repair, (unsigned long long)(all - bytes));
+    }
+    if (!lossless) printf("1080p mode=%s markers=%u source=%u source_fps=%.2f video_fps=%.2f IDR=%u P=%u gaps=%u "
+           "exact_commits=%u failed=%u h264_bytes=%llu viewer_bytes=%llu latency_ms=%.2f "
+           "p50_ms=%.2f p95_ms=%.2f max_ms=%.2f repair_ms=%.2f repair_bytes=%llu exact=yes\n",
+           automatic ? "auto" : "software", presented, frames, frames * 1e9 / (source.flushed - source.start),
+           presented * 1e9 / (end - source.start), idrs, predicted, gaps,
+           video_commits - idrs - predicted, failed,
+           (unsigned long long)packet_bytes, (unsigned long long)bytes, total / 1e6 / presented,
+           latency[(presented - 1) / 2] / 1e6, latency[(95 * presented - 1) / 100] / 1e6,
+           latency[presented - 1] / 1e6, repair,
+           (unsigned long long)(n2t_client_received_bytes(a->client) - initial - bytes));
+    CHECK(!failed);
+    SDL_DestroySurface(screen);
+    SDL_DestroySurface(map);
+}
+
+static void check_video(n2t_client *owner, app *viewer, SDL_Surface *target)
+{
+    size_t len;
+    uint8_t rgba[WIDTH * HEIGHT * 4];
+    n2t_raster_tile tile = {.w = WIDTH, .h = HEIGHT, .stride = WIDTH * 4,
+        .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {rgba, sizeof rgba}};
+    memset(rgba, 255, sizeof rgba);
+    unsigned source = 0;
+    for (unsigned seq = 1; seq <= 73; ++seq) {
+        if (seq == 2 || seq == 3 || seq == 5 || seq == 6 || seq == 69 || seq == 71) continue;
+        /* The 61st encoded frame is an IDR, regardless of skipped source commits. */
+        expected_video_base = seq >= 7 && seq <= 68 && seq != 66 ? viewer->video.sequence : 0;
+        corrupt_video = seq == 72;
+        unsigned red = (seq * 21) % 256;
+        /* Exhaust initial credit (one), then post-repair credit (two). */
+        unsigned through = seq == 1 ? 4 : seq == 4 ? 7 : seq == 70 ? 72 : seq;
+        while (source < through) {
+            ++source;
+            for (size_t j = 0; j < sizeof rgba; j += 4) rgba[j] = source * 21;
+            CHECK(!n2t_client_send_raster_tile(owner, viewer->root, &tile, 0));
+            CHECK(!n2t_client_frame_commit(owner, viewer->root, source) && !n2t_client_flush(owner, 1000));
+        }
+        if (through > seq) {
+            CHECK(!n2t_client_ping(owner, through) && !n2t_client_flush(owner, 1000));
+            video_reply(owner, N2T_OP_PONG, &len);
+        }
+        unsigned commits = video_commits;
+        Uint64 end = SDL_GetTicks() + 3000;
+        do {
+            CHECK(SDL_AppIterate(viewer) == SDL_APP_CONTINUE && SDL_GetTicks() < end);
+            SDL_Delay(1);
+        } while (video_commits < commits + (seq == 70 ? 2 : 1) || viewer->video_stream);
+        bool video = seq == 4 || (seq >= 7 && seq <= 68) || seq == 72;
+        CHECK((viewer->video.sequence == seq) == video);
+        int x = WIDTH / 2, y = HEIGHT / 2 + N2T_GUI_ORIGIN_HEIGHT;
+        if (video && seq != 72)
+            CHECK(abs((int)(pixel(target, x, y) >> 24) - (int)red) < 10);
+        if (seq == 68 || seq == 72) {
+            /* Idle and failed decode both repair the same committed sequence. */
+            while (video_commits == commits + 1) {
+                CHECK(SDL_AppIterate(viewer) == SDL_APP_CONTINUE && SDL_GetTicks() < end);
+                SDL_Delay(1);
+            }
+        }
+        if (seq < 4 || seq >= 68)
+            for (int row = N2T_GUI_ORIGIN_HEIGHT; row < target->h; ++row)
+                for (int col = 0; col < WIDTH; ++col)
+                    expect_pixel(target, col, row, (red << 24) | 0xffffff);
+    }
+}
+
+static void test_server_video(void)
+{
+    int width = benchmark ? W : WIDTH, height = benchmark ? H : HEIGHT;
+    n2t_server_config cfg = {.max_clients = 2, .max_surfaces = 4,
+                             .max_payload_len = N2T_MAX_PAYLOAD_LEN};
+    n2t_server *s = n2t_server_create(&cfg);
+    CHECK(s);
+    n2t_client *owner = video_client(s);
+    app a = {.client = video_client(s), .ready = true, .cfg.connect_uri = "ssh://dev",
+             .cfg.title = "video", .origin = n2t_origin_parse("ssh://dev", false)};
+    pthread_t thread;
+    CHECK(owner && a.client && !pthread_create(&thread, NULL, video_server, s));
+    CHECK(!n2t_client_handshake(owner, N2T_CLIENT_ROLE_PLUGIN,
+                                N2T_CAP_RASTER_TILE | N2T_CAP_VISIBILITY, "source"));
+    CHECK(!handshake(&a));
+    viewer_caps = n2t_client_get_info(a.client)->caps;
+    CHECK((viewer_caps & VIDEO_CAPS) == VIDEO_CAPS);
+    CHECK(!!(viewer_caps & N2T_CAP_H264) == !lossless);
+    CHECK(!(viewer_caps & (N2T_CAP_SHM_REPLAY | N2T_CAP_GPU_LINK)));
+    CHECK(!n2t_client_session_create(owner, "video"));
+    size_t len;
+    const uint8_t *p = video_reply(owner, N2T_OP_SESSION_CREATE, &len);
+    n2t_session_create room;
+    CHECK(n2t_decode_session_create(&room, p, len) == (int)len);
+    CHECK(!n2t_client_surface_create(owner, room.session_id, width, height, 1));
+    p = video_reply(owner, N2T_OP_SURFACE_CREATE, &len);
+    n2t_surface_create surface;
+    CHECK(n2t_decode_surface_create(&surface, p, len) == (int)len);
+    video_event(owner, N2T_OP_VISIBILITY_EVENT, false);
+    a.session = room.session_id;
+    a.root = surface.surface_id;
+    SDL_Surface *target = SDL_CreateSurface(width, height + N2T_GUI_ORIGIN_HEIGHT, SDL_PIXELFORMAT_RGBA32);
+    CHECK(target && (a.sdl = SDL_CreateSoftwareRenderer(target)));
+    a.renderer = n2t_gui_renderer_create(a.sdl, NULL, 16, NULL);
+    CHECK(a.renderer && !n2t_client_session_attach(a.client, a.session, false));
+    if (production) {
+        a.clipboard.host_changed = true;
+        CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED}) == SDL_APP_CONTINUE);
+    } else CHECK(!n2t_client_send_focus(a.client, a.root, true));
+    CHECK(!n2t_client_flush(a.client, 1000));
+    video_event(owner, N2T_OP_VISIBILITY_EVENT, true);
+    video_event(owner, N2T_OP_FOCUS_EVENT, true);
+    if (benchmark) benchmark_video(owner, &a, target);
+    else check_video(owner, &a, target);
+    CHECK(!leave(&a) && !n2t_client_flush(a.client, 1000));
+    video_event(owner, N2T_OP_FOCUS_EVENT, false);
+    video_event(owner, N2T_OP_VISIBILITY_EVENT, false);
+    n2t_server_stop(s);
+    CHECK(!pthread_join(thread, NULL));
+    n2t_server_destroy(s);
+    n2t_client_destroy(owner);
+    n2t_client_destroy(a.client);
+    n2t_gui_renderer_destroy(a.renderer);
+    SDL_DestroyRenderer(a.sdl);
+    SDL_DestroySurface(target);
+    viewer_caps = 0;
+}
+
+static void test_video(SDL_Renderer *gpu)
+{
+    CHECK(n2t_video_available());
+    n2t_transport *viewer, *server;
+    CHECK(!n2t_transport_socketpair(&viewer, &server));
+    int fd = n2t_transport_get_fd(server);
+    app a = {.client = n2t_client_from_transport(viewer), .ready = true, .root = ROOT,
+             .cfg.connect_uri = "ssh://dev", .origin = n2t_origin_parse("ssh://dev", false)};
+    CHECK(a.client);
+    viewer_caps = VIDEO_CAPS | N2T_CAP_H264;
+    uint8_t buf[65536], rgba[WIDTH * HEIGHT * 4];
+    n2t_hello_ack hello = {N2T_MAGIC_U32, N2T_VERSION_MAJOR, N2T_VERSION_MINOR, viewer_caps,
+                           N2T_CLIENT_ROLE_VIEWER, 1};
+    video_message(fd, N2T_OP_HELLO_ACK, 0, buf, n2t_encode_hello_ack(buf, sizeof buf, &hello));
+    n2t_capabilities caps = {viewer_caps, sizeof buf};
+    video_message(fd, N2T_OP_CAPABILITIES, 0, buf, n2t_encode_capabilities(buf, sizeof buf, &caps));
+    CHECK(!handshake(&a));
+    while (read(fd, buf, sizeof buf) > 0) {}
+    SDL_Surface *target = SDL_CreateSurface(WIDTH, HEIGHT + N2T_GUI_ORIGIN_HEIGHT, SDL_PIXELFORMAT_RGBA32);
+    CHECK(target && (a.sdl = gpu ? gpu : SDL_CreateSoftwareRenderer(target)));
+    a.renderer = n2t_gui_renderer_create(a.sdl, NULL, 16, NULL);
+    CHECK(a.renderer && !n2t_gui_renderer_configure(a.renderer, ROOT, WIDTH, HEIGHT));
+    unsigned formats = n2t_gui_video_formats(a.sdl);
+    CHECK(gpu ? (formats & N2T_VIDEO_IYUV) : !formats);
+    if (formats & N2T_VIDEO_NV12) {
+        uint8_t nv[WIDTH * HEIGHT * 3 / 2];
+        memset(nv, 81, WIDTH * HEIGHT);
+        for (size_t j = WIDTH * HEIGHT; j < sizeof nv; j += 2) {
+            nv[j] = 90;
+            nv[j + 1] = 240;
+        }
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, nv, sizeof nv - 1, "software") == -EINVAL);
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, 3, nv, sizeof nv, "software") == -EINVAL);
+        CHECK(!n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_NV12, nv, sizeof nv, "software"));
+        SDL_PropertiesID props = SDL_GetRendererProperties(gpu);
+        const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+        Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
+        CHECK(SDL_SetNumberProperty(props, key, 2));
+        CHECK(n2t_gui_renderer_commit_yuv(a.renderer, ROOT, N2T_VIDEO_IYUV, nv, sizeof nv, "software") == -EIO);
+        CHECK(SDL_SetNumberProperty(props, key, limit));
+        SDL_Surface *red = snapshot(a.renderer, a.sdl);
+        uint32_t color = pixel(red, 10, 10);
+        CHECK((color >> 24) > 250 && ((color >> 16) & 255) < 5 && ((color >> 8) & 255) < 5);
+        SDL_DestroySurface(red);
+    }
+    memset(rgba, 255, sizeof rgba);
+    if (gpu)
+        for (size_t j = 0; j < sizeof rgba; j += 4) rgba[j + 1] = rgba[j + 2] = 0;
+    n2t_video *encoder = n2t_video_start();
+    CHECK(encoder && !n2t_video_encode(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8, rgba, sizeof rgba));
+    const void *packet;
+    size_t bytes;
+    int rc;
+    while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+    CHECK(rc == 1);
+    for (int i = -1; i < 3; ++i) {
+        uint64_t seq = i < 0 ? 6 : i ? 8 : 7;
+        if (i < 2) {
+            if (i == 1) {
+                /* A decodable P with the wrong base must never be acknowledged. */
+                CHECK(!n2t_video_encode_frame(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8,
+                                               rgba, sizeof rgba, 1));
+                while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+                CHECK(rc == 1 && !n2t_video_is_idr(encoder));
+                expected_video_base = 6;
+            }
+            n2t_h264_frame m = {seq, expected_video_base, WIDTH, HEIGHT, {packet, bytes}};
+            int len = n2t_encode_h264_frame(buf, sizeof buf, &m);
+            CHECK(len > 0);
+            n2t_header h = {.opcode = N2T_OP_H264_FRAME, .target_id = TILES};
+            int none = -1;
+            CHECK(dispatch(&a, h, buf, len, &none) == -EPROTO);
+            h.target_id = ROOT;
+            if (i < 0) {
+                a.detached = true;
+                CHECK(!dispatch(&a, h, buf, len, &none));
+                CHECK(!a.decoder && !a.video_stream && !a.video.sequence);
+                a.detached = false;
+            }
+            m.width -= 2;
+            CHECK(n2t_encode_h264_frame(buf, sizeof buf, &m) == len);
+            CHECK(dispatch(&a, h, buf, len, &none) == -EPROTO);
+            m.width += 2;
+            CHECK(n2t_encode_h264_frame(buf, sizeof buf, &m) == len);
+            h.flags = N2T_FLAG_COMPRESSED_LZ4;
+            CHECK(dispatch(&a, h, buf, len, &none) == -EPROTO);
+            video_message(fd, N2T_OP_H264_FRAME, ROOT, buf, len);
+            CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && a.video_stream == ROOT);
+            Uint64 deadline = SDL_GetTicks() + 5000;
+            while (i <= 0 && !a.video_pixels) {
+                CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && SDL_GetTicks() < deadline);
+                SDL_Delay(1);
+            }
+            if (!i) CHECK(n2t_video_upload_format(a.decoder) == (gpu ? N2T_VIDEO_IYUV : 0));
+            CHECK(read(fd, buf, sizeof buf) < 0 && errno == EAGAIN);
+            n2t_header pong = {.opcode = N2T_OP_PONG};
+            a.stats.sent = 42;
+            CHECK(n2t_encode_pong(buf, sizeof buf, &(n2t_pong){~a.stats.sent}) == 8);
+            CHECK(!dispatch(&a, pong, buf, 8, &none) && !a.stats.sent && a.video_stream == ROOT);
+            h.opcode = N2T_OP_FRAME_COMMIT;
+            h.flags = N2T_FLAG_END_OF_FRAME;
+            n2t_frame_commit wrong = {seq + 1};
+            CHECK(n2t_encode_frame_commit(buf, sizeof buf, &wrong) == 8);
+            CHECK(dispatch(&a, h, buf, 8, &none) == -EPROTO);
+        } else {
+            memset(rgba, 255, sizeof rgba);
+            for (size_t j = 0; j < sizeof rgba; j += 4) rgba[j] = 0;
+            n2t_raster_tile t = {.w = WIDTH, .h = HEIGHT, .stride = WIDTH * 4,
+                .format = N2T_PIXEL_FORMAT_RGBA8, .pixels = {rgba, sizeof rgba}};
+            video_message(fd, N2T_OP_RASTER_TILE, ROOT, buf, n2t_encode_raster_tile(buf, sizeof buf, &t));
+        }
+        fail_present = i < 0;
+        n2t_frame_commit commit = {seq};
+        video_message(fd, N2T_OP_FRAME_COMMIT, ROOT, buf, n2t_encode_frame_commit(buf, sizeof buf, &commit));
+        Uint64 end = SDL_GetTicks() + 5000;
+        ssize_t n;
+        do {
+            bool pending = a.video_commit;
+            int before = delays;
+            CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && SDL_GetTicks() < end);
+            if (pending && !a.video_stream) CHECK(delays == before);
+            n = read(fd, buf, sizeof buf);
+            if (n < 0) { CHECK(errno == EAGAIN); SDL_Delay(1); }
+        } while (n < 0);
+        n2t_header h;
+        CHECK(n > 0 && n2t_decode_header(&h, buf, n) == N2T_HEADER_SIZE && h.target_id == ROOT);
+        CHECK(n == N2T_HEADER_SIZE + h.payload_len && !h.flags);
+        if (i < 0 || i == 1) {
+            n2t_h264_failed fail;
+            CHECK(h.opcode == N2T_OP_H264_FAILED &&
+                  n2t_decode_h264_failed(&fail, buf + N2T_HEADER_SIZE, h.payload_len) == 16);
+            CHECK(fail.sequence == seq && fail.width == WIDTH && fail.height == HEIGHT);
+        } else {
+            n2t_frame_ack ack;
+            CHECK(h.opcode == N2T_OP_FRAME_ACK &&
+                  n2t_decode_frame_ack(&ack, buf + N2T_HEADER_SIZE, h.payload_len) == 12);
+            CHECK(ack.sequence == seq && ack.max_in_flight == 2);
+        }
+        if (i < 0) {
+            CHECK(!fail_present && !present(&a));
+            n2t_gui_stats stats = {.fps = "FPS"};
+            CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+            CHECK(!*stats.path && !*stats.decoder);
+            SDL_Surface *frame = snapshot(a.renderer, a.sdl);
+            CHECK((pixel(frame, WIDTH / 2, HEIGHT / 2) >> 24) < 245);
+            SDL_DestroySurface(frame);
+            continue;
+        }
+        if (gpu) {
+            SDL_Surface *frame = snapshot(a.renderer, a.sdl);
+            if (i == 2) expect_pixel(frame, WIDTH / 2, HEIGHT / 2, 0x00ffffff);
+            else {
+                uint32_t color = pixel(frame, WIDTH / 2, HEIGHT / 2);
+                CHECK((color >> 24) > 245 && ((color >> 16) & 255) < 10 && ((color >> 8) & 255) < 10);
+            }
+            SDL_DestroySurface(frame);
+        } else expect_pixel(target, WIDTH / 2, HEIGHT / 2 + N2T_GUI_ORIGIN_HEIGHT,
+                            i == 2 ? 0x00ffffff : 0xffffffff);
+        n2t_gui_stats stats = {.fps = "FPS"};
+        CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+        CHECK(!strcmp(stats.source, "Src   160x96"));
+        if (i == 2) CHECK(!strcmp(stats.path, "Raster tiles") && !*stats.decoder);
+        else {
+            CHECK(!strncmp(stats.path, "H.264 ", 6) && !strcmp(stats.decoder, "Decode software"));
+            if (!gpu) CHECK(!strcmp(stats.path, "H.264 RGBA"));
+            CHECK(!present(&a)); /* Restore the unoccluded frame for the next pixel check. */
+        }
+    }
+
+    /* Force a full retry of a partial update after the cyan exact repair. */
+    uint8_t red[] = {255, 0, 0, 255};
+    n2t_raster_tile tile = {.w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
+                            .pixels = {red, sizeof red}};
+    SDL_PropertiesID props = SDL_GetRendererProperties(a.sdl);
+    const char *key = SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+    Sint64 limit = SDL_GetNumberProperty(props, key, 16384);
+    CHECK(!n2t_gui_renderer_apply_raster_tile(a.renderer, ROOT, 0, &tile));
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    CHECK(!n2t_gui_renderer_commit_frame(a.renderer, ROOT));
+    CHECK(SDL_SetNumberProperty(props, key, limit));
+    CHECK(n2t_gui_renderer_retry_uploads(a.renderer));
+    SDL_Surface *shot = snapshot(a.renderer, a.sdl);
+    expect_pixel(shot, 0, 0, 0xff0000ff);
+    expect_pixel(shot, 1, 0, 0x00ffffff);
+    SDL_DestroySurface(shot);
+
+    tile.x = 2;
+    CHECK(!n2t_gui_renderer_apply_raster_tile(a.renderer, ROOT, 0, &tile));
+    CHECK(!n2t_gui_renderer_commit_frame(a.renderer, ROOT));
+    shot = snapshot(a.renderer, a.sdl);
+    expect_pixel(shot, 1, 0, 0x00ffffff);
+    expect_pixel(shot, 2, 0, 0xff0000ff);
+    SDL_DestroySurface(shot);
+
+    /* Video supersedes a queued repair, but failed video cannot be retried. */
+    tile.x = 1;
+    CHECK(!n2t_gui_renderer_apply_raster_tile(a.renderer, ROOT, 0, &tile));
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    CHECK(!n2t_gui_renderer_commit_frame(a.renderer, ROOT));
+    CHECK(SDL_SetNumberProperty(props, key, limit));
+    CHECK(!n2t_gui_renderer_commit_video(a.renderer, ROOT, rgba, "software"));
+    memset(rgba, 255, sizeof rgba);
+    CHECK(!n2t_gui_renderer_retry_uploads(a.renderer));
+    CHECK(SDL_SetNumberProperty(props, key, 2));
+    CHECK(n2t_gui_renderer_commit_video(a.renderer, ROOT, rgba, "software") == -EIO);
+    CHECK(SDL_SetNumberProperty(props, key, limit));
+    CHECK(!n2t_gui_renderer_retry_uploads(a.renderer));
+    CHECK(!n2t_gui_renderer_commit_frame(a.renderer, ROOT));
+    shot = snapshot(a.renderer, a.sdl);
+    expect_pixel(shot, 0, 0, 0x00ffffff);
+    expect_pixel(shot, 1, 0, 0x00ffffff);
+    SDL_DestroySurface(shot);
+
+    CHECK(!n2t_gui_renderer_configure(a.renderer, TILES, WIDTH, HEIGHT));
+    expected_video_base = 0;
+    CHECK(!n2t_video_encode(encoder, WIDTH, HEIGHT, N2T_PIXEL_FORMAT_RGBA8, rgba, sizeof rgba));
+    while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
+    CHECK(rc == 1 && n2t_video_is_idr(encoder));
+    n2t_h264_frame child = {9, 0, WIDTH, HEIGHT, {packet, bytes}};
+    int len = n2t_encode_h264_frame(buf, sizeof buf, &child);
+    CHECK(len > 0);
+    video_message(fd, N2T_OP_H264_FRAME, TILES, buf, len);
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && a.video_stream == TILES);
+    CHECK(!leave(&a) && !a.video_stream && !a.decoder);
+    n2t_frame_commit last = {9};
+    video_message(fd, N2T_OP_FRAME_COMMIT, TILES, buf, n2t_encode_frame_commit(buf, sizeof buf, &last));
+    video_message(fd, N2T_OP_H264_FRAME, ROOT, buf, n2t_encode_h264_frame(buf, sizeof buf, &child));
+    video_message(fd, N2T_OP_FRAME_COMMIT, ROOT, buf, n2t_encode_frame_commit(buf, sizeof buf, &last));
+    CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && !a.video_stream && !a.decoder);
+    CHECK(!n2t_client_want_write(a.client) && read(fd, buf, sizeof buf) < 0 && errno == EAGAIN);
+    video_message(fd, N2T_OP_H264_FRAME, ROOT, buf, n2t_encode_h264_frame(buf, sizeof buf, &child));
+    video_message(fd, N2T_OP_PONG, 0, buf, 8);
+    size_t size;
+    video_reply(a.client, N2T_OP_H264_FRAME, &size);
+    n2t_header header;
+    const uint8_t *payload;
+    int received_fd;
+    CHECK(n2t_client_step(a.client, 1000) == 1);
+    CHECK(n2t_client_poll_frame(a.client, &header, &payload, &size, &received_fd) == -EPROTO);
+    viewer_caps = 0;
+    n2t_video_stop(encoder);
+    n2t_gui_renderer_destroy(a.renderer);
+    SDL_DestroyRenderer(a.sdl);
+    SDL_DestroySurface(target);
+    n2t_client_destroy(a.client);
+    n2t_transport_destroy(server);
+}
+#endif
 
 static void test_render(void)
 {
@@ -2706,8 +3476,45 @@ static void test_pinch_input(void)
 #endif
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+#ifdef __linux__
+    if (argc == 3 && !strcmp(argv[1], "video-yuv")) {
+        CHECK(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen") && SDL_Init(SDL_INIT_VIDEO));
+        SDL_Window *window = SDL_CreateWindow("video", WIDTH, HEIGHT + N2T_GUI_ORIGIN_HEIGHT, SDL_WINDOW_HIDDEN);
+        SDL_Renderer *gpu = window ? SDL_CreateRenderer(window, argv[2]) : NULL;
+        CHECK(gpu);
+        printf("%s native YUV mask %u\n", SDL_GetRendererName(gpu), n2t_gui_video_formats(gpu));
+        test_video(gpu);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 0;
+    }
+    production = argc == 2 && !strcmp(argv[1], "production");
+    if (production) seq_bits = 16;
+    matched = argc == 2 && (!strcmp(argv[1], "matched-auto") || !strcmp(argv[1], "matched-lossless"));
+    if (matched) {
+        frames = MAX_FRAMES;
+        seq_bits = 9;
+    }
+    lossless = argc == 2 && (!strcmp(argv[1], "bench-lossless") || !strcmp(argv[1], "matched-lossless"));
+    paired = production || matched || lossless || (argc == 2 && !strcmp(argv[1], "bench-paired-auto"));
+    if (paired) alarm(45);
+    automatic = paired || (argc == 2 && !strcmp(argv[1], "bench-video-auto"));
+    benchmark = automatic || (argc == 2 && !strcmp(argv[1], "bench-video"));
+    if (benchmark || (argc == 2 && !strcmp(argv[1], "video"))) {
+        CHECK(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy") && SDL_Init(SDL_INIT_VIDEO));
+        if (!benchmark) test_video(NULL);
+        test_server_video();
+        SDL_Quit();
+        if (missed) return 1;
+        puts("test_gui video: OK");
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     check_theme(n2t_theme_gogh());
     test_origin();
     test_viewer_caps();

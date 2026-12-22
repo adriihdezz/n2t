@@ -12,6 +12,7 @@
 #include "n2t_session.h"
 #include "n2t_sharing.h"
 #include "n2t_ws.h"
+#include "n2t_video.h"
 #define n2t_shm_attach unused_shm_attach
 #include "n2t_shm.h"
 #undef n2t_shm_attach
@@ -50,6 +51,7 @@ enum {
     RASTER_PRESSURE_MAX_MS = 1000,
     OUTPUT_LIMIT = 128 * 1024 * 1024,
     MAX_PIXELS = 4096 * 4096,
+    VIDEO_SLOTS = 4, VIDEO_IDLE_MS = 350, VIDEO_START_MS = 1000, VIDEO_RETRY_MS = 3000,
     WINDOW = 64,
     PREVIEW_INTERVAL_MS = 500, /* Default background rate is 2 fps. */
     HANDSHAKE_MS = 30000,
@@ -100,6 +102,16 @@ typedef struct view {
     n2t_attachment *attachment;
     uint64_t sent[WINDOW];
     unsigned count;
+#ifdef __linux__
+    n2t_video *encoder;
+    uint64_t encoding, video_base;
+    n2t_h264_failed video_sent;
+    int64_t motion_at, video_sent_at;
+    unsigned motion, blocked;
+    int64_t encode_at, retry_at, overlap_delay;
+    int64_t submit_at, warm_ms, warm_at, ack_ms, ack_at;
+    bool lossy, repair, video_failed, video_disabled;
+#endif
     uint64_t replay_seq, resume_after, draw_seq, focus_order;
     uint32_t offset;
     int gpu_fd;
@@ -111,7 +123,7 @@ typedef struct view {
     unsigned region, cropped_mask;
     uint32_t pointer_surface; /* Tracked pointer or legacy pinch destination. */
     uint8_t *replay_rgba;
-    bool acked, dirty, initial, geometry_pending, pinching;
+    bool acked, window_ack, dirty, initial, geometry_pending, pinching;
     struct view *next;
 } view;
 
@@ -215,7 +227,14 @@ struct client {
     n2t_crypto crypto;
     n2t_buf input, output, plain;
     bool deferred, can_refill;
-    uint32_t last_preview, retry_stream, prefix_stream;
+    uint32_t video_stream, last_preview, retry_stream, prefix_stream;
+#ifdef __linux__
+    struct {
+        uint32_t stream;
+        n2t_h264_failed sent;
+    } retired_video[VIDEO_SLOTS];
+    unsigned next_retired;
+#endif
     unsigned in_flight;
     int64_t drain_since, ack_interval, preview_retry;
     uint64_t written;
@@ -251,6 +270,8 @@ struct n2t_server {
     n2t_server_config cfg;
     struct pollfd *pollfds;
     size_t poll_capacity;
+    unsigned encoders;
+    enum overlap_mode { OVERLAP_OFF, OVERLAP_HALF, OVERLAP_ADAPTIVE, OVERLAP_EARLY } video_overlap;
     int listener[3], wake[2];
     bool stopped, encrypted;
     int lock_fd;
@@ -705,6 +726,7 @@ static void clear_replay(client *c, view *v)
     if (v->replay_rgba && n2t_pixels_owner(v->replay_rgba)->refs == 1)
         ++c->server->replay_releases;
     n2t_pixels_release(v->replay_rgba);
+    v->window_ack = false;
     v->replay_rgba = NULL;
     v->replay_seq = 0;
     v->resume_after = 0;
@@ -810,13 +832,11 @@ static void select_damage(client *c, view *v, replay_delta *delta)
     uint32_t pixels = tile_pixels(c);
     if (!pixels)
         return;
-    if (delta->base) {
+    if (delta->base && !delta->changed.count) {
         for (unsigned i = 0; i < frame->regions.count; ++i)
             delta->changed.rects[i] = changed_bounds(v->surface, delta->base,
                                                      frame->regions.rects[i]);
         delta->changed.count = frame->regions.count;
-        n2t_pixels_release(delta->base);
-        delta->base = NULL;
     }
     /* A gap may cost less than another tile header. Fold nearby writes
      * only when this viewer's actual tile splitting permits it. */
@@ -897,6 +917,7 @@ static bool remote_zstd(client *c)
  * to the largest result worth sending, saving at least 1/8 of pixel bytes. */
 static size_t send_replay_tile(client *c, view *v, n2t_raster_tile tile)
 {
+    const uint8_t *rgba = tile.pixels.data;
     uint32_t raw = tile.pixels.len;
     uint16_t flags = 0;
     uint8_t *compressed = NULL;
@@ -910,6 +931,22 @@ static size_t send_replay_tile(client *c, view *v, n2t_raster_tile tile)
                 tile.pixels = (n2t_bytes){compressed, (uint32_t)n};
                 flags = N2T_FLAG_COMPRESSED_ZSTD;
             }
+        }
+    }
+    /* Keep the winning RGBA encoding intact until every alpha is known. */
+    uint32_t rgb = raw / 4 * 3;
+    if (!v->acked && !v->count && (c->caps & N2T_CAP_RGB8_REPLAY) && compressed &&
+        rgb < tile.pixels.len) {
+        uint32_t i = 3;
+        while (i < raw && rgba[i] == 255)
+            i += 4;
+        if (i >= raw) {
+            for (i = 0; i < raw / 4; ++i)
+                memcpy(compressed + 3 * i, rgba + 4 * i, 3);
+            tile.format = N2T_PIXEL_FORMAT_RGB8;
+            tile.stride = tile.w * 3;
+            tile.pixels = (n2t_bytes){compressed, rgb};
+            flags = 0;
         }
     }
     append_replay_tile(c, v->stream, flags, &tile);
@@ -1214,6 +1251,231 @@ static bool defer_preview(client *c, view *v)
     return now < c->preview_retry;
 }
 
+#ifdef __linux__
+static bool surface_allowed(room *, client *, uint16_t);
+static uint16_t presentation(room *, client *);
+
+static bool video_writer(client *c, view *v)
+{
+    room *r = v->room;
+    if (c->dead || c->closing || !v->stream || !r || r->private_id ||
+        stream_mode(c, v) != N2T_VIEW_MODE_WRITER || !stream_visible(c, v) ||
+        n2t_sharing_active_viewer(&r->sharing, v->surface->surface_id) != c->id ||
+        !n2t_sharing_can_send_input(&r->sharing, v->surface->surface_id, c->id))
+        return false;
+    if (c->desktop) return true;
+    if (c->auth) return surface_allowed(r, c, N2T_OP_KEY_EVENT);
+    return !r->app || presentation(r, c) == N2T_VIEW_MODE_WRITER;
+}
+
+static void stop_video(client *c, view *v)
+{
+    if (v->encoder) {
+        n2t_video_stop(v->encoder);
+        --c->server->encoders;
+        v->encoder = NULL;
+    }
+    if (v->encoding || v->lossy)
+        v->repair = v->dirty = true;
+    v->overlap_delay = v->warm_ms = v->ack_ms = 0;
+    v->video_base = v->encoding = v->motion = v->blocked = 0;
+}
+
+/* Producers may submit the whole image even for a blinking cursor. */
+static bool broad_motion(n2t_surface *f, replay_delta *delta)
+{
+    unsigned w = f->width, h = f->height;
+    if (!delta->base || !f->committed.rgba || f->committed.draw_payload ||
+        (w | h) & 1 || w > 4096 || h > 4096 || w * h > 4096 * 2160 || w * h < 128 * 96)
+        return false;
+    unsigned changed = 0;
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 16; ++x) {
+            unsigned i = 4 * (((2 * y + 1) * h / 32) * w + (2 * x + 1) * w / 32);
+            changed += memcmp(delta->base + i, f->committed.rgba + i, 3) != 0;
+        }
+    return changed >= 96;
+}
+
+static bool video_pressure(client *c, view *v)
+{
+    int64_t now = now_ms();
+    if (v->video_failed && !v->encoder &&
+        (v->repair || !v->acked || now < v->retry_at || !v->attachment->max_in_flight)) {
+        v->motion = v->blocked = 0;
+        return false;
+    }
+    if (v->motion && now - v->motion_at >= VIDEO_IDLE_MS)
+        stop_video(c, v);
+    v->motion_at = now;
+    if (v->motion < 3) ++v->motion;
+    if (v->encoder || !v->attachment->max_in_flight) return false;
+    /* Count producer updates that cannot enter exact replay, never refill attempts. */
+    if (v->replay_seq || v->count >= v->attachment->max_in_flight ||
+        v->count == WINDOW || (v->count && replay_queued(c) >= HIGH_WATER)) {
+        if (v->blocked < 2) ++v->blocked;
+    } else
+        v->blocked = 0;
+    return v->motion >= 3 && v->blocked >= 2 && now >= v->retry_at;
+}
+
+static void backoff_video(client *c, view *v)
+{
+    stop_video(c, v);
+    v->retry_at = now_ms() + VIDEO_RETRY_MS;
+}
+
+static void prepare_video(client *c, view *v)
+{
+    n2t_surface *f = v->surface;
+    if (c->server->encoders >= VIDEO_SLOTS ||
+        !n2t_video_opaque(f->committed.rgba, 4 * f->width * f->height)) {
+        backoff_video(c, v);
+        return;
+    }
+    v->encoder = n2t_video_start();
+    if (v->encoder) ++c->server->encoders;
+    else backoff_video(c, v);
+}
+
+static bool begin_video(client *c, view *v)
+{
+    n2t_surface *f = v->surface;
+    if (v->video_sent.sequence)
+        v->video_base = v->video_sent.sequence;
+    else if (c->video_stream != v->stream || v->video_base != v->attachment->last_acked_seq ||
+        f->committed_seq <= v->video_base)
+        v->video_base = 0;
+    if (c->server->video_overlap >= OVERLAP_ADAPTIVE)
+        v->submit_at = v->video_sent.sequence ? -1 : now_ms();
+    n2t_video_stage("encode", v->stream, f->committed_seq);
+    if (n2t_video_encode_frame(v->encoder, f->width, f->height,
+            N2T_PIXEL_FORMAT_RGBA8, f->committed.rgba, 4 * f->width * f->height, v->video_base != 0)) {
+        backoff_video(c, v);
+        v->repair = true;
+        return false;
+    }
+    v->encode_at = now_ms();
+    v->encoding = f->committed_seq;
+    v->dirty = false;
+    return true;
+}
+
+static int64_t video_deadline(view *v)
+{
+    if (!v->encoding && !v->video_sent.sequence) return v->motion_at + VIDEO_IDLE_MS;
+    /* Starting a prediction must never extend its reference's ACK deadline. */
+    int64_t start = v->video_sent.sequence ? v->video_sent_at : v->encode_at;
+    if (v->video_base) return start + VIDEO_IDLE_MS;
+    /* Either endpoint can be initializing a driver on an IDR. Never extend idle motion. */
+    int64_t idle = v->motion_at + VIDEO_IDLE_MS;
+    int64_t limit = start + VIDEO_START_MS;
+    return idle < limit ? idle : limit;
+}
+
+enum { VIDEO_STALL_MS = 100 };
+
+static int64_t video_average(int64_t mean, int64_t sample)
+{
+    if (sample < 1) sample = 1;
+    if (sample > 50) sample = 50;
+    return mean ? (3 * mean + sample + 2) / 4 : sample;
+}
+
+static void video_encoded(view *v, int64_t now)
+{
+    /* Overlapped completion includes time waiting for the reference ACK. */
+    if (!v->video_base || now - v->warm_at >= VIDEO_IDLE_MS)
+        v->warm_ms = v->ack_ms = 0;
+    if (v->video_base && v->submit_at >= 0) {
+        v->warm_ms = video_average(v->warm_ms, now - v->submit_at);
+        v->warm_at = now;
+    }
+}
+
+static void video_feedback(view *v, int64_t now)
+{
+    int64_t elapsed = now - v->video_sent_at;
+    if (!v->video_base || elapsed >= VIDEO_STALL_MS) {
+        v->warm_ms = v->ack_ms = 0;
+        return;
+    }
+    if (now - v->ack_at >= VIDEO_STALL_MS) v->ack_ms = 0;
+    v->ack_ms = video_average(v->ack_ms, elapsed);
+    v->ack_at = now;
+}
+
+static bool video_overlap_ready(view *v, enum overlap_mode mode)
+{
+    bool adaptive = mode >= OVERLAP_ADAPTIVE;
+    if (adaptive && (!v->ack_ms || !v->warm_ms ||
+                     v->motion_at - v->ack_at >= VIDEO_STALL_MS ||
+                     v->motion_at - v->warm_at >= VIDEO_IDLE_MS ||
+                     v->motion_at - v->video_sent_at >= 2 * v->ack_ms))
+        return false;
+    int64_t delay = v->overlap_delay;
+    if (adaptive) {
+        delay = v->ack_ms - v->warm_ms - (mode == OVERLAP_EARLY ? 2 : 0);
+        if (delay < 0) delay = 0;
+    }
+    return v->motion_at - v->video_sent_at >= delay &&
+           v->motion_at < video_deadline(v);
+}
+
+static void service_video(client *c, view *v)
+{
+    if (v->repair || !video_writer(c, v)) {
+        stop_video(c, v);
+        return;
+    }
+    if (!v->encoding) {
+        if (now_ms() >= video_deadline(v))
+            stop_video(c, v);
+        return;
+    }
+    if (now_ms() >= video_deadline(v)) {
+        backoff_video(c, v);
+        return;
+    }
+    /* Leave completed work in the helper until exact or video ACK. */
+    if (v->count || v->replay_seq) return;
+    const void *packet;
+    size_t bytes;
+    int rc = n2t_video_finish(v->encoder, &packet, &bytes);
+    if (!rc) return;
+    if (rc > 0) n2t_video_stage("encoded", v->stream, v->encoding);
+    /* Include both headers, commit and transport wrapping in the queue budget. */
+    if (rc < 0 || now_ms() - v->motion_at >= VIDEO_IDLE_MS || bytes + 28 > c->limit ||
+        bytes + 4096 + replay_queued(c) > HIGH_WATER || c->desktop_pending ||
+        !v->attachment->max_in_flight) {
+        if (rc < 0 || bytes + 28 > c->limit) v->video_disabled = true;
+        backoff_video(c, v);
+        return;
+    }
+    n2t_surface *f = v->surface;
+    if (v->video_base && (c->video_stream != v->stream ||
+                          v->video_base != v->attachment->last_acked_seq ||
+                          v->encoding <= v->video_base)) {
+        stop_video(c, v);
+        return;
+    }
+    if (n2t_video_is_idr(v->encoder)) v->video_base = 0;
+    if (c->server->video_overlap >= OVERLAP_ADAPTIVE) video_encoded(v, now_ms());
+    c->video_stream = v->stream;
+    n2t_h264_frame m = {v->encoding, v->video_base, f->width, f->height, {packet, bytes}};
+    SEND_VAR(c, H264_FRAME, v->stream, h264_frame, &m, bytes + 28);
+    queue_commit(c, v, v->encoding);
+    if (!c->dead && !c->closing) {
+        n2t_video_stage("queued", v->stream, v->encoding);
+        n2t_video_trace("encode", v->stream, v->encoding, v->video_base, v->encoder);
+    }
+    v->video_sent_at = now_ms();
+    v->video_sent = (n2t_h264_failed){v->encoding, f->width, f->height};
+    v->encoding = 0;
+    v->lossy = true;
+}
+#endif
+
 static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
 {
     n2t_surface *f = v->surface;
@@ -1222,6 +1484,32 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
     uint16_t mode = stream_mode(c, v);
     if (!mode)
         return;
+#ifdef __linux__
+    if ((c->caps & N2T_CAP_H264) && !v->video_disabled && delta) {
+        if ((updates & UPDATE_RASTER) && video_writer(c, v) && broad_motion(f, delta)) {
+            if (video_pressure(c, v) && !v->repair && !c->desktop_pending &&
+                !surface_record(v->room, f)->gpu_wait) {
+                prepare_video(c, v);
+                if (v->encoder && begin_video(c, v)) return;
+            }
+            /* Only overlap warm predictions. Later commits coalesce via dirty. */
+            if (v->encoder && v->video_sent.sequence && !v->encoding && v->video_base &&
+                c->server->video_overlap && c->video_stream == v->stream &&
+                video_overlap_ready(v, c->server->video_overlap) &&
+                v->video_base == v->attachment->last_acked_seq &&
+                f->committed_seq > v->video_sent.sequence && v->count == 1 &&
+                v->attachment->max_in_flight && !v->repair && !c->desktop_pending &&
+                !surface_record(v->room, f)->gpu_wait && !replay_queued(c)) {
+                if (begin_video(c, v)) return;
+            }
+        } else
+            stop_video(c, v);
+    }
+    if (v->encoding || v->video_sent.sequence) {
+        v->dirty = true;
+        return;
+    }
+#endif
     if ((v->dirty || (updates & SNAPSHOT)) && f->committed.rgba && v->room &&
         surface_record(v->room, f)->gpu_wait) {
         v->dirty = true;
@@ -1229,7 +1517,7 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
     }
     /* A dirty preview borrows the latest committed scene until the queue drains. */
     if (c->desktop_pending || v->replay_seq || v->count >= v->attachment->max_in_flight ||
-        v->count == WINDOW || outbox(c)->len >= HIGH_WATER ||
+        v->count == WINDOW || replay_queued(c) >= HIGH_WATER ||
         (mode == N2T_VIEW_MODE_PREVIEW &&
          (v->count || replay_queued(c) ||
           (!(updates & REFILL) && (v->dirty || c->preview_retry)) || defer_preview(c, v)))) {
@@ -1241,6 +1529,20 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
         if (v->stream == c->retry_stream)
             c->preview_retry = 0;
     }
+#ifdef __linux__
+    if (v->encoder && !v->repair && !v->count && video_writer(c, v) &&
+        f->committed_seq > v->attachment->last_acked_seq &&
+        now_ms() - v->motion_at < VIDEO_IDLE_MS && begin_video(c, v))
+        return;
+    if (v->lossy || v->repair) {
+        stop_video(c, v);
+        v->lossy = v->repair = false;
+        /* The old ACK can update credit until repair commits, but cannot seed a delta. */
+        v->window_ack = v->acked && f->committed_seq && f->committed.rgba;
+        v->acked = false;
+        v->dirty = true;
+    }
+#endif
     bool snapshot = v->dirty || (updates & SNAPSHOT);
     /* A resize clears raster_base_seq, even if the original size returns. */
     bool has_base = !v->initial && !v->count && v->acked && f->raster_base_seq &&
@@ -1307,7 +1609,7 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
 
 static int acknowledge(client *c, view *v, n2t_frame_ack *m)
 {
-    if (!v->acked || m->sequence != v->attachment->last_acked_seq) {
+    if ((!v->acked && !v->window_ack) || m->sequence != v->attachment->last_acked_seq) {
         unsigned i = 0;
         while (i < v->count && v->sent[i] != m->sequence)
             ++i;
@@ -1323,6 +1625,19 @@ static int acknowledge(client *c, view *v, n2t_frame_ack *m)
     }
     int rc = n2t_attachment_ack(v->attachment, m);
 #ifdef __linux__
+    if (!rc && v->video_sent.sequence == m->sequence) {
+        n2t_video_stage("acked", v->stream, m->sequence);
+        int64_t now = now_ms();
+        if (v->encoder && (now >= video_deadline(v) ||
+                           (v->encoding && v->video_base != m->sequence)))
+            stop_video(c, v);
+        if (v->encoder && c->server->video_overlap >= OVERLAP_ADAPTIVE)
+            video_feedback(v, now);
+        else if (v->encoder && c->server->video_overlap == OVERLAP_HALF)
+            v->overlap_delay = v->video_base ? (now - v->video_sent_at) / 2 : 0;
+        v->video_base = v->encoder ? m->sequence : 0;
+        v->video_sent.sequence = 0;
+    }
     if (!rc) offer_gpu(c, v);
 #endif
     if (!rc && v->dirty && stream_mode(c, v) != N2T_VIEW_MODE_PREVIEW)
@@ -1426,7 +1741,12 @@ static int update_permissions(room *r, client *c, bool requested_ro)
             if (locked)
                 cancel_pointer(r, c, v);
             v->attachment->read_only = locked;
-            if (locked) stop_gpu(v);
+            if (locked) {
+                stop_gpu(v);
+#ifdef __linux__
+                stop_video(c, v);
+#endif
+            }
         }
     }
     return n2t_sharing_set_client(&r->sharing, c->id, c->auth ? N2T_CLIENT_ROLE_VIEWER : c->role, locked, !locked);
@@ -1503,6 +1823,11 @@ static void release_buffers(room *r, n2t_surface *f)
 static void reset_delivery(client *c, view *v)
 {
     stop_gpu(v);
+#ifdef __linux__
+    stop_video(c, v);
+    v->video_sent.sequence = 0;
+    v->lossy = v->repair = false;
+#endif
     clear_replay(c, v);
     c->in_flight -= v->count;
     v->count = 0;
@@ -1536,7 +1861,17 @@ static int configure(room *r, n2t_surface *f, n2t_surface_configure *m)
             c->pressure_header.target_id == f->surface_id)
             c->pressure_resized = true;
         view *v = find_view(c, f);
-        if (v && changed_size) stop_gpu(v);
+        if (v && changed_size)
+            stop_gpu(v);
+#ifdef __linux__
+        /* Direct viewers reset their decoder on every SURFACE_CONFIGURE. */
+        if (v && (changed_size || !c->desktop)) {
+            bool discard = resized && (v->encoding || v->lossy);
+            stop_video(c, v);
+            if (discard)
+                v->dirty = v->lossy = v->repair = false;
+        }
+#endif
         if (v)
             v->draw_seq = 0;
         if (c->desktop) {
@@ -1650,6 +1985,14 @@ static void detach(room *r, client *c, n2t_surface *f, bool destroying)
         }
         if (!destroying)
             update_visibility(r, v->surface);
+#ifdef __linux__
+        /* Bound late failure history per viewer to the last VIDEO_SLOTS destroyed video streams. */
+        if (destroying && !c->desktop && v->video_sent.sequence) {
+            unsigned i = c->next_retired++ % VIDEO_SLOTS;
+            c->retired_video[i].stream = v->stream;
+            c->retired_video[i].sent = v->video_sent;
+        }
+#endif
         reset_delivery(c, v);
         free(v);
     }
@@ -1828,6 +2171,9 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             supported |= N2T_CAP_PUBSUB;
         if (c->role == N2T_CLIENT_ROLE_VIEWER || c->role == N2T_CLIENT_ROLE_SPECTATOR) {
             supported |= N2T_CAP_REMOTE_REPLAY;
+            uint64_t base = N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE;
+            if (m.minor >= 2 && (m.caps & base) == base)
+                supported |= N2T_CAP_RGB8_REPLAY;
 #if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE)
             const uint64_t shm = N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
             if ((m.caps & (shm | N2T_CAP_REMOTE_REPLAY)) == shm &&
@@ -1875,6 +2221,10 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             }
         }
 #ifdef __linux__
+        uint64_t video = N2T_CAP_H264 | N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE;
+        if (m.minor >= 2 && c->role == N2T_CLIENT_ROLE_VIEWER && (m.caps & video) == video &&
+            n2t_video_available())
+            supported |= N2T_CAP_H264;
         if (m.minor >= 2 && (m.caps & N2T_CAP_GPU_LINK) && (m.caps & supported & N2T_CAP_SHM) &&
             !(m.caps & N2T_CAP_REMOTE_REPLAY) && n2t_transport_same_user(c->transport) &&
             (!c->auth || (c->auth->grant.caps & N2T_CAP_GPU_LINK)) &&
@@ -5517,7 +5867,39 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
         return -EACCES;
     if (op >= N2T_OP_DESKTOP_OUTPUT_SIZE)
         return h.target_id || h.flags ? -EPROTO : desktop_request(c, op, p, len);
-    if (op == N2T_OP_GPU_LINK || op == N2T_OP_GPU_READY) return -EPROTO;
+    if (op == N2T_OP_GPU_LINK || op == N2T_OP_GPU_READY || op == N2T_OP_H264_FRAME)
+        return -EPROTO;
+#ifdef __linux__
+    if (op == N2T_OP_H264_FAILED) {
+        DECODE(h264_failed);
+        if (!(c->caps & N2T_CAP_H264) || h.flags || !m.sequence || !h.target_id)
+            return -EPROTO;
+        for (view *v = c->views; v; v = v->next) {
+            if (v->stream != h.target_id) continue;
+            n2t_h264_failed sent = v->video_sent;
+            if (sent.sequence != m.sequence || sent.width != m.width || sent.height != m.height ||
+                v->count != 1 || !stream_mode(c, v))
+                return -EPROTO;
+            v->video_sent.sequence = 0;
+            v->count = 0;
+            --c->in_flight;
+            if (v->video_failed) v->video_disabled = true;
+            v->video_failed = true;
+            backoff_video(c, v);
+            return 0;
+        }
+        for (unsigned i = 0; i < VIDEO_SLOTS; ++i) {
+            n2t_h264_failed sent = c->retired_video[i].sent;
+            if (c->retired_video[i].stream == h.target_id && sent.sequence == m.sequence &&
+                sent.width == m.width && sent.height == m.height) {
+                c->retired_video[i].stream = 0;
+                return 0;
+            }
+        }
+        /* Like ACK, feedback can race a desktop scene replacement. */
+        return c->desktop && h.target_id <= c->desktop->last_stream ? 0 : -EPROTO;
+    }
+#endif
     if (op == N2T_OP_SHM_RELEASE) {
         DECODE(shm_release);
         if (h.flags || !(c->caps & N2T_CAP_SHM_REPLAY) || !m.buffer_id)
@@ -6253,6 +6635,12 @@ n2t_server *n2t_server_create(const n2t_server_config *cfg)
     s->lock_fd = -1;
     s->list_bytes = 4; /* Length prefix of SESSION_LIST_REPLY. */
     s->cfg = *cfg;
+#ifdef __linux__
+    const char *overlap = getenv("N2T_VIDEO_OVERLAP");
+    if (overlap && !strcmp(overlap, "1")) s->video_overlap = OVERLAP_HALF;
+    else if (overlap && !strcmp(overlap, "adaptive")) s->video_overlap = OVERLAP_ADAPTIVE;
+    else if (overlap && !strcmp(overlap, "early")) s->video_overlap = OVERLAP_EARLY;
+#endif
     if (!s->cfg.max_sessions)
         s->cfg.max_sessions = 256;
     s->cfg.crypto_key_path = s->cfg.psk_hex = s->cfg.config_path = NULL;
@@ -6490,7 +6878,7 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
     s->shm_work = 0;
     timeout_ms = service_management(s, timeout_ms, false);
     refresh_desktops(s);
-    size_t count = 4 + (size_t)s->num_clients * 2 + s->num_sessions;
+    size_t count = 4 + VIDEO_SLOTS + (size_t)s->num_clients * 2 + s->num_sessions;
     if (count > s->poll_capacity) {
         size_t capacity = count * 2;
         struct pollfd *grown = realloc(s->pollfds, capacity * sizeof *grown);
@@ -6510,6 +6898,17 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
     }
     int64_t now = now_ms();
     for (client *c = s->clients; c; c = c->next) {
+#ifdef __linux__
+        if (s->encoders)
+            for (view *v = c->views; v; v = v->next) {
+                if (!v->encoder) continue;
+                int64_t left = video_deadline(v) - now;
+                if (v->encoding && !v->count && !v->replay_seq)
+                    fds[k++] = (struct pollfd){n2t_video_fd(v->encoder), POLLIN, 0};
+                if (timeout_ms < 0 || left < timeout_ms)
+                    timeout_ms = left > 0 ? (int)left : 0;
+            }
+#endif
         int rd = c->dead || c->closing ? -1 : n2t_transport_get_fd(c->transport);
         int wr = !c->dead && outbox(c)->len ? n2t_transport_get_write_fd(c->transport) : -1;
         /* Slot zero belongs to the wake pipe and denotes an inactive direction. */
@@ -6601,6 +7000,11 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
     /* A previously empty queue had no POLLOUT interest. Try its first
      * write immediately, but wait for readiness on existing backlogs. */
     for (client *c = s->clients; c; c = c->next) {
+#ifdef __linux__
+        if (s->encoders)
+            for (view *v = c->views; v; v = v->next)
+                if (v->encoder) service_video(c, v);
+#endif
         uint64_t written = c->written;
         c->can_refill = flush(c, !c->write_slot || (fds[c->write_slot].revents & POLLOUT));
         if (written != c->written || !outbox(c)->len)

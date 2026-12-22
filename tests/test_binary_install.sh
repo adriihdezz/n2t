@@ -137,3 +137,85 @@ mkdir "$root/private"
 chmod g+s "$root/private"
 [[ $("${host[@]}" XDG_CACHE_HOME="$root/private" "$launcher" --help) == "v3 n2t 1 --help" ]]
 echo 'PASS install under a private setgid cache directory'
+
+ln -s "$(command -v unzip)" "$root/bin/unzip"
+for timestamp in 200101010000 202001010000; do
+    touch -t "$timestamp" "$assets/$app" "$assets/$runtime"
+    before=$(stat -c %y "$assets/$app" "$assets/$runtime")
+    N2T_EMBED_BINARIES=1 N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/$timestamp"
+    [[ $(stat -c %y "$assets/$app" "$assets/$runtime") == "$before" ]]
+done
+(cd "$root/202001010000" && sha256sum -c ../200101010000/{n2t,n2t-source.zip}.sha256)
+for file in game-scene.h game-source.h remote-game.py test-production.py video-pairs.py debian-video.sh calibrate-video.py; do
+    unzip -p "$root/202001010000/n2t-source.zip" "n2t-source/tools/bench/$file" | cmp - "tools/bench/$file"
+done
+echo 'PASS reproducible embedded package and unchanged archive timestamps'
+: > "$root/requests"
+[[ $("${host[@]}" XDG_CACHE_HOME="$root/embedded" OFFLINE=1 "$root/202001010000/n2t" --help) == "v3 n2t 1 --help" ]]
+[[ ! -s $root/requests ]]
+echo 'PASS embedded app and runtime on a cold offline cache'
+
+# Plain GNU packages also inherit newer requirements from bundled libraries.
+for floor in 2.35 2.43; do
+    echo "$floor" > "$root/app/min-glibc"
+    cp "$root/app/min-glibc" "$root/runtime/"
+    archive "$app" app
+    archive "$runtime" runtime
+    N2T_EMBED_BINARIES=1 N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/$floor"
+    launcher=$root/$floor/n2t
+    if [[ $floor == 2.35 ]]; then
+        fallback GLIBC=2.38
+        floor=2.39
+    else
+        fallback GLIBC=2.42
+    fi
+    [[ $("${host[@]}" GLIBC="$floor" "$launcher" --help) == "v3 n2t 1 --help" ]]
+done
+echo 'PASS plain glibc selection and target baseline'
+
+# A private video build can require newer glibc even on the same target.
+reject_video() {
+    archive "$app" app
+    archive "$runtime" runtime
+    if N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/crossed" 2>"$root/error"; then exit 1; fi
+    grep -q "$1" "$root/error"
+}
+mkdir "$root/app/plugins" "$root/runtime/video"
+for lib in libavcodec libavutil libswscale; do
+    echo stub > "$root/runtime/video/$lib.so.1"
+done
+reject_video 'Incomplete video helpers'
+cp "$root/app/n2t" "$root/app/plugins/n2t-video"
+reject_video 'Incomplete video helpers'
+mv "$root/app/plugins/n2t-video" "$root/app/n2t-video"
+reject_video 'Incomplete video helpers'
+ln -s ../n2t-video "$root/app/plugins/n2t-video"
+reject_video 'Invalid video helper'
+unlink "$root/app/plugins/n2t-video"
+cp "$root/app/n2t" "$root/app/plugins/n2t-video"
+chmod -x "$root/app/n2t-video"
+reject_video 'Invalid video helper'
+chmod +x "$root/app/n2t-video"
+mv "$root/runtime/video" "$root/libs"
+reject_video 'Missing video library'
+mkdir "$root/runtime/video"
+reject_video 'Missing video library'
+for lib in libavcodec libavutil libswscale; do
+    reject_video "Missing video library $lib"
+    mv "$root/libs/$lib.so.1" "$root/runtime/video/"
+done
+echo 2.44 > "$root/app/min-glibc"
+cp "$root/app/min-glibc" "$root/runtime/"
+archive "$app" app
+archive "$runtime" runtime
+N2T_BINARY_TAG=v4 N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/video"
+launcher=$root/video/n2t
+fallback GLIBC=2.39
+fallback GLIBC=2.43
+[[ ! -s $root/requests ]]
+[[ $("${host[@]}" GLIBC=2.44 "$launcher" --help) == "v3 n2t 1 --help" ]]
+echo 2.39 > "$root/runtime/min-glibc"
+archive "$runtime" runtime
+if N2T_BINARY_DIR="$assets" tools/dist.sh package "$root/mixed" 2>"$root/error"; then exit 1; fi
+grep -q 'Invalid glibc ABI metadata' "$root/error"
+echo 'PASS video ABI selection and mismatched archive rejection'

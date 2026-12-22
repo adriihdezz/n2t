@@ -7,13 +7,14 @@ umask 022
 cd "$(dirname "$0")/.."
 # Select inputs without recursing into local state.
 inputs=(
-    .gitignore LICENSE Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,product,research}.md
+    .gitignore LICENSE Makefile README.md CONTRIBUTING.md docs/{expected-behavior,guide,pipelines,product,remote-game-benchmark,remote-game-streaming,research}.md
     examples/{demo,layout}/*.[ch] examples/{demo,layout}/*.n2t.json examples/demo/demo_lua.lua
     examples/external-{app,picker,viewer}/README.md
     examples/external-{app/n2t-counter,picker/n2t-alt-picker,viewer/n2t-alt-viewer}
     plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
     contrib/{foot,nvim-yank,tmux}.lua
+    video/{main.c,README.md}
     {gui,gui/wasm,libn2t,server}/*.{c,h}
     plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,web,wl}/*.[ch]
     plugins/connect/*.[ch] plugins/connect/connect.mk
@@ -24,7 +25,8 @@ inputs=(
     tests/*.{c,h,lua,qml,sh} tests/native/*.{cpp,hpp,mk,sh}
     tools/{dist.sh,binary-launch.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
     tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
-    tools/cli/n2t_config.lua tools/bench/*.{c,lua,md,mk,patch,sh}
+    tools/cli/n2t_config.lua tools/bench/*.{c,h,lua,md,mk,patch,sh}
+    tools/bench/{calibrate-video,test-calibrate-video,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
     tools/{bench,cli}/native/*.{c,cpp,hpp,mk} tools/cli/native/*.h
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}
     thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE}
@@ -178,11 +180,23 @@ detect_platform() {
 }
 EOF
         binaries=${N2T_BINARY_DIR:-}
+        embed=${N2T_EMBED_BINARIES:-0}
+        if [[ $embed == 1 ]]; then
+            : "${binaries:?N2T_EMBED_BINARIES requires N2T_BINARY_DIR}"
+            if [[ $archive == "$name.zip" ]]; then
+                cp "$archive" payload.zip
+                archive=payload.zip
+            fi
+        fi
         if [[ -n $binaries ]]; then
             tag=${N2T_BINARY_TAG:-nightly}
             [[ $binaries == /* && -d $binaries && $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
                 { echo "Invalid binary directory or release tag" >&2; exit 1; }
-            echo "binary_url=https://github.com/hugoocoto/n2t/releases/download/$tag" >> n2t
+            if [[ $embed == 1 ]]; then
+                echo 'binary_url=embedded' >> n2t
+            else
+                echo "binary_url=https://github.com/hugoocoto/n2t/releases/download/$tag" >> n2t
+            fi
             echo 'detect_platform
 app_sha=
 case "$id" in' >> n2t
@@ -193,11 +207,45 @@ case "$id" in' >> n2t
                 [[ -e $app || -e $runtime ]] || continue
                 [[ -f $app && -s $app && -f $runtime && -s $runtime ]] ||
                     { echo "Incomplete binary pair for $id" >&2; exit 1; }
+                if [[ $embed == 1 ]]; then
+                    install -m 644 "$app" "$runtime" .
+                    app=${app##*/}
+                    runtime=${runtime##*/}
+                    touch -t 198001010000 "$app" "$runtime"
+                    zip -qX0j -MM "$archive" "$app" "$runtime"
+                fi
                 app_sha=$(sha256sum < "$app")
                 runtime_sha=$(sha256sum < "$runtime")
                 min_libc=2.41
                 [[ $id != linux-x86_64-gnu ]] || min_libc=2.39
                 [[ $id != *-musl ]] || min_libc=1.2.6
+                app_files=$(tar -tzf "$app")
+                runtime_files=$(tar -tzf "$runtime")
+                video=0
+                if grep -Eq '(^|/)n2t-video(/|$)' <<< "$app_files" ||
+                   grep -Eq '^video(/|$)' <<< "$runtime_files"; then
+                    video=1
+                    helpers=$(tar --numeric-owner -tvzf "$app" | awk '
+                        $6 ~ /(^|\/)n2t-video(\/|$)/ {
+                            if (NF != 6 || $1 !~ /^-..x/ || !$3) exit 1
+                            print $6
+                        }' | sort) || { echo "Invalid video helper for $id" >&2; exit 1; }
+                    [[ $helpers == $'n2t-video\nplugins/n2t-video' ]] ||
+                        { echo "Incomplete video helpers for $id" >&2; exit 1; }
+                    libraries=$(tar --numeric-owner -tvzf "$runtime" | awk '
+                        NF == 6 && $1 ~ /^-/ && $3 > 0 {print $6}')
+                    for lib in libavcodec libavutil libswscale; do
+                        grep -Eq "^video/$lib[.]so[.][0-9]+([.][0-9]+)*$" <<< "$libraries" ||
+                            { echo "Missing video library $lib for $id" >&2; exit 1; }
+                    done
+                fi
+                if (( video )) || grep -qx min-glibc <<< "$app_files" || grep -qx min-glibc <<< "$runtime_files"; then
+                    floor=$(tar -xOzf "$app" min-glibc)
+                    [[ $id == *-gnu && $floor =~ ^2\.[1-9][0-9]{0,2}$ &&
+                       $floor == "$(tar -xOzf "$runtime" min-glibc)" ]] ||
+                        { echo "Invalid glibc ABI metadata for $id" >&2; exit 1; }
+                    if (( ${floor#2.} > ${min_libc#2.} )); then min_libc=$floor; fi
+                fi
                 printf '    %s) app_sha=%s; runtime_sha=%s; min_libc=%s ;;\n' \
                     "$id" "${app_sha%% *}" "${runtime_sha%% *}" "$min_libc" >> n2t
                 found=1

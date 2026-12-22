@@ -327,7 +327,8 @@ static int app(const char *mode) {
     wl_surface_commit(surface);
     assert(wl_display_roundtrip(d) >= 0 && configured);
     int fd = memfd_create("pixels", MFD_CLOEXEC);
-    size_t size = stall ? width * 512 * 4 : 64 * 48 * 4, pool_size = size * (version == 6 ? 4 : 1);
+    int stride = !strcmp(mode, "small") ? 65 : 64;
+    size_t size = stall ? width * 512 * 4 : stride * 48 * 4, pool_size = size * (version == 6 ? 4 : 1);
     assert(fd >= 0 && !ftruncate(fd, pool_size));
     uint32_t *pixels = mmap(NULL, pool_size, PROT_WRITE, MAP_SHARED, fd, 0);
     assert(pixels != MAP_FAILED);
@@ -376,9 +377,10 @@ static int app(const char *mode) {
         assert(iface == &wl_surface_interface);
         goto done;
     }
-    struct wl_buffer *buffer = keep(wl_shm_pool_create_buffer(pool, 0, 64, 48, 256, WL_SHM_FORMAT_XRGB8888));
+    struct wl_buffer *buffer = keep(wl_shm_pool_create_buffer(pool, 0, 64, 48, stride * 4, WL_SHM_FORMAT_XRGB8888));
     if (!strcmp(mode, "small")) {
-        for (int i = 0; i < 64 * 48; i++) pixels[i] = i;
+        for (int y = 0; y < 48; y++)
+            for (int x = 0; x < 64; x++) pixels[y * stride + x] = y * 64 + x;
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_damage_buffer(surface, 0, 0, 64, 48);
         wl_surface_commit(surface);
@@ -439,6 +441,8 @@ static int app(const char *mode) {
         send_selection(d, device);
         assert(held_fd >= 0);
         assert(repaint(d, buffer, pixels, 0x00ff00) >= 16);
+        struct wl_buffer *alpha = keep(wl_shm_pool_create_buffer(pool, 0, 64, 48, 256, WL_SHM_FORMAT_ARGB8888));
+        repaint(d, alpha, pixels, 0x80402010);
         while (key) assert(wl_display_dispatch(d) >= 0);
         expect_cancelled_copy();
         xdg_toplevel_set_title(top, "background");
@@ -456,7 +460,8 @@ static int app(const char *mode) {
         wl_subsurface_set_position(child_role, 2, 3);
         wl_subsurface_set_desync(keep(wl_subcompositor_get_subsurface(subs, leaf, child)));
         pixels[0] = 0x00ff00;
-        pixels[1] = 0xffff0000;
+        pixels[1] = 0x80800000;
+        pixels[2] = 0x00ffff;
         wl_surface_attach(leaf, green, 0, 0);
         wl_surface_damage(leaf, 0, 0, 1, 1);
         wl_surface_commit(leaf);
@@ -861,6 +866,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
     if (!strcmp(mode, "shm") || !strcmp(mode, "software")) {
         expect_pixel("\xff\x00\x00\xff");
         expect_pixel("\x00\xff\x00\xff");
+        expect_pixel("\x40\x20\x10\x80");
         assert(!n2t_client_send_focus(viewer, id, false));
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_RELEASE}));
         title("background");
@@ -873,7 +879,7 @@ static void exercise(const char *self, const char *codec, const char *mode, cons
         assert(!n2t_client_send_key(viewer, id, &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
         if (!strcmp(mode, "software")) {
             expect_pixel("\x00\xff\x00\xff");
-            expect_pixel("\xff\x00\x00\xff");
+            expect_pixel("\x80\x7f\x7f\xff");
         }
     }
     b = next(N2T_OP_RASTER_TILE);

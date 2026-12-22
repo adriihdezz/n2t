@@ -52,6 +52,8 @@ pub const Cap = enum(u64) {
     GPU_LINK = 16777216,
     GPU_REPAIR = 33554432,
     SCROLL_GESTURES = 67108864,
+    H264 = 134217728,
+    RGB8_REPLAY = 268435456,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -211,6 +213,8 @@ pub const Opcode = enum(u16) {
     GPU_LINK = 520,
     GPU_READY = 521,
     GPU_RETIRED = 522,
+    H264_FRAME = 523,
+    H264_FAILED = 524,
     KEY_EVENT = 769,
     TEXT_INPUT = 770,
     POINTER_EVENT = 771,
@@ -555,6 +559,22 @@ pub const GpuReady = struct {
 pub const GpuRetired = struct {
     link_id: u32,
     pub const opcode = Opcode.GPU_RETIRED;
+};
+
+pub const H264Frame = struct {
+    sequence: u64,
+    base_sequence: u64,
+    width: u32,
+    height: u32,
+    packet: []const u8,
+    pub const opcode = Opcode.H264_FRAME;
+};
+
+pub const H264Failed = struct {
+    sequence: u64,
+    width: u32,
+    height: u32,
+    pub const opcode = Opcode.H264_FAILED;
 };
 
 pub const KeyEvent = struct {
@@ -1179,6 +1199,8 @@ test "wire round trips" {
     try roundTrip(GpuLink{ .link_id = 1 });
     try roundTrip(GpuReady{ .link_id = 1 });
     try roundTrip(GpuRetired{ .link_id = 1 });
+    try roundTrip(H264Frame{ .sequence = 1, .base_sequence = 1, .width = 1, .height = 1, .packet = "test" });
+    try roundTrip(H264Failed{ .sequence = 1, .width = 1, .height = 1 });
     try roundTrip(KeyEvent{ .hid_usage = 1, .modifiers = 1, .action = 1 });
     try roundTrip(TextInput{ .text = "test" });
     try roundTrip(PointerEvent{ .x = 1.5, .y = 1.5, .button = 1, .action = 1, .modifiers = 1 });

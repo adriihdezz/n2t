@@ -87,10 +87,28 @@ static int copy_fd = -1, paste_fd = -1;
 static uint8_t *copy_data, *paste_data;
 static size_t copied, remaining, written;
 
-static uint32_t now(void) {
+static bool queued_input, trace_input;
+static unsigned long long dispatch_ns, damage_ns;
+
+static unsigned long long now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000u + t.tv_nsec / 1000000;
+    return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+static uint32_t now(void) { return now_ns() / 1000000; }
+
+static void queue_input(void) {
+    if (trace_input && !queued_input) dispatch_ns = now_ns();
+    queued_input = true;
+}
+
+static void flush_clients(bool before_render) {
+    wl_display_flush_clients(display);
+    if (trace_input && queued_input)
+        fprintf(stderr, "n2t-wl-input dispatch_ns=%llu flush_ns=%llu before_render=%d\n",
+                dispatch_ns, now_ns(), before_render);
+    queued_input = false;
 }
 
 static uint32_t serial(void) { return wl_display_next_serial(display); }
@@ -119,8 +137,10 @@ static void move_list(struct wl_list *to, struct wl_list *from) {
 
 static void end_pinch(bool cancelled) {
     Resource *r;
-    wl_resource_for_each(r, &active_pinches)
+    wl_resource_for_each(r, &active_pinches) {
+        queue_input();
         zwp_pointer_gesture_pinch_v1_send_end(r, serial(), now(), cancelled);
+    }
     move_list(&pinches, &active_pinches);
     pinch_fallback = false;
 }
@@ -191,6 +211,7 @@ static void key(n2t_key_event k) {
     Resource *r;
     wl_resource_for_each(r, &keyboards) if (owns(r, focus)) {
         wl_keyboard_send_modifiers(r, serial(), mask, 0, 0, 0);
+        queue_input();
         wl_keyboard_send_key(r, serial(), now(), code - 8, k.action);
         if (focused) input_pending = true;
     }
@@ -221,6 +242,7 @@ static bool handle_gesture(n2t_scroll_event w) {
         wl_resource_for_each_safe(r, next, &pinches) if (data(r) && owns(r, hover)) {
             wl_list_remove(wl_resource_get_link(r));
             wl_list_insert(&active_pinches, wl_resource_get_link(r));
+            queue_input();
             zwp_pointer_gesture_pinch_v1_send_begin(r, serial(), now(), hover->wl, 2);
         }
         pinch_fallback = hover && wl_list_empty(&active_pinches);
@@ -240,6 +262,7 @@ static bool handle_gesture(n2t_scroll_event w) {
             return true;
         }
         wl_resource_for_each(r, &active_pinches) {
+            queue_input();
             zwp_pointer_gesture_pinch_v1_send_update(r, now(), 0, 0, wl_fixed_from_double(pinch_scale), 0);
             if (focused) input_pending = true;
         }
@@ -263,6 +286,7 @@ static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
         Surface *parent = s;
         while (parent && parent != grab) parent = parent->parent;
         if (!parent) {
+            queue_input();
             xdg_popup_send_popup_done(grab->role);
             if (focused) input_pending = true;
             grab = NULL;
@@ -272,6 +296,7 @@ static void pointer(n2t_pointer_event p, n2t_scroll_event *wheel) {
     Resource *r;
     wl_resource_for_each(r, &pointers) {
         if (!owns(r, hover) && !owns(r, s)) continue;
+        if (!wheel || wheel->dx || wheel->dy || wl_resource_get_version(r) >= 5) queue_input();
         if (hover != s && owns(r, hover)) wl_pointer_send_leave(r, serial(), hover->wl);
         if (owns(r, s)) {
             if (wheel) {
@@ -545,7 +570,26 @@ static bool single_layer(struct wl_list *layers, pixman_box32_t b, Surface **onl
     return true;
 }
 
-static bool compose(pixman_box32_t b) {
+static Surface *covering_layer(pixman_box32_t b) {
+    Surface *s = NULL;
+    if (!single_layer(&roots, b, &s) || !s ||
+        s->x > b.x1 || s->y > b.y1 || s->x + s->w < b.x2 || s->y + s->h < b.y2 ||
+        !pixman_transform_is_identity(&s->transform) ||
+        pixman_image_get_width(s->image) != s->w || pixman_image_get_height(s->image) != s->h) return NULL;
+    return s;
+}
+
+static bool compose(pixman_box32_t b, Surface *cover) {
+    /* Keep the original translated source coordinates at the Pixman extent limit. */
+    if (cover && cover->w < 32767 && cover->h < 32767) {
+        if (!acquire_pixels(cover->image)) return false;
+        /* Previous paints may have installed a damage-relative transform. */
+        pixman_image_set_transform(cover->image, NULL);
+        pixman_image_composite32(PIXMAN_OP_SRC, cover->image, NULL, canvas,
+                                 b.x1 - cover->x, b.y1 - cover->y, 0, 0,
+                                 b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+        return true;
+    }
     pixman_image_fill_boxes(PIXMAN_OP_SRC, canvas, &(pixman_color_t){0}, 1, &b);
     Surface *s;
     wl_list_for_each(s, &roots, link) if (s->mapped && !paint(s, b)) return false;
@@ -596,12 +640,8 @@ static int render(void) {
     pixman_region32_intersect_rect(&dirty, &dirty, 0, 0, width, height);
     if (!pixman_region32_not_empty(&dirty)) return 0;
     pixman_box32_t b = *pixman_region32_extents(&dirty);
-    Surface *s = NULL;
-    bool direct = use_shm && single_layer(&roots, b, &s) && s &&
-                  s->x <= b.x1 && s->y <= b.y1 && s->x + s->w >= b.x2 && s->y + s->h >= b.y2 &&
-                  pixman_transform_is_identity(&s->transform) &&
-                  pixman_image_get_format(s->image) == PIXMAN_a8b8g8r8 &&
-                  pixman_image_get_width(s->image) == s->w && pixman_image_get_height(s->image) == s->h;
+    Surface *s = covering_layer(b);
+    bool direct = use_shm && s && pixman_image_get_format(s->image) == PIXMAN_a8b8g8r8;
 #ifdef N2T_WL_HAVE_DMABUF
     if (gpu_socket >= 0 && !restore_snapshot && sequence && direct && send_gpu_frame(s)) {
         early_frame = false;
@@ -611,11 +651,12 @@ static int render(void) {
     if (sent.sequence) close_gpu_link();
     if (restore_snapshot) {
         b = (pixman_box32_t){0, 0, width, height};
+        s = NULL;
         direct = false;
     }
 #endif
     int w = b.x2 - b.x1, h = b.y2 - b.y1;
-    if (!(direct ? acquire_pixels(s->image) : compose(b))) return RETRY_READ;
+    if (!(direct ? acquire_pixels(s->image) : compose(b, s))) return RETRY_READ;
 #ifdef N2T_WL_HAVE_DMABUF
     restore_snapshot = false;
 #endif
@@ -648,7 +689,7 @@ static int render(void) {
         }
         n2t_shm_destroy(&shared);
         use_shm = false;
-        if (direct) compose(b);
+        if (direct) compose(b, NULL);
     }
     raster.image = pixman_image_ref(canvas);
     raster.remaining = b;
@@ -709,6 +750,7 @@ static void apply(Surface *s, bool update) {
             /* Already queued damage and callback-only commits must stay paced. */
             pixman_box32_t bounds = {0, 0, width, height};
             if (input_pending && pixman_region32_contains_rectangle(&s->staged, &bounds) != PIXMAN_REGION_OUT) {
+                if (trace_input && !damage_ns) damage_ns = now_ns();
                 input_pending = false;
                 early_frame = true;
             }
@@ -1300,6 +1342,7 @@ static int receive(int timeout) {
                 cancel_gestures();
                 cancel_copy();
                 input_pending = early_frame = false;
+                damage_ns = 0;
             }
             configure_roots();
         })
@@ -1309,7 +1352,10 @@ static int receive(int timeout) {
                 early_frame = true;
             }
             hidden = throttle && !m.visible;
-            if (hidden) input_pending = early_frame = false;
+            if (hidden) {
+                input_pending = early_frame = false;
+                damage_ns = 0;
+            }
             configure_roots();
         })
         EVENT(RESIZE_EVENT, resize_event, resize(m.width, m.height))
@@ -1407,6 +1453,11 @@ static int loop(int signals, pid_t pid) {
         if (!delay) {
             /* Count composition toward the interval on regular frames. */
             bool paced = !raster.image && !early_frame && use_shm;
+            if (queued_input) flush_clients(true);
+            if (damage_ns && !raster.image) {
+                fprintf(stderr, "n2t-wl-input damage_ns=%llu render_ns=%llu\n", damage_ns, now_ns());
+                damage_ns = 0;
+            }
             if (paced) last = now();
             if (!raster.image && !suspended) move_list(&raster.callbacks, &ready);
             rc = raster.image ? send_tile() : render();
@@ -1445,7 +1496,7 @@ static int loop(int signals, pid_t pid) {
             delay = elapsed < GPU_RELEASE_MS ? GPU_RELEASE_MS - elapsed : 0;
         }
 #endif
-        wl_display_flush_clients(display);
+        flush_clients(false);
         if (poll(fds, sizeof fds / sizeof *fds, delay) < 0) {
             if (errno == EINTR) continue;
             return fatal("poll", -errno);
@@ -1575,6 +1626,8 @@ static int background_fps(const char *value) {
 }
 
 int main(int argc, char **argv) {
+    const char *stages = getenv("N2T_VIDEO_STAGES");
+    trace_input = stages && !strcmp(stages, "1");
     const char *background = getenv("N2T_BACKGROUND_FPS");
     const char *url = "unix://";
     uint64_t caps = N2T_CAP_SCROLL_GESTURES | N2T_CAP_VISIBILITY | N2T_CAP_SHARING | N2T_CAP_RASTER_TILE |
