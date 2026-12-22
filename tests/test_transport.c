@@ -508,6 +508,10 @@ static void test_refused(void)
         return;
     }
     CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+#ifdef __APPLE__
+    /* macOS can time out on a bound, non-listening port. */
+    CHECK(close(fd) == 0);
+#endif
     n2t_transport *t = n2t_transport_tcp_connect("127.0.0.1", ntohs(addr.sin_port));
     CHECK(t);
     wait_ready(n2t_transport_get_write_fd(t), POLLOUT);
@@ -515,7 +519,9 @@ static void test_refused(void)
     CHECK(n2t_transport_finish_connect(t) == -ECONNREFUSED);
     CHECK(n2t_transport_write(t, "x", 1) == -ECONNREFUSED);
     n2t_transport_destroy(t);
+#ifndef __APPLE__
     CHECK(close(fd) == 0);
+#endif
 }
 
 /* Re-exec this test as ssh in a private PATH, without network or credentials. */
