@@ -226,7 +226,7 @@ struct client {
     n2t_client_transport_kind kind;
     n2t_crypto crypto;
     n2t_buf input, output, plain;
-    bool deferred, can_refill;
+    bool deferred, can_refill, trace_video;
     uint32_t video_stream, last_preview, retry_stream, prefix_stream;
 #ifdef __linux__
     struct {
@@ -1490,9 +1490,18 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
         return;
 #ifdef __linux__
     if ((c->caps & N2T_CAP_H264) && !v->video_disabled && delta) {
-        if ((updates & UPDATE_RASTER) && video_writer(c, v) && broad_motion(f, delta)) {
-            if (video_pressure(c, v) && !v->repair && !c->desktop_pending &&
-                !surface_record(v->room, f)->gpu_wait) {
+        bool writer = (updates & UPDATE_RASTER) && video_writer(c, v);
+        bool broad = writer && broad_motion(f, delta);
+        bool pressure = broad && video_pressure(c, v);
+        bool prepare = pressure && !v->repair && !c->desktop_pending &&
+                       !surface_record(v->room, f)->gpu_wait;
+        if (c->trace_video)
+            fprintf(stderr, "n2t-select stream=%u seq=%llu writer=%d broad=%d motion=%u "
+                    "blocked=%u pressure=%d prepare=%d encoder=%d\n",
+                    v->stream, (unsigned long long)f->committed_seq, writer, broad,
+                    broad ? v->motion : 0, broad ? v->blocked : 0, pressure, prepare, !!v->encoder);
+        if (broad) {
+            if (prepare) {
                 prepare_video(c, v);
                 if (v->encoder && begin_video(c, v)) return;
             }
@@ -2256,6 +2265,12 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             minor = m.minor;
         n2t_hello_ack ack = {N2T_MAGIC_U32, N2T_VERSION_MAJOR, minor, c->caps, c->role, c->id};
         SEND(c, HELLO_ACK, 0, hello_ack, &ack);
+#ifdef __linux__
+        c->trace_video = c->role == N2T_CLIENT_ROLE_VIEWER && n2t_video_trace_enabled();
+        if (c->trace_video)
+            fprintf(stderr, "n2t-select server offered=%d accepted=%d\n",
+                    !!(m.caps & N2T_CAP_H264), !!(c->caps & N2T_CAP_H264));
+#endif
         n2t_capabilities caps = {c->caps, s->cfg.max_payload_len};
         SEND(c, CAPABILITIES, 0, capabilities, &caps);
         return 0;
