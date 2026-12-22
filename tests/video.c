@@ -11,8 +11,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+#ifdef N2T_VIDEO_NO_CLOSE_RANGE
+static int deny_proc;
+int __real_open(const char *, int, ...);
+int __wrap_open(const char *path, int flags, ...)
+{
+    if (deny_proc && !strcmp(path, "/proc/self/fd")) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_open(path, flags);
+}
+#endif
 
 static pthread_t caller;
 pid_t __real_waitpid(pid_t, int *, int);
@@ -72,19 +86,26 @@ int main(int argc, char **argv)
     const char *base = strrchr(argv[0], '/');
     if (base && !strcmp(base, "/n2t-video")) {
         if (getenv("N2T_VIDEO_DECODER") || getenv("VIDEO_TEST_SENTINEL") ||
-            fcntl(99, F_GETFD) >= 0 || fcntl(512, F_GETFD) >= 0 || fcntl(5, F_GETFD) >= 0) return 2;
+            fcntl(48, F_GETFD) >= 0 || fcntl(5, F_GETFD) >= 0) return 2;
         if (access("hang", F_OK)) raise(SIGSEGV);
         unsigned job[6];
         struct pollfd fd = {3, POLLIN, 0};
         if (poll(&fd, 1, 1000) != 1 || read(3, job, sizeof(job)) != sizeof(job)) return 3;
         if (job[0] == 64) {
-            /* Legacy RGBA leaves the hint intact. Other replies are malformed. */
+            /* Legacy RGBA leaves the hint intact. Heights 66 through 72 exercise malformed replies. */
             unsigned size = job[0] * job[1] * 4;
             if (job[1] != 64) {
-                unsigned char tag = job[1] == 66 ? (VIDEO_REPLY | N2T_VIDEO_NV12) :
-                                    job[1] == 68 ? (VIDEO_REPLY | N2T_VIDEO_IYUV) :
-                                    job[1] == 70 ? (VIDEO_REPLY | VIDEO_FORMATS) :
-                                    (VIDEO_REPLY | N2T_VIDEO_IYUV | 0x10);
+                unsigned char request;
+                if (pread(4, &request, 1, VIDEO_BACKEND_OFFSET) != 1 ||
+                    request != (VIDEO_REQUEST | N2T_VIDEO_IYUV)) return 4;
+                /* Fixed bytes check the private ABI independently of the client's masks. */
+                static const unsigned char replies[] = {
+                    0x41, 0x42, 0x43, 0x52, /* unrequested, wrong size, both formats, unknown bit */
+                    0x42, 0x46, 0x4a, 0x4e, /* IYUV in colorspace order */
+                };
+                unsigned index = (job[1] - 66) / 2;
+                if (index >= sizeof replies) return 4;
+                unsigned char tag = replies[index];
                 if (pwrite(4, &tag, 1, VIDEO_HINT_OFFSET) != 1) return 4;
                 if (job[1] != 68) size = size / 8 * 3;
             }
@@ -233,14 +254,34 @@ int main(int argc, char **argv)
         assert(n2t_video_decode(v, 128, 96, rgba, "bad", 3) < 0 || finish(v, &out, &len) == -1);
         assert(n2t_video_fd(v) == -1);
         assert(!unlink("n2t-video") && !link("check", "n2t-video"));
-        assert(dup2(0, 99) == 99 && dup2(0, 512) == 512 && !setenv("VIDEO_TEST_SENTINEL", "1", 1));
+
         assert(!close(creat("hang", 0600)));
-        for (unsigned h = 64; h <= 72; h += 2) {
+        struct rlimit limit;
+        assert(!getrlimit(RLIMIT_NOFILE, &limit));
+        struct rlimit lowered = {48, limit.rlim_max};
+#ifdef N2T_VIDEO_NO_CLOSE_RANGE
+        int high = fcntl(0, F_DUPFD, 49);
+        assert(high >= 49 && !setrlimit(RLIMIT_NOFILE, &lowered));
+        /* The mock would reply successfully if the child ran with the leaked fd. */
+        deny_proc = 1;
+        assert(!n2t_video_reset(v));
+        assert(n2t_video_decode(v, 64, 64, rgba, "x", 1) < 0 || finish(v, &out, &len) == -1);
+        deny_proc = 0;
+        assert(!setrlimit(RLIMIT_NOFILE, &limit));
+        close(high);
+#endif
+        assert(dup2(0, 48) == 48 && !setenv("VIDEO_TEST_SENTINEL", "1", 1));
+        assert(!setrlimit(RLIMIT_NOFILE, &lowered));
+        for (unsigned h = 64; h <= 80; h += 2) {
             assert(!n2t_video_reset(v));
             assert(!n2t_video_decode_upload(v, 64, h, N2T_VIDEO_IYUV, "x", 1, 0));
             if (h == 64) {
                 assert(finish(v, &out, &len) == 1 && len == 64 * 64 * 4);
                 assert(!n2t_video_upload_format(v));
+            } else if (h >= 74) {
+                assert(finish(v, &out, &len) == 1 && len == 64 * h * 3 / 2);
+                assert(n2t_video_upload_format(v) == N2T_VIDEO_IYUV);
+                assert(n2t_video_upload_colorspace(v) == (h - 74) / 2);
             } else assert(finish(v, &out, &len) == -1 && n2t_video_fd(v) == -1);
         }
         /* Leave a valid reply queued while the other helper times out. */
@@ -259,8 +300,8 @@ int main(int argc, char **argv)
         assert(n2t_video_finish(queued, &out, &len) == -1 && n2t_video_fd(queued) == -1);
         assert(n2t_video_backend(queued) == UNKNOWN);
         n2t_video_stop(queued);
-        close(99);
-        close(512);
+        close(48);
+        assert(!setrlimit(RLIMIT_NOFILE, &limit));
     }
     n2t_video_stop(v);
     /* Observe without collecting a zombie on behalf of the library. */

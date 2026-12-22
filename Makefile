@@ -587,7 +587,7 @@ test-video-gop: $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/n2t-video
 
 $(BUILD_DIR)/video-test/check-fallback: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
 	mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_NO_CLOSE_RANGE -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid -o $@
+	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_NO_CLOSE_RANGE -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid,--wrap=open -o $@
 
 test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video $(TEST_DIR)/test_server $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video_color.c -o $(BUILD_DIR)/video-test/color $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))

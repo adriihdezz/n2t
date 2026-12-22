@@ -140,6 +140,7 @@ int main(int argc, char **argv)
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;
     SDL_Texture *texture = NULL;
+    unsigned colorspace = 0;
     unsigned formats = 0, format = 0;
     Uint64 upload[frames], present[frames], pipeline[frames];
     if (render) {
@@ -189,10 +190,12 @@ int main(int argc, char **argv)
             require(actual == format && (!format || (formats & format)) &&
                     len == (format ? W * H * 3 / 2 : raw) && d >= NVIDIA && d <= SOFTWARE, "decoder result");
             if (render) {
-                if (!i) {
+                if (!texture || colorspace != n2t_video_upload_colorspace(dec)) {
+                    colorspace = n2t_video_upload_colorspace(dec);
+                    SDL_DestroyTexture(texture);
                     SDL_PixelFormat pix = n2t_gui_video_format(format);
                     texture = format
-                        ? n2t_gui_video_texture(renderer, pix, n2t_gui_video_colorspace(n2t_video_upload_colorspace(dec)), W, H)
+                        ? n2t_gui_video_texture(renderer, pix, n2t_gui_video_colorspace(colorspace), W, H)
                         : SDL_CreateTexture(renderer, pix, SDL_TEXTUREACCESS_STREAMING, W, H);
                     check(texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE));
                     printf("renderer=%s formats=%u output=%s\n", SDL_GetRendererName(renderer), formats,

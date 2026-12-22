@@ -172,12 +172,8 @@ static int cloexec_from_six(void)
         return 0;
     }
 #endif
-    long max = sysconf(_SC_OPEN_MAX);
-    if (max < 0 || max > 1048576) return -1;
-    for (int fd = 6; fd < max; ++fd)
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF)
-            return -1;
-    return 0;
+    /* A lowered RLIMIT_NOFILE can leave open descriptors above the current limit. */
+    return -1;
 }
 
 int n2t_video_reset(n2t_video *v)

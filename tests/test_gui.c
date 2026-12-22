@@ -195,6 +195,7 @@ static int desktop_copy(n2t_client *client, const n2t_desktop_input *input)
     return 0;
 }
 
+static bool minimized;
 static int output_override, output_w, output_h;
 static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
 {
@@ -215,6 +216,7 @@ static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
 #define SDL_HasClipboardText() has_text
 #define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
 #define SDL_Delay record_delay
+#define SDL_GetWindowFlags(w) (minimized ? SDL_WINDOW_MINIMIZED : SDL_GetWindowFlags(w))
 #define SDL_GetRenderOutputSize viewer_output_size
 #define n2t_client_step viewer_step
 #define n2t_client_poll_frame viewer_poll
@@ -225,6 +227,7 @@ static bool viewer_output_size(SDL_Renderer *sdl, int *w, int *h)
 #undef main
 #undef n2t_client_poll_frame
 #undef n2t_client_step
+#undef SDL_GetWindowFlags
 #undef SDL_GetRenderOutputSize
 #undef SDL_Delay
 #undef SDL_GetKeyboardFocus
@@ -3268,11 +3271,11 @@ static void test_video(SDL_Renderer *gpu)
 
     /* Minimized or collapsed windows must acknowledge valid video frames instead of
      * reporting H264_FAILED, while a genuine output query error still fails. */
-    for (int step = 0; step < 3; ++step) {
+    for (int step = 0; step < 4; ++step) {
         uint64_t seq = 10 + (uint64_t)step;
         uint64_t base = step ? seq - 1 : 0;
         for (size_t j = 0; j < sizeof rgba; j += 4) {
-            rgba[j] = step == 0 ? 0 : 255;
+            rgba[j] = step == 2 ? 255 : 0;
             rgba[j + 1] = 255;
             rgba[j + 2] = 0;
             rgba[j + 3] = 255;
@@ -3282,11 +3285,12 @@ static void test_video(SDL_Renderer *gpu)
         while (!(rc = n2t_video_finish(encoder, &packet, &bytes))) SDL_Delay(1);
         CHECK(rc == 1 && n2t_video_is_idr(encoder) == (step == 0));
         expected_video_base = base;
-        output_override = step == 2 ? -1 : 1;
+        output_override = step == 3 ? -1 : 1;
         output_w = step == 0 ? 0 : WIDTH;
-        output_h = step == 0 ? 0 : N2T_GUI_ORIGIN_HEIGHT;
-        a.stats.enabled = step < 2;
-        a.stats.start = SDL_GetTicksNS();
+        fail_present = minimized = step == 2;
+        output_h = minimized ? HEIGHT + N2T_GUI_ORIGIN_HEIGHT : step == 0 ? 0 : N2T_GUI_ORIGIN_HEIGHT;
+        a.stats.enabled = step < 3;
+        a.stats.sent = a.stats.start = SDL_GetTicksNS();
         a.stats.frames = 0;
         n2t_h264_frame m = {seq, base, WIDTH, HEIGHT, {packet, bytes}};
         int mlen = n2t_encode_h264_frame(buf, sizeof buf, &m);
@@ -3304,7 +3308,7 @@ static void test_video(SDL_Renderer *gpu)
         n2t_header rh;
         CHECK(n > 0 && n2t_decode_header(&rh, buf, n) == N2T_HEADER_SIZE && rh.target_id == ROOT);
         CHECK(n == N2T_HEADER_SIZE + rh.payload_len && !rh.flags);
-        if (step < 2) {
+        if (step < 3) {
             n2t_frame_ack ack;
             CHECK(rh.opcode == N2T_OP_FRAME_ACK &&
                   n2t_decode_frame_ack(&ack, buf + N2T_HEADER_SIZE, rh.payload_len) == 12);
@@ -3317,9 +3321,14 @@ static void test_video(SDL_Renderer *gpu)
             CHECK(fail.sequence == seq && fail.width == WIDTH && fail.height == HEIGHT);
             CHECK(!a.decoder && !a.decoder_stream);
         }
-        if (step == 1) {
+        if (minimized) {
+            CHECK(fail_present);
+            fail_present = minimized = false;
+            a.dirty = false;
+            CHECK(SDL_AppEvent(&a, &(SDL_Event){.type = SDL_EVENT_WINDOW_RESTORED}) == SDL_APP_CONTINUE && a.dirty);
             output_override = 0;
             a.stats.enabled = false;
+            CHECK(SDL_AppIterate(&a) == SDL_APP_CONTINUE && !a.dirty);
             shot = snapshot(a.renderer, a.sdl);
             uint32_t color = pixel(shot, WIDTH / 2, HEIGHT / 2);
             CHECK((color >> 24) > 230 && ((color >> 16) & 255) > 230 && ((color >> 8) & 255) < 25);

@@ -71,14 +71,14 @@ int main(void)
     assert(yuv_colorspace(&(AVFrame){.colorspace = AVCOL_SPC_BT709, .color_range = 99}) < 0);
     sws_freeContext(scale);
 
-    /* Tagged BT.709 streams must stay on the direct YUV upload path. */
-    const int ranges[] = {AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG};
-    const unsigned expected_cs[] = {N2T_VIDEO_BT709_LIMITED, N2T_VIDEO_BT709_FULL};
+    const unsigned colors[] = {N2T_VIDEO_BT601_LIMITED, N2T_VIDEO_BT709_LIMITED,
+                               N2T_VIDEO_BT601_FULL, N2T_VIDEO_BT709_FULL};
     uint8_t *map = calloc(1, VIDEO_CAPACITY);
     AVFrame *cpu = av_frame_alloc();
     AVPacket *pkt = av_packet_alloc();
     assert(map && cpu && pkt);
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof colors / sizeof *colors; ++i) {
+        unsigned cs = colors[i];
         struct session enc = {.backend = SOFTWARE}, dec = {.backend = SOFTWARE};
         struct video_job ej = {64, 64, N2T_PIXEL_FORMAT_RGBA8, 0, 64 * 64 * 4, 0};
         const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
@@ -93,8 +93,8 @@ int main(void)
         enc.ctx->refs = 1;
         enc.ctx->max_b_frames = 0;
         enc.ctx->pix_fmt = AV_PIX_FMT_YUV420P;
-        enc.ctx->colorspace = AVCOL_SPC_BT709;
-        enc.ctx->color_range = ranges[i];
+        enc.ctx->colorspace = cs & 1 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+        enc.ctx->color_range = cs & 2 ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         assert(av_opt_set(enc.ctx->priv_data, "preset", "ultrafast", 0) >= 0);
         assert(av_opt_set(enc.ctx->priv_data, "tune", "zerolatency", 0) >= 0);
         assert(av_opt_set(enc.ctx->priv_data, "x264-params", "scenecut=0:repeat-headers=1", 0) >= 0);
@@ -108,11 +108,12 @@ int main(void)
         struct video_job dj = {64, 64, N2T_PIXEL_FORMAT_RGBA8, 1, encoded, 0};
         assert(init(&dec, dj));
         map[VIDEO_BACKEND_OFFSET] = VIDEO_REQUEST | VIDEO_FORMATS;
+        map[VIDEO_HINT_OFFSET] = SOFTWARE;
         unsigned decoded = process(&dec, dj, map, cpu, NULL, pkt);
         av_frame_unref(cpu);
         av_packet_unref(pkt);
         assert(decoded == 64 * 64 * 3 / 2);
-        assert(map[VIDEO_HINT_OFFSET] == (VIDEO_REPLY | N2T_VIDEO_IYUV | (expected_cs[i] << VIDEO_COLORSPACE_SHIFT)));
+        assert(map[VIDEO_HINT_OFFSET] == (VIDEO_REPLY | N2T_VIDEO_IYUV | (cs << VIDEO_COLORSPACE_SHIFT)));
         clear(&enc);
         clear(&dec);
     }

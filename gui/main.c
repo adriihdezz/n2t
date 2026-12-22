@@ -163,7 +163,10 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
 static int present_size(app *a, int w, int h)
 {
     a->dirty = false;
-    if (w <= 0 || h <= 0) return 0;
+    if (w <= 0 || h <= 0 || (SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED)) {
+        a->stats.pending = false;
+        return 0;
+    }
     const char *status = a->root || (a->desktop && a->revision) ? NULL :
         !a->ready ? "Connecting..." :
         a->desktop ? "Waiting for a desktop..." :
@@ -412,7 +415,8 @@ static int finish_video(app *a)
                                                   n2t_video_backend_name(a->decoder))
                  : n2t_gui_renderer_commit_video(a->renderer, id, pixels, n2t_video_backend_name(a->decoder)))) {
         n2t_video_stage("uploaded", id, m.sequence);
-        bool visible = w > 0 && h > n2t_gui_origin_height(&a->origin);
+        bool visible = w > 0 && h > n2t_gui_origin_height(&a->origin) &&
+                       !(SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED);
         a->stats.pending = a->stats.enabled && visible;
         if (!present_size(a, w, h)) {
             if (visible) {
@@ -1036,7 +1040,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
             return SDL_APP_CONTINUE;
         }
     }
-    if (event->type == SDL_EVENT_WINDOW_EXPOSED) a->dirty = true;
+    if (event->type == SDL_EVENT_WINDOW_EXPOSED || event->type == SDL_EVENT_WINDOW_RESTORED) a->dirty = true;
 #ifndef __EMSCRIPTEN__
     if (a->hide_mouse) {
         bool hidden = !SDL_CursorVisible();
