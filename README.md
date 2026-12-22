@@ -37,6 +37,54 @@ You should see `hello` above the prompt. Run `./n2t` without arguments to browse
 
 [Display pipelines](docs/pipelines.md) · [Technical paper](https://github.com/hugoocoto/n2t/blob/main/docs/paper/n2t-paper.pdf) · [Protocol RFC](https://github.com/hugoocoto/n2t/blob/main/docs/rfc/n2t-protocol.pdf) · [Roadmap](https://github.com/hugoocoto/n2t/blob/main/ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
+## Remote commands
+
+Use `./n2t` for the downloaded launcher and `n2t` for an installation on your PATH. Replace `user@host` with your Linux SSH login. SSH must find `n2t` on the server’s noninteractive PATH. Termux can prompt for a password. `--host` needs noninteractive SSH authentication or an existing connection. See [SSH setup](docs/guide.md#ssh-connections-and-recovery).
+
+### Phone shell
+
+**Linux server** — start the server before connecting from your phone.
+
+```sh
+n2t server start
+```
+
+**Phone (Termux)** — follow the [Termux setup](docs/guide.md#termux-and-headless-hosts), then leave this running.
+
+```sh
+./n2t --headless --connect ssh://user@host --session phone
+```
+
+**Linux server (graphical desktop)** — open the shell running on your phone.
+
+```sh
+n2t attach phone
+```
+
+### Remote game
+
+**Linux game host** — install the Wayland plugin and SuperTuxKart, then launch the game without opening a local viewer. n2t starts the server automatically.
+
+```sh
+n2t wl --name game --detach supertuxkart
+```
+
+For another Wayland game, replace `supertuxkart` with its launch command. Put `--` before the command if it takes flags.
+
+**Linux viewer** — connect directly to the `game` session from your desktop.
+
+```sh
+n2t --host user@host attach game
+```
+
+To watch without sending input, use this instead.
+
+```sh
+n2t --host user@host attach game --read-only
+```
+
+To look up other session names, run `n2t --host user@host list`.
+
 ---
 
 Copyright (C) 2026 Hugo Coto Flórez. Licensed under [GNU GPLv3](LICENSE).
