@@ -1,5 +1,24 @@
 # n2t roadmap
 
+## Immediate priorities
+
+Keep the stabilization gates below in place. Start with diagnosis and tests during the freeze.
+
+### 1. Improve automatic remote H.264 selection
+
+Balatro on X11 negotiated H.264, but repeated `writer=1 broad=0` updates
+skipped the [pressure check](server/n2t_server.c). Report ineligible frames
+separately from eligible frames with too few changed samples.
+
+- [ ] Measure sustained smaller changes alongside blocked exact updates, queue depth and frame age. Switch to video when motion persists and exact delivery falls behind.
+- [ ] Add [selection tests](tests/test_server_pressure.c) for partial and full-screen motion on fast and constrained links. Replay Balatro over SSH and confirm [encode and presentation](docs/pipelines.md#optional-remote-h264). Keep text and static content exact and verify exact recovery after motion stops or the helper fails.
+
+### 2. Make plugins easy to install and build
+
+- [ ] Start with the [video helper](video/README.md). Bundle plugins by default where supported and cleared for distribution.
+- [ ] Otherwise, add a single command such as `n2t install <plugin>` (for example, `n2t install video`) to fetch a compatible artifact or build from bundled source without a checkout or manual cache copying.
+- [ ] Preserve installed plugins across upgrades. Test fresh installs and upgrades with a local viewer and remote SSH server, verifying helper discovery at both ends.
+
 ## Temporary feature freeze
 
 Managed Linux desktops now try GPU delivery for the standard Wayland bridge and a compatible local writer. Keep raster fallback, the `N2T_GPU_LINK=0` override and explicit opt-in for standalone peers. Prioritize recovery over further performance tuning.
@@ -39,7 +58,7 @@ The [22 December trials](docs/remote-game-streaming.md#what-the-current-h264-exp
 measured five-second windows before presentation. The [four RGB minute runs](docs/remote-game-benchmark.md#host-source-timing-and-four-rgb-minute-runs)
 measured after SDL presentation and reached 43.33–44.23 fps. Keep the timing modes separate.
 
-1. Fix source pacing first. Compare fixed 60 Hz input with live ticks, surface updates and bridge submissions over matching windows.
+1. Fix source pacing for the 60 fps target. Compare fixed 60 Hz input with live ticks, surface updates and bridge submissions over matching windows.
 2. Trace each frame through encode, credit, SSH, decode and present. Compare adaptive, early and [timed overlap](docs/remote-game-benchmark.md#timed-adaptive-wake). Sweep 1/2/3/4/6 credits on fixed replay and stop when frame age rises.
 3. Profile GPU copies and test direct capture and import with color, synchronization and fallback checks.
 4. Compare NVENC P1 and P4 at matched quality and traffic. Check encode tails, packet sizes, PSNR and pan fidelity.
