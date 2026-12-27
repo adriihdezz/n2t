@@ -29,10 +29,7 @@ static string default_cli_config()
 {
     return R"LUA(-- n2t CLI and desktop configuration
 -- Location: $XDG_CONFIG_HOME/n2t/cli.lua (default: ~/.config/n2t/cli.lua)
--- Live: local viewer font and hide_mouse, terminal theme and selection,
--- tabs, leader and mappings. Changing folder_roots or theme reopens the folder picker.
--- New sessions: timeout, persistence, background_fps, shell, cursor, scrollback, grid and copy_on_select.
--- Startup only: viewer and window size. SSH viewers keep their initial local appearance.
+-- local c = require("palette") -- optional, then use e.g. colors = { cursor = c.base05 }
 
 return {
     -- Command leader chord (set leader = false to disable).
@@ -42,7 +39,6 @@ return {
     -- Persist sessions started over SSH by default.
     remote_persistent = true,
     window = { width = 1280, height = 800 },
-    tabs = { position = "bottom", height = 32 }, -- minimum height in pixels
     background_fps = 2,
     -- Show installed .desktop applications in the picker.
     discover_desktop_apps = false,
@@ -57,22 +53,31 @@ return {
         "~",
     },
 
-    -- Terminal and native UI font/grid profile.
+    tabs = {
+        position = "bottom",
+        height = 32,
+        show_single = true,
+        indicator_height = 2, -- 0 hides the line
+        padding = 10,
+        colors = {},
+    },
     term = {
         -- font_path = "Iosevka NFM", -- file path or Fontconfig family name (e.g. "monospace")
         font_size = )LUA" + to_string(N2T_GUI_DEFAULT_FONT_SIZE) + R"LUA(, -- matches Foot's Iosevka NFM at 22 pt (96 DPI)
         -- shell = "/usr/bin/fish", -- defaults to $SHELL or /bin/sh
-        cursor_style = "block", -- block, bar or underline
+        padding = 0,
+        cursor_style = "block", -- block, beam or underline
         cursor_blink = false,
         copy_on_select = true,
         scrollback = 10000,
         -- selection = "d4be98/3c3836",
         hide_mouse = true,
+        colors = {},
     },
+    picker = { colors = {} },
+    gui = { colors = {} },
 
-    -- Base16 theme colors (#RRGGBB or #RRGGBBAA). Semantic slots (bg, fg, cursor,
-    -- border, accent, selection, status_bg, status_fg, tab_bg, tab_active,
-    -- tab_inactive, tab_fg, tab_pin) may also be set directly.
+    -- Shared Base16 colors. Override individual colors in each plugin above.
     theme = {
         base00 = "#141617",
         base01 = "#282828",
@@ -92,30 +97,10 @@ return {
         base0f = "#4b5f9b",
     },
 
-    -- Favorite Wayland/X11 apps (launch with `n2t <id>` or from the picker).
-    -- background_fps: 0 pauses frames when unfocused, 1..60 caps FPS (default 2),
-    -- false disables throttling (useful for music or live-monitoring apps).
     apps = {
         -- helium = { cmd = { "helium" }, reuse = true },
-        -- Use a separate profile to run Firefox inside and outside n2t simultaneously:
-        -- First create it with `firefox -CreateProfile n2t`.
-        -- firefox = {
-        --     name = "Firefox",
-        --     cmd = { "firefox", "--no-remote", "-P", "n2t" },
-        --     persistent = true,
-        --     width = 1280,
-        --     height = 720,
-        --     background_fps = 2,
-        -- },
-        -- spotify = {
-        --     name = "Spotify",
-        --     cmd = { "spotify" },
-        --     background_fps = false,
-        -- },
-        -- legacy_app = {
-        --     backend = "x11",
-        --     cmd = { "xeyes" },
-        -- },
+        -- Create a dedicated profile with `firefox -CreateProfile n2t` first.
+        -- firefox = { cmd = { "firefox", "--no-remote", "-P", "n2t" } },
     },
 
     -- Optional overrides:
@@ -158,9 +143,11 @@ J defaults()
                 app[field] = value == "true";
             else
                 app[field] = value;
-        } else if (key == "viewer" || key.rfind("theme.", 0) == 0 || key.rfind("desktop.", 0) == 0 ||
+        } else if (key == "picker.colors" || key == "gui.colors" || key == "viewer" ||
+                   key.rfind("theme.", 0) == 0 || key.rfind("desktop.", 0) == 0 ||
                    key.rfind("plugin_overrides.", 0) == 0 || key == "prefix" || key == "leader" ||
-                   key == "background_fps" || key.rfind("window.", 0) == 0 || key.rfind("tabs.", 0) == 0 ||
+                   key == "background_fps" || key.rfind("window.", 0) == 0 ||
+                   (key.rfind("tabs.", 0) == 0 && key != "tabs.show_single") ||
                    (key.rfind("term.", 0) == 0 && key != "term.hide_mouse" && key != "term.cursor_blink" &&
                     key != "term.copy_on_select"))
             cfg[key] = value;
@@ -217,7 +204,7 @@ J grid(const J &cfg)
     }
     return {};
 }
-string theme_env(const J &cfg)
+Env color_env(const J &cfg)
 {
     string result;
     for (auto &key : cfg.getMemberNames())
@@ -226,15 +213,20 @@ string theme_env(const J &cfg)
                 result += ',';
             result += key.substr(6) + "=" + cfg[key].asString();
         }
-    return result;
+    return {{"N2T_THEME", result},
+            {"N2T_GUI_COLORS", cfg["gui.colors"].asString()},
+            {"N2T_PICKER_COLORS", cfg["picker.colors"].asString()},
+            {"N2T_TABS_COLORS", cfg["tabs.colors"].asString()},
+            {"N2T_TERM_COLORS", cfg["term.colors"].asString()}};
 }
 void viewer_env(const J &cfg)
 {
-    auto theme = theme_env(cfg);
-    if (theme.empty())
-        unsetenv("N2T_THEME");
-    else
-        check(setenv("N2T_THEME", theme.c_str(), 1));
+    for (auto &[key, value] : color_env(cfg)) {
+        if (value.empty())
+            unsetenv(key.c_str());
+        else
+            check(setenv(key.c_str(), value.c_str(), 1));
+    }
     auto g = grid(cfg);
     auto put = [](string key, J v) {
         key = "N2T_TERM_" + key;

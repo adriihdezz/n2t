@@ -711,6 +711,7 @@ void app_env(Env &vars, const J &cfg, const string &program)
     if (program == "term") {
         if (cfg.isMember("term.shell"))
             vars["N2T_TERM_SHELL"] = str(cfg["term.shell"]);
+        vars["N2T_TERM_PADDING"] = cfg.get("term.padding", "0").asString();
         vars["N2T_TERM_CURSOR_STYLE"] = cfg.get("term.cursor_style", "block").asString();
         vars["N2T_TERM_CURSOR_BLINK"] = to_string(cfg.get("term.cursor_blink", false).asBool());
         vars["N2T_TERM_COPY_ON_SELECT"] = to_string(cfg.get("term.copy_on_select", true).asBool());

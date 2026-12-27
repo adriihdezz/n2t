@@ -8,7 +8,16 @@
 #include <stdint.h>
 #include <string.h>
 
-#define N2T_ORIGIN_RO_COLOR 0xA33B32FFu
+#include "n2t_theme.h"
+
+static inline uint32_t n2t_badge_fg(uint32_t fg, uint32_t bg)
+{
+    double back = n2t_luminance(bg) + 0.05, front = n2t_luminance(fg) + 0.05;
+    if ((fg & 255) == 255 && (front >= 4.5 * back || back >= 4.5 * front)) return fg;
+    uint32_t light = n2t_theme_gogh().tab_fg;
+    if (n2t_luminance(light) + 0.05 >= 4.5 * back) return light;
+    return back >= 4.5 * 0.05 ? 0x000000ffu : 0xffffffffu;
+}
 
 typedef enum { N2T_ORIGIN_UNKNOWN, N2T_ORIGIN_LOCAL, N2T_ORIGIN_REMOTE } n2t_origin_kind;
 

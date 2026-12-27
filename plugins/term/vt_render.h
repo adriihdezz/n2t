@@ -2,6 +2,7 @@
 #define N2T_VT_RENDER_H
 #include "vt_backend.h"
 
+void n2t_vt_set_origin(n2t_vt *vt, uint16_t x, uint16_t y);
 void n2t_vt_invalidate_images(n2t_vt *vt);
 
 /* A changed image plane returns 1. The caller owns any new RGBA pixels. */

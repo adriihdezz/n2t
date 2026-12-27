@@ -162,7 +162,7 @@ int serve(int);
 int destination(int);
 string config_path();
 J defaults();
-string theme_env(const J &);
+Env color_env(const J &);
 J grid(const J &);
 void viewer_env(const J &);
 struct Options {

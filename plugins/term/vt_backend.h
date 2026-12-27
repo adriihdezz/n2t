@@ -13,6 +13,12 @@ enum n2t_vt_shape {
     N2T_VT_BAR, N2T_VT_BLOCK, N2T_VT_UNDERLINE, N2T_VT_HOLLOW
 };
 
+static inline uint32_t n2t_vt_ansi(const n2t_theme *theme, unsigned index)
+{
+    static const uint8_t ansi[] = {3, 8, 11, 10, 13, 14, 12, 6};
+    return theme->base[ansi[index % 8]];
+}
+
 /* Zero-based coordinates. Operations return zero or negative errno.
  * Scrollback is in physical lines (page granularity), zero disables it.
  * An optional ANSI palette overrides the theme's colors.

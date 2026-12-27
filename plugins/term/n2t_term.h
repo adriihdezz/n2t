@@ -13,11 +13,13 @@ typedef struct {
     uint32_t scrollback, surface_id;
     uint32_t selection_fg, selection_bg; /* RGBA, zero keeps the theme overlay */
     bool no_copy_on_select; /* Zero-initialized options copy on release. */
+    uint32_t width, height; /* Surface pixels, or zero to request explicit cols/rows. */
 } n2t_term_opts;
 
 /* One event loop per instance. Create returns NULL with errno. */
 n2t_term *n2t_term_create(const n2t_term_opts *opts);
-void n2t_term_set_theme(n2t_term *t, const n2t_theme *theme, const char *selection);
+void n2t_term_set_theme(n2t_term *t, const n2t_theme *theme, const char *selection,
+                        const char *colors);
 bool n2t_term_parse_selection(const char *s, uint32_t *fg, uint32_t *bg);
 void n2t_term_destroy(n2t_term *t);
 int n2t_term_fd(const n2t_term *t);

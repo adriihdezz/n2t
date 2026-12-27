@@ -22,6 +22,17 @@ typedef struct n2t_gui_config {
     n2t_theme theme;
 } n2t_gui_config;
 
+static inline n2t_theme n2t_gui_theme(n2t_theme t, const char *colors)
+{
+    n2t_color_override(colors, "bg", &t.bg);
+    n2t_color_override(colors, "fg", &t.fg);
+    n2t_color_override(colors, "accent", &t.accent);
+    n2t_color_override(colors, "status_bg", &t.status_bg);
+    n2t_color_override(colors, "status_fg", &t.status_fg);
+    n2t_color_override(colors, "readonly_badge", &t.readonly_badge);
+    return t;
+}
+
 static inline bool n2t_gui_hide_mouse(const char *value)
 {
     return !value || !*value || !strcmp(value, "1");
@@ -46,7 +57,8 @@ static inline uint64_t n2t_gui_viewer_caps(const char *uri)
  * functions return 0 on success or -1 on failure. Free even on failure. */
 int n2t_gui_config_defaults(n2t_gui_config *cfg);
 /* Config.gui uses the field names above. Config.theme accepts base00..base0F
- * and semantic slots as packed RGBA numbers, #RRGGBB or #RRGGBBAA. */
+ * and semantic slots. Config.gui.colors overrides viewer slots. Colors accept
+ * packed RGBA numbers or RGB/RGBA hex strings with an optional #. */
 int n2t_gui_config_load_lua(n2t_gui_config *cfg, const char *path);
 /* Loads --config first, then applies explicit CLI options. flag.h consumes
  * argv entries and exits for help and shell completion requests. */

@@ -7,8 +7,38 @@
 #include <limits.h>
 #include <math.h>
 #include <flag.h>
+#include <lauxlib.h>
+
+static int gui_dofile(lua_State *L, const char *path)
+{
+    if (luaL_loadstring(L,
+        "local dir = (...):match('^(.*/)') or './' "
+        "local module, init = dir .. '?.lua', dir .. '?/init.lua' "
+        "local paths = {module, init} "
+        "for p in (package.path .. ';'):gmatch('(.-);') do "
+        "  if p ~= module and p ~= init then paths[#paths + 1] = p end "
+        "end "
+        "package.path = table.concat(paths, ';')")) return -1;
+    lua_pushstring(L, path);
+    if (lua_pcall(L, 1, 0, 0) || luaL_dofile(L, path)) return -1;
+    /* Accept a returned cli.lua table alongside the standalone Config global. */
+    if (lua_istable(L, 1)) {
+        lua_getglobal(L, "Config");
+        if (lua_isnil(L, -1)) {
+            lua_pushvalue(L, 1);
+            lua_setglobal(L, "Config");
+        }
+        lua_pop(L, 1);
+    }
+    return 0;
+}
+
+/* conf.h owns the Lua state and calls luaL_dofile immediately after openlibs. */
+#undef luaL_dofile
+#define luaL_dofile gui_dofile
 #define INCLUDE_CONF_IMPLEMENTATION
 #include <conf.h>
+#undef luaL_dofile
 
 bool n2t_gui_valid_font_size(double size);
 
@@ -28,7 +58,7 @@ int n2t_gui_config_defaults(n2t_gui_config *cfg)
         .resize_policy = N2T_RESIZE_POLICY_ACTIVE_CLIENT,
         .width = 1280, .height = 800, .font_size = N2T_GUI_DEFAULT_FONT_SIZE,
         .title = strdup("n2t"),
-        .theme = n2t_theme_env(),
+        .theme = n2t_gui_theme(n2t_theme_env(), getenv("N2T_GUI_COLORS")),
     };
     return cfg->title ? 0 : -1;
 }
@@ -57,10 +87,10 @@ static bool valid_uint(double n)
     return n >= 0 && n <= UINT32_MAX && (uint32_t)n == n;
 }
 
-static int read_color(Conf conf, const char *name, uint32_t *color)
+static int read_color(Conf conf, const char *section, const char *name, uint32_t *color)
 {
     double n;
-    int rc = Conf_get_num(conf, &n, "Config.theme.%s", name);
+    int rc = Conf_get_num(conf, &n, "Config.%s.%s", section, name);
     if (rc == CONF_UNDEF) return 0;
     if (rc == CONF_OK) {
         if (!valid_uint(n)) return -1;
@@ -69,9 +99,9 @@ static int read_color(Conf conf, const char *name, uint32_t *color)
     }
 
     const char *s;
-    if (Conf_get_str(conf, &s, "Config.theme.%s", name) != CONF_OK || *s != '#')
+    if (Conf_get_str(conf, &s, "Config.%s.%s", section, name) != CONF_OK)
         return -1;
-    ++s;
+    if (*s == '#') ++s;
     size_t len = strlen(s);
     if ((len != 6 && len != 8) || strspn(s, "0123456789abcdefABCDEF") != len)
         return -1;
@@ -88,8 +118,12 @@ static int read_theme(Conf conf, n2t_theme *t)
     if (rc != CONF_OK) return -1;
     for (unsigned i = 0; i < 16; ++i) {
         char name[7];
-        snprintf(name, sizeof name, "base%02X", i);
-        if (read_color(conf, name, &t->base[i])) return -1;
+        snprintf(name, sizeof name, "base%02x", i);
+        if (read_color(conf, "theme", name, &t->base[i])) return -1;
+        if (i >= 10) {
+            snprintf(name, sizeof name, "base%02X", i);
+            if (read_color(conf, "theme", name, &t->base[i])) return -1;
+        }
     }
     n2t_theme_apply_base(t);
     struct { const char *name; uint32_t *value; } slots[] = {
@@ -100,7 +134,20 @@ static int read_theme(Conf conf, n2t_theme *t)
         {"tab_inactive", &t->tab_inactive}, {"tab_fg", &t->tab_fg}, {"tab_pin", &t->tab_pin},
     };
     for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i)
-        if (read_color(conf, slots[i].name, slots[i].value)) return -1;
+        if (read_color(conf, "theme", slots[i].name, slots[i].value)) return -1;
+    return 0;
+}
+
+static int read_gui_colors(Conf conf, n2t_theme *t)
+{
+    *t = n2t_gui_theme(*t, getenv("N2T_GUI_COLORS"));
+    struct { const char *name; uint32_t *value; } slots[] = {
+        {"bg", &t->bg}, {"fg", &t->fg}, {"accent", &t->accent},
+        {"status_bg", &t->status_bg}, {"status_fg", &t->status_fg},
+        {"readonly_badge", &t->readonly_badge},
+    };
+    for (size_t i = 0; i < sizeof slots / sizeof slots[0]; ++i)
+        if (read_color(conf, "gui.colors", slots[i].name, slots[i].value)) return -1;
     return 0;
 }
 
@@ -154,7 +201,7 @@ int n2t_gui_config_load_lua(n2t_gui_config *cfg, const char *path)
     Conf conf;
     if (!path || Conf_open(&conf, path) != CONF_OK) return -1;
     int failed = read_gui(conf, cfg) || read_theme(conf, &cfg->theme) ||
-                 replace_string(&cfg->config_path, path);
+                 read_gui_colors(conf, &cfg->theme) || replace_string(&cfg->config_path, path);
     Conf_close(conf);
     return failed ? -1 : 0;
 }

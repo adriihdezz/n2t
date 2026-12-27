@@ -199,7 +199,7 @@ static n2t_gui_renderer *create_renderer(SDL_Renderer *sdl, const char *path, fl
     n2t_gui_renderer *r = calloc(1, sizeof *r);
     if (!r) return NULL;
     r->sdl = sdl;
-    r->theme = theme ? *theme : n2t_theme_env();
+    r->theme = theme ? *theme : n2t_gui_theme(n2t_theme_env(), getenv("N2T_GUI_COLORS"));
     r->size = size;
     r->ttf = TTF_Init();
     if (r->ttf && n2t_gui_renderer_reload_look(r, path, r->size, &r->theme) && path && *path)
@@ -2003,7 +2003,7 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_str
         int ro = origin->read_only ? SDL_min(w, 30) : 0;
         if (!SDL_SetRenderClipRect(out, NULL) ||
             !fill(out, (SDL_Rect){0, 0, w, content.y}, origin->color) ||
-            (ro && !fill(out, (SDL_Rect){w - ro, 0, ro, content.y}, N2T_ORIGIN_RO_COLOR)))
+            (ro && !fill(out, (SDL_Rect){w - ro, 0, ro, content.y}, r->theme.readonly_badge)))
             return -EIO;
     }
 #ifdef N2T_GUI_GPU_LINK

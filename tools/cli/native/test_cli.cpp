@@ -591,6 +591,39 @@ void arguments()
         fails(defaults);
         REQUIRE(errors.text().find("theme.") != string::npos);
     }
+    std::ofstream(path.parent_path() / "base16.lua")
+        << "return {base00='010203',base0D='#ABCDEF',fg='44556677'}";
+    for (int first : {0, 1}) {
+        std::ofstream(path) << "local first = " << first << R"lua(
+            local c = require("base16")
+            local palette = {}
+            for i = 0, 15 do palette[first+i] = string.format("#%06x", i) end
+            return {theme=c, tabs={colors={indicator=c.base0D, fg=c.fg}},
+                    gui={colors={bg="#12345678"}}, picker={colors={muted=c.base00}},
+                    term={cell_w=8, selection="ffffff/000000",
+                          colors={fg=c.base0D, palette=palette}}}
+        )lua";
+        auto colors = defaults();
+        viewer_env(colors);
+        REQUIRE(env("N2T_THEME") == "base00=010203ff,base0d=abcdefff,fg=44556677");
+        REQUIRE(env("N2T_TABS_COLORS") == "fg=44556677,indicator=abcdefff");
+        REQUIRE(env("N2T_GUI_COLORS") == "bg=12345678");
+        REQUIRE(env("N2T_PICKER_COLORS") == "muted=010203ff");
+        auto term = env("N2T_TERM_COLORS");
+        REQUIRE(term.find("fg=abcdefff,palette0=000000ff,") == 0 &&
+                term.find("palette15=00000fff") != string::npos);
+        REQUIRE(colors["term.selection"] == "ffffff/000000");
+    }
+    viewer_env(obj());
+    for (auto key : {"N2T_TABS_COLORS", "N2T_GUI_COLORS", "N2T_PICKER_COLORS", "N2T_TERM_COLORS"})
+        REQUIRE(!getenv(key));
+    for (auto setting : {"term={colors={palette={'123456'}}}", "tabs={colors={typo='123456'}}",
+                         "picker={colors={accent='xyz'}}", "gui={colors=false}"}) {
+        std::ofstream(path) << "return {" << setting << "}";
+        Errors errors;
+        fails(defaults);
+        REQUIRE(errors.text().find(".colors") != string::npos);
+    }
     std::ofstream(path)<<"return {}";
     J last;
     int count = 0;
@@ -1037,7 +1070,8 @@ int gui(Args args)
                 std::ofstream(font) << "11 22";
                 string config = "return {term={font_path='" + font.string() + R"('},
                     leader='C-b',timeout=73,persistent={term=true},
-                    tabs={position='top',height=54},folder_roots={'~/extra','~/uni','~'},
+                    tabs={position='top',height=54,indicator_height=0,padding=7},
+                    folder_roots={'~/extra','~/uni','~'},
                     desktop={tabs='test-tabs',commands='test-commands',overview='test-default-picker'}})";
                 std::ofstream(config_path()) << config;
                 do {
@@ -1047,6 +1081,18 @@ int gui(Args args)
                 n2t_desktop_layer app{};
                 REQUIRE(n2t_decode_desktop_layer(&app, scene.layers.data, 40) == 40);
                 REQUIRE(app.visible_y == 54 && app.visible_h == scene.height - 54);
+                auto single = config;
+                single.insert(single.find("height=54"), "show_single=false,");
+                std::ofstream(config_path()) << single;
+                wait_scene(true); // The only app now fills the output.
+                REQUIRE(scene.layers.len == 40 && n2t_decode_desktop_layer(&app, scene.layers.data, 40) == 40);
+                app_stream = app.root_stream_id;
+                REQUIRE(app.placement_id == 1 && active() == board);
+                string settings;
+                REQUIRE(std::getline(std::ifstream(env("HOME") + "/tabs.ran"), settings));
+                REQUIRE(settings == "73 11 22 0 0 7");
+                std::ofstream(config_path()) << config;
+                wait_scene(false);
                 auto overview = [&] {
                     tap(5, N2T_MODIFIER_CTRL);
                     tap(18); // o
@@ -1677,7 +1723,9 @@ void startup_tests()
         REQUIRE(viewers().asUInt() == 2);
         {
             Errors errors;
-            Process broken({"/bin/sh", "-c", "exec \"$1\" _rpc >/dev/full", "sh", binary});
+            Fd readonly(check(open("/dev/null", O_RDONLY | O_CLOEXEC)));
+            Process broken({binary, "_rpc"});
+            broken.dup_fds = {{readonly, STDOUT_FILENO}};
             fails([&] { broken.capture(attach, 5); }, "exited with status 1");
             REQUIRE(errors.text().find("failed to write RPC reply") != string::npos);
         }
@@ -1740,7 +1788,8 @@ void desktop_test()
         d["id"] = "test-" + id;
         std::ofstream(plugins / ("test-" + id + ".n2t.json")) << dump(d);
         auto script = plugins / ("n2t-test-" + id);
-        std::ofstream(script) << "#!/bin/sh\necho \"$N2T_LAUNCH_TIMEOUT $N2T_TERM_CELL_W $N2T_TERM_CELL_H\" > \"$HOME/" << id
+        std::ofstream(script) << "#!/bin/sh\necho \"$N2T_LAUNCH_TIMEOUT $N2T_TERM_CELL_W $N2T_TERM_CELL_H "
+                              << "$N2T_TABS_SHOW_SINGLE $N2T_TABS_INDICATOR_HEIGHT $N2T_TABS_PADDING\" > \"$HOME/" << id
                               << ".ran\"\nexec \"$N2T_PLUGIN_PATH/n2t-" << id << "\" \"$@\"\n";
         check(chmod(script.c_str(), 0755));
     }
@@ -2087,7 +2136,8 @@ void live_config_test()
     REQUIRE(!stat(path.c_str(), &before) && (before.st_mode & 0777) == 0600);
     REQUIRE(read_live().find("N2T_THEME=base00=010203ff\n") != string::npos);
     std::ofstream(config_path()) << "return {theme={base00='abcdef'},term={font_path='/my font',"
-                                    "font_size=14,hide_mouse=false,selection='112233/445566'}}";
+                                    "font_size=14,hide_mouse=false,selection='112233/445566',"
+                                    "colors={selection_fg='aabbcc'}},gui={colors={bg='112233'}}}";
     auto end = now() + 3;
     do {
         REQUIRE(now() < end);
@@ -2095,7 +2145,8 @@ void live_config_test()
         REQUIRE(!stat(path.c_str(), &after));
     } while (before.st_ino == after.st_ino);
     auto valid = read_live();
-    REQUIRE(valid == "N2T_THEME=base00=abcdefff\nN2T_TERM_FONT_PATH=/my font\n"
+    REQUIRE(valid == "N2T_THEME=base00=abcdefff\nN2T_GUI_COLORS=bg=112233ff\n"
+                     "N2T_TERM_COLORS=selection_fg=aabbccff\nN2T_TERM_FONT_PATH=/my font\n"
                      "N2T_TERM_FONT_SIZE=14\nN2T_TERM_HIDE_MOUSE=0\nN2T_TERM_SELECTION=112233/445566\n");
     for (auto invalid : {"return {", "return {desktop={commands='missing-provider'}}",
                          "return {desktop={overview='tabs'}}"}) {
@@ -2215,8 +2266,8 @@ void management_tests()
 
     auto shell = box.root / "shell";
     fs::create_directory(box.root / "n2t");
-    std::ofstream(config_path()) << "return {theme={base0D='#ABCDEF'}}";
-    std::ofstream(shell) << "#!/bin/sh\necho \"$N2T_THEME $N2T_LIVE_CONFIG\" > \"$HOME/theme\"\n"
+    std::ofstream(config_path()) << "return {theme={base0D='#ABCDEF'},term={colors={fg='101112'}}}";
+    std::ofstream(shell) << "#!/bin/sh\necho \"$N2T_THEME $N2T_TERM_COLORS $N2T_LIVE_CONFIG\" > \"$HOME/theme\"\n"
                             "while ! test -f \"$HOME/exit\"; do sleep .02; done\n";
     check(chmod(shell.c_str(), 0755));
     auto app = call(
@@ -2257,8 +2308,9 @@ void management_tests()
     std::ofstream(box.root / "exit") << "exit";
     for (auto c : {a.get(), b.get()})
         wait(c, N2T_OP_SURFACE_DESTROY);
-    string theme, live;
-    REQUIRE(std::ifstream(box.root / "theme") >> theme >> live && theme == "base0d=abcdefff" &&
+    string theme, colors, live;
+    REQUIRE(std::ifstream(box.root / "theme") >> theme >> colors >> live &&
+            theme == "base0d=abcdefff" && colors == "fg=101112ff" &&
             live == directory("manager") + "/live.env");
     // Producer EOF can destroy both surfaces before waitpid reaps the child.
     auto deadline = now() + 2;
@@ -2936,6 +2988,7 @@ static void config_subcommand_test()
     REQUIRE(tmpl.find("leader = \"C-Space\"") != string::npos);
     REQUIRE(tmpl.find("cell_w") == string::npos && tmpl.find("cell_h") == string::npos);
     REQUIRE(tmpl.find("background_fps") != string::npos);
+    REQUIRE(tmpl.find(R"lua(-- local c = require("palette"))lua") != string::npos);
     REQUIRE(tmpl.find("firefox -CreateProfile n2t") != string::npos);
     auto target = box.root / "missing";
     fs::create_directories(box.root / "n2t");
@@ -2958,6 +3011,12 @@ static void config_subcommand_test()
     REQUIRE(cfg["term.font_size"] == to_string(N2T_GUI_DEFAULT_FONT_SIZE));
     REQUIRE(cfg["window.width"] == "1280" && cfg["window.height"] == "800");
     REQUIRE(cfg["tabs.height"] == "32" && cfg["tabs.position"] == "bottom");
+    REQUIRE(!cfg.isMember("tabs.pin"));
+    REQUIRE(cfg["tabs.show_single"] == true && cfg["tabs.indicator_height"] == "2" &&
+            cfg["tabs.padding"] == "10");
+    REQUIRE(cfg["term.padding"] == "0" && cfg["term.cursor_style"] == "block");
+    for (string plugin : {"tabs", "term", "picker", "gui"})
+        REQUIRE(cfg[plugin + ".colors"] == "");
     REQUIRE(grid(cfg) == grid(unconfigured));
     for (string id : {"term", "wl", "x11", "web"}) {
         Env before, after;
@@ -2982,7 +3041,8 @@ static void config_subcommand_test()
     std::ofstream(expected) << R"LUA(return {
   prefix = "C-b", leader = "Ctrl+F1", timeout = 0, background_fps = 7,
   term = { font_path = "DejaVu Sans Mono", font_size = 17, shell = "/my shell",
-           cursor_style = "underline", cursor_blink = true, copy_on_select = false },
+           cursor_style = "beam", cursor_blink = true, copy_on_select = false, padding = 13 },
+  tabs = { show_single = false, indicator_height = 5, padding = 0 },
   apps = {
     game = { cmd = { "game" }, background_fps = 0 },
     music = { cmd = { "music" }, background_fps = false },
@@ -2993,6 +3053,8 @@ static void config_subcommand_test()
     REQUIRE(custom["prefix"] == "Ctrl+F1" && custom["timeout"] == 0);
     Env vars;
     REQUIRE(custom["term.copy_on_select"] == false);
+    REQUIRE(custom["tabs.show_single"] == false && custom["tabs.indicator_height"] == "5" &&
+            custom["tabs.padding"] == "0");
     viewer_env(custom);
     REQUIRE(env("N2T_TERM_FONT_PATH") == "DejaVu Sans Mono" && env("N2T_TERM_FONT_SIZE") == "17");
     viewer_env(unconfigured);
@@ -3000,12 +3062,29 @@ static void config_subcommand_test()
     app_env(vars, custom, "term");
     REQUIRE(vars.at("N2T_TERM_FONT_SIZE") == "17");
     REQUIRE(vars.at("N2T_TERM_COPY_ON_SELECT") == "0");
-    REQUIRE(vars["N2T_TERM_SHELL"] == "/my shell" && vars["N2T_TERM_CURSOR_STYLE"] == "underline" &&
+    REQUIRE(vars.at("N2T_TERM_PADDING") == "13");
+    REQUIRE(vars["N2T_TERM_SHELL"] == "/my shell" && vars["N2T_TERM_CURSOR_STYLE"] == "beam" &&
             vars["N2T_TERM_CURSOR_BLINK"] == "1");
     app_env(vars, custom, "wl");
     REQUIRE(vars["N2T_BACKGROUND_FPS"] == "7");
-    for (auto setting : {"term={cursor_blink=1}", "term={shell=''}", "term={cursor_style='beam'}",
+    for (auto pin : {"", "*", "•", "é📌"}) {
+        std::ofstream(expected) << "return {tabs={pin='" << pin << "'}}";
+        REQUIRE(defaults()["tabs.pin"] == pin);
+    }
+    for (auto style : {"bar", "underline"}) {
+        std::ofstream(expected) << "return {term={cursor_style='" << style << "'}}";
+        app_env(vars, defaults(), "term");
+        REQUIRE(vars.at("N2T_TERM_CURSOR_STYLE") == style);
+    }
+    for (auto setting : {"term={cursor_blink=1}", "term={shell=''}", "term={cursor_style='circle'}",
+                         "term={padding=-1}", "term={padding=0.5}", "tabs={show_single=0}",
+                         "tabs={padding=-1}", "tabs={padding=1.5}", "tabs={indicator_height=-1}",
+                         "tabs={indicator_height=0.5}",
                          "window={height=0}", "tabs={position='left'}", "tabs={height=-1}",
+                         "tabs={pin=false}", "tabs={pin='\\n'}", "tabs={pin='\\255'}",
+                         "tabs={pin='\xE0\x80\x80'}", "tabs={pin='\xED\xA0\x80'}",
+                         "tabs={pin='\xF4\x90\x80\x80'}", "tabs={pin='\xF0\x9F\x93'}",
+                         "tabs={pin=string.rep('x',17)}",
                          "background_fps=61", "timeout=4294967296", "prefix='C-C-x'"}) {
         Errors errors;
         std::ofstream(expected) << "return {" << setting << "}";

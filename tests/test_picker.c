@@ -197,6 +197,32 @@ static bool equals(n2t_string s, const char *value)
     return s.len == strlen(value) && !memcmp(s.data, value, s.len);
 }
 
+static void picker_colors(void)
+{
+    assert(!setenv("N2T_THEME", "bg=111111ff,fg=222222ff,selection=333333ff", 1));
+    assert(!setenv("N2T_PICKER_COLORS", "bg=01020344,selected_bg=040506ff,selected_fg=070809ff", 1));
+    n2t_picker *p = fixture();
+    n2t_draw_builder b;
+    n2t_bytes data;
+    n2t_draw_iter it;
+    assert(!n2t_draw_builder_init(&b) && !n2t_picker_render(p, &b));
+    assert(!n2t_draw_builder_finish(&b, &data) && !n2t_draw_iter_init(&it, data.data, data.len));
+    n2t_draw_command cmd;
+    bool bg = false, selection = false, selected = false, normal = false;
+    while (n2t_draw_iter_next(&it, &cmd) > 0) {
+        if (cmd.header.opcode == N2T_DRAW_CLEAR) bg = cmd.body.clear.color == 0x01020344;
+        if (cmd.header.opcode == N2T_DRAW_FILL_RECT) selection |= cmd.body.fill_rect.color == 0x040506ff;
+        if (cmd.header.opcode != N2T_DRAW_TEXT_RUN) continue;
+        n2t_draw_text_run t = cmd.body.text_run;
+        if (equals(t.text, paths[0])) selected = t.color == 0x070809ff;
+        if (equals(t.text, paths[1])) normal = t.color == 0x222222ff;
+    }
+    assert(bg && selection && selected && normal);
+    n2t_draw_builder_free(&b);
+    n2t_picker_destroy(p);
+    assert(!unsetenv("N2T_PICKER_COLORS") && !unsetenv("N2T_THEME"));
+}
+
 static void rendering(void)
 {
     n2t_picker *p = fixture();
@@ -539,6 +565,7 @@ static void check_badges(picker_ui *p, const char *origin, int groups, int marke
         if (equals(t.text, "Writer")) assert(t.color == n2t_theme_env().status_fg);
         if (t.y >= p->list.y * p->grid.ch && equals(t.text, "LOCAL")) {
             assert(p->card_count && t.y == p->cards[0].box.y * p->grid.ch);
+            assert(t.color == 0x123456ff);
             local_name = true;
         }
         if (t.y >= p->list.y * p->grid.ch &&
@@ -1229,13 +1256,15 @@ int main(int argc, char **argv)
     assert(!unsetenv("N2T_THEME"));
     overview_grid();
     assert(!setenv("N2T_THEME", "tab_fg=fedcbaff,status_fg=ffffffff", 1));
+    assert(!setenv("N2T_PICKER_COLORS", "selected_fg=123456ff", 1));
     hosted_origin();
-    assert(!unsetenv("N2T_THEME"));
+    assert(!unsetenv("N2T_PICKER_COLORS") && !unsetenv("N2T_THEME"));
     hosted_tree();
     hosted_overview();
     ranking();
     editing();
     navigation();
+    picker_colors();
     rendering();
     grapheme_rendering();
     puts("picker: ranking, editing, navigation, rendering and desktop modes passed");

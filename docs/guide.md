@@ -139,20 +139,25 @@ Run these commands on the host whose CLI settings you want to configure.
 - `n2t config default` prints the default Lua configuration without writing a file.
 - `n2t config init [--force]` creates the directory and writes the defaults to that path. Use `--force` only to replace an existing file. It overwrites all custom settings.
 
-The CLI reads a Lua table from `$XDG_CONFIG_HOME/n2t/cli.lua`. This example shows the defaults for new windows and sessions.
+The CLI reads a Lua table from `$XDG_CONFIG_HOME/n2t/cli.lua`. The starter config uses just this file. Here are the main defaults for new windows and sessions.
 
 ```lua
+-- local c = require("palette") -- optional, for example to use c.base05 below
 return {
     leader = "C-Space",
     timeout = 30,
     persistent = {},
     remote_persistent = true,
     window = { width = 1280, height = 800 },
-    tabs = { position = "bottom", height = 32 },
+    tabs = {
+        position = "bottom", height = 32, show_single = true,
+        indicator_height = 2, padding = 10, colors = {},
+    },
     desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
     background_fps = 2,
     term = {
         font_size = 29,
+        padding = 0,
         hide_mouse = true,
         scrollback = 10000,
         -- font_path = "Iosevka NFM",
@@ -160,15 +165,25 @@ return {
         cursor_style = "block",
         cursor_blink = false,
         copy_on_select = true,
+        colors = {}, -- for example, { cursor = c.base05 } with the optional palette
     },
+    picker = { colors = {} },
+    gui = { colors = {} },
 }
 ```
 
-- **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Changing `folder_roots` or `theme` restarts an open folder picker with the new settings. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
-- **New sessions** use the destination’s shell, cursor, scrollback, grid, `term.copy_on_select`, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
+- **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Changing `folder_roots`, `theme` or `picker.colors` restarts an open folder picker with the new settings. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
+- **New sessions** use the destination’s shell, cursor, scrollback, grid, `term.padding`, `term.copy_on_select`, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
 - **New windows** use the local viewer and initial SDL window dimensions in pixels. Explicit `n2t gui --width` and `--height` options win. App surface dimensions are independent. SSH windows keep their initial local viewer appearance.
 
-On the destination, set `tabs.position` to `"top"` or `"bottom"`. The strip is at least `tabs.height` pixels and always accommodates one text cell. The `desktop` entries select installed plugin IDs that provide the corresponding roles. The picker also handles Overview.
+The `desktop` entries select installed plugin IDs for each role. The picker also handles Overview.
+
+Configure the tab strip on the destination in `tabs`.
+
+- `position` places the strip at the `"top"` or `"bottom"`. An explicit `height` sets its height in pixels, with a 12 px minimum. Omit it to fit the font with a minimum of 32 px.
+- `show_single = false` gives a single tab the whole window. The strip returns when you open a second tab.
+- `indicator_height` sets the active line’s thickness in pixels, up to the strip height. Set it to `0` to hide the line.
+- `padding` adds space on both sides of each label. It defaults to 10 px per side.
 
 ### Wayland apps and favorites
 
@@ -514,9 +529,36 @@ The profile does not import pane splitting, pane navigation, status formatting, 
 
 ### Colors
 
-Add `theme = { base00 = "#141617", base0D = "7daea3", tab_active = "#4b5f9bff" },` to the table returned by `~/.config/n2t/cli.lua`. Colors accept six RGB or eight RGBA hex digits with an optional `#`. Unset palette entries keep their Gogh defaults. The viewer and Connect use the local profile. On the destination, save the `theme` table in `~/.config/n2t/cli.lua` to hot-reload colors in the running desktop. Try changing `tab_active` with two tabs open. If the file fails to load, the desktop keeps the previous configuration.
+Set shared colors in `theme` in `~/.config/n2t/cli.lua`. Each plugin’s `colors` table overrides just the slots you specify. Omitted slots keep their existing theme defaults. Colors accept six RGB or eight RGBA hex digits with an optional `#`.
 
-Change `base00` through `base0f` to update related colors together, including the terminal ANSI palette. Override individual colors with `bg`, `fg`, `cursor`, `border`, `accent`, `selection`, `status_bg`, `status_fg`, `tab_bg`, `tab_active`, `tab_inactive`, `tab_fg` or `tab_pin`. Terminal text selection has its own `term.selection` setting.
+You can define a palette directly in `cli.lua`. To reuse a separate module, replace the local table with the commented `require` line. The CLI and standalone GUI search the config directory first.
+
+```lua
+local c = { base00 = "#141617", base05 = "d4be98", base0d = "#7daea3" }
+-- local c = require("palette")
+return {
+    theme = c,
+    tabs = { pin = "•", colors = { pin = c.base05, indicator = c.base0d } },
+    term = { colors = { cursor = c.base05 } },
+    picker = { colors = { selected_bg = c.base0d, selected_fg = c.base00 } },
+    gui = { colors = { status_bg = c.base00 } },
+}
+```
+
+Use `base00` through `base0f` to change related colors together, including the terminal ANSI palette. Missing entries keep their Gogh defaults. Within `theme`, the semantic keys `bg`, `fg`, `cursor`, `border`, `accent`, `selection`, `status_bg`, `status_fg`, `tab_bg`, `tab_active`, `tab_inactive`, `tab_fg` and `tab_pin` take precedence over Base16 values.
+
+| Plugin table | Supported keys |
+| --- | --- |
+| `tabs.colors` | `bg`, `active_bg`, `inactive_bg`, `fg`, `inactive_fg`, `indicator`, `border`, `pin`, `readonly_badge` |
+| `term.colors` | `bg`, `fg`, `cursor`, `selection_bg`, `selection_fg`, `palette` |
+| `picker.colors` | `bg`, `fg`, `muted`, `selected_bg`, `selected_fg`, `accent`, `cursor`, `pin`, `status_bg` |
+| `gui.colors` | `bg`, `fg`, `accent`, `status_bg`, `status_fg`, `readonly_badge` |
+
+`tabs.pin` sets the marker for persistent tabs and `tabs.colors.pin` sets its color. Omit `tabs.pin` or set it to `nil` for `◆`. Set it to `""` to remove both the marker and its gap. The marker accepts up to 16 bytes of UTF-8 and displays the first four graphemes.
+
+`term.colors.palette` takes all 16 ANSI colors in order, either as a Lua array indexed 1 through 16 or with explicit keys `[0]` through `[15]`. The terminal uses RGB for its base colors, cursor and ANSI palette. Each selection color falls back to its half of `term.selection` (`"RRGGBB/RRGGBB"`, foreground first). With only one color set and no `term.selection`, the other uses the terminal foreground or `theme.selection`. With neither configured, the usual translucent highlight remains.
+
+The viewer and Connect use the local profile. Save `cli.lua` on the destination to reload the running desktop, including after changing an imported module. A failed reload keeps the previous configuration.
 
 ### Terminal settings
 
@@ -524,7 +566,9 @@ The native interface uses the `term` profile for text throughout the window, inc
 
 [This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for matching `-Bold`, `-Italic` and `-BoldItalic` files alongside it. It can also find matching faces through Fontconfig and synthesize missing styles. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
 
-Set `term.shell` to an executable path. An explicit `--shell` wins. With neither set, the terminal uses `$SHELL`, then `/bin/sh`. Set `term.cursor_style` to `"block"`, `"bar"` or `"underline"` and `term.cursor_blink` to `true` or `false`. Programs can change the cursor while running.
+Set `term.shell` to an executable path. An explicit `--shell` wins. With neither set, the terminal uses `$SHELL`, then `/bin/sh`. Set `term.cursor_style` to `"block"` (default), `"beam"` or `"underline"` and `term.cursor_blink` to `true` or `false`. The older name `"bar"` still works for a beam. Programs can override the shape while running.
+
+`term.padding` sets the margin in pixels on all four sides of the terminal grid. It defaults to `0`. New terminals fit whole cells inside the margin and reduce it if necessary to keep one cell visible.
 
 New terminals use the configured grid, scrollback limit (zero disables history) and selection colors (foreground/background). Explicit terminal or Neovim cell flags override the grid for that app. The viewer controls the font and hides the pointer while typing when `hide_mouse` is enabled. New windows read the current profile. Removing a font or pointer setting restores its default in new windows. Running apps keep their cell dimensions on reattach. After a grid change, start new sessions to match the new window.
 

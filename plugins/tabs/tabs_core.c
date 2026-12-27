@@ -13,11 +13,17 @@ uint32_t tabs_strip_height(void)
     return ch > TABS_HEIGHT ? ch : TABS_HEIGHT;
 }
 
+static uint32_t visible_height(const tabs_state *s)
+{
+    const char *show = getenv("N2T_TABS_SHOW_SINGLE");
+    return show && !strcmp(show, "0") && tabs_window(s) == 1 ? 0 : tabs_strip_height();
+}
+
 static n2t_grid strip_grid(int height)
 {
     n2t_grid g = n2t_grid_env();
     if (height < g.ch) {
-        /* Leave the two-pixel accent clear on either edge. */
+        /* Leave space for the default accent on either edge. */
         int ch = height - 4;
         int cw = ((uint32_t)g.cw * ch + g.ch / 2) / g.ch;
         g = n2t_grid_make(cw ? cw : 1, ch);
@@ -351,6 +357,8 @@ enum { TAB_PAD = 10, MARK_GAP = 6 };
 typedef struct {
     uint32_t edge[TABS_MAX + 1], badge_pad;
     size_t first, end, n, badge_len;
+    const char *pin;
+    int pin_cols, padding;
 } strip_layout;
 
 static bool tab_read_only(const tabs_state *s, const tabs_row *row)
@@ -361,6 +369,19 @@ static bool tab_read_only(const tabs_state *s, const tabs_row *row)
 static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
 {
     strip_layout l = {.n = tabs_window(s), .badge_pad = TAB_PAD};
+    const char *padding = getenv("N2T_TABS_PADDING");
+    l.padding = padding ? n2t_grid_dimension(padding) : TAB_PAD;
+    l.pin = getenv("N2T_TABS_PIN");
+    size_t len = l.pin ? strlen(l.pin) : 0;
+    if (!l.pin || len > 16 || !n2t_utf8_valid(l.pin, len)) {
+        l.pin = "◆";
+        len = strlen(l.pin);
+    }
+    for (size_t i = 0, bytes = 0; i < 4 && bytes < len; i++) {
+        int cells;
+        bytes += n2t_utf8_next(l.pin + bytes, len - bytes, &cells);
+        l.pin_cols += cells;
+    }
     const char *badge = s->origin.label;
     if (s->origin.kind != N2T_ORIGIN_LOCAL || s->origin.read_only)
         l.badge_len = strlen(badge);
@@ -370,7 +391,13 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
         l.badge_len = strcspn(badge, " ");
         badge_w = n2t_utf8_width(badge, l.badge_len) * g.cw;
     }
-    uint32_t reserve = l.n ? 5 * g.cw : 0;
+    uint32_t reserve = l.n ? (4 + (l.pin_cols > 0)) * g.cw : 0;
+    for (size_t i = 0; l.pin_cols > 1 && i < l.n; i++) {
+        if (!s->rows[i].pinned) continue;
+        uint32_t markers = (4 * tab_read_only(s, &s->rows[i]) + l.pin_cols) * g.cw;
+        if (markers > reserve)
+            reserve = markers;
+    }
     uint32_t limit = width > reserve ? width - reserve : 0;
     if (badge_w + 2 * TAB_PAD > limit) {
         l.badge_pad = TAB_PAD / 2;
@@ -384,7 +411,9 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
     if (!l.n || !available)
         return l;
 
-    uint32_t minimum = 5 * g.cw + 2 * TAB_PAD;
+    uint32_t minimum = 5 * g.cw + 2 * l.padding;
+    if (minimum < reserve)
+        minimum = reserve;
     if (minimum > available)
         minimum = available;
     size_t slots = available / minimum, active = tabs_find(s, s->active);
@@ -398,9 +427,10 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
         const tabs_row *row = &s->rows[i];
         bool ro = tab_read_only(s, row);
         int cols = snprintf(NULL, 0, "%zu ", i + 1) + n2t_utf8_width(row->name, strlen(row->name));
-        cols += 4 * ro + row->pinned;
-        uint32_t natural = 2 * TAB_PAD + (cols > 20 ? 20 : cols) * g.cw +
-                           MARK_GAP * (ro + row->pinned);
+        bool pin = row->pinned && l.pin_cols;
+        cols += 4 * ro + pin * l.pin_cols;
+        uint32_t natural = 2 * l.padding + (cols > 20 ? 20 : cols) * g.cw +
+                           MARK_GAP * (ro + pin);
         if (natural > minimum)
             extra += natural - minimum;
         l.edge[i + 1] = extra;
@@ -416,11 +446,12 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
 
 tabs_ptr_result tabs_pointer(tabs_state *s, uint32_t width, const n2t_pointer_event *ev)
 {
-    if (!s || !ev || s->prompt.session || s->readonly) {
+    uint32_t sh = s ? visible_height(s) : 0;
+    if (!sh || !ev || s->prompt.session || s->readonly) {
         if (s) s->pressing = s->dragging = false;
         return TABS_PTR_NONE;
     }
-    strip_layout l = strip_slots(s, width, strip_grid(tabs_strip_height()));
+    strip_layout l = strip_slots(s, width, strip_grid(sh));
     if (l.first >= l.end || ev->action == N2T_POINTER_ACTION_LEAVE) {
         s->pressing = s->dragging = false;
         return TABS_PTR_NONE;
@@ -483,11 +514,23 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
     if (s->prompt.session)
         return draw_prompt(s, width, height, d);
     n2t_draw_builder_reset(d);
-    uint32_t sh = tabs_strip_height();
+    uint32_t sh = visible_height(s);
+    if (!sh) return 0;
     n2t_grid g = strip_grid(sh);
     int ty = sh > (uint32_t)g.ch ? (int)(sh - (uint32_t)g.ch) / 2 : 0;
     strip_layout l = strip_slots(s, width, g);
     n2t_theme theme = n2t_theme_env();
+    const char *colors = getenv("N2T_TABS_COLORS");
+    uint32_t inactive_fg = theme.base[3];
+    n2t_color_override(colors, "bg", &theme.tab_bg);
+    n2t_color_override(colors, "active_bg", &theme.tab_active);
+    n2t_color_override(colors, "inactive_bg", &theme.tab_inactive);
+    n2t_color_override(colors, "fg", &theme.tab_fg);
+    n2t_color_override(colors, "inactive_fg", &inactive_fg);
+    n2t_color_override(colors, "indicator", &theme.accent);
+    n2t_color_override(colors, "border", &theme.border);
+    n2t_color_override(colors, "pin", &theme.tab_pin);
+    n2t_color_override(colors, "readonly_badge", &theme.readonly_badge);
     if (n2t_grid_fill(d, 0, 0, width, sh, theme.tab_bg) ||
         n2t_grid_fill(d, 0, 0, width, 1, theme.border))
         return -1;
@@ -501,9 +544,12 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         const tabs_row *row = &s->rows[i];
         int x = l.edge[i], w = l.edge[i + 1] - l.edge[i];
         if (i == active) {
-            int accent_y = tabs_at_top() && sh > 2 ? sh - 2 : 0;
+            const char *height_px = getenv("N2T_TABS_INDICATOR_HEIGHT");
+            uint32_t line = height_px ? n2t_grid_dimension(height_px) : 2;
+            if (line > sh) line = sh;
+            int accent_y = tabs_at_top() ? sh - line : 0;
             if (n2t_grid_fill(d, x, 0, w, sh, theme.tab_active) ||
-                n2t_grid_fill(d, x, accent_y, w, 2, theme.accent))
+                (line && n2t_grid_fill(d, x, accent_y, w, line, theme.accent)))
                 return -1;
         } else {
             if (theme.tab_inactive != theme.tab_bg &&
@@ -514,11 +560,12 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
                 return -1;
         }
         bool ro = tab_read_only(s, row) && w >= 4 * g.cw;
-        bool pin = row->pinned && w >= (4 * ro + 1) * g.cw;
-        int spare = w - (4 * ro + pin) * g.cw;
-        int pad = spare < 2 * TAB_PAD ? spare / 2 : TAB_PAD;
+        bool pin = row->pinned && l.pin_cols && w >= (4 * ro + l.pin_cols) * g.cw;
+        int pin_w = pin ? l.pin_cols * g.cw : 0;
+        int spare = w - 4 * ro * g.cw - pin_w;
+        int pad = spare < 2 * l.padding ? spare / 2 : l.padding;
         int gap = spare - 2 * pad >= (ro + pin) * MARK_GAP ? MARK_GAP : 0;
-        int pin_x = x + w - pad - pin * g.cw;
+        int pin_x = x + w - pad - pin_w;
         int ro_x = pin_x - ro * (4 * g.cw + pin * gap);
         int label_w = ro_x - (ro || pin ? gap : 0) - x - pad;
         char text[sizeof row->name + 24];
@@ -526,15 +573,15 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         int cols = n2t_grid_cols(g, label_w);
         if (cols >= prefix) {
             strcpy(text + prefix, row->name);
-            uint32_t fg = i == active ? theme.tab_fg : theme.base[3];
+            uint32_t fg = i == active ? theme.tab_fg : inactive_fg;
             if (n2t_label_draw(d, g, x + pad, ty, cols, text, fg, false))
                 return -1;
         }
-        if (ro && (n2t_grid_fill(d, ro_x, ty, 4 * g.cw, g.ch, N2T_ORIGIN_RO_COLOR) ||
+        if (ro && (n2t_grid_fill(d, ro_x, ty, 4 * g.cw, g.ch, theme.readonly_badge) ||
                    n2t_label_draw(d, g, ro_x, ty, 4, "[RO]",
-                                  n2t_badge_fg(theme.tab_fg, N2T_ORIGIN_RO_COLOR), true)))
+                                  n2t_badge_fg(theme.tab_fg, theme.readonly_badge), true)))
             return -1;
-        if (pin && n2t_label_draw(d, g, pin_x, ty, 1, "◆", theme.tab_pin, true))
+        if (pin && n2t_label_draw(d, g, pin_x, ty, l.pin_cols, l.pin, theme.tab_pin, false))
             return -1;
     }
     return 0;
@@ -562,7 +609,7 @@ int tabs_layout(const tabs_state *s, const n2t_desktop_event *e, uint32_t strip,
             root[0] = src;
     }
     *out = (n2t_desktop_set_layout){.expected_revision = e->revision, .stack.data = stack};
-    uint32_t sh = tabs_strip_height();
+    uint32_t sh = visible_height(s);
     uint32_t h = e->height < sh ? e->height : sh;
     bool top = tabs_at_top();
     size_t active = tabs_find(s, s->active);
@@ -571,6 +618,7 @@ int tabs_layout(const tabs_state *s, const n2t_desktop_event *e, uint32_t strip,
         if (!r.surface_id || (!i && (active >= tabs_window(s) || e->height == h)))
             continue;
         bool modal = i && s->prompt.session;
+        if (i && !modal && !h) continue;
         uint16_t mode = e->read_only ? N2T_VIEW_MODE_SPECTATOR
                         : i          ? N2T_VIEW_MODE_WRITER
                                      : s->rows[active].member.mode;

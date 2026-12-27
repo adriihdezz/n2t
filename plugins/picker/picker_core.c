@@ -24,6 +24,7 @@ struct n2t_picker {
     n2t_picker_preview_cb preview_cb;
     void *ctx;
     n2t_theme theme;
+    uint32_t selected_fg, selected_field, list_fg, list_accent, subtitle;
 };
 
 static size_t rows(const n2t_picker *p)
@@ -67,6 +68,25 @@ n2t_picker *n2t_picker_create(const char *prompt)
     }
     p->pool = fstr_pool_create();
     p->theme = n2t_theme_env();
+    const char *colors = getenv("N2T_PICKER_COLORS");
+    n2t_color_override(colors, "bg", &p->theme.bg);
+    n2t_color_override(colors, "fg", &p->theme.fg);
+    n2t_color_override(colors, "muted", &p->theme.base[4]);
+    n2t_color_override(colors, "accent", &p->theme.accent);
+    n2t_color_override(colors, "cursor", &p->theme.cursor);
+    n2t_color_override(colors, "pin", &p->theme.tab_pin);
+    n2t_color_override(colors, "status_bg", &p->theme.status_bg);
+    /* Lists, tree rows and overview cards have distinct legacy defaults. */
+    p->selected_fg = p->theme.accent;
+    p->selected_field = p->theme.status_bg;
+    p->list_fg = p->list_accent = p->theme.base[10];
+    p->subtitle = p->theme.border;
+    n2t_color_override(colors, "selected_bg", &p->theme.selection);
+    n2t_color_override(colors, "selected_bg", &p->selected_field);
+    n2t_color_override(colors, "selected_fg", &p->selected_fg);
+    n2t_color_override(colors, "selected_fg", &p->list_fg);
+    n2t_color_override(colors, "accent", &p->list_accent);
+    n2t_color_override(colors, "muted", &p->subtitle);
     n2t_grid grid = n2t_grid_env();
     n2t_picker_resize(p, 800, 480, grid.cw, grid.ch);
     return p;
@@ -402,7 +422,7 @@ static int draw_prompt(const n2t_picker *p, n2t_draw_builder *b)
         cols -= n + 2;
     }
     line bar = {b, cw, 0, cols / 3, cw};
-    TRY(write_run(&bar, p->prompt, strcspn(p->prompt, "\n"), c[10]));
+    TRY(write_run(&bar, p->prompt, strcspn(p->prompt, "\n"), p->list_accent));
     if (bar.x > cw && bar.x + cw < cols * cw) bar.x += cw;
     bar.left = cols - bar.x / cw;
     if (!p->searching) return write_run(&bar, "/ Search", sizeof "/ Search" - 1, c[4]);
@@ -423,7 +443,7 @@ static int draw_item(const n2t_picker *p, line l, size_t rank)
     const n2t_picker_match *m = &p->matches[rank];
     const uint32_t *c = p->theme.base;
     bool selected = rank == p->selection;
-    uint32_t fg = selected ? c[10] : p->theme.fg, highlight = selected ? c[11] : c[9];
+    uint32_t fg = selected ? p->list_fg : p->theme.fg, highlight = selected ? c[11] : c[9];
     const char *s = m->label, *q = p->query;
     /* Match inside fstr's byte span, but color whole visible graphemes. */
     size_t visible = n2t_utf8_fit(s, strcspn(s, "\n"), l.left);
@@ -451,7 +471,7 @@ static int draw_item(const n2t_picker *p, line l, size_t rank)
     if (m->subtitle && l.left > 2) {
         l.x += 2 * l.cw;
         l.left -= 2;
-        TRY(write_run(&l, m->subtitle, strcspn(m->subtitle, "\n"), p->theme.border));
+        TRY(write_run(&l, m->subtitle, strcspn(m->subtitle, "\n"), p->subtitle));
     }
     return 0;
 }
@@ -469,7 +489,7 @@ int n2t_picker_render(const n2t_picker *p, n2t_draw_builder *b)
         unsigned y = (r + 1) * ch;
         if (p->offset + r == p->selection) {
             TRY(rect(b, 0, y, w, ch, p->theme.selection));
-            TRY(rect(b, 0, y, cw > 2 ? 3 : 1, ch, c[10]));
+            TRY(rect(b, 0, y, cw > 2 ? 3 : 1, ch, p->list_accent));
         }
         if (w / cw > 2) TRY(draw_item(p, (line){b, cw, y, w / cw - 2, cw}, p->offset + r));
     }

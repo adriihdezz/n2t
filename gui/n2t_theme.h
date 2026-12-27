@@ -2,6 +2,7 @@
 #define N2T_THEME_H
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,10 +25,12 @@
 #define N2T_GOGH_BASE0E 0xD3869BFFu
 #define N2T_GOGH_BASE0F 0x4B5F9BFFu
 
+#define N2T_ORIGIN_RO_COLOR 0xA33B32FFu
+
 typedef struct n2t_theme {
     uint32_t base[16];
     uint32_t bg, fg, cursor, border, accent, selection, status_bg, status_fg;
-    uint32_t tab_bg, tab_active, tab_inactive, tab_fg, tab_pin;
+    uint32_t tab_bg, tab_active, tab_inactive, tab_fg, tab_pin, readonly_badge;
 } n2t_theme;
 
 static inline void n2t_theme_apply_base(n2t_theme *t)
@@ -46,6 +49,7 @@ static inline void n2t_theme_apply_base(n2t_theme *t)
     t->tab_inactive = t->base[2] == N2T_GOGH_BASE02 ? t->tab_bg : t->base[2];
     t->tab_fg = t->base[7] == N2T_GOGH_BASE07 ? 0xf5eedbffu : t->base[7];
     t->tab_pin = t->base[0xB];
+    t->readonly_badge = N2T_ORIGIN_RO_COLOR;
 }
 
 static inline n2t_theme n2t_theme_gogh(void)
@@ -73,12 +77,18 @@ static inline double n2t_luminance(uint32_t color)
            0.0722 * n2t_linear_channel(color >> 8);
 }
 
-static inline uint32_t n2t_badge_fg(uint32_t fg, uint32_t bg)
+/* Plugin values use the same normalized name=RRGGBBAA format as N2T_THEME. */
+static inline bool n2t_color_override(const char *colors, const char *name, uint32_t *field)
 {
-    /* All origin and read-only fills are dark and support 4.5:1 with Gogh tab text. */
-    if ((fg & 255) == 255 && n2t_luminance(fg) + 0.05 >= 4.5 * (n2t_luminance(bg) + 0.05))
-        return fg;
-    return n2t_theme_gogh().tab_fg;
+    size_t len = strlen(name);
+    for (const char *p = colors, *end; p && *p; p = *end ? end + 1 : end) {
+        end = p + strcspn(p, ",");
+        if ((size_t)(end - p) != len + 9 || memcmp(p, name, len) || p[len] != '=' ||
+            strspn(p + len + 1, "0123456789abcdefABCDEF") != 8) continue;
+        *field = (uint32_t)strtoul(p + len + 1, NULL, 16);
+        return true;
+    }
+    return false;
 }
 
 static inline n2t_theme n2t_theme_parse(const char *s)
@@ -122,7 +132,7 @@ static inline n2t_theme n2t_theme_env(void)
 
 typedef struct {
     char data[8192 + 1];
-    const char *theme, *selection, *font_path, *font_size, *hide_mouse;
+    const char *theme, *gui_colors, *term_colors, *selection, *font_path, *font_size, *hide_mouse;
 } n2t_live_config;
 
 static inline int n2t_live_read(const char *path, struct stat *last, n2t_live_config *cfg)
@@ -139,6 +149,7 @@ static inline int n2t_live_read(const char *path, struct stat *last, n2t_live_co
     fclose(f);
     if (n != (size_t)st.st_size || memchr(cfg->data, 0, n)) return 0;
     cfg->data[n] = 0;
+    cfg->gui_colors = cfg->term_colors = NULL;
     cfg->theme = cfg->selection = cfg->font_path = cfg->font_size = cfg->hide_mouse = NULL;
     char *save;
     for (char *key = strtok_r(cfg->data, "\n", &save); key; key = strtok_r(NULL, "\n", &save)) {
@@ -146,6 +157,8 @@ static inline int n2t_live_read(const char *path, struct stat *last, n2t_live_co
         if (!value) continue;
         *value++ = 0;
         if (!strcmp(key, "N2T_THEME")) cfg->theme = value;
+        else if (!strcmp(key, "N2T_GUI_COLORS")) cfg->gui_colors = value;
+        else if (!strcmp(key, "N2T_TERM_COLORS")) cfg->term_colors = value;
         else if (!strcmp(key, "N2T_TERM_SELECTION")) cfg->selection = value;
         else if (!strcmp(key, "N2T_TERM_FONT_PATH")) cfg->font_path = value;
         else if (!strcmp(key, "N2T_TERM_FONT_SIZE")) cfg->font_size = value;

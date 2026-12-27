@@ -26,6 +26,7 @@ typedef struct {
 typedef struct {
     cell *cells;
     unsigned cols, rows, cw, ch;
+    unsigned ox, oy;
     uint32_t background;
     uint64_t generation;
     bool supported, cursor, measured;
@@ -161,12 +162,18 @@ static void put_cell(cell *dst, n2t_cell c)
     dst->text[s.len] = 0;
 }
 
-static int apply_delta(viewer *v, n2t_draw_cell_grid_delta d)
+static int apply_delta(viewer *v, n2t_draw_cell_grid_delta d, bool first)
 {
     grid *g = &v->screen;
     if (d.cell_w) g->cw = d.cell_w;
     if (d.cell_h) g->ch = d.cell_h;
     if (d.cell_w && d.cell_h) g->measured = true;
+    if (first) {
+        /* Terminal margins are symmetric. Preserve whole-cell translations of other grids. */
+        g->ox = d.x > 0 ? d.x % g->cw : 0;
+        g->oy = d.y > 0 ? d.y % g->ch : 0;
+        if (d.x == d.y && d.x > 0) g->ox = g->oy = d.x;
+    }
     int rc = size_grid(g, 1 + (v->width - 1) / g->cw, 1 + (v->height - 1) / g->ch);
     if (rc) return rc;
     while (d.cells.len) {
@@ -175,7 +182,8 @@ static int apply_delta(viewer *v, n2t_draw_cell_grid_delta d)
         if (n <= 0) return -EPROTO;
         d.cells.data += n;
         d.cells.len -= n;
-        int64_t x = d.x + (int64_t)c.col * g->cw, y = d.y + (int64_t)c.row * g->ch;
+        int64_t x = d.x + (int64_t)c.col * g->cw - g->ox;
+        int64_t y = d.y + (int64_t)c.row * g->ch - g->oy;
         if (x >= 0 && y >= 0 && x / g->cw < g->cols && y / g->ch < g->rows) {
             cell *dst = &g->cells[y / g->ch * g->cols + x / g->cw];
             put_cell(dst, c);
@@ -197,34 +205,45 @@ static int draw(viewer *v)
     ++g->generation;
     g->background = 0;
     g->cursor = false;
-    bool cleared = false;
+    bool cleared = false, have_grid = false;
     n2t_draw_command cmd;
     while ((rc = n2t_draw_iter_next(&it, &cmd)) > 0) {
         switch (cmd.header.opcode) {
         case N2T_DRAW_CLEAR:
             cleared = true;
+            have_grid = false;
             g->background = cmd.body.clear.color;
             /* A list can contain many clears. Invalidate old cells in constant time. */
             ++g->generation;
             g->cursor = false;
             break;
         case N2T_DRAW_CELL_GRID_DELTA:
-            rc = apply_delta(v, cmd.body.cell_grid_delta);
+            rc = apply_delta(v, cmd.body.cell_grid_delta, !have_grid);
             if (rc) return rc;
+            have_grid = true;
             break;
         case N2T_DRAW_FILL_RECT: {
             /* shortcut: infer a blank cursor from a small fill until grid metrics allow alignment checks. */
             n2t_draw_fill_rect r = cmd.body.fill_rect;
             bool blank_cursor = cleared && !g->measured && r.w <= 32 && r.h <= 64;
-            bool aligned = r.w <= g->cw && r.h <= g->ch && !(r.x % g->cw) &&
-                           r.y % g->ch + r.h == g->ch && (r.w == g->cw || r.h == g->ch);
-            if (g->cursor || r.x < 0 || r.y < 0 || !r.w || !r.h || (!blank_cursor && !aligned)) {
+            int64_t x = (int64_t)r.x - g->ox, y = (int64_t)r.y - g->oy;
+            if (cleared && !have_grid && !g->ox && !g->oy) {
+                /* All cursor styles end at the bottom of their cell. */
+                int64_t pad = (y + r.h) % g->ch;
+                if (pad > 0 && x >= pad && y >= pad && !((x - pad) % g->cw)) {
+                    x -= pad;
+                    y -= pad;
+                }
+            }
+            bool aligned = r.w <= g->cw && r.h <= g->ch && !(x % g->cw) &&
+                           y % g->ch + r.h == g->ch && (r.w == g->cw || r.h == g->ch);
+            if (g->cursor || x < 0 || y < 0 || !r.w || !r.h || (!blank_cursor && !aligned)) {
                 v->unsupported = true;
                 break;
             }
             g->cursor = true;
-            g->x = r.x / g->cw;
-            g->y = r.y / g->ch;
+            g->x = x / g->cw;
+            g->y = y / g->ch;
             break;
         }
         default:

@@ -165,12 +165,39 @@ static void test_draw(void)
     text = capture(&v, 3);
     assert(!strstr(text, "é") && strstr(text, "m?") && !v.screen.cursor);
     free(text);
+
+    /* A blank frame can show the padded cursor before any padded cells arrive. */
+    assert(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0}));
+    assert(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){39, 47, 10, 2, 0xffffffff}));
+    stage(&v, &b);
+    text = capture(&v, 4);
+    assert(writable(&v) && strstr(text, "\033[2;4H\033[?25h"));
+    free(text);
+
+    /* Nine pixels of terminal padding exceed one column on an 8x16 grid. */
+    delta = (n2t_draw_cell_grid_delta){9, 9, 8, 16, {bytes, n}};
+    assert(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0}));
+    assert(!n2t_draw_builder_cell_grid_delta(&b, &delta));
+    assert(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){33, 25, 2, 16, 0xffffffff}));
+    stage(&v, &b);
+    text = capture(&v, 5);
+    assert(writable(&v) && strstr(text, "\033[2;3H") && strstr(text, "é"));
+    assert(strstr(text, "\033[2;4H\033[?25h"));
+    free(text);
+
+    assert(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0}));
+    assert(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){41, 55, 8, 2, 0xffffffff}));
+    stage(&v, &b);
+    text = capture(&v, 6);
+    assert(writable(&v) && !strstr(text, "é") && strstr(text, "\033[3;5H\033[?25h"));
+    free(text);
+
     assert(!n2t_draw_builder_cell_grid_delta(&b, &delta));
     stage(&v, &b);
     assert(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){0}));
     assert(!n2t_draw_builder_line(&b, &(n2t_draw_line){.width = 2}));
     stage(&v, &b);
-    text = capture(&v, 4);
+    text = capture(&v, 7);
     assert(!writable(&v) && strstr(text, "Graphical surface"));
     free(text);
     n2t_header h = {.opcode = N2T_OP_DRAW_LIST, .target_id = v.surface};

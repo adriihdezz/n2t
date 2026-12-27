@@ -270,7 +270,7 @@ static int run(app *a)
             n2t_live_config cfg;
             if (n2t_live_read(path, &last, &cfg)) {
                 n2t_theme theme = n2t_theme_parse(cfg.theme);
-                n2t_term_set_theme(a->term, &theme, cfg.selection);
+                n2t_term_set_theme(a->term, &theme, cfg.selection, cfg.term_colors);
                 a->frame.force = true;
             }
 #ifdef __linux__
@@ -420,13 +420,13 @@ int main(int argc, char **argv)
     }
     if (!rc) {
         n2t_term_opts opts = {.cwd = cwd, .shell = command ? *command : shell, .argv = command,
-                              .cols = w/x, .rows = h/y,
+                              .width = w, .height = h,
                               .cell_w = x, .cell_h = y, .scrollback = scrollback, .surface_id = a.surface};
         opts.no_copy_on_select = disabled;
         opts.selection_fg = selection_fg;
         opts.selection_bg = selection_bg;
         a.term = n2t_term_create(&opts);
-        rc = a.term ? n2t_term_handle_resize(a.term, w, h) : -errno;
+        if (!a.term) rc = -errno;
     }
     if (!rc) rc = n2t_draw_builder_init(&a.frame.draw);
     if (!rc) rc = run(&a);

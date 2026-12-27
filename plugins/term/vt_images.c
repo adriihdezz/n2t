@@ -33,7 +33,7 @@ static bounds clip(const placement *p, uint32_t width, uint32_t height, uint32_t
 }
 
 static int draw(GhosttyKittyGraphics graphics, const placement *p, uint32_t width,
-                uint32_t height, uint32_t cw, uint32_t ch, uint8_t *pixels,
+                uint32_t height, uint32_t cw, uint32_t ch, uint32_t stride, uint8_t *pixels,
                 n2t_vt_image_cell *layers, uint32_t bg)
 {
     GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, p->id);
@@ -66,16 +66,16 @@ static int draw(GhosttyKittyGraphics graphics, const placement *p, uint32_t widt
             unsigned alpha = bpp == 4 ? src[3] : 255;
             if (!alpha) continue;
             visible = true;
-            uint8_t *dst = pixels + (y * width + x) * 4;
+            uint8_t *dst = pixels + (y * stride + x) * 4;
             if (x / cw < cols && y / ch < rows) {
                 n2t_vt_image_cell *cell = &layers[(y / ch) * cols + x / cw];
                 if (!cell->covered && cell->bg != bg) {
                     uint32_t c = cell->bg;
                     uint8_t color[] = {c >> 24, c >> 16, c >> 8, 255};
-                    uint8_t *base = pixels + (y / ch * ch * width + x / cw * cw) * 4;
+                    uint8_t *base = pixels + (y / ch * ch * stride + x / cw * cw) * 4;
                     for (uint32_t j = 0; j < ch; j++)
                         for (uint32_t i = 0; i < cw; i++)
-                            memcpy(base + (j * width + i) * 4, color, 4);
+                            memcpy(base + (j * stride + i) * 4, color, 4);
                 }
                 cell->covered = true;
                 if (p->layer == GHOSTTY_IMAGE_LAYER_BELOW_BACKGROUND && cell->painted) continue;
@@ -92,14 +92,18 @@ static int draw(GhosttyKittyGraphics graphics, const placement *p, uint32_t widt
 }
 
 int n2t_vt_images(n2t_vt *vt, GhosttyTerminal term, GhosttyRenderState state, uint32_t width,
-                  uint32_t height, uint32_t cw, uint32_t ch, uint32_t bg,
-                  uint8_t **pixels, n2t_vt_image_cell **layers)
+                  uint32_t height, uint32_t cw, uint32_t ch, uint16_t pad_x, uint16_t pad_y,
+                  uint32_t bg, uint8_t **pixels, n2t_vt_image_cell **layers)
 {
     if (!pixels || !layers || (void *)pixels == layers) return -EINVAL;
     *pixels = NULL;
     *layers = NULL;
     if (!vt || !term || !state || !cw || !ch) return -EINVAL;
-    if (width < cw || height < ch || (uint64_t)width * height > MAX_BYTES / 4) return 0;
+    if (width < cw + 2u * pad_x || height < ch + 2u * pad_y ||
+        (uint64_t)width * height > MAX_BYTES / 4) return 0;
+    uint32_t stride = width, pixel_count = width * height;
+    width -= 2 * pad_x;
+    height -= 2 * pad_y;
 
     GhosttyRenderStateImageIterator it = NULL;
     if (ghostty_render_state_image_iterator_new(NULL, &it) != GHOSTTY_SUCCESS) return -ENOMEM;
@@ -141,13 +145,14 @@ int n2t_vt_images(n2t_vt *vt, GhosttyTerminal term, GhosttyRenderState state, ui
     if (ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics)
         != GHOSTTY_SUCCESS || !graphics) goto done;
     qsort(list, count, sizeof(*list), draw_order);
-    *pixels = malloc(width * height * 4);
+    *pixels = malloc(pixel_count * 4);
     *layers = calloc((width / cw) * (height / ch), sizeof(**layers));
     if (!*pixels || !*layers) { err = -ENOMEM; goto done; }
     err = n2t_vt_image_backgrounds(vt, *layers, false);
     if (err) goto done;
     uint8_t color[] = {bg >> 24, bg >> 16, bg >> 8, 255};
-    for (size_t i = 0; i < width * height; i++) memcpy(*pixels + i * 4, color, 4);
+    for (size_t i = 0; i < pixel_count; i++) memcpy(*pixels + i * 4, color, 4);
+    uint8_t *origin = *pixels + (pad_y * stride + pad_x) * 4;
 
     size_t budget = 4 * (MAX_BYTES / 4); /* Four full-size viewport passes. */
     /* Reserve from the top down, then blend the retained placements bottom up. */
@@ -163,7 +168,7 @@ int n2t_vt_images(n2t_vt *vt, GhosttyTerminal term, GhosttyRenderState state, ui
     }
     err = 0;
     for (size_t i = first; i < count; i++) {
-        int result = draw(graphics, &list[i], width, height, cw, ch, *pixels, *layers, bg);
+        int result = draw(graphics, &list[i], width, height, cw, ch, stride, origin, *layers, bg);
         if (result < 0) { err = result; break; }
         if (result) visible = true;
     }
@@ -172,7 +177,7 @@ int n2t_vt_images(n2t_vt *vt, GhosttyTerminal term, GhosttyRenderState state, ui
         uint32_t cols = width / cw, rows = height / ch;
         for (uint32_t y = 0; y < rows * ch; y++) {
             for (uint32_t x = 0; x < cols * cw; x++) {
-                uint8_t *alpha = *pixels + (y * width + x) * 4 + 3;
+                uint8_t *alpha = origin + (y * stride + x) * 4 + 3;
                 if (*alpha) (*layers)[(y / ch) * cols + x / cw].hidden = false;
                 *alpha = 255;
             }

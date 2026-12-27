@@ -1,4 +1,11 @@
 -- Trusted user config. Emit one typed value per line for the native CLI.
+local dir = arg[1]:match("^(.*/)") or "./"
+local module, init = dir .. "?.lua", dir .. "?/init.lua"
+local paths = {module, init}
+for path in (package.path .. ";"):gmatch("(.-);") do
+    if path ~= module and path ~= init then paths[#paths + 1] = path end
+end
+package.path = table.concat(paths, ";")
 local cfg = dofile(arg[1])
 assert(type(cfg) == "table", "expected a returned table")
 local defaults = {
@@ -75,6 +82,78 @@ local function background_fps(key, fps)
     if fps == false then return emit(key, "false", "string") end
     assert(type(fps) == "number" and fps >= 0 and fps <= 60 and fps % 1 == 0, "invalid " .. key)
     emit(key, string.format("%.0f", fps), "string")
+end
+
+local function color(key, value)
+    local hex = type(value) == "string" and value:match("^#?(%x+)$")
+    assert(hex and (#hex == 6 or #hex == 8), "invalid " .. key)
+    return hex:lower() .. (#hex == 6 and "ff" or "")
+end
+
+local color_slots = {
+    tabs = "bg active_bg inactive_bg fg inactive_fg indicator border pin readonly_badge",
+    term = "bg fg cursor selection_bg selection_fg palette",
+    picker = "bg fg muted selected_bg selected_fg accent cursor pin status_bg",
+    gui = "bg fg accent status_bg status_fg readonly_badge",
+}
+
+local function pixels(setting, v)
+    assert(type(v) == "number" and v >= 0 and v % 1 == 0, "invalid " .. setting)
+    -- Grid dimensions are 16-bit, including the maximum strip height.
+    emit(setting, string.format("%.0f", math.min(v, 65535)), "string")
+end
+
+local function valid_utf8(s)
+    local i = 1
+    while i <= #s do
+        local lead = s:byte(i)
+        local width
+        if lead < 0x80 then width = 1
+        elseif lead < 0xC2 then return false
+        elseif lead <= 0xDF then width = 2
+        elseif lead <= 0xEF then width = 3
+        elseif lead <= 0xF4 then width = 4
+        else return false end
+        for j = i + 1, i + width - 1 do
+            local b = s:byte(j)
+            if not b or b < 0x80 or b > 0xBF then return false end
+        end
+        -- Exclude overlong encodings, surrogates and values above U+10FFFF.
+        local second = s:byte(i + 1)
+        if (lead == 0xE0 and second < 0xA0) or (lead == 0xED and second >= 0xA0) or
+           (lead == 0xF0 and second < 0x90) or (lead == 0xF4 and second >= 0x90) then
+            return false
+        end
+        i = i + width
+    end
+    return true
+end
+
+local function plugin_colors(plugin, values)
+    local key = plugin .. ".colors"
+    assert(type(values) == "table", key .. " should be a table")
+    local allowed, entries = {}, {}
+    for name in color_slots[plugin]:gmatch("%S+") do allowed[name] = true end
+    for name, value in pairs(values) do
+        local field = key .. "." .. tostring(name)
+        assert(allowed[name], "unknown " .. field)
+        if name == "palette" then
+            assert(type(value) == "table", field .. " should be a table")
+            local start = value[0] ~= nil and 0 or 1
+            for i in pairs(value) do
+                assert(type(i) == "number" and i % 1 == 0 and i >= start and i < start + 16,
+                       "invalid " .. field .. " index")
+            end
+            for i = 0, 15 do
+                local entry = field .. "[" .. (start + i) .. "]"
+                entries[#entries + 1] = "palette" .. i .. "=" .. color(entry, value[start + i])
+            end
+        else
+            entries[#entries + 1] = name .. "=" .. color(field, value)
+        end
+    end
+    table.sort(entries)
+    emit(key, table.concat(entries, ","), "string")
 end
 
 local function app(key, value)
@@ -177,14 +256,18 @@ for key, value in pairs(cfg) do
                        status_bg=true, status_fg=true, tab_bg=true, tab_active=true,
                        tab_inactive=true, tab_fg=true, tab_pin=true}
         local seen = {}
-        for name, color in pairs(value) do
+        for name, v in pairs(value) do
             local k = tostring(name):lower()
             assert(slots[k] or k:match("^base0%x$"), "unknown theme." .. k)
             assert(not seen[k], "duplicate theme." .. k)
             seen[k] = true
-            local hex = type(color) == "string" and color:match("^#?(%x+)$")
-            assert(hex and (#hex == 6 or #hex == 8), "invalid theme." .. k)
-            emit("theme." .. k, hex:lower() .. (#hex == 6 and "ff" or ""), "string")
+            emit("theme." .. k, color("theme." .. k, v), "string")
+        end
+    elseif key == "picker" or key == "gui" then
+        assert(type(value) == "table", key .. " should be a table")
+        for name, v in pairs(value) do
+            assert(name == "colors", "unknown CLI setting " .. key .. "." .. tostring(name))
+            plugin_colors(key, v)
         end
     elseif key == "background_fps" then
         background_fps(key, value)
@@ -192,7 +275,17 @@ for key, value in pairs(cfg) do
         assert(type(value) == "table", key .. " should be a table")
         for name, v in pairs(value) do
             local setting = key .. "." .. tostring(name)
-            if setting == "tabs.position" then
+            if setting == "tabs.colors" then
+                plugin_colors(key, v)
+            elseif setting == "tabs.show_single" then
+                emit(setting, v, "boolean")
+            elseif setting == "tabs.padding" or setting == "tabs.indicator_height" then
+                pixels(setting, v)
+            elseif setting == "tabs.pin" then
+                assert(type(v) == "string" and #v <= 16 and not v:find("%c") and valid_utf8(v),
+                       "invalid " .. setting)
+                emit(setting, v, "string")
+            elseif setting == "tabs.position" then
                 assert(v == "top" or v == "bottom", "invalid " .. setting)
                 emit(setting, v, "string")
             else
@@ -206,7 +299,11 @@ for key, value in pairs(cfg) do
         local limits = {scrollback=4294967295, cell_w=65535, cell_h=65535, font_size=256}
         for name, v in pairs(value) do
             local setting = "term." .. tostring(name)
-            if limits[name] then
+            if name == "colors" then
+                plugin_colors(key, v)
+            elseif name == "padding" then
+                pixels(setting, v)
+            elseif limits[name] then
                 local min = name == "scrollback" and 0 or 1
                 assert(type(v) == "number" and v % 1 == 0 and v >= min and v <= limits[name],
                        "invalid " .. setting)
@@ -216,7 +313,7 @@ for key, value in pairs(cfg) do
                        "expected term.selection as RRGGBB/RRGGBB")
                 emit(setting, v, "string")
             elseif name == "cursor_style" then
-                assert(v == "block" or v == "bar" or v == "underline", "invalid " .. setting)
+                assert(v == "block" or v == "beam" or v == "bar" or v == "underline", "invalid " .. setting)
                 emit(setting, v, "string")
             elseif name == "font_path" or name == "shell" then
                 assert(type(v) == "string" and v ~= "" and not v:find("%c"), "invalid " .. setting)

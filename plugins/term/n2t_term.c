@@ -1,6 +1,7 @@
 #include "term_output.h"
 #include "pty.h"
 #include "n2t_keys.h"
+#include "n2t_grid.h"
 #include "n2t_io_internal.h"
 #include "n2t_paste.h"
 #include "vt_selection.h"
@@ -42,6 +43,7 @@ struct n2t_term {
     n2t_theme theme;
     uint16_t cols, rows, cell_w, cell_h, col, row;
     uint32_t width, height;
+    uint16_t padding, pad_x, pad_y;
     uint64_t frame_seq;
     n2t_buf pending, selection, last_frame;
     bool dragging, history_drag, local_left, highlight, selected, copy_on_select, focused;
@@ -56,6 +58,7 @@ struct n2t_term {
     struct viewer_input inputs[65]; /* Slot zero is the untagged attachment. */
     unsigned input_next;
     uint32_t selection_fg, selection_bg;
+    bool custom_selection;
     /* Anchor is in the entry viewport. Endpoint is in the scrolled viewport. */
     uint32_t anchor, endpoint;
     int drag_scroll, drag_edge;
@@ -215,9 +218,48 @@ static bool valid_grid(uint32_t cols, uint32_t rows)
                <= N2T_MAX_PAYLOAD_LEN;
 }
 
+static void term_colors(n2t_term *t, const char *colors, uint32_t palette[16])
+{
+    n2t_color_override(colors, "bg", &t->theme.bg);
+    n2t_color_override(colors, "fg", &t->theme.fg);
+    n2t_color_override(colors, "cursor", &t->theme.cursor);
+    t->custom_selection = t->selection_fg && t->selection_bg;
+    if (!t->custom_selection) {
+        t->selection_fg = t->theme.fg;
+        t->selection_bg = t->theme.selection;
+    }
+    t->custom_selection |= n2t_color_override(colors, "selection_fg", &t->selection_fg);
+    t->custom_selection |= n2t_color_override(colors, "selection_bg", &t->selection_bg);
+    for (unsigned i = 0; i < 16; ++i) {
+        char key[12];
+        snprintf(key, sizeof key, "palette%u", i);
+        palette[i] = n2t_vt_ansi(&t->theme, i);
+        n2t_color_override(colors, key, &palette[i]);
+    }
+}
+
+/* Reduce the margin on tiny surfaces to keep the last cell accessible. */
+static uint32_t grid_cells(uint32_t pixels, uint16_t cell, uint16_t padding, uint16_t *offset)
+{
+    uint32_t limit = pixels > cell ? (pixels - cell) / 2 : 0;
+    if (padding > limit) padding = limit;
+    *offset = padding;
+    return pixels < cell ? 1 : (pixels - 2 * padding) / cell;
+}
+
 n2t_term *n2t_term_create(const n2t_term_opts *o)
 {
-    if (!o || !valid_grid(o->cols, o->rows) || !o->cell_w || !o->cell_h) {
+    if (!o || !o->cell_w || !o->cell_h || (!o->width && !o->cols) || (!o->height && !o->rows)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    uint16_t padding = n2t_grid_dimension(getenv("N2T_TERM_PADDING"));
+    uint16_t x, y;
+    uint32_t w = o->width ? o->width : (uint32_t)o->cols * o->cell_w + 2 * padding;
+    uint32_t h = o->height ? o->height : (uint32_t)o->rows * o->cell_h + 2 * padding;
+    uint32_t cols = grid_cells(w, o->cell_w, padding, &x);
+    uint32_t rows = grid_cells(h, o->cell_h, padding, &y);
+    if (!valid_grid(cols, rows)) {
         errno = EINVAL;
         return NULL;
     }
@@ -225,23 +267,28 @@ n2t_term *n2t_term_create(const n2t_term_opts *o)
     if (!t) return NULL;
     t->pty.master_fd = -1;
     t->exit_fd = -1;
-    t->cols = o->cols;
-    t->rows = o->rows;
+    t->padding = padding;
+    t->pad_x = x;
+    t->pad_y = y;
+    t->cols = cols;
+    t->rows = rows;
     t->cell_w = o->cell_w;
     t->cell_h = o->cell_h;
-    t->width = (uint32_t)t->cols * t->cell_w;
-    t->height = (uint32_t)t->rows * t->cell_h;
+    t->width = w;
+    t->height = h;
     t->theme = n2t_theme_env();
     t->copy_on_select = !o->no_copy_on_select;
     t->selection_fg = o->selection_fg;
     t->selection_bg = o->selection_bg;
+    uint32_t palette[16];
+    term_colors(t, getenv("N2T_TERM_COLORS"), palette);
     t->redraw = true;
     if (o->cwd) snprintf(t->live_cwd, sizeof t->live_cwd, "%s", o->cwd);
     n2t_buf_init(&t->selection, N2T_MAX_PAYLOAD_LEN);
     /* Fits a 384 x 108 ASCII grid without reserving a maximum-size payload. */
     n2t_buf_init(&t->last_frame, 1024 * 1024);
     n2t_buf_init(&t->pending, 2 * N2T_MAX_PAYLOAD_LEN);
-    t->vt = n2t_vt_create(t->cols, t->rows, o->scrollback, NULL, &t->theme);
+    t->vt = n2t_vt_create(t->cols, t->rows, o->scrollback, palette, &t->theme);
     int rc = t->vt ? n2t_vt_resize_pixels(t->vt, t->cols, t->rows, t->cell_w, t->cell_h) : -ENOMEM;
     if (!rc) rc = n2t_pty_spawn_surface(o->cwd, o->shell, o->argv, t->cols, t->rows,
                                          t->cell_w, t->cell_h, o->surface_id, &t->pty);
@@ -253,6 +300,7 @@ n2t_term *n2t_term_create(const n2t_term_opts *o)
 #ifdef SYS_pidfd_open
     t->exit_fd = syscall(SYS_pidfd_open, t->pty.pid, 0);
 #endif
+    n2t_vt_set_origin(t->vt, x, y);
     n2t_vt_set_reply_cb(t->vt, reply, t);
     return t;
 }
@@ -269,17 +317,19 @@ bool n2t_term_parse_selection(const char *s, uint32_t *fg, uint32_t *bg)
     return true;
 }
 
-void n2t_term_set_theme(n2t_term *t, const n2t_theme *theme, const char *selection)
+void n2t_term_set_theme(n2t_term *t, const n2t_theme *theme, const char *selection,
+                        const char *colors)
 {
     t->theme = *theme;
     n2t_term_parse_selection(selection, &t->selection_fg, &t->selection_bg);
-    /* Match vt_backend's ANSI mapping and recolor already displayed cells. */
-    static const unsigned ansi[] = {3, 8, 11, 10, 13, 14, 12, 6};
+    uint32_t palette[16];
+    term_colors(t, colors, palette);
+    /* Recolor already displayed cells. */
     char osc[512];
     int n = snprintf(osc, sizeof osc, "\033]10;#%06x\a\033]11;#%06x\a\033]12;#%06x\a",
-                     theme->fg >> 8, theme->bg >> 8, theme->cursor >> 8);
+                     t->theme.fg >> 8, t->theme.bg >> 8, t->theme.cursor >> 8);
     for (int i = 0; i < 16; ++i)
-        n += snprintf(osc + n, sizeof osc - n, "\033]4;%d;#%06x\a", i, theme->base[ansi[i % 8]] >> 8);
+        n += snprintf(osc + n, sizeof osc - n, "\033]4;%d;#%06x\a", i, palette[i] >> 8);
     n2t_vt_feed(t->vt, (const uint8_t *)osc, n);
     n2t_buf_clear(&t->last_frame);
     t->redraw = true;
@@ -783,8 +833,8 @@ int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty)
 
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
 {
-    t->col = coordinate(e->x, t->cell_w, t->cols);
-    t->row = coordinate(e->y, t->cell_h, t->rows);
+    t->col = coordinate(e->x - t->pad_x, t->cell_w, t->cols);
+    t->row = coordinate(e->y - t->pad_y, t->cell_h, t->rows);
     bool motion = e->action == N2T_POINTER_ACTION_MOVE ||
                   (t->local_left && t->dragging && e->action == N2T_POINTER_ACTION_LEAVE);
     if (e->button > 5 || (!motion && (!e->button || e->action > N2T_POINTER_ACTION_RELEASE)))
@@ -797,7 +847,7 @@ int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
         if (t->clicks < 2 && pos != t->endpoint) extend_selection(t, pos);
         if (t->local_left) {
             if (t->clicks >= 2) return 0;
-            int edge = e->y < 1 ? 1 : e->y >= t->height - 1 ? -1 : 0;
+            int edge = e->y < t->pad_y + 1 ? 1 : e->y >= t->height - t->pad_y - 1 ? -1 : 0;
             if (edge != t->drag_edge) {
                 t->drag_edge = edge;
                 t->drag_deadline = edge ? now_ms() + DRAG_SCROLL_MS : 0;
@@ -907,9 +957,9 @@ int n2t_term_handle_resize(n2t_term *t, uint32_t w, uint32_t h)
 {
     if (!t->oversized && w == t->width && h == t->height) return t->reply_error;
     if (!w || !h) return -EINVAL;
-    uint32_t cols = w / t->cell_w, rows = h / t->cell_h;
-    if (!cols) cols = 1;
-    if (!rows) rows = 1;
+    uint16_t x, y;
+    uint32_t cols = grid_cells(w, t->cell_w, t->padding, &x);
+    uint32_t rows = grid_cells(h, t->cell_h, t->padding, &y);
     bool grid_changed = cols != t->cols || rows != t->rows;
     t->oversized = !valid_grid(cols, rows);
     /* The server drops its raster even when the new grid is rejected. */
@@ -932,6 +982,9 @@ int n2t_term_handle_resize(n2t_term *t, uint32_t w, uint32_t h)
     }
     t->width = w;
     t->height = h;
+    t->pad_x = x;
+    t->pad_y = y;
+    n2t_vt_set_origin(t->vt, x, y);
     n2t_buf_clear(&t->last_frame);
     t->redraw = true;
     return t->reply_error;
@@ -959,7 +1012,7 @@ static int render(n2t_term *t, n2t_draw_builder *b, enum render_mode mode)
     /* The viewer draws the retained raster before the text grid. */
     uint32_t clear = compact && t->images ? 0 : background;
     int rc = full ? n2t_draw_builder_clear(b, &(n2t_draw_clear){clear}) : 0;
-    bool custom_selection = highlight && t->selection_fg && t->selection_bg;
+    bool custom_selection = highlight && t->custom_selection;
     int64_t anchor = viewport_anchor(t);
     uint32_t last = (uint32_t)t->cols * t->rows - 1;
     uint32_t visible_anchor = anchor < 0 ? 0 : anchor > last ? last : anchor;
@@ -979,7 +1032,8 @@ static int render(n2t_term *t, n2t_draw_builder *b, enum render_mode mode)
             uint32_t col = start % t->cols, count = t->cols - col;
             if (count > end - start + 1) count = end - start + 1;
             n2t_draw_fill_rect rect = {
-                .x = col * t->cell_w, .y = (start / t->cols) * t->cell_h,
+                .x = t->pad_x + col * t->cell_w,
+                .y = t->pad_y + (start / t->cols) * t->cell_h,
                 .w = count * t->cell_w, .h = t->cell_h,
                 .color = (t->theme.accent & 0xffffff00u) | 0x55u,
             };

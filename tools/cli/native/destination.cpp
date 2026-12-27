@@ -116,10 +116,12 @@ struct Host {
     void plugin_env(Process &p, const string &program = "", int w = 0, int h = 0)
     {
         p.vars["N2T_LIVE_CONFIG"] = live_env;
-        p.unset = {"N2T_TERM_CELL_W", "N2T_TERM_CELL_H", "N2T_THEME"};
-        auto theme = theme_env(cfg);
-        if (!theme.empty())
-            p.vars["N2T_THEME"] = theme;
+        p.unset = {"N2T_TERM_CELL_W", "N2T_TERM_CELL_H"};
+        for (auto &[key, value] : color_env(cfg)) {
+            p.unset.push_back(key);
+            if (!value.empty())
+                p.vars[key] = value;
+        }
         app_env(p.vars, cfg, program);
         if (!w) {
             auto g = grid(cfg);
@@ -136,7 +138,11 @@ struct Host {
 
     void write_live(const J &next) const
     {
-        string data = "N2T_THEME=" + theme_env(next) + "\n";
+        auto colors = color_env(next);
+        string data = "N2T_THEME=" + colors["N2T_THEME"] + "\n";
+        for (auto key : {"N2T_GUI_COLORS", "N2T_TERM_COLORS"})
+            if (!colors[key].empty())
+                data += string(key) + "=" + colors[key] + "\n";
         data += "N2T_TERM_FONT_PATH=" + next["term.font_path"].asString() + "\n";
         data += "N2T_TERM_FONT_SIZE=" + next["term.font_size"].asString() + "\n";
         if (next.isMember("term.hide_mouse"))
@@ -827,6 +833,13 @@ struct Host {
         if (tabs) {
             p.vars["N2T_TABS_POSITION"] = cfg.get("tabs.position", "bottom").asString();
             p.vars["N2T_TABS_HEIGHT"] = cfg.get("tabs.height", "0").asString();
+            p.vars["N2T_TABS_SHOW_SINGLE"] = to_string(cfg.get("tabs.show_single", true).asBool());
+            p.vars["N2T_TABS_INDICATOR_HEIGHT"] = cfg.get("tabs.indicator_height", "2").asString();
+            p.vars["N2T_TABS_PADDING"] = cfg.get("tabs.padding", "10").asString();
+            if (cfg.isMember("tabs.pin"))
+                p.vars["N2T_TABS_PIN"] = cfg["tabs.pin"].asString();
+            else
+                p.unset.push_back("N2T_TABS_PIN");
             p.vars["N2T_TABS_EXIT_ON_EMPTY"] = "1";
             if (w.restoring)
                 p.vars["N2T_TABS_RESTORING"] = "1";
@@ -867,7 +880,9 @@ struct Host {
             next = defaults();
             if (!windows.empty())
                 next_grid = grid(next);
-            bool refresh = applied_grid != next_grid || theme_env(cfg) != theme_env(next);
+            auto before = color_env(cfg), after = color_env(next);
+            bool refresh = applied_grid != next_grid || before["N2T_THEME"] != after["N2T_THEME"] ||
+                           before["N2T_PICKER_COLORS"] != after["N2T_PICKER_COLORS"];
             bool roots = cfg.get("folder_roots", J()) != next.get("folder_roots", J());
             std::set<string> validate;
             for (string slot : {"tabs", "commands", "picker", "overview"}) {

@@ -30,7 +30,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE)
+#define HAVE_SNAPSHOTS 1
+#else
+#define HAVE_SNAPSHOTS 0
+#endif
 
 #define CHECK(expr) do {                                                       \
     if (!(expr)) {                                                             \
@@ -358,6 +365,22 @@ static void test_config(void)
     check_theme(c.theme);
     CHECK(n2t_gui_hide_mouse(NULL) && n2t_gui_hide_mouse("1") && !n2t_gui_hide_mouse("0"));
 
+    char dir[] = "/tmp/n2t-config-XXXXXX", module[128], profile[128];
+    CHECK(mkdtemp(dir));
+    snprintf(module, sizeof module, "%s/base16.lua", dir);
+    FILE *f = fopen(module, "w");
+    CHECK(f && fputs("return {base00='010203',base0d='#112233',fg='#ffffff'}", f) >= 0);
+    CHECK(!fclose(f));
+    snprintf(profile, sizeof profile, "%s/profile-XXXXXX", dir);
+    write_lua(profile, "local c = require('base16') "
+                       "return {theme=c,gui={colors={fg='aabbcc44',readonly_badge=c.base0d}}}");
+    CHECK(!n2t_gui_config_load_lua(&c, profile));
+    CHECK(c.theme.bg == 0x010203ff && c.theme.accent == 0x112233ff);
+    CHECK(c.theme.fg == 0xaabbcc44 && c.theme.readonly_badge == 0x112233ff);
+    CHECK(!unlink(profile) && !unlink(module) && !rmdir(dir));
+    n2t_gui_config_free(&c);
+    CHECK(!n2t_gui_config_defaults(&c));
+
     char path[] = "/tmp/n2t-gui-XXXXXX";
     write_lua(path,
         "Config = { gui = {connect_uri='unix:///lua', session_name='one', surface_id=7,"
@@ -431,7 +454,7 @@ static void test_config(void)
         "Config = {", "Config={gui={width=0}}", "Config={gui={surface_id=1.5}}",
         "Config={gui={resize_policy='bad'}}", "Config={gui={font_size=-1}}",
         "Config={theme={bg='#abc'}}", "Config={theme={base0F='#abcdxy'}}",
-        "Config={theme={fg=4294967296}}"
+        "Config={theme={fg=4294967296}}", "Config={gui={colors={bg='bad'}}}"
     };
     for (size_t i = 0; i < SDL_arraysize(bad_lua); ++i) {
         char bad_path[] = "/tmp/n2t-gui-XXXXXX";
@@ -820,6 +843,7 @@ static n2t_bytes receive_event(n2t_client *peer, uint32_t id, uint16_t opcode)
 
 static void test_dispatch_shm(app *a, n2t_client *peer, uint32_t id, uint32_t width, bool skip)
 {
+    if (!HAVE_SNAPSHOTS) return;
     n2t_shm_attach attach = {.buffer_id = 10 + id, .width = width, .height = 8,
                              .stride = width * 4, .size = width * 32, .format = N2T_PIXEL_FORMAT_RGBA8};
     n2t_shm_damage damage = {.buffer_id = attach.buffer_id, .w = width, .h = 8, .sequence = 20 + id};
@@ -881,7 +905,8 @@ static void test_detach(app *a, n2t_client *peer)
     traced_exact = 0;
 #endif
     test_dispatch_shm(a, peer, 10, m.width, false);
-    /* A newer commit supersedes the failed snapshot before either can be shown. */
+    /* Exceed the texture limit even without a preceding SHM snapshot. */
+    tile.x = m.width - 1;
     tile.format = N2T_PIXEL_FORMAT_RGBA8;
     CHECK(!n2t_client_send_raster_tile(peer, 10, &tile, 0));
     CHECK(!n2t_client_frame_commit(peer, 10, 31) && !n2t_client_flush(peer, 0));
@@ -892,7 +917,7 @@ static void test_detach(app *a, n2t_client *peer)
     CHECK(!traced_exact);
 #endif
     CHECK(SDL_SetNumberProperty(props, key, limit));
-    /* No further producer events. The idle viewer retries the released SHM snapshot. */
+    /* No further producer events. The idle viewer retries the latest commit. */
     a->next_upload = 0;
     CHECK(!a->dirty && SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(a->next_upload && !n2t_gui_renderer_retry_uploads(a->renderer));
@@ -1351,14 +1376,23 @@ static void test_transport_recovery(app *a)
     n2t_client_destroy(peer);
 }
 
-static int upload_shm(n2t_gui_renderer *r)
+static int upload_shared_surface(n2t_gui_renderer *r)
 {
     n2t_shm_attach a = {.buffer_id = 17, .width = 8, .height = 8,
                         .stride = 32, .size = 8 * 32, .format = N2T_PIXEL_FORMAT_RGBA8};
     CHECK(!n2t_gui_renderer_configure(r, SHARED, 8, 8));
+    const uint8_t rgba[] = {0x41, 0x72, 0xbc, 0xff};
     int source = n2t_shm_snapshot_fd(a.size);
+    if (!HAVE_SNAPSHOTS) {
+        CHECK(source == -ENOTSUP);
+        n2t_raster_tile tile = {.x = 3, .y = 4, .w = 1, .h = 1, .stride = 4,
+                                .format = a.format, .pixels = {rgba, sizeof rgba}};
+        CHECK(!n2t_gui_renderer_apply_raster_tile(r, SHARED, 0, &tile));
+        CHECK(!n2t_gui_renderer_commit_frame(r, SHARED));
+        return -1;
+    }
     CHECK(source >= 0);
-    CHECK(pwrite(source, (uint8_t[]){0x41, 0x72, 0xbc, 0xff}, 4, 4 * a.stride + 3 * 4) == 4);
+    CHECK(pwrite(source, rgba, sizeof rgba, 4 * a.stride + 3 * 4) == sizeof rgba);
     CHECK(n2t_gui_renderer_apply_shm_attach(r, SHARED, &a, source) == -EPERM);
 #ifdef F_ADD_SEALS
     CHECK(!fcntl(source, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW));
@@ -1711,10 +1745,10 @@ static void test_callbacks(void)
     test_empty_release(a, peer);
     test_viewer_wait(a, peer);
 
-    int fd = upload_shm(a->renderer);
+    int fd = upload_shared_surface(a->renderer);
     a->pending_move = true;
     CHECK(!leave(a) && !a->pending_move && !a->root);
-    check_closed(fd);
+    if (fd >= 0) check_closed(fd);
     test_transport_recovery(a);
     SDL_AppQuit(a, SDL_APP_SUCCESS);
     CHECK(n2t_desktop_title_fd == -1);
@@ -2659,6 +2693,15 @@ static void test_desktop(SDL_Renderer *out)
         SDL_DestroySurface(s);
     }
 
+    n2t_theme custom = n2t_gui_theme(n2t_theme_gogh(), "readonly_badge=345678ff");
+    CHECK(!n2t_gui_renderer_reload_look(r, NULL, 16, &custom));
+    n2t_origin readonly = n2t_origin_parse("unix://", true);
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &readonly, NULL));
+    s = SDL_RenderReadPixels(out, NULL);
+    CHECK(s);
+    expect_pixel(s, WIDTH - 1, 0, 0x345678ff);
+    SDL_DestroySurface(s);
+
     n2t_origin origin = n2t_origin_parse("ssh://dev", false);
     CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
     s = SDL_RenderReadPixels(out, NULL);
@@ -3569,7 +3612,7 @@ static void test_render(void)
 #endif
     draw_lists(r);
     upload_tiles(r);
-    int fd = upload_shm(r);
+    int fd = upload_shared_surface(r);
     const n2t_compose_embed layers[] = {
         {TILES, 4, 64, 12, 12, 0}, {SHARED, 24, 64, 8, 8, 0},
         {FRONT, 112, 40, 32, 32, 2}, {BACK, 96, 32, 40, 32, 1}
@@ -3633,7 +3676,7 @@ static void test_render(void)
     SDL_DestroySurface(s);
     CHECK(n2t_gui_renderer_remove_surface(r, FRONT) == 0);
     CHECK(n2t_gui_renderer_remove_surface(r, SHARED) == 0);
-    check_closed(fd);
+    if (fd >= 0) check_closed(fd);
     CHECK(n2t_gui_renderer_apply_compose_remove(r, ROOT, &(n2t_compose_remove){TILES}) == 0);
     s = snapshot(r, out);
     expect_pixel(s, 122, 52, N2T_GOGH_BASE0C);
@@ -3650,7 +3693,7 @@ static void test_render(void)
     test_first_upload(r, out);
     test_empty_draw_list(r, out);
     test_retained_raster(r, out);
-    test_partial_shm_damage(r, out);
+    if (HAVE_SNAPSHOTS) test_partial_shm_damage(r, out);
     test_zstd_replay(r, out);
     test_retained_draw_lists(r, out);
     test_blank_runs(r, out);

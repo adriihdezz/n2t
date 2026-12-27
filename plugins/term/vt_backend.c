@@ -25,7 +25,7 @@ struct n2t_vt {
     GhosttyKeyEvent key;
     GhosttyMouseEncoder mouse;
     GhosttyMouseEvent pointer;
-    uint16_t width, height;
+    uint16_t width, height, pad_x, pad_y;
     bool stale, sync_released, blink_hidden;
     char *title, *cwd;
     uint8_t *clipboard;
@@ -213,6 +213,12 @@ static void register_png(void)
     png_status = ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, value);
 }
 
+void n2t_vt_set_origin(n2t_vt *vt, uint16_t x, uint16_t y)
+{
+    vt->pad_x = x;
+    vt->pad_y = y;
+}
+
 void n2t_vt_invalidate_images(n2t_vt *vt)
 {
     free(vt->layers);
@@ -233,20 +239,20 @@ int n2t_vt_resize_pixels(n2t_vt *vt, uint16_t cols, uint16_t rows, uint16_t cw, 
 
 static int configure(n2t_vt *vt, size_t lines, const uint32_t *palette, const n2t_theme *theme)
 {
-    static const uint8_t ansi[] = {3, 8, 11, 10, 13, 14, 12, 6};
     GhosttyColorRgb colors[256], front = rgb(theme->fg), back = rgb(theme->bg),
                     cursor = rgb(theme->cursor);
     const char *style = getenv("N2T_TERM_CURSOR_STYLE");
     const char *blink = getenv("N2T_TERM_CURSOR_BLINK");
     GhosttyCursorStyle shape = GHOSTTY_CURSOR_STYLE_BLOCK;
-    if (style && !strcmp(style, "bar")) shape = GHOSTTY_CURSOR_STYLE_BAR;
+    if (style && (!strcmp(style, "beam") || !strcmp(style, "bar")))
+        shape = GHOSTTY_CURSOR_STYLE_BAR;
     if (style && !strcmp(style, "underline")) shape = GHOSTTY_CURSOR_STYLE_UNDERLINE;
     bool blinking = blink && (!strcmp(blink, "1") || !strcmp(blink, "true"));
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &shape));
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blinking));
     ghostty_color_palette_default(colors);
     for (int i = 0; i < 16; ++i)
-        colors[i] = rgb(palette ? palette[i] : theme->base[ansi[i % 8]]);
+        colors[i] = rgb(palette ? palette[i] : n2t_vt_ansi(theme, i));
     size_t bytes = lines ? SIZE_MAX : 0;
     uint64_t limit = N2T_MAX_PAYLOAD_LEN;
     CHECK(ghostty_terminal_set(vt->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit));
@@ -982,8 +988,10 @@ int n2t_vt_update_images(n2t_vt *vt, uint32_t w, uint32_t h, uint16_t cw, uint16
     }
 
     n2t_vt_image_cell *layers = NULL;
-    if (storage && w / cw == vt->width && h / ch == vt->height) {
-        int rc = n2t_vt_images(vt, vt->term, vt->state, w, h, cw, ch, bg, pixels, &layers);
+    if (storage && (w - 2u * vt->pad_x) / cw == vt->width &&
+        (h - 2u * vt->pad_y) / ch == vt->height) {
+        int rc = n2t_vt_images(vt, vt->term, vt->state, w, h, cw, ch, vt->pad_x, vt->pad_y,
+                               bg, pixels, &layers);
         if (rc) return rc;
     }
     bool redraw = vt->layers || layers;
@@ -1155,10 +1163,11 @@ int n2t_vt_draw_changed(n2t_vt *vt)
            (cursor.visible && cursor_color(&colors) != vt->last_cursor_color);
 }
 
-static int draw_cursor(n2t_draw_builder *b, GhosttyRenderStateCursor c, const GhosttyRenderStateColors *colors,
+static int draw_cursor(const n2t_vt *vt, n2t_draw_builder *b, GhosttyRenderStateCursor c,
+                       const GhosttyRenderStateColors *colors,
                        uint32_t cw, uint32_t ch, uint32_t sw, uint32_t sh)
 {
-    uint32_t x = c.viewport_x * cw, y = c.viewport_y * ch;
+    uint32_t x = vt->pad_x + c.viewport_x * cw, y = vt->pad_y + c.viewport_y * ch;
     uint32_t color = cursor_color(colors);
     if (c.visual_style == GHOSTTY_CURSOR_STYLE_BAR) cw = cw > 1 ? 2 : 1;
     else if (c.visual_style == GHOSTTY_CURSOR_STYLE_UNDERLINE) {
@@ -1208,13 +1217,13 @@ static int build_draw_list(n2t_vt *vt, n2t_draw_builder *builder, bool full_redr
     size_t before = builder->buf.len;
     if (vt->delta.len) {
         n2t_draw_cell_grid_delta grid = {
-            .cell_w = cell_w, .cell_h = cell_h,
+            .x = vt->pad_x, .y = vt->pad_y, .cell_w = cell_w, .cell_h = cell_h,
             .cells = {vt->delta.data, (uint32_t)vt->delta.len},
         };
         rc = n2t_draw_builder_cell_grid_delta(builder, &grid);
     }
     if (!rc && cursor.visible && !update.painted)
-        rc = draw_cursor(builder, cursor, &colors, cell_w, cell_h, surface_w, surface_h);
+        rc = draw_cursor(vt, builder, cursor, &colors, cell_w, cell_h, surface_w, surface_h);
     if (!rc) rc = clean_cells(vt, &colors);
     if (rc) builder->buf.len = before;
     else {

@@ -242,6 +242,7 @@ Fd start_manager(string path, int lock)
                   "N2T_TERM_FONT_SIZE",
                   "N2T_TERM_HIDE_MOUSE",
                   "N2T_TERM_SHELL",
+                  "N2T_TERM_PADDING",
                   "N2T_TERM_CURSOR_STYLE",
                   "N2T_TERM_CURSOR_BLINK",
                   "N2T_TERM_COPY_ON_SELECT",
@@ -526,7 +527,7 @@ struct Legacy {
         Args tokens;
         for (auto &arg : kw["args"])
             tokens.push_back(str(arg));
-        Env vars;
+        Env vars = color_env(cfg);
         if (grid.isNull())
             grid = cli::grid(cfg);
         app_env(vars, cfg, str(selected["descriptor"]["id"]));

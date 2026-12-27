@@ -1465,7 +1465,7 @@ static void reload_look(app *a)
 {
     n2t_live_config cfg;
     if (!n2t_live_read(a->live_path, &a->last, &cfg)) return;
-    a->cfg.theme = n2t_theme_parse(cfg.theme);
+    a->cfg.theme = n2t_gui_theme(n2t_theme_parse(cfg.theme), cfg.gui_colors);
     a->hide_mouse = n2t_gui_hide_mouse(cfg.hide_mouse);
     if (!a->hide_mouse) SDL_ShowCursor();
     const char *path;

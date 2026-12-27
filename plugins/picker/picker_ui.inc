@@ -322,7 +322,7 @@ static void list_rows(picker_ui *p)
         int y = box.y + j;
         if (active) fill_box(p, (box_rect){box.x, y, box.w, 1}, SELECT);
         int pad = box.w < 4 ? 0 : 1;
-        text(p, box.x + pad, y, box.w - pad, active ? ACCENT : TEXT, label(r));
+        text(p, box.x + pad, y, box.w - pad, active ? p->core->selected_fg : TEXT, label(r));
     }
 }
 
@@ -389,12 +389,12 @@ static void tree_rows(picker_ui *p)
             size_t i = line - y - 1;
             row *r = p->matches[start + i];
             bool active = r == p->current;
-            if (active) fill_box(p, (box_rect){box.x, line, box.w, 1}, FIELD);
+            if (active) fill_box(p, (box_rect){box.x, line, box.w, 1}, p->core->selected_field);
             char prefix[32];
             snprintf(prefix, sizeof prefix, "    %s %zu: ",
                      !strcmp(r->value[PROMPT], "focused") ? "●" : " ", i + 1);
             int pad = n2t_utf8_width(prefix, strlen(prefix));
-            uint32_t color = active ? ACCENT : TEXT;
+            uint32_t color = active ? p->core->selected_fg : TEXT;
             bool pin = r->pinned && box.w >= 6;
             int space = access_marker(p, r, box.x, line, box.w - (pin ? 2 : 0));
             marker_text(p, box.x, line, MIN(space, pad), color, prefix);
@@ -450,7 +450,7 @@ static void overview_rows(picker_ui *p)
             fill_box(p, area, active ? ACCENT : FIELD);
             if (active && !p->error && border.w > 4 && border.h > 4)
                 p->error = n2t_grid_fill(&p->draw, border.x + 2, border.y + 2, border.w - 4,
-                                         border.h - 4, FIELD);
+                                         border.h - 4, p->core->selected_field);
             bool show_title = height > 1 || active;
             if (show_title) {
                 int pad = w >= 6 || (w >= 4 && !p->read_only && !r->spectator);
@@ -458,7 +458,7 @@ static void overview_rows(picker_ui *p)
                 int marker = pinned && w >= 8 ? 2 : 0;
                 if (pad && !strcmp(r->value[PROMPT], "focused")) marker_text(p, x, y, 1, ACCENT, "●");
                 int space = access_marker(p, r, x + pad, y, w - 2 * pad - marker);
-                text(p, x + pad, y, space, active ? ACCENT : FIELD_TEXT, label(r));
+                text(p, x + pad, y, space, active ? p->core->selected_fg : FIELD_TEXT, label(r));
                 if (marker) marker_text(p, x + w - pad - 1, y, 1, p->core->theme.tab_pin, "◆");
             }
 

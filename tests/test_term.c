@@ -3,6 +3,7 @@
 #include "../plugins/term/pty.h"
 #include "../plugins/term/vt_backend.h"
 #include "n2t_frame.h"
+#include "n2t_io_internal.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -61,7 +62,8 @@ static n2t_term *start(char *script)
 typedef struct {
     char rows[32][101];
     bool title, cwd, clip, cursor, eof, starts_with_clear;
-    uint32_t clear_color, fg[2], bg[2], cursor_w, cursor_h;
+    uint32_t clear_color, fg[3], bg[3], cursor_w, cursor_h;
+    int32_t grid_x, grid_y, cursor_x, cursor_y;
     size_t cells, commands, foot_cells;
 } screen;
 
@@ -84,19 +86,23 @@ static void decode_screen(n2t_bytes data, screen *s)
         }
         if (cmd.header.opcode == N2T_DRAW_FILL_RECT) {
             s->cursor = true;
+            s->cursor_x = cmd.body.fill_rect.x;
+            s->cursor_y = cmd.body.fill_rect.y;
             s->cursor_w = cmd.body.fill_rect.w;
             s->cursor_h = cmd.body.fill_rect.h;
         }
         if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
         n2t_draw_cell_grid_delta grid = cmd.body.cell_grid_delta;
         assert(grid.cell_w == 8 && grid.cell_h == 16);
+        s->grid_x = grid.x;
+        s->grid_y = grid.y;
         n2t_bytes cells = grid.cells;
         while (cells.len) {
             n2t_cell cell;
             int n = n2t_decode_cell(&cell, cells.data, cells.len);
             assert(n > 0 && cell.row < 32 && cell.col < 100);
             s->rows[cell.row][cell.col] = cell.grapheme.len ? *cell.grapheme.data : ' ';
-            if (!cell.row && cell.col < 2) {
+            if (!cell.row && cell.col < 3) {
                 s->fg[cell.col] = cell.fg;
                 s->bg[cell.col] = cell.bg;
             }
@@ -146,7 +152,9 @@ static bool contains(screen *s, const char *text)
 static void until_draw(n2t_term *t, screen *s, const char *text,
                        void (*draw)(n2t_term *, screen *))
 {
-    for (int i = 0; i < 100 && !s->eof; i++) {
+    /* Small PTY queues can require hundreds of wakeups for a single paste. */
+    int64_t end = deadline(10000);
+    while (!s->eof && remaining(end)) {
         struct pollfd fd = {n2t_term_fd(t), POLLIN | (n2t_term_want_write(t) ? POLLOUT : 0), 0};
         assert(poll(&fd, 1, 2000) > 0);
         bool dirty, title, cwd;
@@ -361,6 +369,47 @@ static void wait_title(n2t_term *t, const char *expected)
     assert(!strcmp(n2t_term_title(t), expected));
 }
 
+static void style_test(void)
+{
+    const char *styles[] = {"block", "beam", "underline"};
+    const unsigned widths[] = {8, 2, 8}, heights[] = {16, 16, 2};
+    assert(!setenv("N2T_TERM_PADDING", "9", 1));
+    for (int i = 0; i < 3; i++) {
+        assert(!setenv("N2T_TERM_CURSOR_STYLE", styles[i], 1));
+        char *args[] = {"/bin/sh", "-c", "printf '\\033[2;1Hhello!\\033]0;ready\\007'; read x", NULL};
+        n2t_term_opts opts = {.shell = args[0], .argv = args, .cell_w = 8, .cell_h = 16,
+                              .width = 98, .height = 66};
+        n2t_term *t = n2t_term_create(&opts);
+        assert(t);
+        wait_title(t, "ready");
+        check_size(t, 10, 3);
+        screen s = {0};
+        render(t, &s);
+        assert(s.cells == 30 && s.grid_x == 9 && s.grid_y == 9);
+        assert(s.cursor && s.cursor_w == widths[i] && s.cursor_h == heights[i]);
+        assert(s.cursor_x == 9 + 6 * 8 && s.cursor_y == 9 + 32 - (int)heights[i]);
+
+        n2t_pointer_event p = {.x = 9, .y = 35, .action = N2T_POINTER_ACTION_PRESS, .button = 1};
+        assert(!n2t_term_handle_pointer(t, &p));
+        p.x += 4 * 8;
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        assert(!n2t_term_handle_pointer(t, &p));
+        n2t_bytes selection = n2t_term_take_selection(t);
+        assert(selection.len == 5 && !memcmp(selection.data, "hello", 5));
+        render(t, &s);
+        /* The selection overlay is the last rectangle in the frame. */
+        assert(s.cursor_x == 9 && s.cursor_y == 25 && s.cursor_w == 40 && s.cursor_h == 16);
+        assert(!n2t_term_handle_resize(t, 97, 65));
+        check_size(t, 9, 2);
+        assert(!n2t_term_handle_resize(t, 8, 16));
+        check_size(t, 1, 1);
+        render(t, &s);
+        assert(!s.grid_x && !s.grid_y);
+        n2t_term_destroy(t);
+    }
+    assert(!unsetenv("N2T_TERM_PADDING") && !unsetenv("N2T_TERM_CURSOR_STYLE"));
+}
+
 static void defaults_test(void)
 {
     n2t_pty p;
@@ -439,10 +488,16 @@ static void selection_repaint_test(bool foot)
     assert(!n2t_term_drag_deadline(t));
     assert(n2t_term_take_selection(t).len == 5);
     n2t_theme theme = n2t_theme_gogh();
-    n2t_term_set_theme(t, &theme, "123456/000000");
+    n2t_term_set_theme(t, &theme, "123456/000000", NULL);
     render_frame(t, &s);
     assert(s.foot_cells == 5);
-    n2t_term_set_theme(t, &theme, "");
+    n2t_term_set_theme(t, &theme, "123456/000000", "selection_bg=abcdef44");
+    render_frame(t, &s);
+    assert(s.fg[0] == 0x123456ff && s.bg[0] == 0xabcdef44);
+    n2t_term_set_theme(t, &theme, NULL, "selection_fg=00000000");
+    render_frame(t, &s);
+    assert(s.fg[0] == 0 && s.bg[0] == theme.selection);
+    n2t_term_set_theme(t, &theme, "", NULL);
     render_frame(t, &s);
     assert(!s.foot_cells && s.commands == 4);
     p.action = N2T_POINTER_ACTION_PRESS;
@@ -466,9 +521,11 @@ static void live_config_test(void)
     struct stat last = {0};
     n2t_live_config cfg;
     assert(fputs("N2T_THEME=bg=112233ff\nN2T_TERM_SELECTION=\nN2T_TERM_FONT_PATH=/a b=c\n"
-                 "N2T_TERM_FONT_SIZE=18\nN2T_TERM_HIDE_MOUSE=1\n", f) >= 0);
+                 "N2T_TERM_FONT_SIZE=18\nN2T_TERM_HIDE_MOUSE=1\n"
+                 "N2T_TERM_COLORS=bg=445566ff\nN2T_GUI_COLORS=fg=aabbccff\n", f) >= 0);
     assert(!fflush(f) && n2t_live_read(path, &last, &cfg));
     assert(!strcmp(cfg.theme, "bg=112233ff") && !*cfg.selection);
+    assert(!strcmp(cfg.term_colors, "bg=445566ff") && !strcmp(cfg.gui_colors, "fg=aabbccff"));
     assert(!strcmp(cfg.font_path, "/a b=c") && !strcmp(cfg.font_size, "18") &&
            !strcmp(cfg.hide_mouse, "1"));
     assert(!n2t_live_read(path, &last, &cfg));
@@ -478,25 +535,34 @@ static void live_config_test(void)
     assert(n2t_live_read(path, &last, &cfg));
     assert(!ftruncate(fileno(f), 8193) && !n2t_live_read(path, &last, &cfg));
     assert(!ftruncate(fileno(f), 0) && n2t_live_read(path, &last, &cfg));
-    assert(!cfg.theme && !cfg.font_path && !cfg.selection);
+    assert(!cfg.theme && !cfg.font_path && !cfg.selection && !cfg.term_colors && !cfg.gui_colors);
     assert(!fclose(f));
     assert(!unlink(path));
 }
 
 static void theme_frame_test(void)
 {
-    n2t_term *t = start("printf 'a\\033[31mb\\033]0;ready\\007'; read x");
+    assert(!setenv("N2T_THEME", "bg=000000ff,fg=123456ff,base08=222222ff", 1));
+    assert(!setenv("N2T_TERM_COLORS", "bg=010203ff,palette1=040506ff,palette9=070809ff", 1));
+    n2t_term *t = start("printf 'a\\033[31mb\\033[91mc\\033]0;ready\\007'; read x");
+    assert(!unsetenv("N2T_THEME") && !unsetenv("N2T_TERM_COLORS"));
     wait_title(t, "ready");
     screen s = {0};
     render_frame(t, &s);
+    assert(s.clear_color == 0x010203ff && s.fg[0] == 0x123456ff && s.fg[1] == 0x040506ff);
+    assert(s.fg[2] == 0x070809ff);
     render_frame(t, &s);
     assert(!s.commands);
     n2t_theme theme = n2t_theme_parse("bg=112233ff,fg=445566ff,base08=778899ff");
-    n2t_term_set_theme(t, &theme, NULL);
+    n2t_term_set_theme(t, &theme, NULL, "fg=aabbccff,palette1=deadbeff");
+    render_frame(t, &s);
+    assert(s.clear_color == theme.bg && s.fg[0] == 0xaabbccff && s.fg[1] == 0xdeadbeff);
+    n2t_term_set_theme(t, &theme, NULL, NULL);
     render_frame(t, &s);
     assert(s.starts_with_clear && s.clear_color == 0x112233ff && contains(&s, "ab"));
     assert(s.bg[0] == s.clear_color && s.fg[0] == 0x445566ff && s.fg[1] == 0x778899ff);
-    n2t_term_set_theme(t, &theme, "");
+    assert(s.fg[2] == s.fg[1]);
+    n2t_term_set_theme(t, &theme, "", NULL);
     render_frame(t, &s);
     assert(s.starts_with_clear);
     n2t_term_destroy(t);
@@ -588,8 +654,11 @@ static n2t_bytes term_message(n2t_client *peer, uint32_t target, uint16_t *op)
     return (n2t_bytes){p, len};
 }
 
-static void kitty_graphics_test(void)
+static void kitty_graphics_test(unsigned pad)
 {
+    char value[12];
+    snprintf(value, sizeof value, "%u", pad);
+    assert(!setenv("N2T_TERM_PADDING", value, 1));
     n2t_transport *a, *b;
     assert(!n2t_transport_socketpair(&a, &b));
     n2t_client *sender = n2t_client_from_transport(a), *peer = n2t_client_from_transport(b);
@@ -620,8 +689,9 @@ static void kitty_graphics_test(void)
                         "printf '\\033[2;3H\\033_Ga=d,d=A,q=2\\033\\\\'; "
                         "if [ -n \"$img\" ]; then printf '\\033_Ga=T,i=2,c=1,r=1,q=2,f=%s\\033\\\\' \"$img\"; fi; "
                         "printf '\\033[H\\033]0;%s\\007' \"$x\"; read x; done");
+    assert(!unsetenv("N2T_TERM_PADDING"));
     wait_title(t, "ready");
-    assert(!n2t_term_handle_resize(t, 64, 48));
+    assert(!n2t_term_handle_resize(t, 64 + 2 * pad, 48 + 2 * pad));
     struct winsize size;
     assert(!ioctl(n2t_term_fd(t), TIOCGWINSZ, &size));
     assert(size.ws_xpixel == 64 && size.ws_ypixel == 48);
@@ -632,7 +702,7 @@ static void kitty_graphics_test(void)
         int i = frame > 2 ? frame - 2 : 0;
         if (frame == 1 || frame == 2) {
             /* The server drops the raster even if the grid never changes. */
-            if (frame == 1) assert(!n2t_term_handle_resize(t, 65, 48));
+            if (frame == 1) assert(!n2t_term_handle_resize(t, 65 + 2 * pad, 48 + 2 * pad));
             else {
                 assert(!n2t_term_handle_resize(t, 3840, 2160));
                 f.dirty = true;
@@ -646,7 +716,7 @@ static void kitty_graphics_test(void)
                 term_message(peer, 42, &op);
                 assert(op == N2T_OP_FRAME_COMMIT);
             }
-            assert(!n2t_term_handle_resize(t, 64, 48));
+            assert(!n2t_term_handle_resize(t, 64 + 2 * pad, 48 + 2 * pad));
         } else {
             char title[] = {'a' + i, 0};
             assert(!n2t_term_handle_text(t, title, 1));
@@ -671,8 +741,8 @@ static void kitty_graphics_test(void)
                         continue;
                     }
                     if (memcmp(pixel, colors[i], 4)) continue;
-                    assert(tile.x + x >= 16 && tile.x + x < 24);
-                    assert(tile.y + y >= 16 && tile.y + y < 32);
+                    assert(tile.x + x >= 16 + pad && tile.x + x < 24 + pad);
+                    assert(tile.y + y >= 16 + pad && tile.y + y < 32 + pad);
                     seen = true;
                 }
             }
@@ -1712,7 +1782,8 @@ static void input_pressure_test(void)
     assert(n2t_term_input_paused(t));
     assert(!kill(pid, SIGCONT));
     until(t, &s, "READING");
-    for (int i = 0; i < 10000 && n2t_term_want_write(t); i++) {
+    int64_t end = deadline(10000);
+    while (n2t_term_want_write(t) && remaining(end)) {
         struct pollfd fd = {n2t_term_fd(t), POLLOUT, 0};
         assert(poll(&fd, 1, 2000) > 0);
         bool dirty, title, cwd;
@@ -2058,6 +2129,7 @@ int main(int argc, char **argv)
 {
     int count = fd_count();
     automation_test();
+    style_test();
     defaults_test();
     streaming_selection(false);
     streaming_selection(true);
@@ -2071,7 +2143,8 @@ int main(int argc, char **argv)
     theme_frame_test();
     background_frame_test();
     repeated_frame_test();
-    kitty_graphics_test();
+    kitty_graphics_test(0);
+    kitty_graphics_test(5);
     sync_output_test(false, false);
     sync_output_test(true, false);
     sync_output_test(false, true);
