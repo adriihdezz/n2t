@@ -55,6 +55,7 @@ pub const Cap = enum(u64) {
     H264 = 134217728,
     RGB8_REPLAY = 268435456,
     KEYMAP = 536870912,
+    TERM_AUTOMATION = 1073741824,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -234,6 +235,11 @@ pub const Opcode = enum(u16) {
     EVENT_SUBSCRIBE = 1281,
     EVENT_UNSUBSCRIBE = 1282,
     EVENT_PUBLISH = 1283,
+    TERM_CAPTURE_REQUEST = 1040,
+    TERM_CAPTURE_REPLY = 1041,
+    TERM_EXIT = 1042,
+    SESSION_CAPTURE = 1569,
+    SESSION_CAPTURE_REPLY = 1570,
     MGMT_ERROR = 1536,
     CATALOG_LIST = 1537,
     CATALOG_REFRESH = 1538,
@@ -691,6 +697,42 @@ pub const EventPublish = struct {
     topic: []const u8,
     payload: []const u8,
     pub const opcode = Opcode.EVENT_PUBLISH;
+};
+
+pub const TermCaptureRequest = struct {
+    client_id: u32,
+    request_id: u32,
+    lines: u32,
+    scrollback: u8,
+    pub const opcode = Opcode.TERM_CAPTURE_REQUEST;
+};
+
+pub const TermCaptureReply = struct {
+    client_id: u32,
+    request_id: u32,
+    text: []const u8,
+    pub const opcode = Opcode.TERM_CAPTURE_REPLY;
+};
+
+pub const TermExit = struct {
+    exit_code: u8,
+    signal: u8,
+    pub const opcode = Opcode.TERM_EXIT;
+};
+
+pub const SessionCapture = struct {
+    request_id: u32,
+    session_id: u32,
+    launch_id: []const u8,
+    lines: u32,
+    scrollback: u8,
+    pub const opcode = Opcode.SESSION_CAPTURE;
+};
+
+pub const SessionCaptureReply = struct {
+    request_id: u32,
+    text: []const u8,
+    pub const opcode = Opcode.SESSION_CAPTURE_REPLY;
 };
 
 pub const MgmtError = struct {
@@ -1226,6 +1268,11 @@ test "wire round trips" {
     try roundTrip(EventSubscribe{ .topic = "test" });
     try roundTrip(EventUnsubscribe{ .topic = "test" });
     try roundTrip(EventPublish{ .topic = "test", .payload = "test" });
+    try roundTrip(TermCaptureRequest{ .client_id = 1, .request_id = 1, .lines = 1, .scrollback = 1 });
+    try roundTrip(TermCaptureReply{ .client_id = 1, .request_id = 1, .text = "test" });
+    try roundTrip(TermExit{ .exit_code = 1, .signal = 1 });
+    try roundTrip(SessionCapture{ .request_id = 1, .session_id = 1, .launch_id = "test", .lines = 1, .scrollback = 1 });
+    try roundTrip(SessionCaptureReply{ .request_id = 1, .text = "test" });
     try roundTrip(MgmtError{ .request_id = 1, .failed_opcode = 1, .code = 1, .message = "test" });
     try roundTrip(CatalogList{ .request_id = 1, .generation = 1, .offset = 1, .priority_id = "test" });
     try roundTrip(CatalogRefresh{ .request_id = 1 });

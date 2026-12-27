@@ -37,6 +37,7 @@ typedef union {
     n2t_session_launch session_launch;
     n2t_session_list_managed session_list_managed;
     n2t_session_watch session_watch;
+    n2t_session_capture session_capture;
     n2t_session_attach_managed session_attach_managed;
     n2t_session_renew session_renew;
     n2t_session_release session_release;
@@ -106,6 +107,13 @@ static inline int decode_request(n2t_request *r, uint16_t op, const uint8_t *p, 
     }
     case N2T_OP_SESSION_LIST_MANAGED: {
         REQUEST(session_list_managed, SESSION_LIST, SESSION_SNAPSHOT);
+        break;
+    }
+    case N2T_OP_SESSION_CAPTURE: {
+        TARGET(session_capture, TERM_AUTOMATION, SESSION_CAPTURE_REPLY);
+        r->caps |= N2T_CAP_SESSION_VIEW;
+        if (m->lines > N2T_CAPTURE_LINES || m->scrollback > 1)
+            return -EPROTO;
         break;
     }
     case N2T_OP_SESSION_WATCH: {

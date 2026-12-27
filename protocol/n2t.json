@@ -35,6 +35,8 @@
     "Rectangles use surface pixels from top left. Scale is device pixels per logical pixel. Colors are 0xRRGGBBAA. Pixel formats specify byte order in memory.",
     "Draw lists concatenate draw_header + fields. body_len excludes draw_header. Push and pop clips within a list.",
     "SESSION_LIST_REPLY.sessions and CELL_GRID_DELTA.cells concatenate records until the byte field ends. Cell coordinates are zero-based.",
+    "TERM_AUTOMATION permits SESSION_CAPTURE with SESSION_VIEW for a visible managed terminal. lines is 0 for all or 1..10000 for the last lines. scrollback selects active-screen history plus live text instead of the viewport. Replies contain at most 65536 UTF-8 bytes. The server routes TERM_CAPTURE_REQUEST to the root owner, which echoes client_id and request_id.",
+    "The owner sends TERM_EXIT after its final frame and waits for the server to echo it. A nonzero signal requires zero exit_code. For negotiated TERM_AUTOMATION watchers only, an EXITED or EXPIRED SESSION_EVENT row may append one TERM_EXIT after managed_info.",
     "Boolean fields use 0 or 1. Topics are case-sensitive UTF-8 names such as cwd.changed."
   ],
   "header": [["payload_len","u32"],["opcode","u16"],["flags","u16","flag"],["target_id","u32"]],
@@ -42,7 +44,7 @@
   "enums": {
     "client_role": {"PLUGIN":1,"VIEWER":2,"SPECTATOR":3,"ADMIN":4},
     "flag": {"COMPRESSED_LZ4":1,"COMPRESSED_ZSTD":2,"HAS_FD":4,"END_OF_FRAME":8,"ZSTD_PREFIX":16},
-    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456,"KEYMAP":536870912},
+    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456,"KEYMAP":536870912,"TERM_AUTOMATION":1073741824},
     "pixel_format": {"RGBA8":1,"BGRA8":2,"RGB8":3},
     "resize_policy": {"ACTIVE_CLIENT":0,"MIN":1,"FIXED_SCALED":2},
     "key_action": {"RELEASE":0,"PRESS":1,"REPEAT":2},
@@ -132,7 +134,14 @@
       {"opcode":"0x0502","name":"EVENT_UNSUBSCRIBE","target":"session","fields":[["topic","string"]]},
       {"opcode":"0x0503","name":"EVENT_PUBLISH","target":"session","fields":[["topic","string"],["payload","bytes"]]}
     ],
+    "terminal": [
+      {"opcode":"0x0410","name":"TERM_CAPTURE_REQUEST","target":"surface","fields":[["client_id","u32"],["request_id","u32"],["lines","u32"],["scrollback","u8"]]},
+      {"opcode":"0x0411","name":"TERM_CAPTURE_REPLY","target":"surface","fields":[["client_id","u32"],["request_id","u32"],["text","string"]]},
+      {"opcode":"0x0412","name":"TERM_EXIT","target":"surface","fields":[["exit_code","u8"],["signal","u8"]]}
+    ],
     "management": [
+      {"opcode":"0x0621","name":"SESSION_CAPTURE","target":"global","fields":[["request_id","u32"],["session_id","u32"],["launch_id","bytes"],["lines","u32"],["scrollback","u8"]]},
+      {"opcode":"0x0622","name":"SESSION_CAPTURE_REPLY","target":"global","fields":[["request_id","u32"],["text","string"]]},
       {"opcode":"0x0600","name":"MGMT_ERROR","target":"global","fields":[["request_id","u32"],["failed_opcode","u16"],["code","u16","mgmt_code"],["message","string"]]},
       {"opcode":"0x0601","name":"CATALOG_LIST","target":"global","fields":[["request_id","u32"],["generation","u64"],["offset","u32"],["priority_id","string"]]},
       {"opcode":"0x0602","name":"CATALOG_REFRESH","target":"global","fields":[["request_id","u32"]]},

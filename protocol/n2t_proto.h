@@ -63,6 +63,7 @@ enum n2t_cap {
     N2T_CAP_H264 = 134217728,
     N2T_CAP_RGB8_REPLAY = 268435456,
     N2T_CAP_KEYMAP = 536870912,
+    N2T_CAP_TERM_AUTOMATION = 1073741824,
 };
 
 #define N2T_FOR_EACH_CAP(X) \
@@ -95,7 +96,8 @@ enum n2t_cap {
     X(SCROLL_GESTURES) \
     X(H264) \
     X(RGB8_REPLAY) \
-    X(KEYMAP)
+    X(KEYMAP) \
+    X(TERM_AUTOMATION)
 
 enum n2t_pixel_format {
     N2T_PIXEL_FORMAT_RGBA8 = 1,
@@ -274,6 +276,11 @@ enum n2t_opcode {
     N2T_OP_EVENT_SUBSCRIBE = 0x0501,
     N2T_OP_EVENT_UNSUBSCRIBE = 0x0502,
     N2T_OP_EVENT_PUBLISH = 0x0503,
+    N2T_OP_TERM_CAPTURE_REQUEST = 0x0410,
+    N2T_OP_TERM_CAPTURE_REPLY = 0x0411,
+    N2T_OP_TERM_EXIT = 0x0412,
+    N2T_OP_SESSION_CAPTURE = 0x0621,
+    N2T_OP_SESSION_CAPTURE_REPLY = 0x0622,
     N2T_OP_MGMT_ERROR = 0x0600,
     N2T_OP_CATALOG_LIST = 0x0601,
     N2T_OP_CATALOG_REFRESH = 0x0602,
@@ -868,6 +875,52 @@ typedef struct n2t_event_publish {
 } n2t_event_publish;
 int n2t_encode_event_publish(uint8_t *buf, size_t len, const n2t_event_publish *msg);
 int n2t_decode_event_publish(n2t_event_publish *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_term_capture_request {
+    uint32_t client_id;
+    uint32_t request_id;
+    uint32_t lines;
+    uint8_t scrollback;
+} n2t_term_capture_request;
+int n2t_encode_term_capture_request(uint8_t *buf, size_t len, const n2t_term_capture_request *msg);
+int n2t_decode_term_capture_request(n2t_term_capture_request *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_term_capture_reply {
+    uint32_t client_id;
+    uint32_t request_id;
+    n2t_string text;
+} n2t_term_capture_reply;
+int n2t_encode_term_capture_reply(uint8_t *buf, size_t len, const n2t_term_capture_reply *msg);
+int n2t_decode_term_capture_reply(n2t_term_capture_reply *msg, const uint8_t *buf, size_t len);
+
+/* Target: surface */
+typedef struct n2t_term_exit {
+    uint8_t exit_code;
+    uint8_t signal;
+} n2t_term_exit;
+int n2t_encode_term_exit(uint8_t *buf, size_t len, const n2t_term_exit *msg);
+int n2t_decode_term_exit(n2t_term_exit *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_session_capture {
+    uint32_t request_id;
+    uint32_t session_id;
+    n2t_bytes launch_id;
+    uint32_t lines;
+    uint8_t scrollback;
+} n2t_session_capture;
+int n2t_encode_session_capture(uint8_t *buf, size_t len, const n2t_session_capture *msg);
+int n2t_decode_session_capture(n2t_session_capture *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_session_capture_reply {
+    uint32_t request_id;
+    n2t_string text;
+} n2t_session_capture_reply;
+int n2t_encode_session_capture_reply(uint8_t *buf, size_t len, const n2t_session_capture_reply *msg);
+int n2t_decode_session_capture_reply(n2t_session_capture_reply *msg, const uint8_t *buf, size_t len);
 
 /* Target: global */
 typedef struct n2t_mgmt_error {

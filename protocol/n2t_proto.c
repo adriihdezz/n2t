@@ -139,6 +139,11 @@ const char *n2t_opcode_name(uint16_t opcode)
     case N2T_OP_EVENT_SUBSCRIBE: return "EVENT_SUBSCRIBE";
     case N2T_OP_EVENT_UNSUBSCRIBE: return "EVENT_UNSUBSCRIBE";
     case N2T_OP_EVENT_PUBLISH: return "EVENT_PUBLISH";
+    case N2T_OP_TERM_CAPTURE_REQUEST: return "TERM_CAPTURE_REQUEST";
+    case N2T_OP_TERM_CAPTURE_REPLY: return "TERM_CAPTURE_REPLY";
+    case N2T_OP_TERM_EXIT: return "TERM_EXIT";
+    case N2T_OP_SESSION_CAPTURE: return "SESSION_CAPTURE";
+    case N2T_OP_SESSION_CAPTURE_REPLY: return "SESSION_CAPTURE_REPLY";
     case N2T_OP_MGMT_ERROR: return "MGMT_ERROR";
     case N2T_OP_CATALOG_LIST: return "CATALOG_LIST";
     case N2T_OP_CATALOG_REFRESH: return "CATALOG_REFRESH";
@@ -2402,6 +2407,196 @@ int n2t_decode_event_publish(n2t_event_publish *msg, const uint8_t *buf, size_t 
     if (total > len) return -ENOBUFS;
     tmp.payload.data = (buf + pos);
     pos += tmp.payload.len;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_term_capture_request(uint8_t *buf, size_t len, const n2t_term_capture_request *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 13) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->client_id);
+    pos += 4;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u32(buf + pos, msg->lines);
+    pos += 4;
+    put_u8(buf + pos, msg->scrollback);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_term_capture_request(n2t_term_capture_request *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 13) return -ENOBUFS;
+    n2t_term_capture_request tmp = {0};
+    size_t pos = 0;
+    tmp.client_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.lines = get_u32(buf + pos);
+    pos += 4;
+    tmp.scrollback = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_term_capture_reply(uint8_t *buf, size_t len, const n2t_term_capture_reply *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 12;
+    if (msg->text.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->text.len && !msg->text.data) return -EINVAL;
+    total += msg->text.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->client_id);
+    pos += 4;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u32(buf + pos, msg->text.len);
+    pos += 4;
+    if (msg->text.len) memcpy(buf + pos, msg->text.data, msg->text.len);
+    pos += msg->text.len;
+    return (int)pos;
+}
+
+int n2t_decode_term_capture_reply(n2t_term_capture_reply *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 12) return -ENOBUFS;
+    n2t_term_capture_reply tmp = {0};
+    size_t total = 12;
+    size_t pos = 0;
+    tmp.client_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.text.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.text.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.text.len;
+    if (total > len) return -ENOBUFS;
+    tmp.text.data = (const char *)(buf + pos);
+    pos += tmp.text.len;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_term_exit(uint8_t *buf, size_t len, const n2t_term_exit *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 2) return -ENOBUFS;
+    size_t pos = 0;
+    put_u8(buf + pos, msg->exit_code);
+    pos += 1;
+    put_u8(buf + pos, msg->signal);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_term_exit(n2t_term_exit *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 2) return -ENOBUFS;
+    n2t_term_exit tmp = {0};
+    size_t pos = 0;
+    tmp.exit_code = get_u8(buf + pos);
+    pos += 1;
+    tmp.signal = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_session_capture(uint8_t *buf, size_t len, const n2t_session_capture *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 17;
+    if (msg->launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->launch_id.len && !msg->launch_id.data) return -EINVAL;
+    total += msg->launch_id.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u32(buf + pos, msg->session_id);
+    pos += 4;
+    put_u32(buf + pos, msg->launch_id.len);
+    pos += 4;
+    if (msg->launch_id.len) memcpy(buf + pos, msg->launch_id.data, msg->launch_id.len);
+    pos += msg->launch_id.len;
+    put_u32(buf + pos, msg->lines);
+    pos += 4;
+    put_u8(buf + pos, msg->scrollback);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_session_capture(n2t_session_capture *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 17) return -ENOBUFS;
+    n2t_session_capture tmp = {0};
+    size_t total = 17;
+    size_t pos = 0;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.session_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.launch_id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.launch_id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.launch_id.data = (buf + pos);
+    pos += tmp.launch_id.len;
+    tmp.lines = get_u32(buf + pos);
+    pos += 4;
+    tmp.scrollback = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_session_capture_reply(uint8_t *buf, size_t len, const n2t_session_capture_reply *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 8;
+    if (msg->text.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->text.len && !msg->text.data) return -EINVAL;
+    total += msg->text.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u32(buf + pos, msg->text.len);
+    pos += 4;
+    if (msg->text.len) memcpy(buf + pos, msg->text.data, msg->text.len);
+    pos += msg->text.len;
+    return (int)pos;
+}
+
+int n2t_decode_session_capture_reply(n2t_session_capture_reply *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 8) return -ENOBUFS;
+    n2t_session_capture_reply tmp = {0};
+    size_t total = 8;
+    size_t pos = 0;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.text.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.text.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.text.len;
+    if (total > len) return -ENOBUFS;
+    tmp.text.data = (const char *)(buf + pos);
+    pos += tmp.text.len;
     *msg = tmp;
     return (int)pos;
 }

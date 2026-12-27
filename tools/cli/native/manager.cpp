@@ -1,6 +1,7 @@
 #include "managed.hpp"
 #include "n2t_client.h"
 #include <cmath>
+#include <regex.h>
 #include <cstdio>
 #include <sodium.h>
 #ifdef __linux__
@@ -809,6 +810,25 @@ struct Legacy {
         return obj({{"session", app.row(*match)}});
     }
 };
+Peer management_peer(n2t_transport *source, uint64_t caps)
+{
+    int channel = -1;
+    if (n2t_transport_recv_fd(source, &channel) != 1)
+        throw runtime_error("management admission failed");
+    Fd received(channel);
+    Transport t(n2t_transport_unix_from_fd(received), n2t_transport_destroy);
+    if (!t)
+        check(-1);
+    received.fd = -1;
+    Peer p;
+    p.client.reset(n2t_client_from_transport(t.get()));
+    if (!p.client)
+        check(-1);
+    t.release();
+    protocol(n2t_client_handshake(p.get(), N2T_CLIENT_ROLE_ADMIN, caps, "n2t"));
+    return p;
+}
+
 struct Manager : Legacy {
     Transport pipe{nullptr, n2t_transport_destroy};
     struct Window {
@@ -882,7 +902,7 @@ struct Manager : Legacy {
         if (read_line(fd()) != true)
             throw runtime_error("destination unavailable");
     }
-    Peer open(bool ro, bool timed, string context, bool spectator, bool preview = false)
+    void admit(bool ro, bool timed, const string &context, bool spectator, bool preview = false)
     {
         send_data(
             fd(),
@@ -890,16 +910,11 @@ struct Manager : Legacy {
                 {{"ro", ro}, {"spectator", spectator}, {"timed", timed}, {"context", context},
                  {"preview", preview}})) +
                 "\n");
-        int channel = -1;
-        if (n2t_transport_recv_fd(pipe.get(), &channel) != 1)
-            throw runtime_error("management admission failed");
-        Transport t(n2t_transport_unix_from_fd(channel), n2t_transport_destroy);
-        Peer p;
-        p.client.reset(n2t_client_from_transport(t.get()));
-        if (!p.client)
-            check(-1);
-        t.release();
-        protocol(n2t_client_handshake(p.get(), N2T_CLIENT_ROLE_ADMIN, N2T_MANAGEMENT_CAPS, "n2t"));
+    }
+    Peer open(bool ro, bool timed, string context, bool spectator, bool preview = false)
+    {
+        admit(ro, timed, context, spectator, preview);
+        auto p = management_peer(pipe.get(), N2T_MANAGEMENT_CAPS);
         p.context = context;
         return p;
     }
@@ -1216,16 +1231,12 @@ struct Manager : Legacy {
             }
         } else {
             auto target = str(kw["target"]);
-            auto it = std::find_if(rows.begin(), rows.end(), [&](auto &r) {
-                return r["id"].asString() == target || r["name"] == target;
-            });
-            if (it == rows.end())
-                throw runtime_error("session not found: " + target);
-            if (kw.isMember("launch_id") && kw["launch_id"] != (*it)["launch_id"])
+            const auto &row = resolve_session(rows, target);
+            if (kw.isMember("launch_id") && kw["launch_id"] != row["launch_id"])
                 throw runtime_error("session was replaced: " + target);
             if (op == "rename" || (op == "pin" && !kw["name"].isNull()))
                 check_name(kw["name"]);
-            result = p.apply(op, *it, kw, access);
+            result = p.apply(op, row, kw, access);
         }
         if (op != "continue")
             result.removeMember("prefix");
@@ -1236,6 +1247,129 @@ struct Manager : Legacy {
     }
 };
 } // namespace
+
+int automation(const Options &opts)
+{
+    const auto &flags = opts.flags;
+    bool json = flags.isMember("json"), run = opts.op == "run", events = opts.op == "events";
+    bool watch = events || run || flags.isMember("exit");
+    regex_t regex{};
+    std::unique_ptr<regex_t, decltype(&regfree)> pattern(nullptr, regfree);
+    if (flags.isMember("regex")) {
+        if (regcomp(&regex, flags["regex"].asCString(), REG_EXTENDED | REG_NOSUB | REG_NEWLINE))
+            throw runtime_error("invalid regular expression");
+        pattern.reset(&regex);
+    }
+
+    if (request("", "start", obj())["_managed"] != true)
+        throw runtime_error("terminal automation requires a managed server");
+    auto conn = connect_to(directory("manager") + "/control", SOCK_STREAM, 2);
+    auto transport = channel(conn);
+    conn.fd = -1;
+    send_data(n2t_transport_get_fd(transport.get()), "\"automation\"\n");
+    auto peer = management_peer(transport.get(), N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH |
+                                   N2T_CAP_SESSION_VIEW | N2T_CAP_TERM_AUTOMATION);
+    auto c = peer.get();
+    if (!(n2t_client_get_info(c)->caps & N2T_CAP_TERM_AUTOMATION))
+        throw runtime_error("terminal automation unavailable");
+    J rows = arr();
+    if (watch) {
+        n2t_session_watch q{++peer.seq, 1};
+        auto data = peer.reply(n2t_client_session_watch(c, &q)).session_snapshot.sessions;
+        while (data.len)
+            rows.append(decode_row(data));
+    } else
+        rows = peer.list();
+
+    J target;
+    if (events) {
+        std::cout << dump(obj({{"event", "snapshot"}, {"sessions", rows}})) << std::endl;
+    } else if (run) {
+        // Subscribe first so even a command that exits before launch returns is observed.
+        J args = arr({"--"});
+        for (auto &token : opts.tokens)
+            args.append(token);
+        target = request("", "launch", obj({{"program", "term"}, {"args", args},
+                                             {"detached", true}}))["session"];
+    } else {
+        target = resolve_session(rows, opts.paths.front());
+    }
+
+    const double end = flags.isMember("timeout") ? now() + flags["timeout"].asInt() / 1000.0 : -1;
+    auto remaining = [&] {
+        if (end < 0)
+            return -1;
+        double ms = (end - now()) * 1000;
+        if (ms <= 0)
+            throw runtime_error("timeout");
+        return int(std::ceil(ms));
+    };
+    J result = obj();
+    if (!events)
+        result["session_id"] = target["id"].asString();
+    if (!watch) {
+        Key key(str(target["launch_id"]), 16);
+        auto lines = flags.get("lines", 0).asUInt();
+        for (;;) {
+            n2t_session_capture q{++peer.seq, target["id"].asUInt(), key.value, lines,
+                                  uint8_t(flags.isMember("scrollback"))};
+            protocol(n2t_client_session_capture(c, &q));
+            if (!protocol(n2t_client_step(c, end < 0 ? 15000 : remaining())))
+                throw runtime_error("timeout");
+            auto text = unpack(peer.reply(0).session_capture_reply.text);
+            if (opts.op == "capture") {
+                result["text"] = text;
+                std::cout << (json ? dump(result) : text) << "\n";
+                return 0;
+            }
+            if (pattern ? !regexec(pattern.get(), text.c_str(), 0, nullptr, 0)
+                        : text.find(str(flags["contains"])) != string::npos) {
+                result["matched"] = true;
+                if (json)
+                    std::cout << dump(result) << "\n";
+                return 0;
+            }
+            poll(nullptr, 0, end < 0 ? 50 : std::min(50, remaining()));
+        }
+    }
+
+    while (std::cout) {
+        if (!protocol(n2t_client_step(c, remaining())))
+            throw runtime_error("timeout");
+        auto event = peer.reply(0).session_event;
+        auto row = decode_row(event.row);
+        if (!events && row["launch_id"] != target["launch_id"])
+            continue;
+        if (event.row.len) {
+            n2t_term_exit status{};
+            protocol(n2t_decode_term_exit(&status, event.row.data, event.row.len));
+            if (status.signal)
+                result["signal"] = status.signal;
+            else
+                result["exit_code"] = status.exit_code;
+        }
+        if (events) {
+            static const char *names[] = {"created", "updated", "renamed", "pinned", "exited", "expired"};
+            result["event"] = names[event.change];
+            result["sequence"] = Json::UInt64(event.sequence);
+            result["session_id"] = row["id"].asString();
+            result["session"] = row;
+            result["reason"] = event.reason;
+            std::cout << dump(result) << std::endl;
+            result = obj();
+        } else if (event.change >= N2T_SESSION_CHANGE_EXITED) {
+            if (run && !result.isMember("signal") && !result.isMember("exit_code"))
+                throw runtime_error("terminal ended without child status");
+            if (json)
+                std::cout << dump(result) << "\n";
+            if (!run)
+                return 0;
+            return result.isMember("signal") ? 128 + result["signal"].asInt()
+                                             : result["exit_code"].asInt();
+        }
+    }
+    return 1;
+}
 
 int serve(int lock)
 {
@@ -1267,6 +1401,18 @@ int serve(int lock)
         try {
             timeout(conn, 2);
             auto data = read_line(conn);
+            // Hand the script its own read-only channel so a wait never blocks the manager.
+            if (data == "automation" && manager.pipe) {
+                auto transport = channel(check(fcntl(conn, F_DUPFD_CLOEXEC, 3)));
+                manager.admit(true, false, "", false);
+                int fd = -1;
+                if (n2t_transport_recv_fd(manager.pipe.get(), &fd) != 1)
+                    throw runtime_error("management admission failed");
+                Fd peer(fd);
+                if (n2t_transport_send_fd(transport.get(), peer) != 1)
+                    throw runtime_error("cannot send management channel");
+                continue;
+            }
             if (!data.isArray() || data.size() != 2 || !data[1].isObject() ||
                 !has(operations, str(data[0])))
                 throw runtime_error("invalid manager request");

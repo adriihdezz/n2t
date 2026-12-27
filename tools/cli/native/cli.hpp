@@ -176,6 +176,7 @@ struct Options {
     string prefix(string, const J &) const;
     int execute(Call, string, string, const J &, Viewer) const;
 };
+int automation(const Options &);
 int command(Args);
 string login_destination(string);
 int connect_picker(string);

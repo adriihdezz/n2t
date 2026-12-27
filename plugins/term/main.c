@@ -20,7 +20,7 @@ typedef struct {
     uint32_t session, surface;
     n2t_term *term;
     n2t_term_frame frame;
-    bool done, title_pending;
+    bool done, title_pending, command;
 } app;
 
 static int receive(app *a, int timeout, n2t_header *h, const uint8_t **p, size_t *n)
@@ -78,7 +78,7 @@ static int setup(app *a, const char *name, uint32_t w, uint32_t h)
     int rc = n2t_client_handshake(c, N2T_CLIENT_ROLE_PLUGIN,
                                   N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_LZ4 |
                                       N2T_CAP_PUBSUB | N2T_CAP_INPUT_CONTEXT |
-                                      N2T_CAP_SHARING,
+                                      N2T_CAP_SHARING | N2T_CAP_TERM_AUTOMATION,
                                   "n2t-term");
     if (rc) return rc;
     const uint8_t *p;
@@ -145,6 +145,24 @@ static int dispatch(app *a, uint16_t op, const uint8_t *p, size_t n)
     n2t_term *t = a->term;
     int rc = 0;
     switch (op) {
+    case N2T_OP_TERM_CAPTURE_REQUEST: {
+        DECODE(term_capture_request, q);
+        const n2t_client_info *info = n2t_client_get_info(a->client);
+        if (!(info->caps & N2T_CAP_TERM_AUTOMATION) || !q.client_id || !q.request_id ||
+            q.lines > N2T_CAPTURE_LINES || q.scrollback > 1 || info->max_payload_len <= 12)
+            return -EPROTO;
+        size_t limit = info->max_payload_len - 12;
+        n2t_buf text;
+        n2t_buf_init(&text, limit < N2T_CAPTURE_BYTES ? limit : N2T_CAPTURE_BYTES);
+        rc = n2t_term_capture(t, q.lines, q.scrollback, &text);
+        if (!rc) {
+            n2t_term_capture_reply reply = {q.client_id, q.request_id,
+                                             {(const char *)text.data, text.len}};
+            rc = n2t_client_term_capture_reply(a->client, a->surface, &reply);
+        }
+        n2t_buf_free(&text);
+        return rc;
+    }
     case N2T_OP_INPUT_SOURCE:
     case N2T_OP_KEY_EVENT:
     case N2T_OP_TEXT_EDITING:
@@ -220,6 +238,7 @@ static int run(app *a)
     const char *path = getenv("N2T_LIVE_CONFIG");
     struct stat last = {0};
     int64_t next_check = path ? 0 : -1;
+    bool closed = false;
 #ifdef __linux__
     char label[33] = "";
     next_check = 0;
@@ -272,18 +291,33 @@ static int run(app *a)
         if (rc) return rc;
         if (a->done && n2t_client_want_write(c) && (rc = n2t_client_flush(c, 10000)))
             return rc;
+        if (!a->done && (rc = n2t_term_autoscroll(a->term, now, &a->frame.dirty))) return rc;
         rc = n2t_term_submit_frame(c, a->surface, a->term, &a->frame, now, retry, a->done);
         if (rc) return rc;
-        if (a->done) return n2t_client_flush(c, 10000);
+        if (a->done) {
+            n2t_term_exit status;
+            if (!(n2t_client_get_info(c)->caps & N2T_CAP_TERM_AUTOMATION) ||
+                !n2t_term_status(a->term, &status))
+                return n2t_client_flush(c, 10000);
+            rc = n2t_client_term_exit(c, a->surface, &status);
+            if (rc) return rc;
+            const uint8_t *p;
+            size_t n;
+            return expect(a, N2T_OP_TERM_EXIT, &p, &n);
+        }
         struct pollfd fds[] = {
             {n2t_client_fd(c), paused ? 0 : POLLIN, 0},
             {n2t_client_want_write(c) ? n2t_client_write_fd(c) : -1, POLLOUT, 0},
-            {n2t_term_fd(a->term), POLLIN | (n2t_term_want_write(a->term) ? POLLOUT : 0), 0},
+            {closed ? -1 : n2t_term_fd(a->term),
+             POLLIN | (n2t_term_want_write(a->term) ? POLLOUT : 0), 0},
             {n2t_term_exit_fd(a->term), POLLIN, 0},
         };
         /* Service ready PTYs even during continuous input. A full batch
          * can leave more messages in the client without fd readiness. */
         int64_t wake = next_check;
+        if (fds[3].fd < 0 && (wake < 0 || wake > now + 100)) wake = now + 100;
+        int64_t drag = n2t_term_drag_deadline(a->term);
+        if (drag && (wake < 0 || drag < wake)) wake = drag;
         int64_t blink = a->frame.blink_deadline;
         if (!a->frame.dirty && blink && (wake < 0 || blink < wake)) wake = blink;
         int64_t sync_deadline = a->frame.sync_deadline;
@@ -295,10 +329,16 @@ static int run(app *a)
             return -ECONNRESET;
         /* A background job can keep the slave open after the shell exits.
          * Drain final output even if only the process descriptor woke us. */
-        bool exited = fds[3].revents & (POLLIN | POLLHUP);
+        bool exited = fds[3].fd < 0 ? !n2t_term_alive(a->term)
+                                    : (fds[3].revents & (POLLIN | POLLHUP));
         if ((fds[2].revents || exited) && (rc = output(a))) return rc;
         /* PTY EOF can precede waitpid readiness, or the child can close its terminal and keep running. */
-        if (a->done && !exited) poll(&fds[3], 1, 100);
+        if (a->done && !exited) {
+            if (a->command) {
+                closed = true;
+                a->done = false;
+            } else poll(&fds[3], 1, 100);
+        }
         if (exited) a->done = true;
     }
 }
@@ -320,6 +360,13 @@ int main(int argc, char **argv)
     flag_add(&selection, "--selection", .nargs = 1, .help = "Selection foreground/background RRGGBB/RRGGBB");
     flag_add(&copy, "--copy-on-select", .help = "Copy selections on release (default)");
     flag_add(&no_copy, "--no-copy-on-select", .help = "Copy only on explicit request");
+    char **command = NULL;
+    for (int i = 1; i < argc; ++i)
+        if (!strcmp(argv[i], "--")) {
+            command = argv + i + 1;
+            argc = i;
+            break;
+        }
     if (flag_parse(&argc, &argv)) return 1;
     n2t_log_init("n2t-term");
     n2t_log_crash_init();
@@ -350,7 +397,7 @@ int main(int argc, char **argv)
     uint32_t w = number(width), h = number(height);
     uint32_t x = cw ? number(cw) : (uint32_t)grid.cw;
     uint32_t y = ch ? number(ch) : (uint32_t)grid.ch;
-    if (argc != 1 || !x || !y || x > UINT16_MAX || y > UINT16_MAX || w < x || h < y ||
+    if ((command && (!*command || !**command || shell)) || argc != 1 || !x || !y || x > UINT16_MAX || y > UINT16_MAX || w < x || h < y ||
         w/x > UINT16_MAX || h/y > UINT16_MAX || (session && !*session)) {
         n2t_log_msg(N2T_LOG_ERROR, "invalid arguments");
         flag_show_help(STDERR_FILENO);
@@ -358,7 +405,7 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
-    app a = {.client = n2t_client_connect_uri(uri, NULL)};
+    app a = {.client = n2t_client_connect_uri(uri, NULL), .command = command != NULL};
     int rc = a.client ? setup(&a, session, w, h) : -errno;
     const char *report = getenv("N2T_TERM_SURFACE_FD");
     if (!rc && report) {
@@ -372,7 +419,8 @@ int main(int argc, char **argv)
         unsetenv("N2T_TERM_SURFACE_FD");
     }
     if (!rc) {
-        n2t_term_opts opts = {.cwd = cwd, .shell = shell, .cols = w/x, .rows = h/y,
+        n2t_term_opts opts = {.cwd = cwd, .shell = command ? *command : shell, .argv = command,
+                              .cols = w/x, .rows = h/y,
                               .cell_w = x, .cell_h = y, .scrollback = scrollback, .surface_id = a.surface};
         opts.no_copy_on_select = disabled;
         opts.selection_fg = selection_fg;

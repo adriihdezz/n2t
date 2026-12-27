@@ -668,8 +668,8 @@ static bool valid_catalog(n2t_bytes data)
     return true;
 }
 
-int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
-                                 const uint8_t *p, size_t len)
+static int decode_management(n2t_management_reply *out, const n2t_header *h,
+                             const uint8_t *p, size_t len, uint64_t caps)
 {
     if (!out || !h || !p) return -EINVAL;
     if (h->flags || h->target_id || h->payload_len != len || len > N2T_MAX_PAYLOAD_LEN)
@@ -689,6 +689,11 @@ int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
         valid = m->request_id && m->generation && valid_catalog(m->entries);
         break;
     }
+    case N2T_OP_SESSION_CAPTURE_REPLY: {
+        REPLY(session_capture_reply);
+        valid = m->request_id && m->text.len <= N2T_CAPTURE_BYTES && n2t_valid_text(m->text);
+        break;
+    }
     case N2T_OP_SESSION_SNAPSHOT: {
         REPLY(session_snapshot);
         valid = m->request_id && valid_rows(m->sessions, false);
@@ -696,7 +701,16 @@ int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
     }
     case N2T_OP_SESSION_EVENT: {
         REPLY(session_event);
-        valid = m->watch_id && m->sequence && valid_rows(m->row, true) &&
+        n2t_bytes row = m->row;
+        if ((caps & N2T_CAP_TERM_AUTOMATION) && m->change >= N2T_SESSION_CHANGE_EXITED &&
+            !valid_rows(row, true)) {
+            n2t_term_exit status;
+            if (row.len < 2 || n2t_decode_term_exit(&status, row.data + row.len - 2, 2) != 2 ||
+                (status.signal && status.exit_code))
+                return -EPROTO;
+            row.len -= 2;
+        }
+        valid = m->watch_id && m->sequence && valid_rows(row, true) &&
                 (m->change < N2T_SESSION_CHANGE_EXITED ? !m->reason :
                  m->change == N2T_SESSION_CHANGE_EXITED ? m->reason >= N2T_END_REASON_CLOSED &&
                  m->reason <= N2T_END_REASON_APP_EXIT :
@@ -738,6 +752,13 @@ int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
     return valid ? 0 : -EPROTO;
 }
 
+int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
+                                 const uint8_t *p, size_t len)
+{
+    /* poll_frame already checked negotiation for this borrowed payload. */
+    return decode_management(out, h, p, len, N2T_MANAGEMENT_CAPS);
+}
+
 static int match_reply(n2t_client *c, n2t_header *h, const uint8_t *p, size_t len)
 {
     n2t_management_reply msg;
@@ -749,7 +770,7 @@ static int match_reply(n2t_client *c, n2t_header *h, const uint8_t *p, size_t le
             return -EPROTO;
         id = result.request_id;
     } else {
-        if (n2t_client_decode_management(&msg, h, p, len)) return -EPROTO;
+        if (decode_management(&msg, h, p, len, c->info.caps)) return -EPROTO;
         memcpy(&id, &msg, sizeof id);
     }
     if (h->opcode == N2T_OP_SESSION_EVENT) {
@@ -1159,6 +1180,21 @@ int n2t_client_session_launch(n2t_client *c, const n2t_session_launch *request)
 int n2t_client_session_list_managed(n2t_client *c, const n2t_session_list_managed *request)
 {
     SEND(session_list_managed, SESSION_LIST_MANAGED, 0, 0, request);
+}
+
+int n2t_client_session_capture(n2t_client *c, const n2t_session_capture *request)
+{
+    SEND(session_capture, SESSION_CAPTURE, 0, 0, request);
+}
+
+int n2t_client_term_capture_reply(n2t_client *c, uint32_t surface, const n2t_term_capture_reply *reply)
+{
+    SEND(term_capture_reply, TERM_CAPTURE_REPLY, surface, 0, reply);
+}
+
+int n2t_client_term_exit(n2t_client *c, uint32_t surface, const n2t_term_exit *status)
+{
+    SEND(term_exit, TERM_EXIT, surface, 0, status);
 }
 
 int n2t_client_session_watch(n2t_client *c, const n2t_session_watch *request)

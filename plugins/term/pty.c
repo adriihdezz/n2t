@@ -30,6 +30,7 @@ static void reap(n2t_pty *p, int flags)
 {
     pid_t rc;
     do rc = waitpid(p->pid, &p->status, flags); while (rc < 0 && errno == EINTR);
+    if (rc > 0) p->reaped = true;
     if (rc > 0 && WIFEXITED(p->status))
         n2t_log_msg(N2T_LOG_INFO, "child exited with status %d", WEXITSTATUS(p->status));
     else if (rc > 0 && WIFSIGNALED(p->status))
@@ -42,6 +43,14 @@ bool n2t_pty_alive(n2t_pty *p)
     if (!p || p->pid <= 0) return false;
     reap(p, WNOHANG);
     return p->pid > 0;
+}
+
+bool n2t_pty_status(n2t_pty *p, uint8_t *exit_code, uint8_t *signal)
+{
+    if (!p || !exit_code || !signal || n2t_pty_alive(p) || !p->reaped) return false;
+    *exit_code = WIFEXITED(p->status) ? WEXITSTATUS(p->status) : 0;
+    *signal = WIFSIGNALED(p->status) ? WTERMSIG(p->status) : 0;
+    return true;
 }
 
 void n2t_pty_close(n2t_pty *p)

@@ -42,6 +42,16 @@ J decode_row(n2t_bytes &data)
         row["expires_in"] = r.expires_in;
     return row;
 }
+const J &resolve_session(const J &rows, const string &target)
+{
+    for (const auto &row : rows)
+        if (row["id"].asString() == target)
+            return row;
+    for (const auto &row : rows)
+        if (row["name"] == target)
+            return row;
+    throw runtime_error("session not found: " + target);
+}
 struct Failure : runtime_error {
     int code;
     Failure(n2t_mgmt_error e)

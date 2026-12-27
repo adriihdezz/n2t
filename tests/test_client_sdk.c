@@ -640,6 +640,48 @@ static void check_handshake_reply(uint8_t role, uint64_t granted, uint32_t limit
     CHECK(close(up[0]) == 0 && close(down[1]) == 0);
 }
 
+static void check_watch_exit(bool automation, n2t_bytes trailer, int expected)
+{
+    int up[2], down[2];
+    CHECK(!pipe(up) && !pipe(down));
+    n2t_client *c = n2t_client_from_transport(n2t_transport_stdio_open(down[0], up[1]));
+    CHECK(c);
+    uint64_t watch = N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH;
+    uint64_t requested = watch | N2T_CAP_TERM_AUTOMATION;
+    send_handshake_reply(down[1], N2T_CLIENT_ROLE_ADMIN, automation ? requested : watch, LIMIT);
+    CHECK(!n2t_client_handshake(c, N2T_CLIENT_ROLE_ADMIN, requested, "watch"));
+    CHECK(!n2t_client_session_watch(c, &(n2t_session_watch){1, 1}));
+
+    n2t_frame_writer w;
+    CHECK(!n2t_frame_writer_init(&w, 256));
+    uint8_t bytes[256], row[128], uuid[16] = {[6] = 0x40, [8] = 0x80};
+    int n = n2t_encode_session_snapshot(bytes, sizeof bytes, &(n2t_session_snapshot){1, {0}});
+    CHECK(n > 0 && !n2t_frame_writer_append(&w, N2T_OP_SESSION_SNAPSHOT, 0, 0, bytes, n));
+    int size = n2t_encode_managed_info(row, sizeof row, &(n2t_managed_info){
+        .session_id = 1, .launch_id = {uuid, 16}, .name = {"test", 4},
+        .plugin_id = {"term", 4}, .managed = 1});
+    CHECK(size > 0 && size + trailer.len <= sizeof row);
+    memcpy(row + size, trailer.data, trailer.len);
+    n = n2t_encode_session_event(bytes, sizeof bytes, &(n2t_session_event){
+        1, 1, N2T_SESSION_CHANGE_EXITED, N2T_END_REASON_APP_EXIT, {row, size + trailer.len}});
+    CHECK(n > 0 && !n2t_frame_writer_append(&w, N2T_OP_SESSION_EVENT, 0, 0, bytes, n));
+    CHECK(write(down[1], w.buf.data, w.buf.len) == (ssize_t)w.buf.len);
+    n2t_frame_writer_free(&w);
+    receive(c, N2T_OP_SESSION_SNAPSHOT, 0);
+    n2t_header h;
+    payload p;
+    int fd;
+    CHECK(n2t_client_step(c, TIMEOUT) == 1);
+    CHECK(n2t_client_poll_frame(c, &h, &p.data, &p.len, &fd) == expected);
+    if (expected == 1) {
+        n2t_management_reply reply;
+        CHECK(!n2t_client_decode_management(&reply, &h, p.data, p.len));
+        CHECK(reply.session_event.row.len == size + trailer.len);
+    }
+    n2t_client_destroy(c);
+    CHECK(!close(up[0]) && !close(down[1]));
+}
+
 enum { DRAW_CAPS = N2T_CAP_DRAW_LIST | N2T_CAP_ZSTD | N2T_CAP_DRAW_ZSTD };
 
 static void check_draw_frames(unsigned draws, uint64_t granted, const uint8_t *packed, size_t size,
@@ -1858,6 +1900,14 @@ int main(void)
     check_handshake_reply(N2T_CLIENT_ROLE_VIEWER, 0, 10, 0);
     check_handshake_reply(N2T_CLIENT_ROLE_VIEWER, N2T_CAP_POINTER_SOURCE, 20, -EPROTO);
     check_handshake_reply(N2T_CLIENT_ROLE_VIEWER, N2T_CAP_POINTER_SOURCE, 21, 0);
+    check_watch_exit(false, BYTES(""), 1);
+    check_watch_exit(false, BYTES("\7\0"), -EPROTO);
+    check_watch_exit(true, BYTES(""), 1);
+    check_watch_exit(true, BYTES("\7\0"), 1);
+    check_watch_exit(true, BYTES("\0\017"), 1);
+    check_watch_exit(true, BYTES("\7\017"), -EPROTO);
+    check_watch_exit(true, BYTES("\7"), -EPROTO);
+    check_watch_exit(true, BYTES("\7\0\0"), -EPROTO);
     check_frame_flags(N2T_OP_FRAME_COMMIT, N2T_FLAG_END_OF_FRAME, 1);
     check_frame_flags(N2T_OP_FRAME_COMMIT, 0, -EPROTO);
     check_frame_flags(N2T_OP_PONG, N2T_FLAG_END_OF_FRAME, -EPROTO);

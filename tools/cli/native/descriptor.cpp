@@ -13,7 +13,7 @@ bool reserved(const string &id)
 {
     return has({"server", "gui", "list", "attach", "detach", "stop", "pin", "unpin", "toggle",
                 "rename", "connect", "picker", "help", "version", "plugins", "shutdown", "continue",
-                "bridge", "raw", "config", "capabilities"},
+                "bridge", "raw", "config", "capabilities", "capture", "wait", "run", "events"},
                id);
 }
 
@@ -186,6 +186,13 @@ J arguments(const J &d, const Args &tokens, const J &cfg, J *core, size_t *comma
     bool literal = false;
     auto id = str(d["id"]);
     bool bridge = has({"wl", "x11"}, id);
+    // A run recipe carries literal argv after the separator, including empty arguments.
+    if (!core && id == "term" && tokens.size() > 1 && tokens.front() == "--") {
+        J out = arguments(d, {}, cfg);
+        for (auto &token : tokens)
+            out.append(token);
+        return out;
+    }
     bool shortcut = command && !bridge;
     for (size_t i = 0; i < tokens.size(); ++i) {
         auto token = tokens[i];

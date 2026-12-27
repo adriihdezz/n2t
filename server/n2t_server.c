@@ -183,7 +183,8 @@ typedef struct {
     n2t_session_launch launch;
     char *term_dir;
     history *continuation;
-    bool published, allow_gpu;
+    bool published, allow_gpu, command, has_status;
+    n2t_term_exit status;
 } process;
 
 struct room {
@@ -221,7 +222,7 @@ struct client {
     uint64_t window;
     admission *auth;
     room *producer;
-    uint32_t last_request, watch;
+    uint32_t last_request, watch, capture_request, capture_session;
     uint64_t sequence;
     n2t_server *server;
     n2t_transport *transport;
@@ -1630,7 +1631,8 @@ static void deliver(client *c, view *v, unsigned updates, replay_delta *delta)
         }
         free(copy);
     }
-    if (f->committed.rgba && (snapshot || (updates & UPDATE_RASTER))) {
+    if ((c->caps & (N2T_CAP_RASTER_TILE | N2T_CAP_SHM_REPLAY)) && f->committed.rgba &&
+        (snapshot || (updates & UPDATE_RASTER))) {
         /* A commit or resize may retire the scene image between tiles. */
         v->replay_rgba = n2t_pixels_retain(f->committed.rgba);
         v->replay_seq = f->committed_seq;
@@ -2255,6 +2257,12 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             supported |= management_caps(c);
         if (m.minor >= 2 && c->role == N2T_CLIENT_ROLE_PLUGIN)
             supported |= N2T_CAP_VISIBILITY;
+        if (m.minor >= 2 && c->producer && c->producer->app && s->cfg.max_payload_len >= 256 &&
+            c->producer->app->launch.plugin_id.len == 4 &&
+            !memcmp(c->producer->app->launch.plugin_id.data, "term", 4))
+            supported |= N2T_CAP_TERM_AUTOMATION;
+        if (m.minor < 2)
+            supported &= ~(uint64_t)N2T_CAP_TERM_AUTOMATION;
         if (m.minor >= 2 && c->role == N2T_CLIENT_ROLE_PLUGIN && s->cfg.max_payload_len >= 14)
             supported |= N2T_CAP_INPUT_CONTEXT;
         if (m.minor >= 2 && c->auth && s->cfg.max_payload_len >= 65536) {
@@ -2678,11 +2686,19 @@ static void charge_raster(client *c, const n2t_surface *f, uint32_t w, uint32_t 
     c->raster_bytes += bytes > area ? bytes : area;
 }
 
+static int terminal_reply(room *, client *, uint16_t, const uint8_t *, size_t);
+
 static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8_t *p, size_t len)
 {
     if (f->owner_client_id != c->id)
         return -EACCES;
     switch (h.opcode) {
+    case N2T_OP_TERM_CAPTURE_REPLY:
+    case N2T_OP_TERM_EXIT:
+        if (h.flags || !(c->caps & N2T_CAP_TERM_AUTOMATION) || c->producer != r ||
+            !r->app || r->app->producer != c || f->surface_id != r->session->root_surface_id)
+            return -EACCES;
+        return terminal_reply(r, c, h.opcode, p, len);
     case N2T_OP_GPU_RETIRED: {
         DECODE(gpu_retired);
         if (h.flags || !(c->caps & N2T_CAP_GPU_REPAIR) || !m.link_id || m.link_id > c->last_snapshot)
@@ -3426,6 +3442,8 @@ static uint64_t management_caps(client *c)
     n2t_grant *g = &a->grant;
     if (g->desktop_ui) return 0;
     uint64_t bits = N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_VIEW | N2T_CAP_SESSION_WATCH;
+    if (g->role == N2T_CLIENT_ROLE_ADMIN && !g->preview_only && (g->caps & N2T_CAP_SESSION_VIEW))
+        bits |= N2T_CAP_TERM_AUTOMATION;
     if (a->slot)
         bits |= N2T_CAP_SESSION_HISTORY;
     if (!a->readonly && (g->role == N2T_CLIENT_ROLE_ADMIN || g->role == N2T_CLIENT_ROLE_PLUGIN)) {
@@ -3488,6 +3506,38 @@ static bool visible(client *c, room *r)
            (r->app ? r->app->published : g->raw);
 }
 
+static int terminal_reply(room *r, client *c, uint16_t op, const uint8_t *p, size_t len)
+{
+    process *app = r->app;
+    if (op == N2T_OP_TERM_EXIT) {
+        DECODE(term_exit);
+        if (app->has_status || (m.signal && m.exit_code)) return -EPROTO;
+        app->status = m;
+        app->has_status = true;
+        /* Keep fast commands alive through the launch reply and CREATED event. */
+        if (!app->command || app->published)
+            SEND(c, TERM_EXIT, r->session->root_surface_id, term_exit, &m);
+        return 0;
+    }
+    DECODE(term_capture_reply);
+    if (!m.request_id || m.text.len > N2T_CAPTURE_BYTES || !n2t_valid_text(m.text))
+        return -EPROTO;
+    client *dst = lookup(r->server, m.client_id);
+    if (!dst || dst->capture_session != r->session->session_id ||
+        dst->capture_request != m.request_id)
+        return 0;
+    dst->capture_request = dst->capture_session = 0;
+    bool allowed = visible(dst, r);
+    if (!allowed || m.text.len + 8 > dst->limit) {
+        failure(dst, m.request_id, N2T_OP_SESSION_CAPTURE,
+                allowed ? N2T_MGMT_CODE_LIMIT : N2T_MGMT_CODE_DENIED);
+        return 0;
+    }
+    n2t_session_capture_reply reply = {m.request_id, m.text};
+    SEND_VAR(dst, SESSION_CAPTURE_REPLY, 0, session_capture_reply, &reply, m.text.len + 8);
+    return 0;
+}
+
 static n2t_managed_info describe(room *r)
 {
     n2t_managed_info row = {.session_id = r->session->session_id,
@@ -3509,11 +3559,13 @@ static n2t_managed_info describe(room *r)
 
 static size_t row_size(n2t_managed_info row) { return 47u + row.name.len + row.plugin_id.len; }
 
-static n2t_bytes encode_row(n2t_managed_info row)
+static n2t_bytes encode_row(n2t_managed_info row, const n2t_term_exit *status)
 {
-    size_t size = row_size(row);
+    size_t size = row_size(row) + (status ? 2 : 0);
     uint8_t *buf = malloc(size);
     int n = buf ? n2t_encode_managed_info(buf, size, &row) : -1;
+    if (n > 0 && status)
+        n = n2t_encode_term_exit(buf + n, 2, status) == 2 ? n + 2 : -1;
     if (n < 0) {
         free(buf);
         return (n2t_bytes){0};
@@ -3523,12 +3575,17 @@ static n2t_bytes encode_row(n2t_managed_info row)
 
 static void changed(room *r, uint16_t change, uint16_t reason)
 {
-    n2t_bytes row = {0};
+    const n2t_term_exit *status = change >= N2T_SESSION_CHANGE_EXITED && r->app && r->app->has_status
+                                      ? &r->app->status : NULL;
+    n2t_bytes data = {0};
     for (client *c = r->server->clients; c; c = c->next) {
         if (!c->watch || c->dead || !visible(c, r))
             continue;
-        if (!row.data)
-            row = encode_row(describe(r));
+        if (!data.data)
+            data = encode_row(describe(r), status);
+        n2t_bytes row = data;
+        if (row.data && status && !(c->caps & N2T_CAP_TERM_AUTOMATION))
+            row.len -= 2;
         if (!row.data || row.len + 20 > c->limit || !++c->sequence || outbox(c)->len > HIGH_WATER) {
             c->dead = true;
             continue;
@@ -3536,7 +3593,7 @@ static void changed(room *r, uint16_t change, uint16_t reason)
         n2t_session_event event = {c->watch, c->sequence, change, reason, row};
         SEND_VAR(c, SESSION_EVENT, 0, session_event, &event, row.len + 20);
     }
-    free((void *)row.data);
+    free((void *)data.data);
 }
 
 static int snapshot(client *c, uint32_t id, int watch)
@@ -3984,7 +4041,7 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
             row.expiring = row.expires_in = 0;
         }
     }
-    n2t_bytes data = encode_row(row);
+    n2t_bytes data = encode_row(row, NULL);
     if (!data.data) {
         if (!renew)
             free(l);
@@ -4048,7 +4105,7 @@ static int result(client *c, uint32_t id, room *r)
     n2t_managed_info row = describe(r);
     if (row_size(row) + 8 > c->limit)
         return N2T_MGMT_CODE_LIMIT;
-    n2t_session_result reply = {id, encode_row(row)};
+    n2t_session_result reply = {id, encode_row(row, NULL)};
     if (!reply.row.data)
         return N2T_MGMT_CODE_INTERNAL;
     SEND_VAR(c, SESSION_RESULT, 0, session_result, &reply, reply.row.len + 8);
@@ -4380,6 +4437,11 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     char label[1801];
     bool term = m.plugin_id.len == 4 && !memcmp(m.plugin_id.data, "term", 4);
     bool auto_named = term && !m.name.len;
+    n2t_bytes args = m.argv;
+    n2t_string first;
+    /* Folder pickers use "--" to introduce a literal directory. */
+    bool command = term && !g->folder_picker && args.len && next_arg(&args, &first) &&
+                   first.len == 2 && !memcmp(first.data, "--", 2) && args.len;
     if (g->folder_picker && !(c->caps & N2T_CAP_SESSION_VIEW))
         return N2T_MGMT_CODE_DENIED;
     char wanted[PATH_MAX];
@@ -4388,7 +4450,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
                    g->desktop_view_id && g->history_id && !g->folder_picker;
     n2t_bytes override = {0};
     bool resolved = (new_tab && focused_term_directory(c, wanted)) ||
-                    (term && term_directory(&m, wanted, &override));
+                    (term && !command && term_directory(&m, wanted, &override));
     uint64_t generation;
     uint32_t count;
     const n2t_catalog_item *items;
@@ -4518,6 +4580,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
         free(app);
         return rc == -EEXIST ? N2T_MGMT_CODE_CONFLICT : N2T_MGMT_CODE_INTERNAL;
     }
+    app->command = command;
     r->auto_named = auto_named;
     r->pinned = m.persistent;
     app->stderr_fd = -1;
@@ -4711,6 +4774,9 @@ static int service_management(n2t_server *s, int timeout, bool after_poll)
                     app->published = true;
                     app->requester = 0;
                     changed(r, N2T_SESSION_CHANGE_CREATED, 0);
+                    if (app->command && app->has_status)
+                        SEND(app->producer, TERM_EXIT, r->session->root_surface_id, term_exit,
+                             &app->status);
                 }
             }
             if (error) {
@@ -4849,6 +4915,21 @@ static int execute_request(client *c, uint16_t op, n2t_request *q)
     if (r->app && (r->app->reason || (r->expires && r->expires <= now_ms())))
         return N2T_MGMT_CODE_BUSY;
     switch (op) {
+    case N2T_OP_SESSION_CAPTURE: {
+        client *owner = r->app ? r->app->producer : NULL;
+        if (!owner || !(owner->caps & N2T_CAP_TERM_AUTOMATION))
+            return N2T_MGMT_CODE_UNSUPPORTED;
+        if (owner->dead || owner->closing || r->app->has_status || !r->session->root_surface_id)
+            return N2T_MGMT_CODE_NOT_FOUND;
+        if (c->capture_request || outbox(owner)->len >= HIGH_WATER)
+            return N2T_MGMT_CODE_BUSY;
+        c->capture_session = q->session;
+        c->capture_request = q->id;
+        n2t_term_capture_request capture = {c->id, q->id, m->session_capture.lines,
+                                            m->session_capture.scrollback};
+        SEND(owner, TERM_CAPTURE_REQUEST, r->session->root_surface_id, term_capture_request, &capture);
+        return 0;
+    }
     case N2T_OP_SESSION_CONTINUE:
         return acquire(c, r, q->id, h->mode, NULL, text(h->prefix));
     case N2T_OP_SESSION_ATTACH_MANAGED:
@@ -5701,7 +5782,8 @@ static int desktop_input(client *v, n2t_desktop_input input)
                 desktop_scene(v);
             return 0;
         }
-        if (pointer.action == N2T_POINTER_ACTION_LEAVE) {
+        /* A captured left drag still needs the leave coordinates in surface space. */
+        if (pointer.action == N2T_POINTER_ACTION_LEAVE && !(d->buttons & 1)) {
             if (!d->buttons)
                 leave(v, false);
             return 0;
@@ -6576,6 +6658,11 @@ static void destroy_room(room **link)
         r->server->list_bytes -= 12 + (r->session->name ? strlen(r->session->name) : 0);
         changed(r, N2T_SESSION_CHANGE_EXITED, N2T_END_REASON_APP_EXIT);
     }
+    for (client *c = r->server->clients; c; c = c->next)
+        if (c->capture_session == r->session->session_id) {
+            failure(c, c->capture_request, N2T_OP_SESSION_CAPTURE, N2T_MGMT_CODE_NOT_FOUND);
+            c->capture_request = c->capture_session = 0;
+        }
     free_management(r);
     n2t_session_destroy(&r->server->store, r->session->session_id);
     n2t_pubsub_free(&r->broker);

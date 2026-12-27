@@ -154,7 +154,7 @@ void discovery(const fs::path &root)
     fails([] { Options({"--host", "dev", "capabilities"}); }, "expected capabilities");
     auto caps = parse(Process({binary, "capabilities", "--json"}).capture("", 15));
     REQUIRE(caps["runtime"]["egl_dmabuf_import"] == true);
-    for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT"})
+    for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT", "TERM_AUTOMATION"})
         REQUIRE(caps["wire"][key] == true);
     for (auto key : {"egl_dmabuf_import", "wl_dmabuf", "wl_dmabuf_export", "gpu_link",
                      "h264_encode", "h264_decode"})
@@ -163,6 +163,8 @@ void discovery(const fs::path &root)
     REQUIRE(basic["cli"] == N2T_CLI_VERSION);
     REQUIRE(basic["protocol"] == to_string(N2T_VERSION_MAJOR) + "." + to_string(N2T_VERSION_MINOR));
     REQUIRE(basic["gui"] == local_viewer("sdl")["descriptor"]["version"]);
+    REQUIRE(local_viewer("")["id"] == "sdl");
+    REQUIRE(local_viewer("tui")["descriptor"]["capabilities"]["required"] == arr({"DRAW_LIST"}));
     REQUIRE(!basic.isMember("plugins") && !basic.isMember("ghostty_vt"));
     REQUIRE(Process({binary.parent_path() / "n2t-server", "--version"}).capture("", 5) ==
             "n2t-server " N2T_CLI_VERSION "\n");
@@ -267,7 +269,15 @@ void discovery(const fs::path &root)
         std::ofstream(many / (id + ".n2t.json")) << dump(d);
     }
     fails([] { versions(true); }, "incomplete plugin scan");
-    fs::remove(many / "app256.n2t.json");
+    // app99 sorts last. Its oversized manifest must wait for the next scan.
+    fs::resize_file(many / "app99.n2t.json", 65537);
+    auto batch = discover_apps("", defaults());
+    fails([&] { application(batch, "app99"); }, "deferred");
+    REQUIRE(application(batch, "app98")["source"] == "manifest");
+    batch = discover_apps("", defaults());
+    fails([&] { application(batch, "app99"); }, "oversized manifest");
+    fails([&] { application(batch, "app98"); }, "deferred");
+    fs::remove(many / "app99.n2t.json");
     REQUIRE(versions(true)["plugins"].size() == 256 && !fs::exists(marker));
     set("XDG_DATA_HOME", data);
     set("N2T_PLUGIN_PATH", first);
@@ -322,9 +332,24 @@ echo ')" + dump(d) + "'");
     set("N2T_PLUGIN_PATH", second.string() + ":" + first.string());
     REQUIRE(rows == installed());
     std::ofstream(box.root / "n2t/cli.lua") << "return {plugin_overrides={music_box='user'}}";
-    std::ofstream(user / "music_box.n2t.json") << dump(d);
+    auto sidecar = user / "music_box.n2t.json";
+    auto manifest = dump(d);
+    std::ofstream(sidecar) << manifest;
     REQUIRE(application(installed(), "music_box")["tier"] == "user");
-    std::ofstream(user / "music_box.n2t.json") << "{";
+    // Simulate a stale descriptor with matching file metadata on any filesystem.
+    auto cache = directory("catalog") + "/" + digest(user / "n2t-music_box");
+    auto stale = read_private(cache, limit);
+    REQUIRE(stale["manifest"] == digest(manifest));
+    stale["descriptor"]["name"] = string(str(d["name"]).size(), 'X');
+    stale["manifest"] = digest(dump(stale["descriptor"]));
+    publish(cache, stale);
+    REQUIRE(application(installed(), "music_box")["descriptor"] == d);
+    manifest[0] = '!';
+    std::ofstream(sidecar) << manifest;
+    fails([&] { application(installed(), "music_box"); }, "invalid descriptor JSON");
+    std::ofstream(sidecar) << dump(d);
+    REQUIRE(application(installed(), "music_box")["descriptor"] == d);
+    fs::resize_file(sidecar, 0);
     fails([&] { application(installed(), "music_box"); }, "invalid descriptor JSON");
     REQUIRE(!fs::exists(marker));
     fails([] { local_viewer(""); }, "Install n2t-sdl");
@@ -358,6 +383,103 @@ printf '%s\n' "$@")");
     }
     request("", "shutdown", obj());
     unsetenv("XDG_DATA_HOME");
+}
+
+void automation_arguments()
+{
+    auto rows = arr({obj({{"id", 2}, {"name", "1"}, {"managed", false}}),
+                     obj({{"id", 1}, {"name", "work"}, {"managed", true}})});
+    REQUIRE(resolve_session(rows, "1")["id"] == 1);
+    REQUIRE(resolve_session(rows, "work")["id"] == 1);
+    fails([&] { resolve_session(rows, "unknown"); });
+
+    auto capture = Options({"capture", "name", "--scrollback", "--lines=3", "--json"});
+    REQUIRE(capture.flags["lines"] == 3 && capture.flags["scrollback"] == true &&
+            capture.flags["json"] == true && capture.paths == Args{"name"});
+    REQUIRE(Options({"wait", "1", "--contains", "a b", "--timeout", "23"}).flags["timeout"] == 23);
+    REQUIRE(Options({"wait", "1", "--regex", "a.*b"}).flags["regex"] == "a.*b");
+    REQUIRE(Options({"wait", "1", "--exit"}).flags["exit"] == true);
+    REQUIRE(Options({"events", "--json"}).flags["json"] == true);
+    auto run = Options({"run", "--wait", "--json", "--", "echo", "--host", "", "--"});
+    REQUIRE(run.tokens == Args{"echo", "--host", "", "--"});
+    for (Args args : vector<Args>{{"capture"}, {"capture", "1", "--lines", "0"},
+                                  {"capture", "1", "--lines", "10001"}, {"wait", "1"},
+                                  {"wait", "1", "--exit", "--regex", "."},
+                                  {"wait", "1", "--exit", "--timeout", "-1"},
+                                  {"run", "--wait", "echo"}, {"run", "--", "echo"},
+                                  {"run", "--wait", "--"}, {"events", "extra", "--json"}})
+        fails([&] { Options invalid(args); });
+    Errors errors;
+    REQUIRE(command({"wait", "1", "--regex", "[", "--json"}) != 0);
+    REQUIRE(parse(errors.text())["error"] == "invalid regular expression");
+}
+
+void automation_test()
+{
+    Sandbox box;
+    int pair[2];
+    check(n2t_socketpair(SOCK_STREAM, pair, false));
+    Fd stream(pair[0]), output(pair[1]);
+    auto events = Process({binary, "events", "--json"}).spawn(output);
+    output = Fd();
+    auto next = [&] {
+        string line;
+        char ch;
+        do {
+            REQUIRE(readable(stream, 5000) && read(stream, &ch, 1) == 1);
+            line += ch;
+        } while (ch != '\n');
+        return parse(line);
+    };
+    REQUIRE(next()["event"] == "snapshot");
+    auto script = box.root / "ready";
+    std::ofstream(script) << "#!/bin/sh\nprintf 'first\\nREADY 42'\n"
+                             "while ! test -f \"$HOME/done\"; do sleep .02; done\nexit 17\n";
+    check(chmod(script.c_str(), 0755));
+    auto row = request("", "launch", obj({{"program", "term"}, {"name", "script"},
+                      {"args", arr({"--shell", script.string()})}, {"detached", true}}))["session"];
+    auto id = row["id"].asString();
+    auto event = next();
+    REQUIRE(event["event"] == "created" && event["session_id"] == id);
+    auto cli = [](Args args) {
+        args.insert(args.begin(), binary);
+        return Process(args).capture("", 6);
+    };
+    REQUIRE(parse(cli({"list", "--json"}))["sessions"][0]["id"] == row["id"]);
+    REQUIRE(parse(cli({"wait", id, "--contains", "READY", "--timeout", "2000", "--json"}))["matched"] == true);
+    REQUIRE(cli({"wait", id, "--regex", "READY [0-9]+", "--timeout", "1000"}).empty());
+    REQUIRE(cli({"capture", "script", "--lines", "1"}) == "READY 42\n");
+    auto captured = parse(cli({"capture", id, "--scrollback", "--json"}));
+    REQUIRE(captured["text"] == "first\nREADY 42" && captured["session_id"] == id);
+    {
+        Errors errors;
+        fails([&] { cli({"wait", id, "--contains", "missing", "--timeout", "25", "--json"}); });
+        REQUIRE(parse(errors.text())["error"] == "timeout");
+    }
+    for (bool killed : {false, true}) {
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        Fd reader(pair[0]), writer(pair[1]);
+        auto child = Process({binary, "run", "--wait", "--json", "--", "/bin/sh", "-c",
+                              killed ? "kill -TERM $$" : "exit 23"}).spawn(writer);
+        writer = Fd();
+        REQUIRE(readable(reader, 6000));
+        auto status = read_line(reader);
+        REQUIRE(wait_child(child) == (killed ? 128 + SIGTERM : 23));
+        REQUIRE(status["session_id"].isString() && status.size() == 2);
+        REQUIRE(killed ? status["signal"] == SIGTERM : status["exit_code"] == 23);
+    }
+    auto result = parse(cli({"run", "--wait", "--json", "--", "/bin/sh", "-c",
+                             "test \"$1\" = --json", "sh", "--json"}));
+    REQUIRE(result["exit_code"] == 0 && result["session_id"].isString());
+    auto finish = Process({"/bin/sh", "-c", "sleep 1; touch \"$HOME/done\""}).spawn();
+    result = parse(cli({"wait", id, "--exit", "--timeout", "4000", "--json"}));
+    REQUIRE(wait_child(finish) == 0 && result["exit_code"] == 17);
+    do {
+        event = next();
+    } while (event["event"] != "exited" || event["session_id"] != id);
+    REQUIRE(event["exit_code"] == 17);
+    kill(events, SIGTERM);
+    wait_child(events);
 }
 
 void arguments()
@@ -1282,6 +1404,15 @@ void remote(bool config)
     std::ofstream(remote / "n2t/cli.lua") << "return {viewer='remote-only'}";
     fs::copy_file(binary, bin / "n2t");
     fs::copy_file(binary.parent_path() / "n2t_config.lua", bin / "n2t_config.lua");
+    std::istringstream paths(env("PATH"));
+    for (string dir; std::getline(paths, dir, ':');) {
+        auto lua = fs::path(dir) / "lua";
+        std::error_code ec;
+        if (fs::is_regular_file(lua, ec) && !access(lua.c_str(), X_OK)) {
+            fs::create_symlink(fs::absolute(lua), bin / "lua");
+            break;
+        }
+    }
     fs::create_symlink(binary.parent_path() / "n2t-board", bin / "n2t-board");
     fs::create_symlink(self, bin / "ssh");
     auto runtime = box.root;
@@ -1369,20 +1500,10 @@ void remote(bool config)
             REQUIRE(fs::exists(remote / "committed"));
             REQUIRE(list() == rows);
         } else {
-            REQUIRE(run({"--host", "me@dev", "board"}) == "C-Space board-1 False");
-            std::ifstream requests(remote / "requests");
-            Args launch_ops;
-            for (string line; std::getline(requests, line);) {
-                auto q = parse(line);
-                launch_ops.push_back(q["close"] == true ? "close" : str(q["op"]));
-            }
-            REQUIRE(launch_ops == Args({"catalog", "launch", "close", "release"}));
-            auto rows = list();
-            REQUIRE(rows.size() == 1 && rows[0]["persistent"].asBool() && rows[0]["viewers"] == 0);
-            auto picker = [&](Args args, Args expected) {
+            auto check_ops = [&](Args args, Args expected) {
                 auto path = remote / "requests";
                 auto offset = fs::file_size(path);
-                run(args);
+                auto output = run(args);
                 std::ifstream input(path);
                 input.seekg(offset);
                 Args ops;
@@ -1391,15 +1512,20 @@ void remote(bool config)
                     ops.push_back(q["close"] == true ? "close" : str(q["op"]));
                 }
                 REQUIRE(ops == expected);
+                return output;
             };
-            picker({"--host", "me@dev", "picker", "--running"}, {"start", "close"});
+            REQUIRE(check_ops({"--host", "me@dev", "board"},
+                              {"catalog", "launch", "close", "release"}) == "C-Space board-1 False");
+            auto rows = list();
+            REQUIRE(rows.size() == 1 && rows[0]["persistent"].asBool() && rows[0]["viewers"] == 0);
+            check_ops({"--host", "me@dev", "picker", "--running"}, {"start", "close"});
             {
                 Errors errors;
                 std::ofstream(remote / "fail-window");
-                picker({"--host", "me@dev", "picker", "--overview"}, {"start", "close"});
+                check_ops({"--host", "me@dev", "picker", "--overview"}, {"start", "close"});
                 REQUIRE(!errors.text().empty());
             }
-            picker({"--host", "me@dev"}, {"close", "start", "catalog", "close"});
+            check_ops({"--host", "me@dev"}, {"close", "start", "catalog", "close"});
             auto dir = directory("manager");
             auto prefix = dir + "/lost-" + digest("me@dev") + "-";
             for (char c : {'a', 'b'}) {
@@ -1469,7 +1595,7 @@ void remote(bool config)
             runtime = box.root;
             REQUIRE(run(resume) == "C-b newest False");
             unsetenv("N2T_DESKTOP");
-            picker(temporary("desktop"), {"catalog", "launch", "close"});
+            check_ops(temporary("desktop"), {"catalog", "launch", "close"});
             REQUIRE(list().empty());
             set("N2T_DESKTOP", "0");
             REQUIRE(run(resume) == "M-a desktop False");
@@ -2951,6 +3077,7 @@ int main(int argc, char **argv)
                 fs::remove_all(path, ec);
             }
         } fixtures{pattern};
+        automation_arguments();
         report(fixtures.path / "report");
         auto plugins = fixtures.path / "plugins", remote_plugins = fixtures.path / "remote";
         fs::copy(binary.parent_path() / "plugins", plugins, fs::copy_options::recursive);
@@ -2975,6 +3102,7 @@ int main(int argc, char **argv)
         unsetenv("XDG_DATA_HOME");
         discovery(fixtures.path);
         arguments();
+        automation_test();
         remote(false);
         fs::copy_file(self, remote_plugins / "n2t-term", fs::copy_options::overwrite_existing);
         remote(true);

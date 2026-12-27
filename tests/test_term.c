@@ -1,6 +1,7 @@
 #include "../plugins/term/term_input.h"
 #include "../plugins/term/term_output.h"
 #include "../plugins/term/pty.h"
+#include "../plugins/term/vt_backend.h"
 #include "n2t_frame.h"
 #include <assert.h>
 #include <dirent.h>
@@ -228,6 +229,7 @@ static void interrupted_selection(void)
         p.action = N2T_POINTER_ACTION_MOVE;
         p.x = 24;
         assert(!n2t_term_handle_pointer(t, &p));
+        assert(n2t_term_drag_deadline(t));
         render_frame(t, &s);
         if (i == 0) assert(!n2t_term_handle_focus(t, false));
         if (i == 1) {
@@ -236,6 +238,7 @@ static void interrupted_selection(void)
             assert(!n2t_term_dispatch_scroll(t, &(n2t_scroll_event){.dy = 1}, &dirty) && dirty);
         }
         if (i == 2) assert(!n2t_term_handle_resize(t, 40 * 8, 24 * 16));
+        assert(!n2t_term_drag_deadline(t));
         render_frame(t, &s);
         assert(s.cells && !strncmp(s.rows[0], "keep", 4));
         p.action = N2T_POINTER_ACTION_RELEASE;
@@ -430,8 +433,10 @@ static void selection_repaint_test(bool foot)
     render(t, &s);
     assert(s.starts_with_clear && contains(&s, "hello") && s.commands == (foot ? 3u : 4u));
     assert(s.foot_cells == (foot ? 5u : 0u));
+    assert(n2t_term_drag_deadline(t));
     p.action = N2T_POINTER_ACTION_RELEASE;
     assert(!n2t_term_handle_pointer(t, &p));
+    assert(!n2t_term_drag_deadline(t));
     assert(n2t_term_take_selection(t).len == 5);
     n2t_theme theme = n2t_theme_gogh();
     n2t_term_set_theme(t, &theme, "123456/000000");
@@ -891,6 +896,8 @@ static void held_click_test(void)
         if (clicks == 3) click(t, 1, "界字");
         n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS, .x = 8};
         assert(!n2t_term_handle_pointer(t, &p));
+        p.action = N2T_POINTER_ACTION_MOVE;
+        assert(!n2t_term_handle_pointer(t, &p) && !n2t_term_drag_deadline(t));
         render_frame(t, &s);
         assert(s.foot_cells == (clicks == 2 ? 4u : 8u));
         assert(!n2t_term_handle_text(t, "\n", 1));
@@ -901,6 +908,83 @@ static void held_click_test(void)
         assert(!n2t_term_take_selection(t).len);
         n2t_term_destroy(t);
     }
+}
+
+static void selection_autoscroll(void)
+{
+    n2t_term *t = start_selection("stty -echo; printf '\\033]0;ready\\007'; read x; "
+                                  "printf 'ab\\ncd\\nef\\ngh\\nij\\nkl\\nmn\\033]0;done\\007'; read x; "
+                                  "printf '\\nop\\033]0;more\\007'; read x; "
+                                  "printf '\\033[?1049h\\033]0;alt\\007'; read x",
+                                  true, false);
+    wait_title(t, "ready");
+    assert(!n2t_term_handle_resize(t, 64, 48));
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    wait_title(t, "done");
+    for (int down = 0; down <= 1; down++) {
+        if (down) send_key(t, 0x4a, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+        n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS,
+                               .x = down ? 0 : 8, .y = down ? 36 : 4};
+        assert(!n2t_term_handle_pointer(t, &p));
+        p.action = N2T_POINTER_ACTION_MOVE;
+        p.x = down ? 8 : 0;
+        p.y = down ? 60 : -10;
+        assert(!n2t_term_handle_pointer(t, &p));
+        screen s = {0};
+        render_frame(t, &s);
+        for (int i = 1; i <= 5; i++) {
+            int64_t due = n2t_term_drag_deadline(t);
+            bool dirty = false;
+            assert(due && !n2t_term_autoscroll(t, due - 1, &dirty) && !dirty);
+            assert(!n2t_term_autoscroll(t, due, &dirty));
+            if (i == 5) {
+                assert(!dirty && !n2t_term_needs_redraw(t) && !n2t_term_drag_deadline(t));
+                break;
+            }
+            assert(dirty && n2t_term_drag_deadline(t) > due);
+            render_frame(t, &s);
+            assert(s.rows[0][0] == (down ? "acegi" : "igeca")[i]);
+            const size_t selected[] = {2, 10, 18, down ? 18 : 24, down ? 18 : 24};
+            assert(s.foot_cells == selected[i]);
+        }
+        p.action = N2T_POINTER_ACTION_RELEASE;
+        assert(!n2t_term_handle_pointer(t, &p));
+        n2t_bytes data = n2t_term_take_selection(t);
+        const char *want = down ? "ef\ngh\nij\nkl\nmn" : "ab\ncd\nef\ngh\nij";
+        assert(data.len == strlen(want) && !memcmp(data.data, want, data.len));
+        n2t_draw_builder b;
+        assert(!n2t_draw_builder_init(&b));
+        assert(!n2t_term_render_frame(t, &b, true));
+        decode_draw_list(&b, &s);
+        n2t_draw_builder_free(&b);
+        assert(s.rows[0][0] == (down ? 'i' : 'a') && s.foot_cells == (down ? 18u : 24u));
+    }
+    /* Output must hold the scrolled view until the underlying screen changes. */
+    send_key(t, 0x4d, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    n2t_pointer_event p = {.button = 1, .action = N2T_POINTER_ACTION_PRESS, .y = 20};
+    assert(!n2t_term_handle_pointer(t, &p));
+    p.action = N2T_POINTER_ACTION_LEAVE;
+    p.button = 0;
+    p.y = 0;
+    assert(!n2t_term_handle_pointer(t, &p) && n2t_term_drag_deadline(t));
+    p.y = 20;
+    assert(!n2t_term_handle_pointer(t, &p) && !n2t_term_drag_deadline(t));
+    p.y = 0;
+    assert(!n2t_term_handle_pointer(t, &p));
+    bool dirty = false;
+    assert(!n2t_term_autoscroll(t, n2t_term_drag_deadline(t), &dirty) && dirty);
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    wait_title(t, "more");
+    screen s = {0};
+    render_frame(t, &s);
+    assert(!strncmp(s.rows[0], "gh", 2) && n2t_term_drag_deadline(t));
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    wait_title(t, "alt");
+    assert(!n2t_term_drag_deadline(t));
+    p.button = 1;
+    p.action = N2T_POINTER_ACTION_RELEASE;
+    assert(!n2t_term_handle_pointer(t, &p) && !n2t_term_take_selection(t).len);
+    n2t_term_destroy(t);
 }
 
 static void scroll_test(void)
@@ -1709,6 +1793,47 @@ static void title_pressure_test(void)
     n2t_client_destroy(sender);
 }
 
+static void automation_test(void)
+{
+    n2t_theme theme = n2t_theme_env();
+    n2t_vt *vt = n2t_vt_create(12, 2, 100, NULL, &theme);
+    assert(vt);
+    const char text[] = "history\r\n\033[31mcafé\033[0m\r\n末尾";
+    assert(!n2t_vt_feed(vt, (const uint8_t *)text, sizeof text - 1));
+    n2t_buf buf;
+    n2t_buf_init(&buf, N2T_CAPTURE_BYTES);
+#define CAPTURE(lines, history, expected) do { \
+    assert(!n2t_vt_capture(vt, lines, history, &buf)); \
+    assert(buf.len == sizeof(expected) - 1 && !memcmp(buf.data, expected, buf.len)); \
+} while (0)
+    CAPTURE(0, false, "café\n末尾");
+    CAPTURE(0, true, "history\ncafé\n末尾");
+    CAPTURE(1, true, "末尾");
+    assert(!n2t_vt_scroll_viewport(vt, -1));
+    CAPTURE(0, false, "history\ncafé");
+    CAPTURE(0, true, "history\ncafé\n末尾");
+    CAPTURE(0, false, "history\ncafé");
+    const char alternate[] = "\033[?1049h\033[Hother";
+    assert(!n2t_vt_feed(vt, (const uint8_t *)alternate, sizeof alternate - 1));
+    CAPTURE(0, true, "other");
+    assert(!n2t_vt_feed(vt, (const uint8_t *)"\033[?1049l", 8));
+    n2t_buf_free(&buf);
+    n2t_buf_init(&buf, 6);
+    CAPTURE(0, true, "末尾");
+    n2t_buf_free(&buf);
+    n2t_vt_destroy(vt);
+#undef CAPTURE
+    for (int killed = 0; killed <= 1; ++killed) {
+        n2t_term *t = start(killed ? "kill -TERM $$" : "exit 37");
+        n2t_term_exit status;
+        for (int i = 0; i < 200 && n2t_term_alive(t); ++i) usleep(5000);
+        assert(n2t_term_status(t, &status));
+        assert(status.exit_code == (killed ? 0 : 37));
+        assert(status.signal == (killed ? SIGTERM : 0));
+        n2t_term_destroy(t);
+    }
+}
+
 static void held_slave_test(void)
 {
 #ifdef TIOCGPTPEER
@@ -1932,6 +2057,7 @@ static void help_test(const char *binary)
 int main(int argc, char **argv)
 {
     int count = fd_count();
+    automation_test();
     defaults_test();
     streaming_selection(false);
     streaming_selection(true);
@@ -1954,6 +2080,7 @@ int main(int argc, char **argv)
     click_test(false);
     click_test(true);
     held_click_test();
+    selection_autoscroll();
     scroll_test();
     scroll_report_test();
     capture_test();

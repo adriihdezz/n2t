@@ -306,7 +306,7 @@ void n2t_vt_destroy(n2t_vt *vt)
     ghostty_render_state_row_cells_free(vt->cells);
     ghostty_render_state_row_iterator_free(vt->rows);
     ghostty_render_state_free(vt->state);
-    ghostty_tracked_grid_ref_free(vt->copy.origin);
+    n2t_vt_copy_release(vt);
     ghostty_tracked_grid_ref_free(vt->pending_restore.origin);
     ghostty_terminal_free(vt->term);
     n2t_buf_free(&vt->text);
@@ -458,6 +458,12 @@ static bool restore_view(n2t_vt *vt, copy_view view)
     return moved;
 }
 
+void n2t_vt_copy_release(n2t_vt *vt)
+{
+    ghostty_tracked_grid_ref_free(vt->copy.origin);
+    vt->copy = (copy_view){0};
+}
+
 bool n2t_vt_copy_end(n2t_vt *vt)
 {
     copy_view view = vt->copy;
@@ -511,6 +517,50 @@ static int copy_text(n2t_vt *vt, GhosttySelection *selection, n2t_buf *out)
     int rc = format_selection(fmt, selection, out);
     ghostty_formatter_free(fmt);
     return rc;
+}
+
+int n2t_vt_capture(n2t_vt *vt, uint32_t lines, bool scrollback, n2t_buf *out)
+{
+    if (!vt || !out || !out->limit) return -EINVAL;
+    n2t_buf_clear(out);
+    GhosttyTerminalScrollbar bar;
+    CHECK(ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar));
+    uint64_t end = scrollback ? bar.total : bar.offset + vt->height;
+    if (!end || end > UINT32_MAX) return -ERANGE;
+    uint64_t count = scrollback ? end : vt->height;
+    if (count > vt->height && count - vt->height > out->limit)
+        count = out->limit + vt->height;
+    GhosttyPoint a = {.tag = GHOSTTY_POINT_TAG_SCREEN};
+    GhosttyPoint b = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {vt->width - 1, end - 1}};
+    GhosttySelection selection = {0};
+    CHECK(ghostty_terminal_grid_ref(vt->term, b, &selection.end));
+    /* Find the longest suffix that fits, keeping whole rows when possible. */
+    uint64_t low = 0, high = count;
+    for (;;) {
+        a.value.coordinate.y = end - count;
+        CHECK(ghostty_terminal_grid_ref(vt->term, a, &selection.start));
+        n2t_buf_clear(out);
+        int rc = copy_text(vt, &selection, out);
+        if (!rc) {
+            if (count == high) break;
+            low = count;
+        } else if (rc != -EMSGSIZE) return rc;
+        else if (count == 1) {
+            if (a.value.coordinate.x == vt->width - 1) return 0;
+            a.value.coordinate.x += (vt->width - a.value.coordinate.x) / 2;
+            continue;
+        } else high = count - 1;
+        count = (low + high + 1) / 2;
+    }
+    while (out->len && out->data[out->len - 1] == '\n') --out->len;
+    if (lines)
+        for (size_t i = out->len; i; --i)
+            if (out->data[i - 1] == '\n' && !--lines) {
+                out->len -= i;
+                memmove(out->data, out->data + i, out->len);
+                break;
+            }
+    return 0;
 }
 
 int n2t_vt_select_at(n2t_vt *vt, uint16_t col, uint16_t row, bool line,

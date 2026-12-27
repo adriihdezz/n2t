@@ -1,4 +1,6 @@
 #include "catalog.hpp"
+#include "n2t_management.h"
+#include <climits>
 #include "../../../gui/n2t_gui_defaults.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -285,6 +287,7 @@ static bool valid_prefix(string prefix)
     return prefix == "space" || (prefix.size() == 1 && prefix[0] >= 'a' && prefix[0] <= 'z');
 }
 
+static const Args automated = {"capture", "wait", "run", "events"};
 static const Args targeted = {"attach", "pin", "unpin", "toggle", "stop"};
 Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalog_rows))
 {
@@ -314,6 +317,10 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
     bool literal = false;
     for (size_t i = 0; i < args.size(); i++) {
         auto a = args[i];
+        if (op == "run" && a == "--") {
+            tokens.assign(args.begin() + i + 1, args.end());
+            break;
+        }
         if (!literal && a == "--") {
             literal = true;
             continue;
@@ -341,13 +348,19 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             size_t eq = a.find('=');
             string key = a.substr(2, eq - 2);
             bool viewer = key == "viewer" && has({"", "gui", "picker", "attach"}, op);
-            if (viewer && flags.isMember(key))
-                throw runtime_error("duplicate --viewer");
-            bool value = viewer || key == "prefix" || (key == "name" && op == "pin");
+            if ((viewer || has(automated, op)) && flags.isMember(key))
+                throw runtime_error("duplicate --" + key);
+            bool value = viewer || key == "prefix" || (key == "name" && op == "pin") ||
+                         (op == "capture" && key == "lines") ||
+                         (op == "wait" && has({"contains", "regex", "timeout"}, key));
             if (op == "picker" && key == "tree")
                 key = "overview";
             bool toggle = (key == "continue" && op.empty()) ||
                           (op == "plugins" && key == "viewers") ||
+                          (has(automated, op) && key == "json") ||
+                          (op == "capture" && key == "scrollback") ||
+                          (op == "run" && key == "wait") ||
+                          (op == "wait" && key == "exit") ||
                           (op == "capabilities" && key == "json") ||
                           (op == "version" && has({"all", "json"}, key)) ||
                           (op == "config" && key == "force") ||
@@ -367,7 +380,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
                 throw runtime_error("unrecognized argument: " + a);
         } else if (op.empty()) {
             op = a;
-            if (!has(targeted, op) &&
+            if (!has(targeted, op) && !has(automated, op) &&
                 !has({"list", "server", "shutdown", "picker", "gui", "connect", "plugins", "config",
                       "version", "capabilities"}, op)) {
                 if (!plugin_id(op) || reserved(op))
@@ -434,6 +447,28 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
         throw runtime_error("--folders cannot be combined with --overview or --running");
     if (flags.isMember("temporary") && flags.isMember("persistent"))
         throw runtime_error("--temporary cannot be combined with --persistent");
+    if (has(automated, op)) {
+        if (flags.isMember("host") || flags.isMember("prefix") || flags.isMember("viewer"))
+            throw runtime_error(op + " requires a local management connection");
+        if (op == "run" && (!flags.isMember("wait") || tokens.empty() || tokens.front().empty()))
+            throw runtime_error("expected run --wait [--json] -- COMMAND [ARGS...]");
+        if (op == "events" && !flags.isMember("json"))
+            throw runtime_error("expected events --json");
+        if (op == "wait") {
+            int conditions = flags.isMember("contains") + flags.isMember("regex") + flags.isMember("exit");
+            if (conditions != 1 || (flags.isMember("contains") && flags["contains"] == "") ||
+                (flags.isMember("regex") && flags["regex"] == ""))
+                throw runtime_error("wait requires one of --contains TEXT, --regex RE or --exit");
+        }
+        for (string key : {"lines", "timeout"}) {
+            if (!flags.isMember(key))
+                continue;
+            auto n = integer(str(flags[key]));
+            if (key == "lines" ? n < 1 || n > N2T_CAPTURE_LINES : n < 0 || n > INT_MAX)
+                throw runtime_error("invalid --" + key);
+            flags[key] = int(n);
+        }
+    }
     if (op == "server") {
         if (paths.size() != 1 || !has({"start", "stop", "status"}, paths[0]))
             throw runtime_error("expected server start, stop or status, or local n2t server run");
@@ -446,7 +481,7 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             throw runtime_error("expected config init [--force], default or path");
         if (flags.isMember("force") && paths[0] != "init")
             throw runtime_error("--force is only valid with config init");
-    } else if (has(targeted, op)) {
+    } else if (has(targeted, op) || op == "wait" || op == "capture") {
         if (paths.size() != 1)
             throw runtime_error(op + " requires ID_OR_NAME");
     } else if (!paths.empty())
@@ -473,7 +508,7 @@ static void help(const J &app, string op, const J &rows)
         return;
     }
     std::cout << "usage: n2t ";
-    if (op != "config" && op != "capabilities")
+    if (op != "config" && op != "capabilities" && !has(automated, op))
         std::cout << "[--host HOST] ";
     if (!app.isNull() || has({"", "gui", "picker", "attach"}, op))
         std::cout << "[--prefix PREFIX] [--viewer ID] ";
@@ -499,6 +534,15 @@ static void help(const J &app, string op, const J &rows)
             std::cout << "capabilities [check HOST] [--json]\n";
         else if (op == "version")
             std::cout << "version [--all] [--json]\n";
+        else if (op == "capture")
+            std::cout << "capture ID_OR_NAME [--lines N] [--scrollback] [--json]\n"
+                         "Up to 10000 lines and 65536 bytes. Alternate screens have no history.\n";
+        else if (op == "wait")
+            std::cout << "wait ID_OR_NAME (--contains TEXT | --regex RE | --exit) [--timeout MS] [--json]\n";
+        else if (op == "run")
+            std::cout << "run --wait [--json] -- COMMAND [ARGS...]\n";
+        else if (op == "events")
+            std::cout << "events --json\n";
         else if (op == "list")
             std::cout << "list [--json]\n";
         else if (op == "picker")
@@ -525,6 +569,10 @@ Open the picker, launch an app or manage sessions by name or ID.
   plugins --installed             List installed extras (release launcher)
   install NAME                    Install, reinstall or update locally (release launcher)
   list [--json]                   List sessions
+  capture ID_OR_NAME [--lines N] [--scrollback] [--json]  Read terminal text
+  wait ID_OR_NAME (--contains TEXT | --regex RE | --exit) [--timeout MS] [--json]
+  run --wait [--json] -- COMMAND [ARGS...]  Return the terminal child's status
+  events --json                   Stream session changes as NDJSON
   server {start,stop,status}      Start, stop or inspect server
   server run [OPTIONS]            Run the local server in the foreground
   bridge [--socket PATH]          Relay standard input and output to the server
@@ -692,7 +740,7 @@ static void connect_app(Args args)
     throw std::system_error(errno, std::generic_category(), path);
 }
 int command(Args argv)
-{
+try {
     if (!argv.empty() && (argv[0] == "--connect" || argv[0].rfind("--connect=", 0) == 0))
         connect_app(std::move(argv));
     if (argv == Args{"_rpc"}) {
@@ -730,6 +778,8 @@ int command(Args argv)
         help(opts.app, opts.op, opts.rows);
         return 0;
     }
+    if (has(automated, opts.op))
+        return automation(opts);
     if (opts.op == "capabilities")
         return show_capabilities(opts.paths.empty() ? "" : opts.paths[1], opts.flags.isMember("json"));
     if (opts.op == "config") {
@@ -891,5 +941,12 @@ int command(Args argv)
                             return view(std::move(call), std::move(result), std::move(host),
                                         std::move(prefix), readonly, cfg, viewer);
                         });
+}
+catch (const exception &e) {
+    auto end = std::find(argv.begin(), argv.end(), "--");
+    if (std::find(argv.begin(), end, "--json") == end)
+        throw;
+    std::cerr << dump(obj({{"error", e.what()}})) << "\n";
+    return 1;
 }
 } // namespace cli

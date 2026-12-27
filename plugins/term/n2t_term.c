@@ -56,7 +56,10 @@ struct n2t_term {
     struct viewer_input inputs[65]; /* Slot zero is the untagged attachment. */
     unsigned input_next;
     uint32_t selection_fg, selection_bg;
+    /* Anchor is in the entry viewport. Endpoint is in the scrolled viewport. */
     uint32_t anchor, endpoint;
+    int drag_scroll, drag_edge;
+    int64_t drag_deadline;
     int reply_error;
     char *title, *cwd;
     char live_cwd[PATH_MAX];
@@ -72,6 +75,16 @@ bool n2t_term_input_paused(const n2t_term *t)
     /* Leave room for one maximum-size paste and for replies generated
      * while draining PTY output, even when the child stops reading. */
     return t->pending.len >= N2T_MAX_PAYLOAD_LEN / 2;
+}
+
+int n2t_term_capture(n2t_term *t, uint32_t lines, bool scrollback, n2t_buf *out)
+{
+    return t ? n2t_vt_capture(t->vt, lines, scrollback, out) : -EINVAL;
+}
+
+bool n2t_term_status(n2t_term *t, n2t_term_exit *status)
+{
+    return t && status && n2t_pty_status(&t->pty, &status->exit_code, &status->signal);
 }
 
 bool n2t_term_alive(n2t_term *t) { return n2t_pty_alive(&t->pty); }
@@ -304,6 +317,8 @@ void n2t_term_end_drag(n2t_term *t)
     if (t->dragging) t->redraw |= n2t_vt_copy_end(t->vt);
     t->redraw |= t->highlight;
     t->dragging = t->highlight = t->selected = false;
+    t->drag_scroll = t->drag_edge = 0;
+    t->drag_deadline = 0;
     t->clicks = 0;
     n2t_buf_clear(&t->selection);
 }
@@ -343,7 +358,7 @@ int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_byte
         if (rc || t->reply_error) return rc ? rc : t->reply_error;
     }
     if (*dirty && t->dragging && t->clicks < 2) {
-        if (!n2t_vt_copy_hold(t->vt, 0, 0)) n2t_term_end_drag(t);
+        if (!n2t_vt_copy_hold(t->vt, t->drag_scroll, 0)) n2t_term_end_drag(t);
     } else if (*dirty && (t->highlight || t->clicks)) {
         rc = n2t_vt_draw_changed(t->vt);
         if (rc < 0) return rc;
@@ -546,14 +561,9 @@ static int mouse(n2t_term *t, unsigned button, unsigned action, unsigned mods, b
     return send_input(t, data, len);
 }
 
-static uint32_t selection_start(const n2t_term *t)
+static int64_t viewport_anchor(const n2t_term *t)
 {
-    return t->anchor < t->endpoint ? t->anchor : t->endpoint;
-}
-
-static uint32_t selection_end(const n2t_term *t)
-{
-    return t->anchor > t->endpoint ? t->anchor : t->endpoint;
+    return t->anchor + (int64_t)t->drag_scroll * t->cols;
 }
 
 int n2t_term_copy_begin(n2t_term *t, int *x, int *y)
@@ -607,10 +617,13 @@ static int copy_selection(n2t_term *t, bool publish)
         return 0;
     }
     if (t->dragging && t->clicks < 2) {
-        uint32_t a = selection_start(t), b = selection_end(t);
-        int rc = n2t_term_copy_range(t, a % t->cols, a / t->cols, b % t->cols, b / t->cols,
-                                     &t->selection);
-        if (rc) return rc;
+        int ax = t->anchor % t->cols, ay = (int)(t->anchor / t->cols) + t->drag_scroll;
+        int x = t->endpoint % t->cols, y = t->endpoint / t->cols;
+        int rc = viewport_anchor(t) < t->endpoint
+               ? n2t_term_copy_range(t, ax, ay, x, y, &t->selection)
+               : n2t_term_copy_range(t, x, y, ax, ay, &t->selection);
+        if (rc == -EMSGSIZE) n2t_buf_clear(&t->selection);
+        else if (rc) return rc;
     }
     t->selected = publish && t->selection.len;
     return 0;
@@ -734,28 +747,69 @@ static int begin_selection(n2t_term *t, uint32_t pos)
     return rc;
 }
 
+enum { DRAG_SCROLL_MS = 40 };
+
+static void extend_selection(n2t_term *t, uint32_t pos)
+{
+    t->clicks = 0;
+    t->endpoint = pos;
+    t->highlight = pos != viewport_anchor(t);
+    t->redraw = true;
+}
+
+int64_t n2t_term_drag_deadline(const n2t_term *t) { return t->drag_deadline; }
+
+int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty)
+{
+    if (!t->drag_deadline || now < t->drag_deadline) return 0;
+    int moved;
+    int rc = n2t_term_copy_scroll(t, t->drag_edge, &moved);
+    if (rc) return rc;
+    if (!moved) {
+        /* Stay idle until the pointer leaves this edge. */
+        t->drag_deadline = 0;
+        return 0;
+    }
+    *dirty = true;
+    t->drag_scroll += moved;
+    if (!n2t_vt_copy_hold(t->vt, t->drag_scroll, 0)) {
+        n2t_term_end_drag(t);
+        return 0;
+    }
+    extend_selection(t, (uint32_t)t->row * t->cols + t->col);
+    t->drag_deadline = now + DRAG_SCROLL_MS;
+    return 0;
+}
+
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
 {
     t->col = coordinate(e->x, t->cell_w, t->cols);
     t->row = coordinate(e->y, t->cell_h, t->rows);
-    if (e->action > N2T_POINTER_ACTION_RELEASE || e->button > 5 ||
-        (!e->button && e->action != N2T_POINTER_ACTION_MOVE)) return 0;
+    bool motion = e->action == N2T_POINTER_ACTION_MOVE ||
+                  (t->local_left && t->dragging && e->action == N2T_POINTER_ACTION_LEAVE);
+    if (e->button > 5 || (!motion && (!e->button || e->action > N2T_POINTER_ACTION_RELEASE)))
+        return 0;
     uint32_t pos = (uint32_t)t->row * t->cols + t->col;
     /* Keep ownership through release even if resize or scroll cancels the drag. */
-    if (t->local_left && (e->action == N2T_POINTER_ACTION_MOVE ||
-                          (e->button == 1 && e->action == N2T_POINTER_ACTION_RELEASE))) {
-        t->local_left = e->action == N2T_POINTER_ACTION_MOVE;
+    if (t->local_left && (motion || (e->button == 1 && e->action == N2T_POINTER_ACTION_RELEASE))) {
+        t->local_left = motion;
         if (!t->dragging) return 0;
-        if (t->clicks < 2 && pos != t->endpoint) {
-            t->clicks = 0;
-            t->endpoint = pos;
-            t->highlight = pos != t->anchor;
-            t->redraw = true;
+        if (t->clicks < 2 && pos != t->endpoint) extend_selection(t, pos);
+        if (t->local_left) {
+            if (t->clicks >= 2) return 0;
+            int edge = e->y < 1 ? 1 : e->y >= t->height - 1 ? -1 : 0;
+            if (edge != t->drag_edge) {
+                t->drag_edge = edge;
+                t->drag_deadline = edge ? now_ms() + DRAG_SCROLL_MS : 0;
+            }
+            return 0;
         }
-        if (t->local_left) return 0;
+        t->drag_edge = 0;
+        t->drag_deadline = 0;
         int rc = copy_selection(t, t->copy_on_select);
         t->dragging = false;
-        if (n2t_vt_copy_end(t->vt)) {
+        if (t->drag_scroll) n2t_vt_copy_release(t->vt);
+        else if (n2t_vt_copy_end(t->vt)) {
             t->highlight = false;
             t->clicks = 0;
             t->redraw = true;
@@ -862,8 +916,8 @@ int n2t_term_handle_resize(n2t_term *t, uint32_t w, uint32_t h)
     if (t->oversized || !grid_changed) n2t_vt_invalidate_images(t->vt);
     if (t->oversized && t->images) t->redraw = true;
     t->images = false;
-    if (t->oversized) return t->reply_error;
     n2t_term_end_drag(t);
+    if (t->oversized) return t->reply_error;
     if (grid_changed) {
         int rc = n2t_pty_resize(&t->pty, cols, rows, t->cell_w, t->cell_h);
         if (rc) return rc;
@@ -906,17 +960,21 @@ static int render(n2t_term *t, n2t_draw_builder *b, enum render_mode mode)
     uint32_t clear = compact && t->images ? 0 : background;
     int rc = full ? n2t_draw_builder_clear(b, &(n2t_draw_clear){clear}) : 0;
     bool custom_selection = highlight && t->selection_fg && t->selection_bg;
+    int64_t anchor = viewport_anchor(t);
+    uint32_t last = (uint32_t)t->cols * t->rows - 1;
+    uint32_t visible_anchor = anchor < 0 ? 0 : anchor > last ? last : anchor;
+    uint32_t start = visible_anchor < t->endpoint ? visible_anchor : t->endpoint;
+    uint32_t end = visible_anchor > t->endpoint ? visible_anchor : t->endpoint;
     if (!rc && custom_selection)
         rc = n2t_vt_build_selected_frame(t->vt, b, compact ? background : 0,
                                          t->cell_w, t->cell_h, t->width, t->height,
-                                         selection_start(t), selection_end(t),
+                                         start, end,
                                          t->selection_fg, t->selection_bg);
     else if (!rc && compact)
         rc = n2t_vt_build_frame(t->vt, b, background, t->cell_w, t->cell_h, t->width, t->height);
     else if (!rc)
         rc = n2t_vt_build_draw_list(t->vt, b, full, t->cell_w, t->cell_h, t->width, t->height);
     if (!rc && highlight && !custom_selection && before != b->buf.len) {
-        uint32_t start = selection_start(t), end = selection_end(t);
         while (!rc && start <= end) {
             uint32_t col = start % t->cols, count = t->cols - col;
             if (count > end - start + 1) count = end - start + 1;

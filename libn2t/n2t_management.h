@@ -6,9 +6,13 @@
 
 #define N2T_MANAGEMENT_CAPS                                                                        \
     (N2T_CAP_CATALOG | N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH | N2T_CAP_SESSION_VIEW |       \
-     N2T_CAP_SESSION_LAUNCH | N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_HISTORY)
+     N2T_CAP_SESSION_LAUNCH | N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_HISTORY |                 \
+     N2T_CAP_TERM_AUTOMATION)
+
+enum { N2T_CAPTURE_LINES = 10000, N2T_CAPTURE_BYTES = 65536 };
 
 typedef union {
+    n2t_session_capture_reply session_capture_reply;
     n2t_catalog_reply catalog_reply;
     n2t_session_snapshot session_snapshot;
     n2t_session_view_reply session_view_reply;

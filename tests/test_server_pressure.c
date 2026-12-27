@@ -667,6 +667,34 @@ static void test_desktop_ping(void)
     n2t_frame_writer_free(&c.writer);
 }
 
+static void test_shm_only_replay(void)
+{
+    n2t_server server = {0};
+    client c = {.server = &server, .caps = N2T_CAP_SHM | N2T_CAP_SHM_REPLAY, .limit = 4096};
+    n2t_surface f = {.surface_id = 7, .width = 256, .height = 256, .committed_seq = 1};
+    n2t_attachment a = {.max_in_flight = 1};
+    view v = {.stream = 7, .surface = &f, .attachment = &a};
+    CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));
+    f.committed.rgba = n2t_pixels_alloc(f.width * f.height * 4);
+    CHECK(f.committed.rgba);
+    f.committed.rgba[0] = 42;
+    deliver(&c, &v, UPDATE_RASTER, NULL);
+    n2t_header h;
+    CHECK(n2t_decode_header(&h, n2t_buf_peek(outbox(&c)), outbox(&c)->len) == N2T_HEADER_SIZE);
+    CHECK(h.opcode == N2T_OP_SHM_ATTACH && h.target_id == 7 && (h.flags & N2T_FLAG_HAS_FD));
+    CHECK(c.last_snapshot == 1 && v.count == 1 && v.sent[0] == 1);
+    for (unsigned i = 0; i < SHM_SLOTS; ++i) {
+        publication *p = &c.snapshots[i];
+        if (!p->id) continue;
+        uint8_t sample;
+        CHECK(pread(p->fd, &sample, 1, 0) == 1 && sample == 42);
+        retire_snapshot(&c, p);
+    }
+    n2t_pixels_release(f.committed.rgba);
+    n2t_frame_writer_free(&c.writer);
+    puts("PASS shared-memory replay without raster tile capability");
+}
+
 static void test_snapshot_queue(void)
 {
     n2t_server s = {0};
@@ -762,7 +790,8 @@ static void test_gpu_join(void)
     view late = {.room = &r, .surface = &f, .stream = 7, .attachment = &reader, .initial = true};
     client owner = {.server = &server, .id = 1, .caps = N2T_CAP_GPU_LINK | N2T_CAP_VISIBILITY | N2T_CAP_GPU_REPAIR};
     client player = {.server = &server, .id = 2, .views = &active, .caps = N2T_CAP_GPU_LINK};
-    client guest = {.server = &server, .id = 3, .views = &late, .role = N2T_CLIENT_ROLE_SPECTATOR};
+    client guest = {.server = &server, .id = 3, .views = &late, .role = N2T_CLIENT_ROLE_SPECTATOR,
+                    .caps = N2T_CAP_RASTER_TILE};
     server.clients = &owner;
     owner.next = &player;
     player.next = &guest;
@@ -1636,6 +1665,7 @@ static void open_peer(pressure_peer *p, uint32_t id, uint8_t role)
     client *c = budget_server->clients;
     c->id = id;
     c->role = role;
+    c->caps = N2T_CAP_RASTER_TILE;
     c->ready = true;
     c->deadline = 0;
 }
@@ -1803,6 +1833,7 @@ int main(void)
     if (fd != -ENOTSUP) {
         CHECK(fd >= 0);
         close(fd);
+        test_shm_only_replay();
         test_snapshot_queue();
     }
 #ifdef __linux__

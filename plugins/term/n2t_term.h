@@ -23,6 +23,8 @@ void n2t_term_destroy(n2t_term *t);
 int n2t_term_fd(const n2t_term *t);
 pid_t n2t_term_pid(const n2t_term *t);
 bool n2t_term_want_write(const n2t_term *t);
+int n2t_term_capture(n2t_term *t, uint32_t lines, bool scrollback, n2t_buf *out);
+bool n2t_term_status(n2t_term *t, n2t_term_exit *status);
 bool n2t_term_alive(n2t_term *t);
 bool n2t_term_sync_output(const n2t_term *t);
 uint64_t n2t_term_frame_seq(const n2t_term *t);

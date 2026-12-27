@@ -307,6 +307,7 @@ static void spectator_requests(n2t_client *v, n2t_transport *wire, uint32_t sid,
     BLOCKED(SESSION_STOP, session_stop, 5, sid, uuid);
     BLOCKED(SESSION_LAUNCH, session_launch, 6, 1, STR("demo"), STR("blocked"), {0}, STR("/"),
             0, 0, 0, 1, 30);
+    BLOCKED(SESSION_CAPTURE, session_capture, 7, sid, uuid, 1, 0);
 #undef BLOCKED
 }
 
@@ -329,6 +330,8 @@ static void integration(const char *dir, uint32_t *previous, uint8_t stale[16])
                        .detach = true,
                        .stop = true};
     n2t_client *c = channel(s, grant);
+    n2t_client *scoped = channel(s, (n2t_grant){.view_id = 5, .session_id = UINT32_MAX,
+        .role = N2T_CLIENT_ROLE_ADMIN, .caps = N2T_CAP_SESSION_VIEW | N2T_CAP_TERM_AUTOMATION});
     grant.view_id = 3;
     grant.timed = true;
     n2t_client *remote = channel(s, grant);
@@ -349,6 +352,7 @@ static void integration(const char *dir, uint32_t *previous, uint8_t stale[16])
     if (!pid) {
         alarm(20);
         n2t_client_destroy(c);
+        n2t_client_destroy(scoped);
         n2t_transport_destroy(wire);
         n2t_client_destroy(v);
         n2t_client_destroy(u);
@@ -393,6 +397,13 @@ static void integration(const char *dir, uint32_t *previous, uint8_t stale[16])
     memcpy(uuid, row.launch_id.data, 16);
     memcpy(token, view.lease.data, 24);
     event(c, N2T_SESSION_CHANGE_CREATED);
+    OK(n2t_client_handshake(scoped, N2T_CLIENT_ROLE_ADMIN, N2T_MANAGEMENT_CAPS, "scoped"));
+    n2t_session_capture capture = {1, sid, {uuid, 16}, N2T_CAPTURE_LINES + 1, 0};
+    assert(n2t_client_session_capture(scoped, &capture) == -EINVAL);
+    capture.lines = 1;
+    OK(n2t_client_session_capture(scoped, &capture));
+    assert(receive(scoped, N2T_OP_MGMT_ERROR).mgmt_error.code == N2T_MGMT_CODE_NOT_FOUND);
+    n2t_client_destroy(scoped);
     OK(n2t_client_session_list(u));
     assert(n2t_client_step(u, 1000) == 1);
     n2t_header legacy_header;

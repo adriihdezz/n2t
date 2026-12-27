@@ -25,6 +25,8 @@ static inline bool n2t_term_frame_due(bool full, int64_t *deadline)
 }
 
 void n2t_term_end_drag(n2t_term *t);
+int64_t n2t_term_drag_deadline(const n2t_term *t);
+int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty);
 void n2t_term_cancel_input(n2t_term *t);
 int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_t n);
 int n2t_term_dispatch_focus(n2t_term *t, bool focused, bool *dirty);
