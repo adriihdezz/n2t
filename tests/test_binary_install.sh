@@ -13,6 +13,70 @@ app=n2t-linux-x86_64-gnu.tar.gz
 runtime=n2t-runtime-linux-x86_64-gnu.tar.gz
 mkdir -p "$assets" "$root"/{bin,app,runtime/lib}
 
+# Exercise the packager's install step with a mixed development build.
+required=(sdl tui term tabs default-picker commands board image)
+staged=$root/build/plugins
+mkdir -p "$staged"
+touch "$staged/n2t-video"
+for name in "${required[@]}" nvim pdf files web unknown; do
+    touch "$staged/$name.n2t.json" "$staged/n2t-$name"
+done
+check_bundle() {
+    local system=$1 dest name
+    shift
+    local expected=("${required[@]}" "$@") files
+    dest=$(mktemp -d "$root/bundle-$system.XXXXXXXX")
+    make install-release-plugins SYSTEM="$system" BUILD_DIR="$root/build" DESTDIR="$dest"
+    for name in "${expected[@]}"; do
+        [[ -f $dest/$name.n2t.json && -x $dest/n2t-$name ]]
+    done
+    files=("$dest"/*)
+    (( ${#files[@]} == 2 * ${#expected[@]} ))
+}
+check_bundle Linux
+for name in wl x11; do
+    touch "$staged/$name.n2t.json" "$staged/n2t-$name"
+    check_bundle Linux "$name"
+    rm "$staged/$name.n2t.json" "$staged/n2t-$name"
+done
+touch "$staged"/n2t-{wl,x11}
+check_bundle Linux  # Optional executables without manifests stay out.
+touch "$staged"/{wl,x11}.n2t.json
+check_bundle Linux wl x11
+check_bundle Darwin
+check_bundle FreeBSD
+
+mkdir "$root/incomplete"
+for missing in n2t-term term.n2t.json n2t-wl n2t-x11; do
+    mv "$staged/$missing" "$root/"
+    if make install-release-plugins SYSTEM=Linux BUILD_DIR="$root/build" DESTDIR="$root/incomplete" 2>"$root/error"; then
+        echo "Packaged incomplete pair without $missing" >&2
+        exit 1
+    fi
+    grep -Fq "$missing" "$root/error"
+    mv "$root/$missing" "$staged/"
+done
+echo 'PASS release plugin pairs and platform exclusions'
+
+# Run the release packager with stub ELF tools and a local Lua payload.
+mkdir -p "$root/tools" "$root/ghostty/lib" "$root/licenses"
+touch "$root/build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-gui,n2t-picker,n2t-demo,n2t-layout,n2t_config.lua}
+touch "$root/NOTICE-ghostty.txt" "$root/ghostty/lib/libghostty-vt.so.1"
+for tool in strip ldd lua; do
+    ln -s /bin/true "$root/tools/$tool"
+done
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = --print-interpreter ]; then echo /lib/ld-musl-test.so.1; fi' > "$root/tools/patchelf"
+printf '%s\n' '#!/bin/sh' 'echo /usr/local/bin/lua' > "$root/tools/realpath"
+chmod +x "$root/tools"/{patchelf,realpath}
+target=linux-$(uname -m)-musl
+PATH="$root/tools:$PATH" BUILD_DIR="$root/build" GHOSTTY="$root/ghostty" \
+    N2T_VIDEO=0 N2T_LICENSE_DIR="$root/licenses" tools/package-binaries.sh "$target" "$root/release"
+tar -tzf "$root/release/n2t-$target.tar.gz" | grep '^plugins/.' | sort > "$root/archive-plugins"
+for name in "${required[@]}" wl x11; do
+    printf 'plugins/%s.n2t.json\nplugins/n2t-%s\n' "$name" "$name"
+done | sort | diff -u - "$root/archive-plugins"
+echo 'PASS release archive excludes development plugins and prebuilt video'
+
 # No compiler, make, package manager, sudo or network access on the launcher PATH.
 for tool in stat id readlink mkdir mktemp rm ln sha256sum tar gzip mv cp chmod; do
     ln -s "$(command -v "$tool")" "$root/bin/$tool"

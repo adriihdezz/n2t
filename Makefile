@@ -1,4 +1,4 @@
-SYSTEM := $(shell uname -s)
+SYSTEM := $(or $(UNAME_S),$(shell uname -s))
 ifeq ($(SYSTEM),Darwin)
 SHLIB_EXT := dylib
 VT_RPATH := -Wl,-rpath,@loader_path/ghostty-vt/lib -Wl,-rpath,@loader_path/../ghostty-vt/lib
@@ -207,7 +207,7 @@ $(RENDER_OBJS): $(FONTCONFIG_STAMP)
 $(RENDER_OBJS): private DEP_CFLAGS += $(if $(FONTCONFIG_LIBS),-DN2T_HAVE_FONTCONFIG $(shell $(PKG_CONFIG) --cflags fontconfig))
 VT_DEPS = -lghostty-vt $(PTY_LIBS) $(shell $(PKG_CONFIG) --libs libpng)
 VT_LIBS = -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib $(VT_DEPS)
-$(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing replay_zstd): $(SERVER_CORE)
+$(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing test_tui replay_zstd): $(SERVER_CORE)
 ifeq ($(SYSTEM),Linux)
 $(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt
 $(TEST_DIR)/test_server_pressure: $(filter-out $(OBJ_DIR)/server/n2t_server.o,$(SERVER_CORE))
@@ -240,7 +240,7 @@ $(BUILD_DIR)/n2t-$(1): $(call objects,$(wildcard plugins/$(1)/*.c))
 $(TEST_DIR)/test_$(1) $(BUILD_DIR)/n2t-$(1): private DEP_LIBS += $(2)
 PROGRAMS += $(BUILD_DIR)/n2t-$(1)
 endef
-$(foreach name,commands nvim board,$(eval $(call plugin,$(name))))
+$(foreach name,commands nvim board tui,$(eval $(call plugin,$(name))))
 .PHONY: test_commands n2t-commands
 test_commands: $(TEST_DIR)/test_commands
 	$<
@@ -344,8 +344,13 @@ $(TEST_DIR)/test_term: private DEP_LIBS += $(VT_LIBS)
 $(BUILD_DIR)/n2t-term: private DEP_LIBS += -L$(GHOSTTY)/lib $(VT_RPATH) $(VT_DEPS)
 
 PLUGIN_STAGE := $(BUILD_DIR)/plugins
-PLUGIN_MANIFESTS := $(wildcard plugins/*/*.n2t.json gui/*.n2t.json)
-STAGED_MANIFESTS = $(addprefix $(PLUGIN_STAGE)/,$(notdir $(PLUGIN_MANIFESTS)))
+RELEASE_PLUGINS := sdl tui term tabs default-picker commands board image
+LINUX_PLUGINS := wl x11
+DEV_PLUGINS := nvim pdf files web
+PLUGIN_NAMES := $(RELEASE_PLUGINS) $(LINUX_PLUGINS) $(DEV_PLUGINS)
+PLUGIN_MANIFESTS := gui/sdl.n2t.json plugins/picker/default-picker.n2t.json \
+	$(foreach name,$(filter-out sdl tui default-picker,$(PLUGIN_NAMES)),plugins/$(name)/$(name).n2t.json)
+STAGED_MANIFESTS = $(addprefix $(PLUGIN_STAGE)/,tui.n2t.json $(notdir $(PLUGIN_MANIFESTS)))
 STAGED_BINS = $(patsubst $(PLUGIN_STAGE)/%.n2t.json,$(PLUGIN_STAGE)/n2t-%,$(STAGED_MANIFESTS))
 STAGED_PLUGINS = $(STAGED_BINS) $(STAGED_MANIFESTS)
 ALL_STAGED := $(STAGED_PLUGINS)
@@ -367,7 +372,21 @@ ifndef HAVE_WL
 PLUGIN_MANIFESTS := $(filter-out plugins/wl/%,$(PLUGIN_MANIFESTS))
 endif
 OBSOLETE_PLUGINS := $(filter-out $(STAGED_PLUGINS),$(ALL_STAGED))
+
+# Package only the selected pairs, even when programs staged extra development plugins.
+ifeq ($(SYSTEM),Linux)
+STAGED_LINUX_PLUGINS = $(foreach name,$(LINUX_PLUGINS),$(if $(wildcard $(PLUGIN_STAGE)/$(name).n2t.json),$(name)))
+endif
+.PHONY: install-release-plugins
+install-release-plugins:
+	@set -e; : "$${DESTDIR:?missing plugin destination}"; \
+	for name in $(RELEASE_PLUGINS) $(STAGED_LINUX_PLUGINS); do \
+		install -m644 "$(PLUGIN_STAGE)/$$name.n2t.json" "$$DESTDIR/"; \
+		install -m755 "$(PLUGIN_STAGE)/n2t-$$name" "$$DESTDIR/"; \
+	done
+
 $(PLUGIN_STAGE)/n2t-sdl: $(BUILD_DIR)/n2t-gui
+$(PLUGIN_STAGE)/tui.n2t.json: plugins/tui/plugin.json
 $(PLUGIN_STAGE)/n2t-default-picker: $(BUILD_DIR)/n2t-picker
 $(filter-out $(PLUGIN_STAGE)/n2t-sdl $(PLUGIN_STAGE)/n2t-default-picker,$(STAGED_BINS)): $(PLUGIN_STAGE)/%: $(BUILD_DIR)/%
 $(foreach manifest,$(PLUGIN_MANIFESTS),$(eval $(PLUGIN_STAGE)/$(notdir $(manifest)): $(manifest)))
@@ -379,6 +398,8 @@ ifneq ($(OBSOLETE_PLUGINS),)
 	$(RM) $(OBSOLETE_PLUGINS)
 endif
 n2t-tabs: $(PLUGIN_STAGE)/n2t-tabs $(PLUGIN_STAGE)/tabs.n2t.json
+.PHONY: n2t-tui
+n2t-tui: $(PLUGIN_STAGE)/n2t-tui $(PLUGIN_STAGE)/tui.n2t.json
 include tools/cli/native/cli.mk
 $(OBJ_DIR)/server/main.o $(BUILD_DIR)/n2t-video: $(CLI_OBJ)/version.h
 $(OBJ_DIR)/server/main.o: private DEP_CFLAGS += -include $(CLI_OBJ)/version.h
@@ -398,7 +419,7 @@ all: $(TESTS) programs
 .PHONY: core term headless-apps programs
 CORE_PROGRAMS := $(BUILD_DIR)/n2t-server
 core: $(BUILD_DIR)/n2t $(CORE_PROGRAMS) $(BUILD_DIR)/n2t_config.lua
-term headless-apps: core $(BUILD_DIR)/n2t-term
+term headless-apps: core n2t-tui $(PLUGIN_STAGE)/n2t-term $(PLUGIN_STAGE)/term.n2t.json
 programs: | check-program-deps
 programs: $(PROGRAMS) $(BUILD_DIR)/n2t
 $(TESTS): $(TEST_DIR)/%: $(OBJ_DIR)/tests/%.o

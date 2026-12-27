@@ -5,6 +5,17 @@ Copyright (C) 2026 Hugo Coto Flórez.
 The n2t core, server, CLI, GUI, official apps and plugins, and other n2t
 code outside the SDK below are licensed under GNU GPLv3 (see LICENSE).
 
+## Binary release contents
+
+Public binary archives include the SDL and terminal viewers (`sdl`, `tui`), `term`, `tabs`, the picker
+(`default-picker`), `commands`, `board` and `image`. Linux archives also include
+`wl` and `x11` when built. Development builds (`make programs`) also stage
+`nvim`, `pdf`, `files` and, with CEF available, `web`. These four plugins stay
+out of release archives.
+
+Public archives omit the prebuilt `n2t-video` helper. Run `n2t install video`
+to build it locally. See video/README.md for prerequisites and private builds.
+
 ## Plugin SDK
 
 The following n2t files are licensed under GNU LGPL version 3 only

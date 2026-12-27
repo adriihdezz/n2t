@@ -16,10 +16,10 @@ inputs=(
     contrib/{foot,nvim-yank,tmux}.lua
     video/{main.c,README.md}
     {gui,gui/wasm,libn2t,server}/*.{c,h}
-    plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,web,wl}/*.[ch]
+    plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,tui,web,wl}/*.[ch]
     plugins/connect/*.[ch] plugins/connect/connect.mk
     plugins/x11/*.[ch] plugins/x11/x11.mk
-    plugins/*/*.n2t.json gui/*.n2t.json
+    plugins/*/*.n2t.json plugins/tui/plugin.json gui/*.n2t.json
     gui/wasm/{README.md,index.html} plugins/{web,x11}/README.md
     protocol/n2t.json protocol/n2t_proto.{c,h,lua,zig}
     tests/*.{c,h,lua,qml,sh} tests/native/*.{cpp,hpp,mk,sh}

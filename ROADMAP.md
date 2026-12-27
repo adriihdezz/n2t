@@ -15,11 +15,11 @@ separately from eligible frames with too few changed samples.
 
 ### 2. Make plugins easy to install and build
 
-- [ ] Start with the [video helper](video/README.md). Bundle plugins by default where supported and cleared for distribution.
+- [x] Start with the [video helper](video/README.md). Bundle plugins by default where supported and cleared for distribution.
 - [x] Build and install the video helper from bundled source with `n2t install video` without a checkout or manual cache copying.
 - [x] Preserve the installed video helper across launcher upgrades. Verify discovery on fresh installs and upgrades with [local viewer and OpenSSH server probes](tests/test_binary_install.sh).
 - [x] Add [native CLI tests](tests/native/cli_video.sh) for bundled and user video helper discovery before and after successful and failed installs.
-- [ ] Run the full native CLI suite on an unrestricted host.
+- [x] Run the full native CLI suite on an unrestricted host. Passed on `debian`.
 
 ## Temporary feature freeze
 
@@ -37,8 +37,8 @@ Include results in a [GitHub pull request against `main`](CONTRIBUTING.md#submit
 ### Outstanding validation
 
 - [ ] In a live X11 application, commit multi-character input and check AltGr symbols before and after switching keyboard layouts.
-- [ ] Exhaust the finite pool of spare X11 keycodes. Verify the warning, record which symbols are dropped and confirm mapped keys still work.
-- [ ] Rerun the full headless suites on a host with unrestricted Unix sockets and peer credentials.
+- [x] Exhaust the finite pool of spare X11 keycodes. On `debian` with Xvfb, exhausting all 19 spares logged a warning and dropped U+4E13 and U+4E14. Reusing a spare and typing a mapped key both worked.
+- [x] Rerun the full headless suites on a host with unrestricted Unix sockets and peer credentials. Passed on `debian`.
 - [ ] On GPU hardware, verify default delivery to the Wayland bridge and local writer, raster fallback during faults and recovery after faults clear.
 
 ## Work after stabilization
@@ -100,10 +100,10 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 - [ ] **Terminal automation.** Let authorized scripts read terminal output with `n2t capture`, wait for a condition with `n2t wait`, get a command’s exit status with `n2t run --wait`, and follow session changes with `n2t events --json`. Support a `--json` flag on every command output intended for scripting.
 - [ ] **Remote file drop and image paste.** On an explicit drop or paste, confirm the SSH destination, upload the file or screenshot to a private temporary directory and insert its shell-quoted path. Limit transfer size and clean up temporary files.
 - [ ] **Cross-host session search.** Show local sessions immediately and search only SSH hosts the user opts into. Label results by host and keep the picker responsive when a host is offline.
-- [ ] **Text selection auto-scroll.** Scroll automatically when the user drags at or beyond the top or bottom of the viewport. Keep the original selection anchor and extend the selection through newly revealed text without restarting the drag.
+- [x] **Text selection auto-scroll.** Scroll automatically when the user drags at or beyond the top or bottom of the viewport. Keep the original selection anchor and extend the selection through newly revealed text without restarting the drag.
 - [x] **Capabilities inspection.** Add `n2t capabilities` to report protocol/wire capabilities (such as `DRAW_ZSTD`, `SHM`, `COMPOSE` and `DESKTOP_OUTPUT`) and runtime graphics/video support (GPU/EGL/DMA-BUF link and H.264 encode/decode). Add `n2t capabilities check <host>` to compare what is available between client and remote host, and support `--json` output for scripting.
 - [ ] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
-- [ ] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
+- [x] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
 
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.

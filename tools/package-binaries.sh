@@ -29,13 +29,7 @@ install -m644 LICENSE LICENSE.LGPL LICENSING.md "$app/"
 install -m644 thirdparty/{README.md,flag.h,conf.h,cum.h,fstr.h,fstr.LICENSE,utf8proc/LICENSE.md} "$app/licenses/"
 install -m644 "$build/n2t_config.lua" "$app/"
 install -m755 "$build"/{n2t,n2t-server,n2t-term,n2t-connect,n2t-gui,n2t-picker,n2t-demo,n2t-layout} "$app/"
-for manifest in "$build"/plugins/*.n2t.json; do
-    name=${manifest##*/}
-    name=${name%.n2t.json}
-    [[ $name != web ]] || continue # CEF needs its own resources and sandbox.
-    install -m644 "$manifest" "$app/plugins/"
-    install -m755 "$build/plugins/n2t-$name" "$app/plugins/"
-done
+make install-release-plugins BUILD_DIR="$build" DESTDIR="$app/plugins"
 strip --strip-debug "$app"/n2t "$app"/n2t-* "$app"/plugins/n2t-*
 for exe in "$app"/n2t "$app"/n2t-*; do
     patchelf --set-rpath '$ORIGIN/runtime/lib' "$exe"
@@ -86,7 +80,7 @@ install -m755 "$ghostty/lib/libghostty-vt.so.1" "$runtime/lib/"
 ln -s ../runtime "$app/runtime"
 
 # Collect the font stack and language runtimes. Display, GPU and audio backends
-# and the optional PDF/X11/Wayland plugins still use the host's system services.
+# and the optional X11/Wayland plugins still use the host's system services.
 for exe in "$app"/{n2t,n2t-gui,n2t-term} "$runtime/bin/lua"; do
     ldd "$exe"
 done > "$stage/deps"
