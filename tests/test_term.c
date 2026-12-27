@@ -1401,7 +1401,7 @@ static void paste_gesture_test(void)
 {
     n2t_term *t = start("export LC_ALL=C; stty raw -echo; printf '\\033[?2004hREADY'; "
                         "want=$(printf '\\033[200~é\\n界🙂\\033[201~\\033[200~ok\\033[201~雪<_¥=,=()!"
-                        "\\033[200~one\\ntwo\\033[201~b'); "
+                        "\\033[200~one\\ntwo\\033[201~\\033[200~\"/tmp/upload\"\\033[201~b'); "
                         "got=$(head -c ${#want}); "
                         "if [ \"$got\" = \"$want\" ]; then printf MATCH; fi");
     pid_t pid = n2t_term_pid(t);
@@ -1491,6 +1491,17 @@ static void paste_gesture_test(void)
     TEXT("!");
     SOURCE(1, 5, N2T_OP_TEXT_INPUT);
     TEXT("one\ntwo"); /* Viewer 2's typing must leave viewer 1's paste bracketed. */
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 125, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 5, N2T_OP_TEXT_INPUT);
+    TEXT("\"/tmp/upload\"");
+    SOURCE(1, 5, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 125, 0, N2T_KEY_ACTION_RELEASE);
+    SOURCE(1, 5, N2T_OP_TEXT_INPUT);
+    TEXT("duplicate");
+    EVENT(KEY_EVENT, key_event, 125, 0, N2T_KEY_ACTION_PRESS);
+    EVENT(KEY_EVENT, key_event, 125, 0, N2T_KEY_ACTION_RELEASE);
+    TEXT("missing upload");
 
     SOURCE(1, 5, N2T_OP_KEY_EVENT);
     PASTE(N2T_KEY_ACTION_PRESS);
@@ -1864,6 +1875,102 @@ static void title_pressure_test(void)
     n2t_client_destroy(sender);
 }
 
+static void check_activity(n2t_vt *vt, const char *seq, n2t_activity expected)
+{
+    assert(!n2t_vt_feed(vt, (const uint8_t *)seq, strlen(seq)));
+    assert(n2t_vt_activity(vt) == expected);
+}
+
+static void activity_test(void)
+{
+    n2t_theme theme = n2t_theme_env();
+    n2t_vt *vt = n2t_vt_create(12, 2, 0, NULL, &theme);
+    assert(vt && n2t_vt_activity(vt) == N2T_ACTIVITY_IDLE);
+    static const struct {
+        const char *body;
+        n2t_activity state;
+    } cases[] = {
+        {"running", N2T_ACTIVITY_WORKING}, {"waiting;build", N2T_ACTIVITY_ATTENTION},
+        {"done", N2T_ACTIVITY_DONE}, {"failed", N2T_ACTIVITY_ERROR},
+        {"idle", N2T_ACTIVITY_IDLE}, {"working;compilé", N2T_ACTIVITY_WORKING},
+        {"attention", N2T_ACTIVITY_ATTENTION}, {"success", N2T_ACTIVITY_DONE},
+        {"needs_input", N2T_ACTIVITY_ATTENTION}, {"clear", N2T_ACTIVITY_IDLE},
+        {"state=working:progress=42", N2T_ACTIVITY_WORKING},
+        {"state=blocked:kind=auth", N2T_ACTIVITY_ATTENTION},
+        {"state=done", N2T_ACTIVITY_DONE}, {"state=error", N2T_ACTIVITY_ERROR},
+        {"state=clear", N2T_ACTIVITY_IDLE}, {"error;build", N2T_ACTIVITY_ERROR},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char seq[128];
+        int n = snprintf(seq, sizeof seq, "\033]7501;%s%s", cases[i].body, i % 2 ? "\033\\" : "\a");
+        n2t_activity previous = n2t_vt_activity(vt);
+        for (int j = 0; j < n; j++) {
+            /* Ghostty completes native reports on the ESC of ST. */
+            if (seq[j] != '\\' || !strchr(cases[i].body, '='))
+                assert(n2t_vt_activity(vt) == previous);
+            assert(!n2t_vt_feed(vt, (const uint8_t *)seq + j, 1));
+        }
+        assert(n2t_vt_activity(vt) == cases[i].state);
+    }
+    const uint8_t bad[] = "\033]7501;\a\033]7501;workingx\a\033]7501;done\0oops\a"
+                          "\033]7501;clear;\xff\a\033]7501;state=bogus\a\033]7502;idle\a"
+                          "\033]7501;idle;one;two\a\033]7501;success\033X\033\\";
+    assert(!n2t_vt_feed(vt, bad, sizeof bad - 1));
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_ERROR);
+    char large[8192];
+    int n = snprintf(large, sizeof large, "\033]7501;done;%05000d\a\033]2;ok\a", 0);
+    assert(!n2t_vt_feed(vt, (const uint8_t *)large, n));
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_ERROR && !strcmp(n2t_vt_title(vt), "ok"));
+    const uint8_t mixed[] = "\033]7501;done\a\033]7501;state=working\033\\";
+    assert(!n2t_vt_feed(vt, mixed, sizeof mixed - 1));
+    n2t_vt_acknowledge(vt);
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_WORKING);
+    check_activity(vt, "\033]7501;state=clear\a", N2T_ACTIVITY_IDLE);
+    check_activity(vt, "\033]7501;state=blocked:id=auth\a"
+                       "\033]7501;state=working:id=build\a"
+                       "\033]7501;state=clear:id=build\a", N2T_ACTIVITY_ATTENTION);
+    check_activity(vt, "\033]7501;state=done:id=build\a", N2T_ACTIVITY_ATTENTION);
+    check_activity(vt, "\033]7501;state=error:id=build/test\a", N2T_ACTIVITY_ERROR);
+    check_activity(vt, "\033]7501;state=clear:id=build\a", N2T_ACTIVITY_ATTENTION);
+    check_activity(vt, "\033]7501;working\a\033]133;A\a", N2T_ACTIVITY_IDLE);
+    check_activity(vt, "\033]7501;state=working:id=build\a\033]133;A\a", N2T_ACTIVITY_IDLE);
+    check_activity(vt, "\033]7501;waiting\a\033]133;A\a"
+                       "\033]7501;state=working:id=build\a\033]133;B\a", N2T_ACTIVITY_WORKING);
+    check_activity(vt, "\033]7501;state=done:id=auth\a\033]133;A\a", N2T_ACTIVITY_DONE);
+    n2t_vt_acknowledge(vt);
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_IDLE);
+
+    /* Refreshing auth makes build the oldest of 64 active reports. */
+    check_activity(vt, "\033]7501;state=working:id=auth\a"
+                       "\033]7501;state=error:id=build\a"
+                       "\033]7501;state=blocked:id=auth\a", N2T_ACTIVITY_ERROR);
+    for (int i = 0; i < 62; i++) {
+        char seq[64];
+        snprintf(seq, sizeof seq, "\033]7501;state=working:id=job%d\a", i);
+        check_activity(vt, seq, N2T_ACTIVITY_ERROR);
+    }
+    check_activity(vt, "\033]7501;state=working:id=extra\a", N2T_ACTIVITY_ATTENTION);
+    n2t_vt_acknowledge(vt);
+    assert(n2t_vt_activity(vt) == N2T_ACTIVITY_WORKING);
+    check_activity(vt, "\033]7501;state=clear\a", N2T_ACTIVITY_IDLE);
+    n2t_vt_destroy(vt);
+
+    n2t_term *t = start("printf '\\033]7501;waiting\\007READY'; read line; "
+                        "printf '\\033]7501;waiting\\007AGAIN'; read line");
+    screen s = {0};
+    until(t, &s, "READY");
+    assert(n2t_term_activity(t) == N2T_ACTIVITY_ATTENTION);
+    assert(!n2t_term_handle_focus(t, true) && n2t_term_activity(t) == N2T_ACTIVITY_IDLE);
+    assert(!n2t_term_handle_text(t, "\n", 1));
+    until(t, &s, "AGAIN");
+    uint8_t data[17] = {[16] = N2T_ACTIVITY_DONE};
+    n2t_event_publish ack = {{N2T_ACTIVITY_ACK, sizeof N2T_ACTIVITY_ACK - 1}, {data, sizeof data}};
+    assert(!n2t_term_acknowledge(t, ack) && n2t_term_activity(t) == N2T_ACTIVITY_ATTENTION);
+    data[16] = N2T_ACTIVITY_ATTENTION;
+    assert(n2t_term_acknowledge(t, ack) && n2t_term_activity(t) == N2T_ACTIVITY_IDLE);
+    n2t_term_destroy(t);
+}
+
 static void automation_test(void)
 {
     n2t_theme theme = n2t_theme_env();
@@ -2034,7 +2141,8 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
         usleep(10000);
         v = n2t_client_connect_unix(path);
     }
-    assert(v && !n2t_client_handshake(v, N2T_CLIENT_ROLE_VIEWER, N2T_CAP_DRAW_LIST, "term-test"));
+    assert(v && !n2t_client_handshake(v, N2T_CLIENT_ROLE_VIEWER,
+                                      N2T_CAP_DRAW_LIST | N2T_CAP_PUBSUB, "term-test"));
     assert(!n2t_client_session_create(v, "test"));
     uint32_t id;
     n2t_bytes b = next_message(v, N2T_OP_SESSION_CREATE, &id);
@@ -2090,6 +2198,22 @@ static void clipboard_test(const char *binary, const char *env, const char *flag
         decode_screen(next_message(v, N2T_OP_DRAW_LIST, &id), &s);
         assert(contains(&s, "READY"));
     }
+    if (!env && !flag) {
+        assert(!n2t_client_event_subscribe(v, session.session_id, N2T_ACTIVITY_TOPIC));
+        const char *input[] = {"printf '\\033]7501;failed;build\\007'\n", "\n"};
+        for (int i = 0; i < 2; i++) {
+            assert(!n2t_client_send_text(v, id, input[i]));
+            uint32_t target;
+            b = next_message(v, N2T_OP_EVENT_PUBLISH, &target);
+            n2t_event_publish event;
+            assert(target == session.session_id);
+            assert(n2t_decode_event_publish(&event, b.data, b.len) == (int)b.len);
+            assert(event.topic.len == sizeof N2T_ACTIVITY_TOPIC - 1 &&
+                   !memcmp(event.topic.data, N2T_ACTIVITY_TOPIC, event.topic.len));
+            assert(event.payload.len == 1 &&
+                   event.payload.data[0] == (i ? N2T_ACTIVITY_IDLE : N2T_ACTIVITY_ERROR));
+        }
+    }
     assert(!n2t_client_send_text(v, id, "exit\n") && !n2t_client_flush(v, 1000));
     int status;
     assert(waitpid(term, &status, 0) == term && status == 0);
@@ -2128,6 +2252,7 @@ static void help_test(const char *binary)
 int main(int argc, char **argv)
 {
     int count = fd_count();
+    activity_test();
     automation_test();
     style_test();
     defaults_test();

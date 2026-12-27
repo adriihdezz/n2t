@@ -2,6 +2,7 @@
 #define N2T_VT_BACKEND_H
 
 #include <stdbool.h>
+#include "n2t_activity.h"
 #include "n2t_draw.h"
 #include "../../gui/n2t_theme.h"
 
@@ -51,6 +52,8 @@ int n2t_vt_cursor(const n2t_vt *vt, uint16_t *col, uint16_t *row, bool *visible,
 /* Borrowed until next mutation. Empty string when unset. */
 const char *n2t_vt_title(const n2t_vt *vt);
 const char *n2t_vt_cwd(const n2t_vt *vt);
+n2t_activity n2t_vt_activity(const n2t_vt *vt);
+void n2t_vt_acknowledge(n2t_vt *vt);
 /* Take the latest decoded text write (Ghostty normalizes clipboard protocols).
  * Caller frees the returned bytes. NULL if none pending. */
 uint8_t *n2t_vt_take_osc52_clipboard(n2t_vt *vt, size_t *len);

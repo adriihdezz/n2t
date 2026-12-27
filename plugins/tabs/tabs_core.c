@@ -68,6 +68,49 @@ bool tabs_update(tabs_row *row, n2t_managed_info info)
     return true;
 }
 
+bool tabs_activity(tabs_state *s, uint32_t session, n2t_event_publish event)
+{
+    if (event.topic.len != sizeof N2T_ACTIVITY_TOPIC - 1 ||
+        memcmp(event.topic.data, N2T_ACTIVITY_TOPIC, event.topic.len) ||
+        event.payload.len != 17 || event.payload.data[16] > N2T_ACTIVITY_ERROR)
+        return false;
+    tabs_id id = {.session = session};
+    memcpy(id.launch, event.payload.data, 16);
+    size_t i = tabs_find(s, id);
+    /* A snapshot can replay a report already acknowledged in this window. */
+    if (i == s->count || s->rows[i].reported == event.payload.data[16])
+        return false;
+    s->rows[i].activity = s->rows[i].reported = event.payload.data[16];
+    s->rows[i].ack_pending = false;
+    return true;
+}
+
+bool tabs_focus(tabs_state *s, size_t index)
+{
+    if (index >= s->count) return false;
+    tabs_row *row = &s->rows[index];
+    bool acknowledge = n2t_needs_attention(row->activity);
+    bool changed = !tabs_same(s->active, row->member.id);
+    s->active = s->selected = row->member.id;
+    s->attention_only = false;
+    if (acknowledge) {
+        row->ack_pending = true;
+        row->activity = N2T_ACTIVITY_IDLE;
+    }
+    return changed || acknowledge;
+}
+
+size_t tabs_overview_selection(tabs_state *s)
+{
+    size_t i = tabs_find(s, s->selected);
+    if (!s->attention_only) return i;
+    if (i < s->count && n2t_needs_attention(s->rows[i].activity)) return i;
+    for (i = 0; i < s->count; i++)
+        if (n2t_needs_attention(s->rows[i].activity)) break;
+    s->selected = i < s->count ? s->rows[i].member.id : (tabs_id){0};
+    return i;
+}
+
 void tabs_cancel(tabs_state *s)
 {
     s->prompt = (tabs_id){0};
@@ -160,7 +203,7 @@ bool tabs_switch(tabs_state *s, const char *cmd)
         i = *cmd - '1';
     else
         return false;
-    s->active = s->selected = s->rows[i].member.id;
+    tabs_focus(s, i);
     return true;
 }
 
@@ -178,11 +221,19 @@ bool tabs_direction(const tabs_state *s, size_t i, const char *dir, bool moving,
 {
     if (i >= s->count || (moving && !tabs_writable(s, i)))
         return false;
-    *group = s->rows[i].member.group;
+    if (s->attention_only && (moving || !n2t_needs_attention(s->rows[i].activity)))
+        return false;
+    size_t visible[TABS_MAX], count = 0, selected = i;
+    for (size_t j = 0; j < s->count; j++) {
+        if (s->attention_only && !n2t_needs_attention(s->rows[j].activity)) continue;
+        if (j == selected) i = count;
+        visible[count++] = j;
+    }
+    *group = s->rows[visible[i]].member.group;
     size_t first = i, end = i + 1;
-    while (first && s->rows[first - 1].member.group == *group)
+    while (first && s->rows[visible[first - 1]].member.group == *group)
         first--;
-    while (end < s->count && s->rows[end].member.group == *group)
+    while (end < count && s->rows[visible[end]].member.group == *group)
         end++;
     *column = i - first;
     if (!strcmp(dir, "left") && i > first)
@@ -194,27 +245,27 @@ bool tabs_direction(const tabs_state *s, size_t i, const char *dir, bool moving,
     else if (!moving && !strcmp(dir, "last"))
         *column = end - first - 1;
     else if (!strcmp(dir, "up") && (first || (moving && *group)))
-        *group = first ? s->rows[first - 1].member.group : 0;
+        *group = first ? s->rows[visible[first - 1]].member.group : 0;
     else if (!strcmp(dir, "down")) {
         if (moving && *group != TABS_LOOSE && end - first > 1 &&
-            (end == s->count || s->rows[end].member.group == TABS_LOOSE)) {
+            (end == count || s->rows[visible[end]].member.group == TABS_LOOSE)) {
             if (*group == TABS_LOOSE - 1)
                 return false;
             ++*group;
-        } else if (end < s->count)
-            *group = s->rows[end].member.group;
+        } else if (end < count)
+            *group = s->rows[visible[end]].member.group;
         else
             return false;
     } else
         return false;
     size_t start = 0;
-    while (start < s->count && s->rows[start].member.group < *group)
+    while (start < count && s->rows[visible[start]].member.group < *group)
         start++;
     size_t len = 0;
-    while (start + len < s->count && s->rows[start + len].member.group == *group)
+    while (start + len < count && s->rows[visible[start + len]].member.group == *group)
         len++;
     if (!moving) {
-        *column = start + (*column < len ? *column : len - 1);
+        *column = visible[start + (*column < len ? *column : len - 1)];
     } else if (*group == s->rows[i].member.group && !tabs_writable(s, start + *column))
         return false;
     return true;
@@ -428,9 +479,10 @@ static strip_layout strip_slots(const tabs_state *s, uint32_t width, n2t_grid g)
         bool ro = tab_read_only(s, row);
         int cols = snprintf(NULL, 0, "%zu ", i + 1) + n2t_utf8_width(row->name, strlen(row->name));
         bool pin = row->pinned && l.pin_cols;
-        cols += 4 * ro + pin * l.pin_cols;
+        bool activity = row->activity != N2T_ACTIVITY_IDLE;
+        cols += 4 * ro + pin * l.pin_cols + activity;
         uint32_t natural = 2 * l.padding + (cols > 20 ? 20 : cols) * g.cw +
-                           MARK_GAP * (ro + pin);
+                           MARK_GAP * (ro + pin + activity);
         if (natural > minimum)
             extra += natural - minimum;
         l.edge[i + 1] = extra;
@@ -494,9 +546,8 @@ tabs_ptr_result tabs_pointer(tabs_state *s, uint32_t width, const n2t_pointer_ev
         }
     }
     if (ev->action == N2T_POINTER_ACTION_RELEASE && ev->button == 1) {
-        bool changed = s->dragging || !tabs_same(s->active, s->drag_id);
+        bool changed = tabs_focus(s, idx) || s->dragging;
         s->pressing = s->dragging = false;
-        s->active = s->selected = s->drag_id;
         return changed ? TABS_PTR_COMMIT : TABS_PTR_NONE;
     }
     return TABS_PTR_NONE;
@@ -563,11 +614,14 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         bool pin = row->pinned && l.pin_cols && w >= (4 * ro + l.pin_cols) * g.cw;
         int pin_w = pin ? l.pin_cols * g.cw : 0;
         int spare = w - 4 * ro * g.cw - pin_w;
+        bool activity = row->activity && spare >= g.cw;
+        spare -= activity * g.cw;
         int pad = spare < 2 * l.padding ? spare / 2 : l.padding;
-        int gap = spare - 2 * pad >= (ro + pin) * MARK_GAP ? MARK_GAP : 0;
+        int gap = spare - 2 * pad >= (ro + pin + activity) * MARK_GAP ? MARK_GAP : 0;
         int pin_x = x + w - pad - pin_w;
         int ro_x = pin_x - ro * (4 * g.cw + pin * gap);
-        int label_w = ro_x - (ro || pin ? gap : 0) - x - pad;
+        int activity_x = ro_x - (ro || pin ? gap : 0) - activity * g.cw;
+        int label_w = activity_x - activity * gap - x - pad;
         char text[sizeof row->name + 24];
         int prefix = snprintf(text, sizeof text, "%zu ", i + 1);
         int cols = n2t_grid_cols(g, label_w);
@@ -575,6 +629,13 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
             strcpy(text + prefix, row->name);
             uint32_t fg = i == active ? theme.tab_fg : inactive_fg;
             if (n2t_label_draw(d, g, x + pad, ty, cols, text, fg, false))
+                return -1;
+        }
+        if (activity) {
+            static const char *const marks[] = {"", "…", "!", "✓", "×"};
+            static const int colors[] = {0, 13, 10, 11, 8};
+            if (n2t_label_draw(d, g, activity_x, ty, 1, marks[row->activity],
+                               theme.base[colors[row->activity]], true))
                 return -1;
         }
         if (ro && (n2t_grid_fill(d, ro_x, ty, 4 * g.cw, g.ch, theme.readonly_badge) ||

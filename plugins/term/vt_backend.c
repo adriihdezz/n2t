@@ -1,6 +1,7 @@
 #include "vt_selection.h"
 #include "vt_render.h"
 #include "vt_images.h"
+#include "n2t_utf8.h"
 
 #include <errno.h>
 #include <png.h>
@@ -15,6 +16,11 @@ typedef struct {
     bool live;
 } copy_view;
 
+typedef struct {
+    GhosttyProgramStatusState state;
+    uint8_t id_len, id[128];
+} status_report;
+
 struct n2t_vt {
     GhosttyTerminal term;
     copy_view copy, pending_restore;
@@ -28,6 +34,11 @@ struct n2t_vt {
     uint16_t width, height, pad_x, pad_y;
     bool stale, sync_released, blink_hidden;
     char *title, *cwd;
+    status_report reports[64]; /* Least recently updated first. */
+    size_t report_count;
+    char osc[257];
+    size_t osc_len;
+    bool osc_esc;
     uint8_t *clipboard;
     size_t clipboard_len;
     n2t_vt_reply_cb reply;
@@ -169,6 +180,51 @@ static void pwd_changed(GhosttyTerminal term, void *ctx)
     if (vt->cwd) decode_path(vt->cwd);
 }
 
+static void remove_report(n2t_vt *vt, size_t i)
+{
+    vt->report_count--;
+    memmove(vt->reports + i, vt->reports + i + 1, (vt->report_count - i) * sizeof *vt->reports);
+}
+
+static void update_report(n2t_vt *vt, GhosttyString id, GhosttyProgramStatusState state)
+{
+    if (id.len > sizeof vt->reports[0].id) return;
+    bool clear = state == GHOSTTY_PROGRAM_STATUS_STATE_CLEAR;
+    if (clear && !id.len) {
+        vt->report_count = 0;
+        return;
+    }
+    for (size_t i = vt->report_count; i-- > 0;) {
+        status_report *r = &vt->reports[i];
+        if (r->id_len < id.len || (id.len && memcmp(r->id, id.ptr, id.len))) continue;
+        if (r->id_len == id.len || (clear && r->id[id.len] == '/')) remove_report(vt, i);
+    }
+    if (clear || state == GHOSTTY_PROGRAM_STATUS_STATE_IDLE) return;
+    if (vt->report_count == sizeof vt->reports / sizeof *vt->reports) remove_report(vt, 0);
+    status_report *r = &vt->reports[vt->report_count++];
+    r->state = state;
+    r->id_len = id.len;
+    if (id.len) memcpy(r->id, id.ptr, id.len);
+}
+
+static void program_status(GhosttyTerminal term, void *ctx, const GhosttyTerminalProgramStatus *r)
+{
+    (void)term;
+    update_report(ctx, r->id, r->state);
+}
+
+static void semantic_prompt(GhosttyTerminal term, void *ctx, const GhosttyTerminalSemanticPrompt *event)
+{
+    (void)term;
+    if (event->kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_START) return;
+    n2t_vt *vt = ctx;
+    for (size_t i = vt->report_count; i-- > 0;) {
+        GhosttyProgramStatusState state = vt->reports[i].state;
+        if (state == GHOSTTY_PROGRAM_STATUS_STATE_WORKING ||
+            state == GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED) remove_report(vt, i);
+    }
+}
+
 /* Ghostty takes callback addresses through const void *. Copy the ABI
  * representation without a non-ISO function-to-object pointer cast. */
 #define CALLBACK(option, type, fn) do {                                     \
@@ -272,6 +328,8 @@ static int configure(n2t_vt *vt, size_t lines, const uint32_t *palette, const n2
     CALLBACK(CLIPBOARD_WRITE, GhosttyTerminalClipboardWriteFn, clipboard_write);
     CALLBACK(TITLE_CHANGED, GhosttyTerminalTitleChangedFn, title_changed);
     CALLBACK(PWD_CHANGED, GhosttyTerminalPwdChangedFn, pwd_changed);
+    CALLBACK(PROGRAM_STATUS, GhosttyTerminalProgramStatusFn, program_status);
+    CALLBACK(SEMANTIC_PROMPT, GhosttyTerminalSemanticPromptFn, semantic_prompt);
     return 0;
 }
 
@@ -485,11 +543,73 @@ bool n2t_vt_copy_end(n2t_vt *vt)
     return false;
 }
 
+static void short_status(n2t_vt *vt, char *state)
+{
+    char *label = strchr(state, ';');
+    if (label) {
+        *label++ = 0;
+        if (!*label || strchr(label, ';') || !n2t_utf8_valid(label, strlen(label))) return;
+    }
+    GhosttyProgramStatusState report_state;
+    if (!strcmp(state, "working") || !strcmp(state, "running"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_WORKING;
+    else if (!strcmp(state, "waiting") || !strcmp(state, "attention") ||
+             !strcmp(state, "needs_input") || !strcmp(state, "blocked"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED;
+    else if (!strcmp(state, "done") || !strcmp(state, "success"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_DONE;
+    else if (!strcmp(state, "error") || !strcmp(state, "failed"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_ERROR;
+    else if (!strcmp(state, "clear"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_CLEAR;
+    else if (!strcmp(state, "idle"))
+        report_state = GHOSTTY_PROGRAM_STATUS_STATE_IDLE;
+    else return;
+    update_report(vt, (GhosttyString){0}, report_state);
+}
+
+/* Ghostty handles state= reports. Observe the short form alongside it, flushing
+ * through each terminator so mixed forms take effect in byte order. */
+static void write_vt(n2t_vt *vt, const uint8_t *bytes, size_t len)
+{
+    static const char prefix[] = "\033]7501;";
+    const uint8_t *end = bytes + len;
+    for (const uint8_t *p = bytes; p < end; p++) {
+        if (!vt->osc_len) {
+            p = memchr(p, '\033', end - p);
+            if (!p) break;
+        }
+        size_t n = vt->osc_len;
+        if (n < sizeof prefix - 1) {
+            vt->osc_len = *p == prefix[n] ? n + 1 : (*p == '\033');
+            continue;
+        }
+        size_t body = n - (sizeof prefix - 1);
+        if (vt->osc_esc ? *p == '\\' : *p == '\a') {
+            ghostty_terminal_vt_write(vt->term, bytes, p + 1 - bytes);
+            bytes = p + 1;
+            vt->osc[body] = 0;
+            short_status(vt, vt->osc);
+            vt->osc_len = 0;
+        } else if (!vt->osc_esc && *p == '\033') {
+            vt->osc_esc = true;
+            continue;
+        } else if (vt->osc_esc || body == sizeof vt->osc - 1 || *p < 32 || *p == 127) {
+            vt->osc_len = vt->osc_esc && *p == ']' ? 2 : (*p == '\033');
+        } else {
+            vt->osc[body] = *p;
+            vt->osc_len++;
+        }
+        vt->osc_esc = false;
+    }
+    if (bytes < end) ghostty_terminal_vt_write(vt->term, bytes, end - bytes);
+}
+
 int n2t_vt_feed(n2t_vt *vt, const uint8_t *bytes, size_t len)
 {
     if (!vt || (!bytes && len)) return -EINVAL;
     if (len) {
-        ghostty_terminal_vt_write(vt->term, bytes, len);
+        write_vt(vt, bytes, len);
         vt->stale = true;
         if (vt->pending_restore.origin && copy_screen_active(vt, vt->pending_restore)) {
             restore_view(vt, vt->pending_restore);
@@ -661,6 +781,26 @@ int n2t_vt_copy_range(n2t_vt *vt, int x0, int y0, int x1, int y1, n2t_buf *out)
 }
 
 const char *n2t_vt_title(const n2t_vt *vt) { return vt->title ? vt->title : ""; }
+n2t_activity n2t_vt_activity(const n2t_vt *vt)
+{
+    /* Ghostty orders states by priority, with blocked above done. */
+    GhosttyProgramStatusState state = GHOSTTY_PROGRAM_STATUS_STATE_IDLE;
+    for (size_t i = 0; i < vt->report_count; i++)
+        if (vt->reports[i].state > state) state = vt->reports[i].state;
+    switch (state) {
+    case GHOSTTY_PROGRAM_STATUS_STATE_WORKING: return N2T_ACTIVITY_WORKING;
+    case GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED: return N2T_ACTIVITY_ATTENTION;
+    case GHOSTTY_PROGRAM_STATUS_STATE_DONE: return N2T_ACTIVITY_DONE;
+    case GHOSTTY_PROGRAM_STATUS_STATE_ERROR: return N2T_ACTIVITY_ERROR;
+    default: return N2T_ACTIVITY_IDLE;
+    }
+}
+
+void n2t_vt_acknowledge(n2t_vt *vt)
+{
+    for (size_t i = vt->report_count; i-- > 0;)
+        if (vt->reports[i].state != GHOSTTY_PROGRAM_STATUS_STATE_WORKING) remove_report(vt, i);
+}
 const char *n2t_vt_cwd(const n2t_vt *vt) { return vt->cwd ? vt->cwd : ""; }
 
 uint8_t *n2t_vt_take_osc52_clipboard(n2t_vt *vt, size_t *len)

@@ -223,7 +223,8 @@ static int output(app *a)
 #endif
     rc = clip.data ? clipboard_set(a, clip) : 0;
     free((void *)clip.data);
-    if (!rc && cwd && (n2t_client_get_info(a->client)->caps & N2T_CAP_PUBSUB)) {
+    uint64_t caps = n2t_client_get_info(a->client)->caps;
+    if (!rc && cwd && (caps & N2T_CAP_PUBSUB) && !(caps & N2T_CAP_TERM_AUTOMATION)) {
         const char *path = n2t_term_cwd(a->term);
         n2t_bytes data = {(const uint8_t *)path, (uint32_t)strlen(path)};
         rc = n2t_client_event_publish(a->client, a->session, "cwd.changed", data);
@@ -239,6 +240,7 @@ static int run(app *a)
     struct stat last = {0};
     int64_t next_check = path ? 0 : -1;
     bool closed = false;
+    uint8_t published = N2T_ACTIVITY_IDLE;
 #ifdef __linux__
     char label[33] = "";
     next_check = 0;
@@ -255,6 +257,11 @@ static int run(app *a)
             if (rc < 0) return rc;
             if (!rc) break;
             received++;
+            if (h.opcode == N2T_OP_EVENT_PUBLISH && h.target_id == a->session) {
+                DECODE(event_publish, event);
+                if (n2t_term_acknowledge(a->term, event)) published = N2T_ACTIVITY_IDLE;
+                continue;
+            }
             if (h.target_id == a->surface && (rc = dispatch(a, h.opcode, p, n))) return rc;
         }
         /* When the PTY falls behind, leave incoming frames in the client
@@ -287,6 +294,14 @@ static int run(app *a)
 #else
         const char *title = n2t_term_title(a->term);
 #endif
+        uint8_t activity = n2t_term_activity(a->term);
+        if (activity != published && (n2t_client_get_info(c)->caps & N2T_CAP_PUBSUB) &&
+            (a->done || !n2t_client_want_write(c))) {
+            rc = n2t_client_event_publish(c, a->session, N2T_ACTIVITY_TOPIC,
+                                          (n2t_bytes){&activity, 1});
+            if (rc) return rc;
+            published = activity;
+        }
         rc = n2t_term_queue_title(c, a->surface, title, &a->title_pending, a->done);
         if (rc) return rc;
         if (a->done && n2t_client_want_write(c) && (rc = n2t_client_flush(c, 10000)))

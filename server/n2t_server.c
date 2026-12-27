@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "n2t_server.h"
+#include "n2t_activity.h"
 #include "n2t_keymap.h"
 #include "n2t_management_internal.h"
 #include "n2t_log.h"
@@ -199,6 +200,7 @@ struct room {
     lease *leases;
     int64_t expires;
     bool pinned, auto_named;
+    uint8_t activity;
     owned *surfaces;
     n2t_server *server;
     n2t_session *session;
@@ -2309,7 +2311,7 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
         if (m.minor >= 2 && c->producer && c->producer->app && s->cfg.max_payload_len >= 256 &&
             c->producer->app->launch.plugin_id.len == 4 &&
             !memcmp(c->producer->app->launch.plugin_id.data, "term", 4))
-            supported |= N2T_CAP_TERM_AUTOMATION;
+            supported |= N2T_CAP_TERM_AUTOMATION | N2T_CAP_PUBSUB;
         if (m.minor < 2)
             supported &= ~(uint64_t)N2T_CAP_TERM_AUTOMATION;
         if (m.minor >= 2 && c->role == N2T_CLIENT_ROLE_PLUGIN && s->cfg.max_payload_len >= 14)
@@ -2572,6 +2574,28 @@ static int create_surface(room *r, client *c, n2t_surface_create m)
     return 0;
 }
 
+static bool visible(client *c, room *r);
+
+static void send_activity(client *c, room *r)
+{
+    if (!c->watch || c->dead || !(c->caps & N2T_CAP_DESKTOP_LAYOUT) ||
+        !(c->caps & N2T_CAP_PUBSUB) || !visible(c, r))
+        return;
+    uint8_t data[17];
+    memcpy(data, r->uuid, 16);
+    data[16] = r->activity;
+    n2t_event_publish event = {text(N2T_ACTIVITY_TOPIC), {data, sizeof data}};
+    SEND(c, EVENT_PUBLISH, r->session->session_id, event_publish, &event);
+}
+
+static void set_activity(room *r, uint8_t state)
+{
+    if (r->activity == state) return;
+    r->activity = state;
+    for (client *v = r->server->clients; v; v = v->next)
+        send_activity(v, r);
+}
+
 static int session_request(room *r, client *c, uint16_t op, const uint8_t *p, size_t len)
 {
     n2t_session *s = r->session;
@@ -2637,6 +2661,17 @@ static int session_request(room *r, client *c, uint16_t op, const uint8_t *p, si
         DECODE(event_publish);
         if (!n2t_valid_text(m.topic))
             return -EPROTO;
+        if (c->producer) {
+            /* Older terminals publish cwd when offered PUBSUB. Never relay it. */
+            if (m.topic.len == 11 && !memcmp(m.topic.data, "cwd.changed", 11))
+                return 0;
+            if (m.topic.len != sizeof N2T_ACTIVITY_TOPIC - 1 ||
+                memcmp(m.topic.data, N2T_ACTIVITY_TOPIC, m.topic.len) ||
+                m.payload.len != 1 || m.payload.data[0] > N2T_ACTIVITY_ERROR)
+                return -EACCES;
+            set_activity(r, m.payload.data[0]);
+            return 0;
+        }
         size_t n = 0, cap = c->server->num_clients;
         uint32_t *ids = calloc(cap, sizeof *ids);
         if (!ids)
@@ -2925,7 +2960,7 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
     }
 }
 
-static view *desktop_clipboard(client *v, uint32_t id)
+static view *focused_writer(client *v, uint32_t id)
 {
     n2t_desktop *d = v->desktop;
     if (!d->focused || v->auth->readonly || (id && id != d->current.focus.surface))
@@ -2944,7 +2979,7 @@ static int clipboard(room *r, client *c, n2t_surface *f, uint16_t op, const uint
         n2t_clipboard_get prefix;
         viewer_id = n2t_sharing_active_viewer(sh, id);
         recipient = lookup(r->server, viewer_id);
-        if (!recipient || (recipient->desktop && !desktop_clipboard(recipient, id)) ||
+        if (!recipient || (recipient->desktop && !focused_writer(recipient, id)) ||
             (op == N2T_OP_CLIPBOARD_GET && r->clipboard_surface != id) ||
             n2t_decode_clipboard_get(&prefix, p, len) < 0 || prefix.mime.len != sizeof mime - 1 ||
             memcmp(prefix.mime.data, mime, sizeof mime - 1))
@@ -3679,6 +3714,10 @@ static int snapshot(client *c, uint32_t id, int watch)
         c->watch = watch ? id : 0;
         c->sequence = 0;
     }
+    /* A new desktop manager or a newly discovered launch needs the latest report. */
+    if (c->watch && (c->caps & N2T_CAP_PUBSUB))
+        for (room *r = c->server->rooms; r; r = r->next)
+            if (r->activity) send_activity(c, r);
     return 0;
 }
 
@@ -5728,7 +5767,7 @@ static int desktop_input(client *v, n2t_desktop_input input)
     switch (op) {
     case N2T_OP_CLIPBOARD_SET: {
         if (input.input_epoch != d->epoch) return 0;
-        view *leaf = desktop_clipboard(v, 0);
+        view *leaf = focused_writer(v, 0);
         return leaf ? clipboard(leaf->room, v, leaf->surface, op, p, len) : -EACCES;
     }
     case N2T_OP_FOCUS_EVENT: {
@@ -6154,6 +6193,24 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
         return h.target_id ? -EPROTO : control(c, op, p, len);
     if (!h.target_id)
         return -EPROTO;
+    if (op == N2T_OP_EVENT_PUBLISH && (c->caps & N2T_CAP_DESKTOP_LAYOUT)) {
+        DECODE(event_publish);
+        client *v = output(c);
+        if (h.flags || !v || v->desktop->manager != c->id || !c->watch || c->auth->readonly ||
+            !(c->caps & N2T_CAP_PUBSUB) || m.topic.len != sizeof N2T_ACTIVITY_ACK - 1 ||
+            memcmp(m.topic.data, N2T_ACTIVITY_ACK, m.topic.len) || m.payload.len != 17)
+            return -EACCES;
+        /* Focus, the launch, or the reported state may have changed since the click. */
+        view *leaf = focused_writer(v, 0);
+        if (!leaf || !visible(c, leaf->room)) return 0;
+        room *r = leaf->room;
+        if (h.target_id != r->session->session_id || memcmp(r->uuid, m.payload.data, 16) ||
+            !n2t_needs_attention(r->activity) || r->activity != m.payload.data[16])
+            return 0;
+        set_activity(r, N2T_ACTIVITY_IDLE);
+        send_payload(lookup(c->server, leaf->surface->owner_client_id), op, h.target_id, p, len);
+        return 0;
+    }
     if ((op == N2T_OP_SHM_ATTACH || op == N2T_OP_SHM_DAMAGE) &&
         !(c->caps & N2T_CAP_SHM))
         return -EPROTO;
@@ -6174,7 +6231,8 @@ static int dispatch(client *c, n2t_header h, const uint8_t *p, size_t len)
             if ((r->app && c->window && op != N2T_OP_SESSION_ATTACH &&
                  op != N2T_OP_SESSION_DETACH) ||
                 (c->auth && !r->private_id) ||
-                (c->producer && op != N2T_OP_SESSION_ATTACH && op != N2T_OP_SURFACE_CREATE))
+                (c->producer && op != N2T_OP_SESSION_ATTACH && op != N2T_OP_SURFACE_CREATE &&
+                 !(op == N2T_OP_EVENT_PUBLISH && r->app && (c->caps & N2T_CAP_PUBSUB))))
                 return -EACCES;
             int rc = session_request(r, c, op, p, len);
             if (!rc && op == N2T_OP_SESSION_DETACH)

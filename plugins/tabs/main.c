@@ -51,6 +51,18 @@ static void save(void)
     check(tabs_save(STATE, desktop.desktop_id, &tabs), "cannot save tabs");
 }
 
+static void acknowledge(tabs_row *row)
+{
+    if (!row->ack_pending || tabs.readonly || row->member.mode != N2T_VIEW_MODE_WRITER) return;
+    row->ack_pending = false;
+    uint8_t data[17];
+    memcpy(data, row->member.id.launch, 16);
+    data[16] = row->reported;
+    check(!n2t_client_event_publish(manager, row->member.id.session, N2T_ACTIVITY_ACK,
+                                    (n2t_bytes){data, sizeof data}) &&
+              !n2t_client_flush(manager, 5000), "cannot acknowledge tab activity");
+}
+
 static int receive(n2t_client *c, int timeout, n2t_header *h, const uint8_t **p, size_t *len)
 {
     int rc = n2t_client_step(c, timeout);
@@ -94,6 +106,10 @@ static int wait_for(int sent, uint16_t expected)
             event(p, len);
             if (expected == h.opcode)
                 return 0;
+        } else if (h.opcode == N2T_OP_EVENT_PUBLISH) {
+            n2t_event_publish update;
+            if (n2t_decode_event_publish(&update, p, len) == (int)len)
+                repaint |= tabs_activity(&tabs, h.target_id, update);
         } else if (h.opcode == N2T_OP_SESSION_EVENT)
             refresh = true;
         else {
@@ -263,7 +279,7 @@ static bool attach(tabs_id id, bool spectator, bool switching)
         }
     } else if (spectator && tabs.rows[index].member.mode != mode)
         return false;
-    tabs.active = tabs.selected = id;
+    tabs_focus(&tabs, tabs_find(&tabs, id));
     return true;
 }
 
@@ -485,7 +501,13 @@ static bool command(char *cmd)
     if (!overview && strncmp(cmd, "desktop.", 8))
         return false;
     cmd += overview ? 9 : 8;
-    size_t i = tabs_find(&tabs, overview ? tabs.selected : tabs.active);
+    if (overview && !strcmp(cmd, "attention")) {
+        tabs.attention_only = !tabs.attention_only;
+        if (!tabs.selected.session) tabs.selected = tabs.active;
+        tabs_overview_selection(&tabs);
+        return true;
+    }
+    size_t i = overview ? tabs_overview_selection(&tabs) : tabs_find(&tabs, tabs.active);
     if (i == tabs.count)
         return false;
     tabs_row *r = &tabs.rows[i];
@@ -564,7 +586,11 @@ static void sync_desktop(void)
     wait_for(0, 0);
     if (refresh)
         snapshot(false);
-    update_layout();
+    /* The server accepts acknowledgements only for the focused writer in the applied layout. */
+    if (update_layout() && desktop.focused && desktop.placement_id == 1) {
+        size_t i = tabs_find(&tabs, tabs.active);
+        if (i < tabs.count) acknowledge(&tabs.rows[i]);
+    }
     if (!repaint)
         return;
     uint32_t width = desktop.width ? desktop.width : 800;
@@ -600,7 +626,7 @@ int main(int argc, char **argv)
              "\"protocol_version\":\"1.2\",\"min_protocol\":\"1.2\",\"capabilities\":{"
              "\"required\":[\"DRAW_LIST\"],"
              "\"optional\":[\"SESSION_LIST\",\"SESSION_WATCH\",\"SESSION_VIEW\",\"DESKTOP_LAYOUT\","
-             "\"SESSION_MANAGE\",\"SESSION_HISTORY\",\"CATALOG\",\"SESSION_LAUNCH\"]},"
+             "\"SESSION_MANAGE\",\"SESSION_HISTORY\",\"CATALOG\",\"SESSION_LAUNCH\",\"PUBSUB\"]},"
              "\"arguments\":[]}");
         return 0;
     }
@@ -613,7 +639,7 @@ int main(int argc, char **argv)
                            N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH | N2T_CAP_SESSION_VIEW |
                                N2T_CAP_DESKTOP_LAYOUT,
                            N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_HISTORY | N2T_CAP_CATALOG |
-                               N2T_CAP_SESSION_LAUNCH);
+                               N2T_CAP_SESSION_LAUNCH | N2T_CAP_PUBSUB);
     wait_for(0, N2T_OP_DESKTOP_EVENT);
     check(tabs_load(STATE, desktop.desktop_id, &tabs), "invalid or non-private checkpoint");
     snapshot(true);

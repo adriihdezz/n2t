@@ -9,7 +9,7 @@ typedef enum {
     CMD_MOVE_LEFT, CMD_MOVE_DOWN, CMD_MOVE_UP, CMD_MOVE_RIGHT, CMD_RENAME,
     CMD_QUIT, CMD_FIT, CMD_RESET, CMD_IN, CMD_OUT, CMD_PAGE_UP, CMD_PAGE_DOWN,
     CMD_CLEAR, CMD_RELOAD, CMD_PARENT, CMD_PASTE, CMD_ACCEPT, CMD_CANCEL, CMD_OVERVIEW,
-    CMD_POPOUT
+    CMD_POPOUT, CMD_ATTENTION
 } n2t_command;
 
 enum { MAP_WRITE = 1, MAP_APP = 2, MAP_TEXT = 4 };
@@ -58,6 +58,7 @@ static const n2t_mapping leader_keys[] = {
 
 static const n2t_mapping overview_keys[] = {
     BIND('/', CMD_SEARCH, "Search", 0),
+    BIND('a', CMD_ATTENTION, "Toggle tabs needing attention", 0),
     {'h', 0, CMD_LEFT, " or Left", "Previous tab", MAP_TEXT},
     {'l', 0, CMD_RIGHT, " or Right", "Next tab", MAP_TEXT},
     {'j', 0, CMD_DOWN, " or Down", "Next group", MAP_TEXT},

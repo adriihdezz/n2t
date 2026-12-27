@@ -94,6 +94,17 @@ bool n2t_term_alive(n2t_term *t) { return n2t_pty_alive(&t->pty); }
 bool n2t_term_sync_output(const n2t_term *t) { return n2t_vt_sync_output(t->vt); }
 uint64_t n2t_term_frame_seq(const n2t_term *t) { return t->frame_seq; }
 const char *n2t_term_title(const n2t_term *t) { return n2t_vt_title(t->vt); }
+n2t_activity n2t_term_activity(const n2t_term *t) { return n2t_vt_activity(t->vt); }
+
+bool n2t_term_acknowledge(n2t_term *t, n2t_event_publish event)
+{
+    if (event.topic.len != sizeof N2T_ACTIVITY_ACK - 1 ||
+        memcmp(event.topic.data, N2T_ACTIVITY_ACK, event.topic.len) || event.payload.len != 17 ||
+        !n2t_needs_attention(event.payload.data[16]) || event.payload.data[16] != n2t_term_activity(t))
+        return false;
+    n2t_vt_acknowledge(t->vt);
+    return true;
+}
 
 #ifdef __linux__
 static bool process_cwd(pid_t pid, char *cwd, size_t cap)
@@ -383,6 +394,7 @@ static int scroll_edge(n2t_term *t, bool bottom)
 
 static int before_input(n2t_term *t)
 {
+    n2t_vt_acknowledge(t->vt);
     if (t->dragging && !t->history_drag) return 0;
     n2t_term_end_drag(t);
     return scroll_edge(t, true);
@@ -560,6 +572,7 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
 
 int n2t_term_handle_focus(n2t_term *t, bool focused)
 {
+    if (focused) n2t_vt_acknowledge(t->vt);
     n2t_term_cancel_input(t);
     t->focused = focused;
     return n2t_vt_focus_reporting(t->vt) ? send_input(t, focused ? "\033[I" : "\033[O", 3) : 0;
@@ -712,9 +725,12 @@ static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source so
             break;
         }
     }
-    bool paste = n2t_lookup(term_keys, id) == CMD_PASTE &&
-                 mods == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT);
-    if (v && !paste) {
+    bool paste_key = id == 0x7d && !mods; /* USB Keyboard Paste */
+    bool paste = paste_key ||
+                 (n2t_lookup(term_keys, id) == CMD_PASTE &&
+                  mods == (N2T_MODIFIER_CTRL | N2T_MODIFIER_SHIFT));
+    /* Uploads commit before release. A failed send must not arm later text. */
+    if (v && (!paste || (paste_key && release))) {
         if (!release && id < 0xe0) v->state = TYPING;
         else if (v->state == PASTE_PENDING) v->state = PASTE_BLOCKED;
     }
@@ -833,6 +849,7 @@ int n2t_term_autoscroll(n2t_term *t, int64_t now, bool *dirty)
 
 int n2t_term_handle_pointer(n2t_term *t, const n2t_pointer_event *e)
 {
+    if (e->action == N2T_POINTER_ACTION_PRESS) n2t_vt_acknowledge(t->vt);
     t->col = coordinate(e->x - t->pad_x, t->cell_w, t->cols);
     t->row = coordinate(e->y - t->pad_y, t->cell_h, t->rows);
     bool motion = e->action == N2T_POINTER_ACTION_MOVE ||

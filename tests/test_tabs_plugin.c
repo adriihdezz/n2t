@@ -225,6 +225,71 @@ static void tab_style_test(void)
     assert(!unsetenv("N2T_TABS_INDICATOR_HEIGHT") && !unsetenv("N2T_TABS_PADDING"));
 }
 
+static void activity_test(void)
+{
+    static tabs_state s;
+    s.count = 2;
+    s.active = s.rows[0].member.id = (tabs_id){1, {1}};
+    s.rows[1].member.id = (tabs_id){2, {2}};
+    uint8_t data[17] = {1};
+    n2t_event_publish event = {{N2T_ACTIVITY_TOPIC, sizeof N2T_ACTIVITY_TOPIC - 1},
+                               {data, sizeof data}};
+    const char *marks[] = {"", "…", "!", "✓", "×"};
+    const int colors[] = {0, 13, 10, 11, 8};
+    n2t_draw_builder draw;
+    assert(!n2t_draw_builder_init(&draw));
+    n2t_grid g = n2t_grid_env();
+    for (int i = N2T_ACTIVITY_WORKING; i <= N2T_ACTIVITY_ERROR; i++) {
+        data[16] = i;
+        assert(!tabs_activity(&s, 2, event)); /* Wrong launch. */
+        assert(tabs_activity(&s, 1, event) && !tabs_activity(&s, 1, event));
+        n2t_bytes payload;
+        assert(!tabs_draw(&s, g.cw, 480, &draw) && !n2t_draw_builder_finish(&draw, &payload));
+        n2t_draw_iter it;
+        assert(!n2t_draw_iter_init(&it, payload.data, payload.len));
+        n2t_draw_command c;
+        int badges = 0;
+        while (n2t_draw_iter_next(&it, &c) > 0) {
+            if (c.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+            char label[32];
+            n2t_draw_text_run t = badge_run(&it, c.body.cell_grid_delta, g, label);
+            assert(t.x == 0 && t.color == n2t_theme_env().base[colors[i]]);
+            assert(t.text.len == strlen(marks[i]) && !memcmp(label, marks[i], t.text.len));
+            badges++;
+        }
+        assert(badges == 1);
+        assert(tabs_switch(&s, "2") && tabs_switch(&s, "1"));
+        assert(!tabs_activity(&s, 1, event));
+        assert(s.rows[0].activity ==
+               (i == N2T_ACTIVITY_WORKING ? N2T_ACTIVITY_WORKING : N2T_ACTIVITY_IDLE));
+    }
+    data[16] = 255;
+    assert(!tabs_activity(&s, 1, event));
+    data[16] = N2T_ACTIVITY_DONE;
+    assert(tabs_activity(&s, 1, event));
+    data[16] = N2T_ACTIVITY_IDLE;
+    assert(tabs_activity(&s, 1, event) && !s.rows[0].activity);
+    n2t_draw_builder_free(&draw);
+
+    s.count = 5;
+    for (size_t i = 0; i < s.count; i++) s.rows[i].member.id.session = i + 1;
+    s.rows[1].activity = N2T_ACTIVITY_DONE;
+    s.rows[2].activity = N2T_ACTIVITY_WORKING;
+    s.rows[3].activity = N2T_ACTIVITY_ATTENTION;
+    s.rows[4].activity = N2T_ACTIVITY_ERROR;
+    s.rows[4].member.group = TABS_LOOSE;
+    s.attention_only = true;
+    assert(tabs_overview_selection(&s) == 1);
+    uint16_t group;
+    size_t pos;
+    assert(tabs_direction(&s, 1, "right", false, &group, &pos) && pos == 3);
+    assert(tabs_direction(&s, 3, "down", false, &group, &pos) && pos == 4);
+    s.rows[1].activity = s.rows[3].activity = s.rows[4].activity = N2T_ACTIVITY_IDLE;
+    assert(tabs_overview_selection(&s) == s.count && !s.selected.session);
+    s.attention_only = false;
+    assert(tabs_direction(&s, 1, "right", false, &group, &pos) && pos == 2);
+}
+
 static void unit(void)
 {
     static tabs_state s;
@@ -400,7 +465,8 @@ static n2t_bytes next(n2t_client *c, uint16_t op)
 
 static void app(uint32_t id)
 {
-    n2t_client *c = peer(3, N2T_CLIENT_ROLE_PLUGIN, N2T_CAP_DRAW_LIST | N2T_CAP_VISIBILITY);
+    n2t_client *c = peer(3, N2T_CLIENT_ROLE_PLUGIN,
+                         N2T_CAP_DRAW_LIST | N2T_CAP_VISIBILITY | N2T_CAP_PUBSUB);
     assert(!n2t_client_session_attach(c, id, false));
     assert(!n2t_client_surface_create(c, id, 640, 448, 1));
     n2t_bytes b = next(c, N2T_OP_SURFACE_CREATE);
@@ -417,12 +483,37 @@ static void app(uint32_t id)
     n2t_draw_builder_free(&d);
     b = next(c, N2T_OP_VISIBILITY_EVENT);
     assert(b.len == 1 && !b.data[0]);
+    if (n2t_client_get_info(c)->caps & N2T_CAP_PUBSUB) {
+        uint8_t state = N2T_ACTIVITY_WORKING;
+        assert(!n2t_client_event_publish(c, id, N2T_ACTIVITY_TOPIC, (n2t_bytes){&state, 1}));
+        assert(!n2t_client_flush(c, 5000));
+    }
+    bool acknowledged = false;
     while (n2t_client_step(c, -1) == 1) {
         n2t_header h;
         const uint8_t *p;
         size_t len;
         int fd;
         assert(n2t_client_poll_frame(c, &h, &p, &len, &fd) == 1 && fd < 0);
+        if (!(n2t_client_get_info(c)->caps & N2T_CAP_PUBSUB)) continue;
+        uint8_t state;
+        if (h.opcode == N2T_OP_KEY_EVENT) {
+            n2t_key_event k;
+            assert(n2t_decode_key_event(&k, p, len) == (int)len);
+            if (k.action != N2T_KEY_ACTION_PRESS) continue;
+            state = N2T_ACTIVITY_DONE;
+        } else if (h.opcode == N2T_OP_EVENT_PUBLISH) {
+            n2t_event_publish ack;
+            assert(h.target_id == id && n2t_decode_event_publish(&ack, p, len) == (int)len);
+            assert(ack.topic.len == sizeof N2T_ACTIVITY_ACK - 1 &&
+                   !memcmp(ack.topic.data, N2T_ACTIVITY_ACK, ack.topic.len));
+            assert(ack.payload.len == 17 && ack.payload.data[16] == N2T_ACTIVITY_DONE);
+            /* An identical new report must be visible after the server clears the first. */
+            state = acknowledged ? N2T_ACTIVITY_WORKING : N2T_ACTIVITY_DONE;
+            acknowledged = !acknowledged;
+        } else continue;
+        assert(!n2t_client_event_publish(c, id, N2T_ACTIVITY_TOPIC, (n2t_bytes){&state, 1}));
+        assert(!n2t_client_flush(c, 5000));
     }
     n2t_client_destroy(c);
 }
@@ -481,7 +572,7 @@ static tabs_id launch(const char *name, unsigned grace)
 {
     n2t_session_launch q = {.request_id = ++request,
                             .generation = 1,
-                            .plugin_id = {"test", 4},
+                            .plugin_id = {!strcmp(name, "term-2") ? "term" : "test", 4},
                             .name = {name, strlen(name)},
                             .cwd = {"/", 1},
                             .persistent = 1,
@@ -904,7 +995,7 @@ static void overview(n2t_client *output, const char *actions)
     finish(false);
 }
 
-static void wait_label(n2t_client *output, const char *label)
+static int wait_label(n2t_client *output, const char *label)
 {
     for (;;) {
         n2t_bytes data = next(output, N2T_OP_DRAW_LIST);
@@ -913,16 +1004,16 @@ static void wait_label(n2t_client *output, const char *label)
         assert(!n2t_draw_iter_init(&it, data.data, data.len));
         while (n2t_draw_iter_next(&it, &c) > 0) {
             char badge[sizeof(((n2t_origin *)0)->label)];
-            n2t_string text;
+            n2t_draw_text_run run;
             if (c.header.opcode == N2T_DRAW_CELL_GRID_DELTA)
-                text = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), badge).text;
+                run = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), badge);
             else if (c.header.opcode == N2T_DRAW_TEXT_RUN)
-                text = c.body.text_run.text;
+                run = c.body.text_run;
             else continue;
-            if (text.len == strlen(label) && !memcmp(text.data, label, text.len)) {
+            if (run.text.len == strlen(label) && !memcmp(run.text.data, label, run.text.len)) {
                 next(output, N2T_OP_FRAME_COMMIT);
                 assert(!n2t_client_flush(output, 5000));
-                return;
+                return run.x;
             }
         }
     }
@@ -959,6 +1050,11 @@ static void live(char *path, char *picker)
                                      .writer = true});
     int rofd =
         admit(s, (n2t_grant){.view_id = 3, .caps = render, .role = N2T_CLIENT_ROLE_SPECTATOR});
+    uint64_t writer_caps = N2T_CAP_SESSION_VIEW | N2T_CAP_DRAW_LIST;
+    int writerfd = -1;
+    if (picker)
+        writerfd = admit(s, (n2t_grant){.view_id = 40, .caps = writer_caps,
+                                       .role = N2T_CLIENT_ROLE_VIEWER, .writer = true});
     int alt = admit(s, (n2t_grant){.view_id = 14,
                                    .desktop_view_id = 2,
                                    .role = N2T_CLIENT_ROLE_PLUGIN,
@@ -1020,6 +1116,42 @@ static void live(char *path, char *picker)
         tab_command("open", a, true);
         visible(output, a, true);
         tab_command("open", b, true);
+        wait_label(output, "…");
+        assert(!n2t_client_desktop_output_size(output, &size));
+        n2t_desktop_scene active = wait_layer(output, false);
+        key(output, active, 4);
+        for (int i = 0; i < 2; i++) {
+            int x = wait_label(output, "✓");
+            click(output, active, (n2t_draw_rounded_rect){.x = x, .y = active.height - 10});
+        }
+        wait_label(output, "…"); /* The producer resumes only after the active-tab acknowledgement. */
+
+        /* Another writer holds focus, so switching back cannot trigger a terminal focus event. */
+        cmd("desktop.tab.1", true);
+        visible(output, a, false);
+        n2t_client *writer = peer(writerfd, N2T_CLIENT_ROLE_VIEWER, writer_caps);
+        assert(!n2t_client_session_attach_managed(writer, &(n2t_session_attach_managed){
+            ++request, b.session, {b.launch, 16}, N2T_VIEW_MODE_WRITER}));
+        next(writer, N2T_OP_SESSION_VIEW_REPLY);
+        n2t_header h;
+        const uint8_t *p;
+        size_t len;
+        int fd;
+        assert(n2t_client_step(writer, 5000) == 1);
+        assert(n2t_client_poll_frame(writer, &h, &p, &len, &fd) == 1 && fd < 0);
+        assert(h.opcode == N2T_OP_SURFACE_CONFIGURE);
+        assert(!n2t_client_send_focus(writer, h.target_id, true));
+        assert(!n2t_client_send_key(writer, h.target_id,
+                                    &(n2t_key_event){4, 0, N2T_KEY_ACTION_PRESS}));
+        assert(!n2t_client_flush(writer, 5000));
+        wait_label(output, "✓");
+        verify(b, "term-2", true, 2, 2);
+        cmd("desktop.tab.2", true);
+        wait_layer(output, false);
+        wait_label(output, "✓"); /* The server must clear DONE to deliver the identical report. */
+        cmd("desktop.tab.2", true);
+        wait_label(output, "…");
+        n2t_client_destroy(writer);
         finish(false);
         start_plugin(picker, manager[8], ui[8], state, "overview");
         n2t_desktop_scene scene = overview_input(output, "J");
@@ -1042,7 +1174,13 @@ static void live(char *path, char *picker)
         wait_layer(output, false);
         finish(false);
         start_plugin(picker, manager[10], ui[10], state, "overview");
-        scene = overview_input(output, "jpy");
+        scene = overview_input(output, "a");
+        wait_label(output, "No tabs need attention");
+        type_text(output, scene, "a");
+        wait_label(output, "…");
+        type_text(output, scene, "j");
+        type_text(output, scene, "p");
+        type_text(output, scene, "y");
         wait_label(output, "Unpin session");
         verify(b, "term-2", true, 0, 0);
         key(output, scene, 28);
@@ -1240,6 +1378,11 @@ static void live(char *path, char *picker)
     verify(b, NULL, false, 0, 0);
     verify(a, "work", true, 1, 1);
     shortcut(true, "c");
+    wait_label(output, "…");
+    shortcut(false, "a");
+    cmd("overview.accept", false); /* Working alone needs no attention. */
+    shortcut(false, "a");
+    cmd("overview.accept", true);
     shortcut(true, "p");
     shortcut(true, "Shift+Tab");
     verify(a, "work", true, 1, 1);
@@ -1465,6 +1608,7 @@ int main(int argc, char **argv)
     assert(!unsetenv("N2T_TABS_HEIGHT"));
     assert(!setenv("N2T_TERM_CELL_W", "15", 1) && !setenv("N2T_TERM_CELL_H", "37", 1));
     tab_style_test();
+    activity_test();
     unit();
     test_pointer_tabs();
     test_popout();

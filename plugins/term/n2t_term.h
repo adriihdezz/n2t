@@ -1,5 +1,6 @@
 #ifndef N2T_TERM_H
 #define N2T_TERM_H
+#include "n2t_activity.h"
 #include "n2t_draw.h"
 #include "../../gui/n2t_theme.h"
 #include <stdbool.h>
@@ -36,6 +37,8 @@ bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap);
 /* Strings are borrowed until next poll or lookup. */
 const char *n2t_term_title(const n2t_term *t);
 const char *n2t_term_cwd(n2t_term *t);
+n2t_activity n2t_term_activity(const n2t_term *t);
+bool n2t_term_acknowledge(n2t_term *t, n2t_event_publish event);
 
 /* Poll for POLLIN plus POLLOUT when want_write. Returns 1 on EOF (consume
  * final output first), 0 on success or negative errno. Free osc52->data. */

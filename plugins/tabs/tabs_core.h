@@ -2,6 +2,7 @@
 #define N2T_TABS_CORE_H
 
 #include "n2t_ui.h"
+#include "n2t_activity.h"
 #include "../../gui/n2t_origin.h"
 #include <stdbool.h>
 #include <sys/stat.h>
@@ -25,7 +26,8 @@ typedef struct {
 
 typedef struct {
     tabs_member member;
-    bool pinned, managed, timed;
+    n2t_activity activity, reported;
+    bool pinned, managed, timed, ack_pending;
     char name[TABS_NAME_CAP];
 } tabs_row;
 
@@ -37,7 +39,7 @@ typedef struct {
     n2t_ui popup;
     uint64_t prompt_frame;
     n2t_origin origin;
-    bool readonly, presented, confirm, renaming, pressing, dragging;
+    bool readonly, presented, confirm, renaming, pressing, dragging, attention_only;
     tabs_id drag_id;
     float drag_start_x;
     char draft[TABS_NAME_CAP];
@@ -80,7 +82,7 @@ static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
             return false;
         if (!m.group && data.desktop != desktop)
             continue;
-        tabs->rows[tabs->count++].member = m;
+        tabs->rows[tabs->count++] = (tabs_row){.member = m};
     }
     return true;
 }
@@ -93,6 +95,9 @@ size_t tabs_find(const tabs_state *s, tabs_id id);
 size_t tabs_window(const tabs_state *s);
 bool tabs_snapshot(tabs_state *s, n2t_bytes rows);
 bool tabs_update(tabs_row *row, n2t_managed_info info);
+bool tabs_activity(tabs_state *s, uint32_t session, n2t_event_publish event);
+bool tabs_focus(tabs_state *s, size_t index);
+size_t tabs_overview_selection(tabs_state *s);
 bool tabs_writable(const tabs_state *s, size_t index);
 bool tabs_switch(tabs_state *s, const char *command);
 uint16_t tabs_free_group(const tabs_state *s);
