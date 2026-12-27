@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #include "flag.h"
 #include "n2t_client.h"
 #include "n2t_grid.h"
