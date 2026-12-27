@@ -6,12 +6,8 @@ Keep the stabilization gates below in place. Start with diagnosis and tests duri
 
 ### 1. Improve automatic remote H.264 selection
 
-Balatro on X11 negotiated H.264, but repeated `writer=1 broad=0` updates
-skipped the [pressure check](server/n2t_server.c). Report ineligible frames
-separately from eligible frames with too few changed samples.
-
-- [ ] Measure sustained smaller changes alongside blocked exact updates, queue depth and frame age. Switch to video when motion persists and exact delivery falls behind.
-- [ ] Add [selection tests](tests/test_server_pressure.c) for partial and full-screen motion on fast and constrained links. Replay Balatro over SSH and confirm [encode and presentation](docs/pipelines.md#optional-remote-h264). Keep text and static content exact and verify exact recovery after motion stops or the helper fails.
+- [x] [PR #2](https://github.com/hugoocoto/n2t/pull/2) merged. The [pressure check](server/n2t_server.c) now admits sustained partial motion when exact delivery falls behind. Diagnostics distinguish ineligible frames from narrow, partial and broad motion. `age` is diagnostic only.
+- [x] Add [selection tests](tests/test_server_pressure.c) for partial and full-screen motion on fast and constrained links. Replay Balatro over SSH and confirm [encode and presentation](docs/pipelines.md#optional-remote-h264). Keep text and static content exact and verify exact recovery after motion stops or the helper fails.
 
 ### 2. Make plugins easy to install and build
 
@@ -96,13 +92,13 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 
 ### Desktop features
 
-- [ ] **Terminal activity.** When tools support OSC 7501, show status badges in tabs and let users filter the overview to jobs that need attention.
-- [ ] **Terminal automation.** Let authorized scripts read terminal output with `n2t capture`, wait for a condition with `n2t wait`, get a command’s exit status with `n2t run --wait`, and follow session changes with `n2t events --json`. Support a `--json` flag on every command output intended for scripting.
-- [ ] **Remote file drop and image paste.** On an explicit drop or paste, confirm the SSH destination, upload the file or screenshot to a private temporary directory and insert its shell-quoted path. Limit transfer size and clean up temporary files.
-- [ ] **Cross-host session search.** Show local sessions immediately and search only SSH hosts the user opts into. Label results by host and keep the picker responsive when a host is offline.
+- [x] **Terminal activity.** When tools support OSC 7501, show status badges in tabs and let users filter the overview to jobs that need attention.
+- [x] **Terminal automation.** Let authorized scripts read terminal output with `n2t capture`, wait for a condition with `n2t wait`, get a command’s exit status with `n2t run --wait`, and follow session changes with `n2t events --json`. Support a `--json` flag on every command output intended for scripting.
+- [x] **Remote file drop and image paste.** On an explicit drop or paste, confirm the SSH destination, upload the file or screenshot to a private temporary directory and insert its shell-quoted path. Limit transfer size and clean up temporary files.
+- [x] **Cross-host session search.** Show local sessions immediately and search only SSH hosts the user opts into. Label results by host and keep the picker responsive when a host is offline.
 - [x] **Text selection auto-scroll.** Scroll automatically when the user drags at or beyond the top or bottom of the viewport. Keep the original selection anchor and extend the selection through newly revealed text without restarting the drag.
 - [x] **Capabilities inspection.** Add `n2t capabilities` to report protocol/wire capabilities (such as `DRAW_ZSTD`, `SHM`, `COMPOSE` and `DESKTOP_OUTPUT`) and runtime graphics/video support (GPU/EGL/DMA-BUF link and H.264 encode/decode). Add `n2t capabilities check <host>` to compare what is available between client and remote host, and support `--json` output for scripting.
-- [ ] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
+- [x] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
 - [x] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
 
 - [ ] **Follow mode.** Decide whether to support it. Define consent,

@@ -380,9 +380,11 @@ A read-only viewer ignores **p**, **x**, **Shift+d** and **d** after the prefix.
 
 Press **Ctrl+Space**, release both keys, then press **Space** to open **All** alongside the current app. Esc returns to that app. Choosing a result closes the picker and opens or focuses the selected app. A failed launch leaves the picker open.
 
-Type immediately to filter the **All**, **Running** and **Folders** lists. Esc clears the query or closes an empty picker. Files and Session Overview start in navigation mode. Press **/** there to search. While search is open, printable keys such as h, j, k, l and / enter text. Ctrl+U clears the query. Esc exits search in the overview and Files.
+Type immediately to filter the **All**, **Running** and **Folders** lists. Esc clears the query or closes an empty picker. Files and Live Overview start in navigation mode. Press **/** there to search. While search is open, printable keys such as h, j, k, l and / enter text. Ctrl+U clears the query. Esc exits search in the overview and Files.
 
 **All** searches apps and sessions. **Running** (`n2t picker --running`) lists sessions only. In picker menus, Ctrl+N moves down and Ctrl+P moves up. The arrow keys and Ctrl+J/K also work.
+
+**Cross-host session search** is opt-in. Set `picker.hosts` in your local `cli.lua` by adding `hosts = { "dev", "me@prod" }` to the `picker` table. **All** and **Running** show local sessions immediately, then add results labeled by host as the listed SSH hosts respond. Unreachable hosts appear as **Offline** without blocking the picker. Press **F5** to refresh local sessions, clear cached remote results and query the configured SSH hosts again. If a previously offline host responds, its sessions appear without you having to reopen the picker.
 
 Press **Enter** to launch the selected app with defaults or attach to an existing session. With an empty query, press **Backspace** on an app to set its session name, working directory or other launch options. Move between fields with Tab or Ctrl+N/P. Press Enter to launch or Esc to go back. In search and text fields, Backspace deletes the previous character.
 
@@ -390,7 +392,9 @@ Bundled apps can start without arguments from the CLI or picker. Discovered apps
 
 Use `<leader>s` for the text tree session picker and `<leader>o` for graphical Overview. Builds that still bind both keys to Overview have the earlier shortcut layout.
 
-**Session Overview** zooms out to show the current window’s tabs, saved groups and other sessions in rows. The current tab starts with a highlighted border. Use ↑/↓ or k/j to move between rows and ←/→ or h/l to move between tabs. Enter opens the focused tab in the same window. You can also click to focus or double-click to open. Esc returns to the previous app. To open a separate viewer from a shell, run `n2t picker --overview`. The CLI also accepts `--tree` as an Overview alias.
+**Live Overview** zooms out to show the current window’s tabs, saved groups and other sessions in rows. The current tab starts with a highlighted border. Use ↑/↓ or k/j to move between rows and ←/→ or h/l to move between tabs. Enter opens the focused tab in the same window. You can also click to focus or double-click to open. Esc returns to the previous app. To open a separate viewer from a shell, run `n2t picker --overview`. The CLI also accepts `--tree` as an Overview alias.
+
+Terminal tools that emit OSC 7501 show activity badges in the tab bar. In Live Overview, press **a** with search closed to show only blocked, completed or failed jobs. Press **a** again to show all tabs.
 
 With search closed, use these keys on the focused card.
 
@@ -463,6 +467,8 @@ Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect
 3. If prompted, enter your password or key passphrase in the masked window. The local helper sends the answer directly to OpenSSH. A key or agent may sign you in without a prompt.
 
 The picker and its viewers reuse a private SSH connection for that exact `user@host`. OpenSSH checks your configured host keys. New approvals last only for this run, even if OpenSSH reports that it permanently added a key. On exit, the command closes the connection and removes its temporary files. If the connection drops and batch authentication fails, run `n2t connect` again.
+
+**SSH uploads.** Drop a local file into a writable SSH viewer or press **Ctrl+Shift+V** to paste a clipboard image. Clipboard text takes precedence. Check the destination, file name and size in the prompt, then press **Enter** to upload or **Esc** to cancel. Each upload is limited to 25 MiB. The viewer stores the file in a private remote temporary directory (`0700`), inserts its shell-quoted path and removes the directory and its contents when the viewer exits.
 
 For initial images and exact repairs after video, the native remote viewer offers `RGB8_REPLAY`. The server can omit the alpha byte when every pixel in a tile is opaque and the result beats the usual raw or Zstd-compressed RGBA tile. Older peers, tiles with transparency and partial updates keep RGBA.
 
@@ -562,7 +568,7 @@ The viewer and Connect use the local profile. Save `cli.lua` on the destination 
 
 ### Terminal settings
 
-The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Session Overview. The local viewer defaults to a 29 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
+The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Live Overview. The local viewer defaults to a 29 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
 
 [This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for matching `-Bold`, `-Italic` and `-BoldItalic` files alongside it. It can also find matching faces through Fontconfig and synthesize missing styles. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
 

@@ -14,7 +14,7 @@ curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t && chmo
 
 To verify the launcher before running it, follow the [guide](docs/guide.md#quick-start). The launcher downloads and verifies a matching app and runtime. If unavailable, it tries a [source build](docs/guide.md#building-from-source).
 
-[![n2t demo showing a terminal, PDF, Helium, VLC, and Balatro in live tabs](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.webp)](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.mp4)
+[![Watch the n2t demo (28.5 s, 1080p60). Start a terminal build, explore an interactive metrics chart in another tab, open Live Overview, then detach and reconnect to the still-running build.](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.webp)](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.mp4)
 
 ## Docs
 
