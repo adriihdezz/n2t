@@ -24,7 +24,7 @@ $(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
 	printf '#define N2T_CLI_VERSION "%s"\n' "$$version$${rev:+ ($$rev)}" > $@.tmp
 	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
 
--include $(CLI_COMMON:.o=.d) $(CLI_OBJ)/destination.d $(CLI_OBJ)/main.d $(CLI_OBJ)/test_cli.d
+-include $(CLI_COMMON:.o=.d) $(CLI_OBJ)/destination.d $(CLI_OBJ)/main.d $(CLI_OBJ)/test_cli.d $(CLI_OBJ)/test_popout.d
 
 $(BUILD_DIR)/n2t_config.lua: tools/cli/n2t_config.lua
 	@mkdir -p $(@D)
@@ -33,12 +33,15 @@ $(BUILD_DIR)/n2t_config.lua: tools/cli/n2t_config.lua
 $(BUILD_DIR)/n2t: $(CLI_OBJ)/main.o $(CLI_OBJ)/destination.o $(OBJ_DIR)/tools/n2t_bridge.o $(SERVER_CORE) | $(BUILD_DIR)/n2t_config.lua
 $(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -DN2T_SOURCE_DIR=\"$(CURDIR)\"
 $(TEST_DIR)/test_cli_native: $(CLI_OBJ)/test_cli.o
-$(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native: $(CLI_COMMON) $(CORE_LIB)
+$(TEST_DIR)/test_popout: $(CLI_OBJ)/test_popout.o $(SERVER_CORE)
+$(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native: $(CLI_OBJ)/tabs.o
+$(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout: $(filter-out $(CLI_OBJ)/tabs.o,$(CLI_COMMON)) $(CORE_LIB)
 	@mkdir -p $(@D)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CORE_LIB) -o $@ $(LDLIBS) $(CLI_LIBS) $(LUA_LIBS) $(N2T_LIB_LIBS) -lm
 
 .PHONY: test-cli-native
-test-cli-native: $(TEST_DIR)/test_cli_native $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board term)
+test-cli-native: $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board term)
+	$(TEST_DIR)/test_popout
 	@set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
 	for v in $$(env | sed -n 's/^\(N2T_[A-Za-z0-9_]*\)=.*/\1/p'); do \
 		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \

@@ -1046,6 +1046,60 @@ static void dispatch(Tabs &tabs, int channel, int listener, string path, const s
         }
     }
 }
+static Process popout_process(const string &payload, bool spectator)
+{
+    // The destination sends a little-endian session ID followed by its hex launch ID.
+    uint32_t id;
+    if (payload.size() != sizeof id + 32)
+        throw runtime_error("invalid pop-out request");
+    memcpy(&id, payload.data(), sizeof id);
+    auto uuid = payload.substr(sizeof id);
+    if (!id || uuid.find_first_not_of("0123456789abcdef") != string::npos)
+        throw runtime_error("invalid pop-out session");
+    Process launch({binary, "attach", to_string(le32toh(id)), "--viewer", "sdl"});
+    if (spectator)
+        launch.args.push_back("--read-only");
+    launch.vars["N2T_POPOUT_LAUNCH"] = uuid;
+    return launch;
+}
+
+struct PendingPopout {
+    Fd confirmation;
+    pid_t pid = 0;
+    double deadline = 0;
+
+    void cancel()
+    {
+        confirmation = Fd();
+        if (!pid)
+            return;
+        // The daemon starts a new process group containing both the CLI and its viewer.
+        kill(-pid, SIGTERM);
+        for (double end = now() + 0.1; !exited(pid) && now() < end;)
+            usleep(1000);
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        pid = 0;
+    }
+
+    bool confirmed(bool disconnected, bool readable)
+    {
+        if (!disconnected && now() < deadline) {
+            if (!readable)
+                return false;
+            char result;
+            if (recv(confirmation, &result, 1, MSG_DONTWAIT) == 1 && result == 'A') {
+                confirmation = Fd();
+                return true;
+            }
+        }
+        cancel();
+        return false;
+    }
+
+    ~PendingPopout() { cancel(); }
+};
+
 int Tabs::run(string dir, Process &gui)
 {
     // Delegate desktop actions through the current lease, including mixed-access windows.
@@ -1110,11 +1164,34 @@ int Tabs::run(string dir, Process &gui)
         }
     }
     string event_target;
+    Fd notify;
+    auto expected = env("N2T_POPOUT_LAUNCH");
+    if (!expected.empty()) {
+        unsetenv("N2T_POPOUT_LAUNCH");
+        if (!desktop || tabs.empty() || current()["launch_id"] != expected)
+            throw runtime_error("pop-out session was replaced");
+        notify = Fd(3);
+        check(n2t_configure_fd(notify, false));
+    }
     bool writable = !read_only(index) && !has(gui.args, "--read-only");
+    Transport events(nullptr, n2t_transport_destroy);
+    auto connect_events = [&] {
+        events.reset(host.empty() ? n2t_transport_unix_connect(event_target.c_str())
+                                  : n2t_transport_ssh_spawn(host.c_str(), event_target.c_str()));
+    };
     if (desktop) {
         auto key = digest(window).substr(0, 16);
         event_target = host.empty() ? directory("manager") + "/" + key + "/n2t.sock"
                                     : remote_binary(host) + " _view " + key;
+        if (notify >= 0) {
+            // Reserve a single-tab checkpoint before SDL can trigger group restoration.
+            connect_events();
+            char response;
+            if (!events || n2t_transport_write(events.get(), "S", 1) != 1 ||
+                !readable(n2t_transport_get_fd(events.get()), 30000) ||
+                n2t_transport_read(events.get(), &response, 1) != 1 || response != 'S')
+                throw runtime_error("cannot open a single-tab window");
+        }
     }
     viewer_pid = gui.spawn();
     title_reader = Fd();
@@ -1126,10 +1203,10 @@ int Tabs::run(string dir, Process &gui)
         if (desktop) {
             // SDL keeps the output alive until we acknowledge by closing the socket.
             vector<pid_t> launched;
-            Transport events(nullptr, n2t_transport_destroy);
+            PendingPopout pending;
             uint32_t last_window_seq = 0;
-            char event[5];
-            string title, pending_title;
+            char event[5], last_ack = 'A';
+            string payload, pending_title;
             size_t offset = 0;
             bool acknowledging = false;
             // The display must own the first SSH session before we try a second one.
@@ -1141,20 +1218,20 @@ int Tabs::run(string dir, Process &gui)
             };
             while (!exited(viewer_pid)) {
                 if (ready && !events && !event_target.empty() && now() >= retry) {
-                    events.reset(host.empty() ? n2t_transport_unix_connect(event_target.c_str())
-                                              : n2t_transport_ssh_spawn(host.c_str(), event_target.c_str()));
+                    connect_events();
                     if (!events) {
                         if (!retry)
                             warn("cannot connect desktop window events");
                         retry_events();
                     }
                 }
-                pollfd io = acknowledging
+                pollfd io = acknowledging && pending.confirmation < 0
                     ? pollfd{n2t_transport_get_write_fd(events.get()), POLLOUT, 0}
                     : pollfd{n2t_transport_get_fd(events.get()), POLLIN, 0};
                 pollfd fds[] = {{parent, POLLIN, 0}, io,
-                                {pending_title.empty() ? -1 : title_writer.fd, POLLOUT, 0}};
-                int rc = poll(fds, 3, 200);
+                                {pending_title.empty() ? -1 : title_writer.fd, POLLOUT, 0},
+                                {pending.confirmation, POLLIN, 0}};
+                int rc = poll(fds, 4, 200);
                 if (rc < 0 && errno == EINTR)
                     continue;
                 check(rc);
@@ -1171,15 +1248,26 @@ int Tabs::run(string dir, Process &gui)
                     if (n >= 0 || (errno != EAGAIN && errno != EINTR))
                         pending_title.clear();
                 }
-                if (fds[1].revents) {
-                    auto data = (title.empty() ? event : title.data()) + offset;
-                    auto left = (title.empty() ? sizeof event : title.size()) - offset;
+                if (pending.confirmation >= 0) {
+                    if (pending.confirmed(fds[1].revents, fds[3].revents))
+                        event[0] = last_ack = 'A';
+                    if (fds[1].revents) {
+                        // The source closed its event stream, e.g. on plugin restart.
+                        events.reset();
+                        acknowledging = false;
+                        retry_events();
+                    }
+                } else if (fds[1].revents) {
+                    auto data = (payload.empty() ? event : payload.data()) + offset;
+                    auto left = (payload.empty() ? sizeof event : payload.size()) - offset;
                     auto n = acknowledging ? n2t_transport_write(events.get(), data, left)
                                            : n2t_transport_read(events.get(), data, left);
                     if (n == -EAGAIN || n == -EINTR)
                         continue;
-                    if (n <= 0 || (!acknowledging && event[0] != 'T' && !(writable && event[0] == 'W'))) {
-                        title.clear();
+                    if (n <= 0 || (!acknowledging && event[0] != 'T' && event[0] != 'R' &&
+                                   !(writable && (event[0] == 'W' || event[0] == 'P')))) {
+                        pending.cancel();
+                        payload.clear();
                         events.reset();
                         acknowledging = false;
                         offset = 0;
@@ -1191,7 +1279,7 @@ int Tabs::run(string dir, Process &gui)
                         continue;
                     offset = 0;
                     if (event[0] == 'T') {
-                        if (title.empty()) {
+                        if (payload.empty()) {
                             uint32_t len;
                             memcpy(&len, event + 1, sizeof len);
                             len = le32toh(len);
@@ -1199,37 +1287,71 @@ int Tabs::run(string dir, Process &gui)
                                 events.reset();
                                 retry_events();
                             } else
-                                title.resize(len);
+                                payload.resize(len);
                         } else {
-                            if (printable(title))
-                                pending_title = title + '\n';
-                            title.clear();
+                            if (printable(payload))
+                                pending_title = payload + '\n';
+                            payload.clear();
+                            // The destination publishes a title only after tabs has attached.
+                            if (notify >= 0) {
+                                if (send(notify, "A", 1, N2T_SEND_FLAGS) != 1)
+                                    throw runtime_error("pop-out was cancelled");
+                                notify = Fd();
+                            }
                         }
                         continue;
                     }
-                    acknowledging = !acknowledging;
-                    if (!acknowledging)
+                    bool popout = event[0] == 'P' || event[0] == 'R';
+                    if (popout && payload.empty()) {
+                        payload.resize(4 + 32);
                         continue;
+                    }
+                    acknowledging = !acknowledging;
+                    if (!acknowledging) {
+                        if (pending.pid) {
+                            launched.push_back(pending.pid);
+                            pending.pid = 0;
+                        }
+                        continue;
+                    }
                     backoff = 1;
-                    event[0] = 'A';
+                    bool spectator = event[0] == 'R';
+                    event[0] = last_ack;
                     uint32_t seq;
                     memcpy(&seq, event + 1, sizeof seq);
                     seq = le32toh(seq);
-                    if (seq <= last_window_seq)
+                    if (seq <= last_window_seq) {
+                        payload.clear();
                         continue;
+                    }
                     last_window_seq = seq;
+                    event[0] = last_ack = popout ? 'F' : 'A';
                     try {
-                        Process launch({binary, "term"});
+                        auto launch = popout ? popout_process(payload, spectator) : Process({binary, "term"});
+                        Fd report;
+                        if (popout) {
+                            int pair[2];
+                            check(n2t_socketpair(SOCK_STREAM, pair, false));
+                            pending.confirmation = Fd(pair[0]);
+                            report = Fd(pair[1]);
+                            launch.dup_fds.emplace_back(report, 3);
+                            pending.deadline = now() + 30;
+                        }
                         if (!effective_prefix().empty())
                             launch.args.insert(launch.args.end(), {"--prefix", effective_prefix()});
                         if (!host.empty())
                             launch.args.insert(launch.args.end(), {"--host", host});
                         launch.unset = {"N2T_TAB_SOCKET"};
                         launch.daemon = true;
-                        launched.push_back(launch.spawn());
+                        if (popout)
+                            pending.pid = launch.spawn();
+                        else
+                            launched.push_back(launch.spawn());
                     } catch (const exception &e) {
+                        pending.cancel();
                         warn(e.what());
                     }
+                    payload.clear();
                 }
                 launched.erase(std::remove_if(launched.begin(), launched.end(), [](pid_t pid) {
                     return waitpid(pid, nullptr, WNOHANG) == pid;

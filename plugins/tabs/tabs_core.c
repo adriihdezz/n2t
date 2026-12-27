@@ -6,10 +6,23 @@
 
 uint32_t tabs_strip_height(void)
 {
-    n2t_grid g = n2t_grid_env();
     int height = n2t_grid_dimension(getenv("N2T_TABS_HEIGHT"));
-    if (!height) height = TABS_HEIGHT;
-    return g.ch > height ? g.ch : height;
+    if (height)
+        return height < 12 ? 12 : height;
+    int ch = n2t_grid_env().ch;
+    return ch > TABS_HEIGHT ? ch : TABS_HEIGHT;
+}
+
+static n2t_grid strip_grid(int height)
+{
+    n2t_grid g = n2t_grid_env();
+    if (height < g.ch) {
+        /* Leave the two-pixel accent clear on either edge. */
+        int ch = height - 4;
+        int cw = ((uint32_t)g.cw * ch + g.ch / 2) / g.ch;
+        g = n2t_grid_make(cw ? cw : 1, ch);
+    }
+    return g;
 }
 
 bool tabs_same(tabs_id a, tabs_id b)
@@ -224,6 +237,41 @@ void tabs_transfer(tabs_state *s, size_t i, uint16_t group, size_t column)
     reconcile(s, previous);
 }
 
+bool tabs_begin_popout(tabs_state *s)
+{
+    size_t i = tabs_find(s, s->active);
+    if (s->prompt.session || s->popout.id.session || i >= tabs_window(s))
+        return false;
+    s->popout = s->rows[i].member;
+    return true;
+}
+
+bool tabs_finish_popout(tabs_state *s, bool launched, bool (*layout)(void),
+                        bool (*release)(tabs_row *, uint16_t, tabs_id))
+{
+    /* Focus can change while the new viewer starts. Only release the original lease. */
+    tabs_member pending = s->popout;
+    s->popout = (tabs_member){0};
+    size_t i = tabs_find(s, pending.id);
+    size_t n = tabs_window(s);
+    if (i >= n || memcmp(s->rows[i].member.lease, pending.lease, sizeof pending.lease))
+        return false;
+    if (!launched)
+        return true;
+    tabs_id active = s->active;
+    if (tabs_same(active, pending.id))
+        s->active = n == 1 ? (tabs_id){0} : s->rows[i + 1 < n ? i + 1 : i - 1].member.id;
+    /* Retire the visible stream before dropping its lease, even with queued frames. */
+    if (!layout() || !release(&s->rows[i], N2T_RELEASE_REASON_LOST, s->active)) {
+        s->active = active;
+        return false;
+    }
+    tabs_transfer(s, i, TABS_LOOSE, 0);
+    if (tabs_same(s->selected, pending.id))
+        s->selected = s->active;
+    return true;
+}
+
 /* Only a consumed confirmation authorizes a session change. */
 bool tabs_modal(tabs_state *s, size_t i, const char *cmd)
 {
@@ -372,7 +420,7 @@ tabs_ptr_result tabs_pointer(tabs_state *s, uint32_t width, const n2t_pointer_ev
         if (s) s->pressing = s->dragging = false;
         return TABS_PTR_NONE;
     }
-    strip_layout l = strip_slots(s, width, n2t_grid_env());
+    strip_layout l = strip_slots(s, width, strip_grid(tabs_strip_height()));
     if (l.first >= l.end || ev->action == N2T_POINTER_ACTION_LEAVE) {
         s->pressing = s->dragging = false;
         return TABS_PTR_NONE;
@@ -423,14 +471,20 @@ tabs_ptr_result tabs_pointer(tabs_state *s, uint32_t width, const n2t_pointer_ev
     return TABS_PTR_NONE;
 }
 
+static bool tabs_at_top(void)
+{
+    const char *position = getenv("N2T_TABS_POSITION");
+    return position && !strcmp(position, "top");
+}
+
 /* The viewer can have wider cells than the destination that laid out the strip. */
 int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *d)
 {
     if (s->prompt.session)
         return draw_prompt(s, width, height, d);
     n2t_draw_builder_reset(d);
-    n2t_grid g = n2t_grid_env();
     uint32_t sh = tabs_strip_height();
+    n2t_grid g = strip_grid(sh);
     int ty = sh > (uint32_t)g.ch ? (int)(sh - (uint32_t)g.ch) / 2 : 0;
     strip_layout l = strip_slots(s, width, g);
     n2t_theme theme = n2t_theme_env();
@@ -447,8 +501,9 @@ int tabs_draw(tabs_state *s, uint32_t width, uint32_t height, n2t_draw_builder *
         const tabs_row *row = &s->rows[i];
         int x = l.edge[i], w = l.edge[i + 1] - l.edge[i];
         if (i == active) {
+            int accent_y = tabs_at_top() && sh > 2 ? sh - 2 : 0;
             if (n2t_grid_fill(d, x, 0, w, sh, theme.tab_active) ||
-                n2t_grid_fill(d, x, 0, w, 2, theme.accent))
+                n2t_grid_fill(d, x, accent_y, w, 2, theme.accent))
                 return -1;
         } else {
             if (theme.tab_inactive != theme.tab_bg &&
@@ -509,8 +564,7 @@ int tabs_layout(const tabs_state *s, const n2t_desktop_event *e, uint32_t strip,
     *out = (n2t_desktop_set_layout){.expected_revision = e->revision, .stack.data = stack};
     uint32_t sh = tabs_strip_height();
     uint32_t h = e->height < sh ? e->height : sh;
-    const char *position = getenv("N2T_TABS_POSITION");
-    bool top = position && !strcmp(position, "top");
+    bool top = tabs_at_top();
     size_t active = tabs_find(s, s->active);
     for (int i = 0; i < 2; i++) {
         n2t_desktop_source r = root[i];

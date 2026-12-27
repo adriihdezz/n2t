@@ -172,6 +172,9 @@ struct Host {
         uint64_t output_view_id = 0, manager = 0, ui = 0, commands_ui = 0;
         uint32_t session_id = 0, bootstrap = 0;
         unsigned new_windows = 0;
+        bool popping_out = false;
+        string popout;
+        double popout_deadline = 0;
         uint32_t window_seq = 1;
         char ack[5]{};
         size_t sent = 0, received = 0;
@@ -198,37 +201,96 @@ struct Host {
         string last_title, pending_title;
         size_t title_sent = 0;
 
+        bool prepare_popout(const string &target)
+        {
+            std::istringstream input(target);
+            string uuid, mode, extra;
+            int64_t id;
+            if (!(input >> id >> uuid >> mode) || id <= 0 || id > UINT32_MAX || input >> extra ||
+                uuid.size() != 32 || uuid.find_first_not_of("0123456789abcdef") != string::npos ||
+                (mode != "ro" && (mode != "rw" || readonly)))
+                return false;
+            auto seq = htole32(window_seq);
+            auto session = htole32(static_cast<uint32_t>(id));
+            popout = mode == "ro" ? "R" : "P";
+            popout.append(reinterpret_cast<char *>(&seq), sizeof seq);
+            popout.append(reinterpret_cast<char *>(&session), sizeof session).append(uuid);
+            popout_deadline = now() + 35; // Allow the coordinator its 30-second startup timeout.
+            return true;
+        }
+
+        void finish_popout(bool attached)
+        {
+            if (io >= 0)
+                send_data(io, attached ? "popout.ok\n" : "popout.failed\n");
+            popout.clear();
+            popping_out = false;
+            ++window_seq;
+            sent = received = 0;
+        }
+
+        void drop_events()
+        {
+            events = Fd();
+            sent = received = 0;
+            // Only ordinary new-window requests can be replayed across reconnects.
+            if (!popout.empty())
+                finish_popout(false);
+        }
+
+        bool single_tab()
+        {
+            if (!bootstrap || output_view_id || checkpoint >= 0)
+                return false;
+            // A fresh checkpoint skips saved groups on the initial attach only.
+            checkpoint = Fd(check(n2t_tmpfd("n2t-tabs")));
+            return true;
+        }
+
+        void acknowledge()
+        {
+            received = 0;
+            auto seq = htole32(window_seq);
+            if ((ack[0] != 'A' && ack[0] != 'F') || memcmp(ack + 1, &seq, sizeof seq))
+                drop_events();
+            else if (!popout.empty())
+                finish_popout(ack[0] == 'A');
+            else {
+                --new_windows;
+                ++window_seq;
+                sent = 0;
+            }
+        }
+
         void step_events(const J &names)
         {
+            if (!popout.empty() && (events < 0 || now() >= popout_deadline))
+                drop_events();
             if (event_listener >= 0 && readable(event_listener)) {
+                drop_events();
                 events = Fd(check(n2t_accept(event_listener, false)));
-                sent = received = 0;
                 title_sent = 0;
                 last_title.clear();
                 pending_title.clear();
             }
             if (events < 0)
                 return;
-            // Keep the same sequence across reconnects until the coordinator acknowledges it.
-            auto seq = htole32(window_seq);
+            size_t event_size = popout.empty() ? 5 : popout.size();
             if (readable(events)) {
                 auto n = recv(events, ack + received, sizeof ack - received, MSG_DONTWAIT);
                 if (n < 0 && (errno == EAGAIN || errno == EINTR))
                     return;
-                if (n <= 0 || sent != sizeof ack) {
-                    events = Fd();
-                    sent = received = 0;
+                if (!received && !sent && n == 1 && ack[0] == 'S' && single_tab()) {
+                    send_data(events, "S");
+                    return;
+                }
+                if (n <= 0 || sent != event_size) {
+                    drop_events();
                     return;
                 }
                 received += n;
-                if (received == sizeof ack) {
-                    received = 0;
-                    if (ack[0] == 'A' && !memcmp(ack + 1, &seq, sizeof seq)) {
-                        --new_windows;
-                        ++window_seq;
-                        sent = 0;
-                    }
-                }
+                if (received == sizeof ack)
+                    acknowledge();
                 return;
             }
             // The checkpoint tracks focus, while the session watch tracks renames.
@@ -262,19 +324,19 @@ struct Host {
                         title_sent = 0;
                     }
                 } else if (!n || (errno != EAGAIN && errno != EINTR))
-                    events = Fd();
+                    drop_events();
                 return;
             }
-            char event[5] = {'W'};
-            if (new_windows && sent < sizeof event) {
-                memcpy(event + 1, &seq, sizeof seq);
-                auto n = send(events, event + sent, sizeof event - sent, MSG_DONTWAIT | N2T_SEND_FLAGS);
+            if ((!popout.empty() || (new_windows && !popping_out)) && sent < event_size) {
+                char window[5] = {'W'};
+                auto seq = htole32(window_seq);
+                memcpy(window + 1, &seq, sizeof seq);
+                auto event = popout.empty() ? window : popout.data();
+                auto n = send(events, event + sent, event_size - sent, MSG_DONTWAIT | N2T_SEND_FLAGS);
                 if (n > 0)
                     sent += n;
-                else if (!n || (errno != EAGAIN && errno != EINTR)) {
-                    events = Fd();
-                    sent = 0;
-                }
+                else if (!n || (errno != EAGAIN && errno != EINTR))
+                    drop_events();
             }
         }
     };
@@ -589,8 +651,14 @@ struct Host {
                     }
                     // Remember which saved tabs actually entered this window before a detach.
                     if (!w.initial_groups.empty() &&
-                        has({"desktop.detach", "desktop.tab.detach", "desktop.overview", "desktop.tree"}, cmd))
+                        has({"desktop.detach", "desktop.tab.detach", "desktop.tab.popout",
+                             "desktop.overview", "desktop.tree"}, cmd))
                         saved_groups(w.checkpoint, &w.restored);
+                    if (cmd == "desktop.tab.popout") {
+                        if (w.popping_out || w.new_windows || w.events < 0)
+                            return true;
+                        w.popping_out = true;
+                    }
                     if (cmd == "desktop.overview")
                         w.next_picker = "overview";
                     else if (cmd == "desktop.tree")
@@ -649,6 +717,10 @@ struct Host {
         w.overview = Window::Overview();
         w.io = Fd();
         w.status.clear();
+        if (w.popping_out) {
+            w.finish_popout(false);
+            w.events = Fd();
+        }
         // A picker can replace tabs after its first layout but before its ready reply.
         w.restoring = false;
         n2t_server_revoke(s, w.manager);
@@ -754,7 +826,7 @@ struct Host {
         }
         if (tabs) {
             p.vars["N2T_TABS_POSITION"] = cfg.get("tabs.position", "bottom").asString();
-            p.vars["N2T_TABS_HEIGHT"] = cfg.get("tabs.height", "32").asString();
+            p.vars["N2T_TABS_HEIGHT"] = cfg.get("tabs.height", "0").asString();
             p.vars["N2T_TABS_EXIT_ON_EMPTY"] = "1";
             if (w.restoring)
                 p.vars["N2T_TABS_RESTORING"] = "1";
@@ -952,6 +1024,13 @@ struct Host {
                 start_plugin(s, w);
                 n2t_server_desktop_handoff(s, w.output_view_id, w.session_id, w.manager);
                 break;
+            }
+            if (w.popping_out && w.popout.empty() && line.rfind("popout", 0) == 0) {
+                if (line == "popout.denied")
+                    w.popping_out = false;
+                else if (line.rfind("popout ", 0) || !w.prepare_popout(line.substr(7)))
+                    return false;
+                continue;
             }
             if (line == "ready" && w.new_tab) {
                 w.new_tab = false;

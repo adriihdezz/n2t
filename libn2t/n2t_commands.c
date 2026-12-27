@@ -298,7 +298,7 @@ static bool defaults(n2t_commands *r, const char *owner, const n2t_mapping *map)
     static const char *const local[] = {
         [CMD_HELP] = "help", [CMD_ALL] = "all", [CMD_RUNNING] = "running",
         [CMD_FOLDERS] = "folders", [CMD_TREE] = "tree", [CMD_OVERVIEW] = "overview",
-        [CMD_TERM] = "tab.new",
+        [CMD_TERM] = "tab.new", [CMD_POPOUT] = "tab.popout",
         [CMD_WINDOW] = "window.new", [CMD_NEXT] = "tab.next", [CMD_PREV] = "tab.prev",
         [CMD_PIN] = "persist", [CMD_STOP] = "stop", [CMD_DETACH] = "detach",
         [CMD_DETACH_TAB] = "detach", [CMD_SEARCH] = "search", [CMD_LEFT] = "left",

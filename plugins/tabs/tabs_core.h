@@ -33,6 +33,7 @@ typedef struct {
     tabs_row rows[TABS_MAX];
     size_t count;
     tabs_id active, selected, prompt;
+    tabs_member popout;
     n2t_ui popup;
     uint64_t prompt_frame;
     n2t_origin origin;
@@ -85,6 +86,9 @@ static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
 }
 
 bool tabs_same(tabs_id a, tabs_id b);
+bool tabs_begin_popout(tabs_state *s);
+bool tabs_finish_popout(tabs_state *s, bool launched, bool (*layout)(void),
+                        bool (*release)(tabs_row *, uint16_t, tabs_id));
 size_t tabs_find(const tabs_state *s, tabs_id id);
 size_t tabs_window(const tabs_state *s);
 bool tabs_snapshot(tabs_state *s, n2t_bytes rows);

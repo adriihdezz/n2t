@@ -21,10 +21,11 @@
 #include <unistd.h>
 
 #define check_strip(state, width, ...) \
-    verify_strip(state, width, 0x262522ff, n2t_theme_env().tab_fg, (const char *[]){__VA_ARGS__, NULL})
+    verify_strip(state, width, 0x262522ff, n2t_theme_env().tab_fg, 0, n2t_grid_env(), \
+                 (const char *[]){__VA_ARGS__, NULL})
 
 static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t badge_fg,
-                         const char **labels)
+                         int accent_y, n2t_grid grid, const char **labels)
 {
     n2t_draw_builder draw;
     n2t_bytes payload;
@@ -43,6 +44,7 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t bad
         if (c.header.opcode == N2T_DRAW_FILL_RECT) {
             n2t_draw_fill_rect r = c.body.fill_rect;
             assert(r.x >= 0 && r.x + r.w <= (unsigned)width);
+            assert(r.y >= 0 && r.y + r.h <= tabs_strip_height());
             if (r.color == 0x2c2a26ff && !r.y) {
                 assert(!r.x && !r.y && r.w == (unsigned)width && r.h == 1);
                 borders++;
@@ -50,7 +52,7 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t bad
                 active_x = r.x;
                 active_w = r.w;
             } else if (r.color == 0xdf91acff) {
-                assert(r.x == active_x && r.w == (unsigned)active_w && !r.y && r.h == 2);
+                assert(r.x == active_x && r.w == (unsigned)active_w && r.y == accent_y && r.h == 2);
                 accents++;
             } else if (r.color == 0x2c2a26ff) {
                 assert(r.w == 1);
@@ -63,7 +65,7 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t bad
                 assert(r.color == 0x161615ff && r.w == (unsigned)width);
             }
             if (r.color == N2T_ORIGIN_RO_COLOR) {
-                assert(r.x >= right && r.w == 4 * 15);
+                assert(r.x >= right && r.w == (unsigned)(4 * grid.cw));
                 markers++;
             }
         }
@@ -71,19 +73,20 @@ static void verify_strip(tabs_state *s, int width, uint32_t active, uint32_t bad
         assert(c.header.opcode != N2T_DRAW_TEXT_RUN);
         if (c.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
         char label[sizeof s->origin.label];
-        n2t_draw_text_run t = badge_run(&it, c.body.cell_grid_delta, n2t_grid_env(), label);
-        assert(it.depth == 1 && clip.x == t.x && clip.y == t.y && (int)clip.h == n2t_grid_env().ch);
+        n2t_draw_text_run t = badge_run(&it, c.body.cell_grid_delta, grid, label);
+        assert(it.depth == 1 && clip.x == t.x && clip.y == t.y && (int)clip.h == grid.ch);
+        assert(clip.y == (int)(tabs_strip_height() - clip.h) / 2);
         if (badge_end) {
             assert(clip.x == (width <= 136 ? 5 : 10));
             assert(2 * clip.x + (int)clip.w == badge_end && t.color == badge_fg);
-            assert((int)clip.w == n2t_utf8_width(t.text.data, t.text.len) * 15);
+            assert((int)clip.w == n2t_utf8_width(t.text.data, t.text.len) * grid.cw);
             badge_end = 0;
         }
         const char *expected = *labels++;
         assert(expected && t.text.len == strlen(expected));
         assert(!memcmp(t.text.data, expected, t.text.len));
         assert(t.x >= right);
-        right = t.x + n2t_utf8_width(t.text.data, t.text.len) * 15;
+        right = t.x + n2t_utf8_width(t.text.data, t.text.len) * grid.cw;
         assert(right <= width && right <= clip.x + (int)clip.w);
         if (!strcmp(expected, "◆")) assert(t.color == 0xa9b665ff);
         else if (!strcmp(expected, "[RO]")) assert(--markers == 0 && t.color == badge_fg);
@@ -113,11 +116,13 @@ static void verify_layout(const tabs_state *s)
                                .sources = {sources, n + m}};
     n2t_desktop_set_layout layout;
     assert(!tabs_layout(s, &event, 2, stack, &layout));
+    assert(layout.surface_id == (s->readonly ? 0u : 1u));
     n2t_desktop_placement app, strip;
     n = n2t_decode_desktop_placement(&app, stack, layout.stack.len);
     assert(n > 0 && app.surface_id == 1 && app.fit == 1);
     m = n2t_decode_desktop_placement(&strip, stack + n, layout.stack.len - n);
     assert(m > 0 && strip.surface_id == 2 && strip.fit == 0);
+    assert(strip.dst_h == tabs_strip_height() && app.dst_h == 800);
 
     n2t_surface canvas = {.width = 1200, .height = 800};
     n2t_desktop_layer layer;
@@ -182,12 +187,24 @@ static void unit(void)
     strcpy(s.rows[1].name, "abcdefghij界long");
     s.origin = n2t_origin_parse("unix://", false);
     assert(s.origin.color == 0x237A57FF);
+    assert(!setenv("N2T_TABS_POSITION", "bottom", 1));
     check_strip(&s, 900, "1 work", "2 abcdefghij界long", "◆", "3 work", "◆");
+    assert(!setenv("N2T_TABS_POSITION", "top", 1));
     assert(!setenv("N2T_THEME", "tab_active=4b5f9bff", 1));
-    verify_strip(&s, 900, 0x4b5f9bff, n2t_theme_env().tab_fg,
+    verify_strip(&s, 900, 0x4b5f9bff, n2t_theme_env().tab_fg, tabs_strip_height() - 2, n2t_grid_env(),
                  (const char *[]){"1 work", "2 abcdefghij界long", "◆", "3 work", "◆", NULL});
+    assert(!unsetenv("N2T_TABS_POSITION"));
     assert(!unsetenv("N2T_THEME"));
     s.origin.read_only = true;
+    assert(!setenv("N2T_TABS_HEIGHT", "24", 1) && tabs_strip_height() == 24);
+    verify_layout(&s);
+    verify_strip(&s, 900, 0x262522ff, n2t_theme_env().tab_fg, 0, n2t_grid_make(8, 20),
+                 (const char *[]){"LOCAL", "1 work", "[RO]", "2 abcdefghij界l", "[RO]", "◆",
+                                  "3 work", "[RO]", "◆", NULL});
+    assert(!setenv("N2T_TABS_HEIGHT", "1", 1) && tabs_strip_height() == 12);
+    assert(!setenv("N2T_TABS_HEIGHT", "48", 1) && tabs_strip_height() == 48);
+    assert(!setenv("N2T_TABS_HEIGHT", "0", 1) && tabs_strip_height() == 37);
+    assert(!unsetenv("N2T_TABS_HEIGHT") && tabs_strip_height() == 37);
     check_strip(&s, 900, "LOCAL", "1 work", "[RO]", "2 abcdefghij界l", "[RO]", "◆",
                 "3 work", "[RO]", "◆");
     s.origin = n2t_origin_parse("ssh://dev/command", false);
@@ -211,7 +228,7 @@ static void unit(void)
     check_strip(&s, 136, "TCP", "[RO]", "◆");
     s.origin = n2t_origin_parse("ssh://user@long.example.org", true);
     assert(!setenv("N2T_THEME", "base07=000000ff,tab_active=ffffffff", 1));
-    verify_strip(&s, 250, 0xffffffff, n2t_theme_gogh().tab_fg,
+    verify_strip(&s, 250, 0xffffffff, n2t_theme_gogh().tab_fg, 0, n2t_grid_env(),
                  (const char *[]){"SSH", "3 界", "[RO]", "◆", NULL});
     assert(!setenv("N2T_THEME", "tab_fg=fedcbaff", 1));
     check_strip(&s, 250, "SSH", "3 界", "[RO]", "◆");
@@ -603,11 +620,13 @@ static void tab_command(const char *op, tabs_id id, bool ok)
     cmd(line, ok);
 }
 
-static void shortcut(bool leader, const char *key)
+static void shortcut_reply(bool leader, const char *key, bool readonly, const char *reply)
 {
     n2t_commands *registry = n2t_commands_new("local", stderr);
     n2t_command_focus focus = {.app = leader ? "term" : NULL,
                                .component = leader ? NULL : "overview",
+                               .read_only = readonly,
+                               .private_ui = true,
                                .manageable = true,
                                .epoch = 1,
                                .session_id = 1,
@@ -625,8 +644,84 @@ static void shortcut(bool leader, const char *key)
     assert(n2t_chord_parse(key, &e.chord));
     n2t_command_result r = n2t_commands_event(registry, e);
     assert(r.route == N2T_CMD_INVOKE);
-    cmd(r.id, true);
+    if (reply) {
+        assert(dprintf(control, "%s\n", r.id) > 0);
+        expect(reply);
+    } else
+        assert(!strcmp(r.id, "desktop.tab.popout"));
     n2t_commands_free(registry);
+}
+
+static void shortcut(bool leader, const char *key)
+{
+    shortcut_reply(leader, key, false, "ok");
+}
+
+static void popout(tabs_id id, bool readonly)
+{
+    char line[64];
+    format_command(line, "popout", id);
+    strcat(line, readonly ? " ro" : " rw");
+    shortcut_reply(true, "Shift+o", readonly, line);
+}
+
+static tabs_state *popout_state;
+static unsigned layout_session;
+
+static bool popout_layout(void)
+{
+    assert(tabs_window(popout_state) == 3);
+    layout_session = popout_state->active.session;
+    assert(layout_session != 2);
+    verify_layout(popout_state);
+    return true;
+}
+
+static bool reject_layout(void)
+{
+    assert(popout_state->active.session == 3);
+    return false;
+}
+
+static bool release_popout(tabs_row *row, uint16_t reason, tabs_id active)
+{
+    assert(row->member.id.session == 2 && reason == N2T_RELEASE_REASON_LOST);
+    assert(layout_session && layout_session == active.session);
+    return true;
+}
+
+static void test_popout(void)
+{
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        bool ro = scenario == 1, switched = scenario == 2;
+        shortcut_reply(true, "Shift+o", ro, NULL);
+        tabs_state s = {.count = 3, .readonly = ro};
+        popout_state = &s;
+        layout_session = 0;
+        for (unsigned i = 0; i < 3; i++)
+            s.rows[i].member = (tabs_member){
+                .id = {i + 1, {i + 1}}, .lease = {i + 1},
+                .mode = ro ? N2T_VIEW_MODE_SPECTATOR : N2T_VIEW_MODE_WRITER};
+        s.active = s.selected = s.rows[1].member.id;
+        assert(tabs_begin_popout(&s) && !tabs_begin_popout(&s));
+        assert(tabs_same(s.popout.id, s.active) && s.popout.mode == s.rows[1].member.mode);
+        assert(tabs_finish_popout(&s, false, NULL, NULL));
+        assert(tabs_window(&s) == 3 && tabs_same(s.active, s.rows[1].member.id));
+        assert(!tabs_finish_popout(&s, true, NULL, NULL));
+        assert(tabs_begin_popout(&s));
+        s.rows[1].member.lease[0]++;
+        assert(!tabs_finish_popout(&s, true, NULL, NULL) && tabs_window(&s) == 3);
+        assert(tabs_begin_popout(&s));
+        assert(!tabs_finish_popout(&s, true, reject_layout, NULL));
+        assert(tabs_window(&s) == 3 && tabs_same(s.active, s.rows[1].member.id));
+        assert(tabs_begin_popout(&s));
+        if (switched)
+            assert(tabs_switch(&s, "1"));
+        assert(tabs_finish_popout(&s, true, popout_layout, release_popout));
+        assert(tabs_window(&s) == 2 && s.rows[0].member.id.session == 1 &&
+               s.rows[1].member.id.session == 3 && s.rows[2].member.group == TABS_LOOSE);
+        assert(s.active.session == (switched ? 1u : 3u) && tabs_same(s.active, s.selected));
+    }
 }
 
 /* A substitute manager uses the surviving lease without knowing the tab checkpoint. */
@@ -863,6 +958,17 @@ static void live(char *path, char *picker)
     next(admin, N2T_OP_SESSION_RESULT);
     cmd("desktop.rename dev", true);
     verify(b, "dev", false, 1, 1);
+    popout(b, false);
+    cmd("popout.failed", true);
+    cmd("popout.ok", false);
+    verify(b, "dev", false, 1, 1);
+    popout(b, false);
+    cmd("desktop.tab.1", true);
+    cmd("popout.ok", true);
+    cmd("desktop.tab.2", false);
+    verify(a, "work", true, 1, 1);
+    verify(b, "dev", false, 0, 0);
+    tab_command("open", b, true);
     shortcut(true, "r");
     n2t_desktop_scene rename_scene = wait_layer(output, true);
     cmd("modal.accept", true);
@@ -997,6 +1103,13 @@ static void live(char *path, char *picker)
     shortcut(false, "Shift+k");
     tab_command("spectate", c, true);
     verify(c, "guest", true, 1, 0);
+    popout(c, true);
+    cmd("popout.ok", true);
+    cmd("desktop.tab.3", false);
+    verify(c, "guest", true, 0, 0);
+    verify(a, "work", true, 1, 1);
+    verify(b, "test.foo", true, 1, 1);
+    tab_command("spectate", c, true);
     shortcut(true, "d");
     verify(c, "guest", true, 0, 0);
     verify(a, "work", true, 0, 0);
@@ -1106,6 +1219,13 @@ static void live(char *path, char *picker)
     cmd("desktop.tab.detach", false);
     cmd("desktop.detach", false);
     verify(a, "work", true, 1, 0);
+    popout(a, true);
+    cmd("popout.failed", true);
+    verify(a, "work", true, 1, 0);
+    popout(a, true);
+    cmd("popout.ok", true);
+    verify(a, "work", true, 0, 0);
+    tab_command("open", a, true);
     cmd("close", true);
     verify(a, "work", true, 0, 0);
     finish(false);
@@ -1134,6 +1254,10 @@ static void test_pointer_tabs(void)
     strcpy(s.rows[0].name, "work");
     strcpy(s.rows[1].name, "helium");
     strcpy(s.rows[2].name, "dev");
+    assert(!setenv("N2T_TABS_HEIGHT", "24", 1));
+    n2t_pointer_event compact = {.x = 144, .button = 1, .action = N2T_POINTER_ACTION_PRESS};
+    assert(!tabs_pointer(&s, 900, &compact) && s.pressing && tabs_same(s.drag_id, b));
+    assert(!unsetenv("N2T_TABS_HEIGHT"));
     n2t_pointer_event press_badge = {.x = 39, .button = 1, .action = N2T_POINTER_ACTION_PRESS};
     assert(!tabs_pointer(&s, 115, &press_badge) && !s.pressing);
     press_badge.x++;
@@ -1226,10 +1350,13 @@ int main(int argc, char **argv)
         return 0;
     }
     self = argv[0];
+    assert(!unsetenv("N2T_TABS_HEIGHT"));
     assert(!setenv("N2T_TERM_CELL_W", "15", 1) && !setenv("N2T_TERM_CELL_H", "37", 1));
     unit();
     test_pointer_tabs();
-    live(argc >= 2 ? argv[1] : "./n2t-tabs", argc == 3 ? argv[2] : NULL);
+    test_popout();
+    if (argc != 2 || strcmp(argv[1], "--unit"))
+        live(argc >= 2 ? argv[1] : "./n2t-tabs", argc == 3 ? argv[2] : NULL);
     puts("tabs plugin tests passed");
     return 0;
 }

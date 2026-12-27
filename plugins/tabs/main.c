@@ -429,8 +429,25 @@ static bool modal_command(const char *cmd)
            update(r, reply.session_result.row);
 }
 
+static void begin_popout(void)
+{
+    if (!tabs_begin_popout(&tabs)) {
+        puts("popout.denied");
+        return;
+    }
+    tabs_member popout = tabs.popout;
+    char uuid[33];
+    sodium_bin2hex(uuid, sizeof uuid, popout.id.launch, 16);
+    printf("popout %u %s %s\n", popout.id.session, uuid,
+           desktop.read_only || popout.mode == N2T_VIEW_MODE_SPECTATOR ? "ro" : "rw");
+}
+
+static bool update_layout(void);
+
 static bool command(char *cmd)
 {
+    if (!strcmp(cmd, "popout.ok") || !strcmp(cmd, "popout.failed"))
+        return tabs_finish_popout(&tabs, !strcmp(cmd, "popout.ok"), update_layout, release);
     char *arg = strchr(cmd, ' ');
     if (arg)
         *arg++ = 0;
@@ -520,10 +537,10 @@ static void create_strip(void)
     check(!n2t_draw_builder_init(&draw), "cannot initialize drawing");
 }
 
-static void update_layout(void)
+static bool update_layout(void)
 {
     if (!desktop.width || !desktop.height)
-        return;
+        return false;
     uint8_t stack[154];
     n2t_desktop_set_layout layout;
     check(!tabs_layout(&tabs, &desktop, strip, stack, &layout), "invalid sources");
@@ -531,7 +548,7 @@ static void update_layout(void)
         (!layout.stack.len || !memcmp(desktop.stack.data, stack, layout.stack.len)) &&
         desktop.placement_id == layout.placement_id && desktop.surface_id == layout.surface_id &&
         desktop.generation == layout.generation)
-        return;
+        return true;
     /* A layout conflict can leave the prompt waiting for its first full-size frame. */
     if (tabs.prompt.session && !tabs.prompt_frame)
         repaint = true;
@@ -539,6 +556,7 @@ static void update_layout(void)
     int rc = wait_for(n2t_client_desktop_set_layout(manager, &layout), N2T_OP_DESKTOP_RESULT);
     check(!rc || rc == N2T_MGMT_CODE_CONFLICT, "layout rejected");
     wait_for(0, N2T_OP_DESKTOP_EVENT);
+    return !rc;
 }
 
 static void sync_desktop(void)
@@ -712,6 +730,10 @@ int main(int argc, char **argv)
                 }
                 line[used] = 0;
                 used = 0;
+                if (!strcmp(line, "desktop.tab.popout")) {
+                    begin_popout();
+                    continue;
+                }
                 bool closing = !strcmp(line, "close");
                 bool ok = closing ? close_window() : command(line);
                 if (closing && ok) {

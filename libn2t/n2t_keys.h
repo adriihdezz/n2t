@@ -8,7 +8,8 @@ typedef enum {
     CMD_SEARCH, CMD_LEFT, CMD_DOWN, CMD_UP, CMD_RIGHT, CMD_FIRST, CMD_LAST,
     CMD_MOVE_LEFT, CMD_MOVE_DOWN, CMD_MOVE_UP, CMD_MOVE_RIGHT, CMD_RENAME,
     CMD_QUIT, CMD_FIT, CMD_RESET, CMD_IN, CMD_OUT, CMD_PAGE_UP, CMD_PAGE_DOWN,
-    CMD_CLEAR, CMD_RELOAD, CMD_PARENT, CMD_PASTE, CMD_ACCEPT, CMD_CANCEL, CMD_OVERVIEW
+    CMD_CLEAR, CMD_RELOAD, CMD_PARENT, CMD_PASTE, CMD_ACCEPT, CMD_CANCEL, CMD_OVERVIEW,
+    CMD_POPOUT
 } n2t_command;
 
 enum { MAP_WRITE = 1, MAP_APP = 2, MAP_TEXT = 4 };
@@ -50,6 +51,7 @@ static const n2t_mapping leader_keys[] = {
     BIND('r', CMD_RENAME, "Rename session", MAP_APP | MAP_WRITE),
     BIND('x', CMD_STOP, "Confirm stop for all viewers", MAP_APP | MAP_WRITE),
     BIND('D', CMD_DETACH_TAB, "Detach active tab", MAP_APP | MAP_WRITE),
+    BIND('O', CMD_POPOUT, "Open active tab in a new window", 0),
     BIND('d', CMD_DETACH, "Detach window", MAP_WRITE),
     {0}
 };
