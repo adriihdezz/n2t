@@ -103,6 +103,7 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 - [ ] **Text selection auto-scroll.** Scroll automatically when the user drags at or beyond the top or bottom of the viewport. Keep the original selection anchor and extend the selection through newly revealed text without restarting the drag.
 - [x] **Capabilities inspection.** Add `n2t capabilities` to report protocol/wire capabilities (such as `DRAW_ZSTD`, `SHM`, `COMPOSE` and `DESKTOP_OUTPUT`) and runtime graphics/video support (GPU/EGL/DMA-BUF link and H.264 encode/decode). Add `n2t capabilities check <host>` to compare what is available between client and remote host, and support `--json` output for scripting.
 - [ ] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
+- [ ] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
 
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
