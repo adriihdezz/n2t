@@ -1948,6 +1948,36 @@ static int draw_stats(n2t_gui_renderer *r, int w, int h, n2t_gui_stats *stats)
     return SDL_SetRenderClipRect(r->sdl, NULL) && ok ? 0 : -EIO;
 }
 
+static int draw_notice(n2t_gui_renderer *r, int w, int h, n2t_gui_notice *notice)
+{
+    int cw = r->grid.cw, ch = r->grid.ch, cols = w / cw - 2;
+    n2t_string rows[64];
+    int count = 0, width = 0;
+    const char *p = notice->text;
+    while (*p && cols >= 2 && count < (int)SDL_arraysize(rows)) {
+        size_t n = n2t_utf8_fit(p, strcspn(p, "\n"), cols);
+        int used = n2t_utf8_width(p, n);
+        rows[count++] = (n2t_string){p, n};
+        width = SDL_max(width, used);
+        p += n;
+        if (*p == '\n') ++p;
+    }
+    notice->shown = !*p && count * ch + 2 * cw <= h;
+    if (!notice->shown) {
+        rows[0] = (n2t_string){"Resize to view upload", 21};
+        count = 1;
+        width = rows[0].len;
+    }
+    int bw = (width + 2) * cw, bh = count * ch + 2 * cw;
+    SDL_Rect box = {SDL_max(0, (w - bw) / 2), SDL_max(0, (h - bh) / 2), bw, bh};
+    bool ok = fill(r->sdl, box, r->theme.status_bg);
+    for (int i = 0; ok && i < count; ++i) {
+        n2t_draw_text_run run = {.color = r->theme.status_fg, .text = rows[i]};
+        ok = text_run(r, run, box.x + cw, box.y + cw + i * ch, box);
+    }
+    return ok ? 0 : -EIO;
+}
+
 static int render_fitted(n2t_gui_renderer *r, uint32_t id, int w, int h)
 {
     if (!r || !id || w <= 0 || h <= 0) return -EINVAL;
@@ -1975,11 +2005,13 @@ int n2t_gui_renderer_present(n2t_gui_renderer *r, uint32_t id, int w, int h)
 }
 
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_stream, int w, int h,
-                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats)
+                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats,
+                            n2t_gui_notice *notice)
 {
     if (!r || !origin || w <= 0 || h <= 0) return -EINVAL;
     SDL_Renderer *out = r->sdl;
     r->retry_scaled = false;
+    if (notice) notice->shown = false;
     SDL_Rect content = n2t_gui_content(w, h, origin);
     if (content.h) {
         if (!SDL_SetRenderViewport(out, &content)) return -EIO;
@@ -1995,6 +2027,7 @@ int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_str
         if (!rc && !status && !r->has_content)
             rc = waiting(r, w, content.h, "Waiting for a frame...");
         if (!rc && stats && *stats->fps) rc = draw_stats(r, w, content.h, stats);
+        if (!rc && notice && *notice->text) rc = draw_notice(r, w, content.h, notice);
         if (!SDL_SetRenderViewport(out, NULL)) return -EIO;
         if (rc) return rc;
     }

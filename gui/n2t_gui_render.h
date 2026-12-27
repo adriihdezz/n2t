@@ -98,8 +98,14 @@ typedef struct {
     char path[32], source[32], decoder[32], renderer[32], device[64], peers[40];
 } n2t_gui_stats;
 
+typedef struct {
+    char text[1024];
+    bool shown;
+} n2t_gui_notice;
+
 /* Compose the viewer and its trusted strip. A zero root selects the desktop. */
 int n2t_gui_renderer_viewer(n2t_gui_renderer *r, uint32_t root, uint32_t ack_stream, int w, int h,
-                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats);
+                            const char *status, const n2t_origin *origin, n2t_gui_stats *stats,
+                            n2t_gui_notice *notice);
 
 #endif

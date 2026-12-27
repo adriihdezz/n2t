@@ -259,6 +259,8 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
     &(n2t_client_info){.max_payload_len = payload_limit, .caps = viewer_caps})
 #define SDL_GetKeyboardFocus() keyboard_focus
 #define SDL_HasClipboardText() has_text
+#define SDL_HasClipboardData(type) (!strcmp(type, "image/png"))
+#define SDL_GetClipboardData(type, size) (*(size) = 8, SDL_strdup("\211PNG\r\n\032\n"))
 #define SDL_GetClipboardText() (host_text ? SDL_strdup(host_text) : NULL)
 #define SDL_Delay record_delay
 #define SDL_GetWindowFlags(w) (minimized ? SDL_WINDOW_MINIMIZED : SDL_GetWindowFlags(w))
@@ -279,6 +281,8 @@ static void viewer_trace(const char *event, uint32_t stream, uint64_t sequence, 
 #undef SDL_GetKeyboardFocus
 #undef n2t_client_get_info
 #undef SDL_HasClipboardText
+#undef SDL_GetClipboardData
+#undef SDL_HasClipboardData
 #undef SDL_GetClipboardText
 #undef SDL_SetClipboardText
 #undef n2t_client_desktop_input
@@ -1346,6 +1350,33 @@ static void test_viewer_wait(app *a, n2t_client *peer)
     CHECK(delays == 1 && waits == 2 && n2t_client_want_write(a->client));
 }
 
+static void test_desktop_ready(app a)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    a.close_fd = pair[0];
+    a.cfg.connect_uri = "ssh://dev";
+    a.origin = n2t_origin_parse(a.cfg.connect_uri, false);
+    viewer_caps = N2T_CAP_DESKTOP_OUTPUT;
+    output_override = -1;
+    CHECK(request_target(&a) == -EIO);
+    char signal;
+    CHECK(recv(pair[1], &signal, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    output_override = 1;
+    output_w = 640;
+    output_h = 480;
+    /* The socket pair has no handshake, so the resize request fails too. */
+    CHECK(request_target(&a) == -ENOTSUP);
+    CHECK(recv(pair[1], &signal, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    output_h = N2T_GUI_ORIGIN_HEIGHT;
+    CHECK(!request_target(&a));
+    CHECK(recv(pair[1], &signal, 1, MSG_DONTWAIT) == 1 && signal == 'R');
+    output_override = viewer_caps = 0;
+    close(pair[0]);
+    close(pair[1]);
+}
+
 static void test_transport_recovery(app *a)
 {
     a->desktop = true;
@@ -1680,6 +1711,190 @@ static void test_margin_stops(app a, n2t_client *peer)
     CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
 }
 
+static void upload_key(app *a, SDL_Keycode key, SDL_Scancode scan)
+{
+    SDL_Event e = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = key, .scancode = scan}};
+    CHECK(SDL_AppEvent(a, &e) == SDL_APP_CONTINUE);
+    if (key == SDLK_Y || key == SDLK_N) {
+        SDL_Event text = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = key == SDLK_Y ? "y" : "n"}};
+        CHECK(SDL_AppEvent(a, &text) == SDL_APP_CONTINUE);
+    }
+    e.type = SDL_EVENT_KEY_UP;
+    CHECK(SDL_AppEvent(a, &e) == SDL_APP_CONTINUE);
+}
+
+static void wait_upload(app *a)
+{
+    Uint64 until = SDL_GetTicks() + 3000;
+    while (a->upload.data && SDL_GetTicks() < until) {
+        poll_upload(a);
+        SDL_Delay(1);
+    }
+    CHECK(!a->upload.data);
+}
+
+static void check_paste(app *a, n2t_client *peer, uint32_t usage, uint16_t mods, const char *expected)
+{
+    CHECK(!n2t_client_flush(a->client, 0));
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_KEY_EVENT);
+    n2t_key_event key;
+    CHECK(n2t_decode_key_event(&key, data.data, data.len) == (int)data.len);
+    CHECK(key.hid_usage == usage && key.modifiers == mods && key.action == N2T_KEY_ACTION_PRESS);
+    data = receive_event(peer, ROOT, N2T_OP_TEXT_INPUT);
+    n2t_text_input text;
+    CHECK(n2t_decode_text_input(&text, data.data, data.len) == (int)data.len);
+    CHECK(text.text.len == strlen(expected) && !memcmp(text.text.data, expected, text.text.len));
+    data = receive_event(peer, ROOT, N2T_OP_KEY_EVENT);
+    CHECK(n2t_decode_key_event(&key, data.data, data.len) == (int)data.len);
+    CHECK(key.hid_usage == usage && key.action == N2T_KEY_ACTION_RELEASE);
+}
+
+static void test_upload(app a, n2t_client *peer)
+{
+    char quoted[300];
+    CHECK(shell_quote(quoted, sizeof quoted, "a b'c$HOME`id`\nx"));
+    CHECK(!strcmp(quoted, "'a b'\\''c$HOME`id`\nx'"));
+    CHECK(shell_quote(quoted, 3, "") && !strcmp(quoted, "''"));
+    CHECK(!shell_quote(quoted, 6, "'"));
+
+    gui_upload bad = {.deadline = SDL_GetTicks() + 3000};
+    n2t_transport *remote_end;
+    CHECK(!n2t_transport_socketpair(&bad.ssh, &remote_end));
+    const char forged[] = "/tmp/n2t.abc;$(id)z\n";
+    CHECK(n2t_transport_write(remote_end, forged, sizeof forged - 1) == sizeof bad.directory);
+    CHECK(upload_step(&bad) == -EPROTO);
+    upload_close(&bad);
+    n2t_transport_destroy(remote_end);
+
+    char dir[] = "/tmp/n2t-upload-XXXXXX", path[128], ssh[128];
+    CHECK(mkdtemp(dir));
+    /* Only the stand-in is on PATH. Execute the exact remote command locally. */
+    snprintf(ssh, sizeof ssh, "%s/ssh", dir);
+    FILE *f = fopen(ssh, "w");
+    CHECK(f && fputs("#!/bin/sh\n"
+                     "while [ $# -gt 3 ]; do shift; done\n"
+                     "[ \"$1\" = -- ] && [ \"$2\" = me@dev ] || exit 1\n"
+                     "PATH=/usr/bin:/bin exec /bin/sh -c \"$3\"\n", f) >= 0);
+    CHECK(!fclose(f) && !chmod(ssh, 0700));
+    char *saved = strdup(getenv("PATH") ? getenv("PATH") : "");
+    CHECK(saved && !setenv("PATH", dir, 1));
+
+    snprintf(path, sizeof path, "%s/-a b'$(id)`ls`;\n.png", dir);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && !ftruncate(fd, UPLOAD_MAX + 1));
+    SDL_Event drop = {.drop = {.type = SDL_EVENT_DROP_FILE, .data = path}};
+    keyboard_focus = a.window;
+    CHECK(SDL_AppEvent(&a, &drop) == SDL_APP_CONTINUE && !*a.notice.text);
+    a.clipboard = (n2t_gui_clipboard){0};
+    a.cfg.connect_uri = "ssh://me@dev/n2t bridge";
+    a.origin = n2t_origin_parse(a.cfg.connect_uri, true);
+    CHECK(SDL_AppEvent(&a, &drop) == SDL_APP_CONTINUE && !*a.notice.text);
+    a.origin.read_only = false;
+    CHECK(SDL_AppEvent(&a, &drop) == SDL_APP_CONTINUE && !a.upload.data);
+    CHECK(strstr(a.notice.text, "25 MiB") && !a.upload.ssh);
+    a.desktop = a.desktop_has_layers = true;
+    a.desktop_focused = false;
+    CHECK(!ftruncate(fd, UPLOAD_MAX));
+    CHECK(SDL_AppEvent(&a, &drop) == SDL_APP_CONTINUE && a.upload.size == UPLOAD_MAX);
+    CHECK(!strcmp(a.upload.name, "1--a_b___id__ls___.png"));
+    CHECK(!present_size(&a, 640, 300, 0) && a.notice.shown);
+    upload_key(&a, SDLK_RETURN, SDL_SCANCODE_RETURN);
+    CHECK(a.upload.data && !a.upload.ssh);
+    upload_key(&a, SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+    a.desktop = a.desktop_has_layers = false;
+    CHECK(!a.upload.data && !a.upload.ssh);
+
+    host_text = NULL;
+    has_text = false;
+    SDL_Event paste = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_V,
+                               .mod = SDL_KMOD_CTRL | SDL_KMOD_SHIFT}};
+    SDL_Event update = {.clipboard = {.type = SDL_EVENT_CLIPBOARD_UPDATE}};
+    CHECK(SDL_AppEvent(&a, &update) == SDL_APP_CONTINUE && !a.upload.data);
+    CHECK(SDL_AppEvent(&a, &paste) == SDL_APP_CONTINUE && a.upload.data);
+    CHECK(strstr(a.notice.text, "clipboard.png") && strstr(a.notice.text, "8 bytes"));
+    SDL_Event cancel = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_N, .scancode = SDL_SCANCODE_N}};
+    SDL_Event text = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = "n"}};
+    CHECK(SDL_AppEvent(&a, &cancel) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(&a, &text) == SDL_APP_CONTINUE);
+    CHECK(!a.upload.data && !a.upload.ssh);
+    CHECK(!upload_event(&a, &text));
+    /* A second key can be typed before the cancel key is released. */
+    SDL_Event next = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_A, .scancode = SDL_SCANCODE_A}};
+    CHECK(SDL_AppEvent(&a, &next) == SDL_APP_CONTINUE);
+    text.text.text = "a";
+    CHECK(SDL_AppEvent(&a, &text) == SDL_APP_CONTINUE);
+    next.type = cancel.type = SDL_EVENT_KEY_UP;
+    CHECK(SDL_AppEvent(&a, &next) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(&a, &cancel) == SDL_APP_CONTINUE);
+    check_paste(&a, peer, SDL_SCANCODE_A, 0, "a");
+    host_text = "copied";
+    has_text = true;
+
+    static const char contents[] = "ab\0cd\n";
+    CHECK(!ftruncate(fd, 0) && write(fd, contents, sizeof contents) == sizeof contents);
+    CHECK(SDL_AppEvent(&a, &paste) == SDL_APP_CONTINUE);
+    SDL_Event release = paste;
+    release.type = SDL_EVENT_KEY_UP;
+    CHECK(SDL_AppEvent(&a, &release) == SDL_APP_CONTINUE);
+    check_paste(&a, peer, SDL_SCANCODE_V, N2T_MOD_CTRL | N2T_MOD_SHIFT, host_text);
+    CHECK(SDL_AppEvent(&a, &drop) == SDL_APP_CONTINUE && a.upload.data);
+    CHECK(strstr(a.notice.text, "SSH me@dev?") && !strstr(a.notice.text, "bridge"));
+    CHECK(strstr(a.notice.text, "-a b'$(id)") && strstr(a.notice.text, "7 bytes"));
+    CHECK(!ftruncate(fd, 0) && !close(fd) && !unlink(path));
+    CHECK(!present_size(&a, 32, 32, 0) && !a.notice.shown);
+    upload_key(&a, SDLK_RETURN, SDL_SCANCODE_RETURN);
+    CHECK(a.upload.data && !a.upload.ssh);
+    CHECK(!present_size(&a, 640, 300, 0) && a.notice.shown);
+    upload_key(&a, SDLK_Y, SDL_SCANCODE_Y);
+    CHECK(a.upload.ssh && a.upload.deadline);
+    wait_upload(&a);
+    CHECK(!*a.notice.text);
+    struct stat st;
+    CHECK(!stat(a.upload.directory, &st) && (st.st_mode & 0777) == 0700);
+    char remote[288], buf[16];
+    snprintf(remote, sizeof remote, "%s/%s", a.upload.directory, a.upload.name);
+    fd = open(remote, O_RDONLY);
+    CHECK(fd >= 0 && read(fd, buf, sizeof buf) == sizeof contents && !close(fd));
+    CHECK(!memcmp(buf, contents, sizeof contents));
+    snprintf(quoted, sizeof quoted, "'%s'", remote);
+    check_paste(&a, peer, SDL_SCANCODE_PASTE, 0, quoted);
+    CHECK(!n2t_client_step(peer, 0));
+
+    CHECK(SDL_AppEvent(&a, &paste) == SDL_APP_CONTINUE);
+    CHECK(SDL_AppEvent(&a, &release) == SDL_APP_CONTINUE);
+    check_paste(&a, peer, SDL_SCANCODE_V, N2T_MOD_CTRL | N2T_MOD_SHIFT, host_text);
+    host_text = NULL;
+    has_text = false;
+    CHECK(SDL_AppEvent(&a, &paste) == SDL_APP_CONTINUE && a.upload.data);
+    CHECK(!present_size(&a, 640, 300, 0) && a.notice.shown);
+    upload_key(&a, SDLK_RETURN, SDL_SCANCODE_RETURN);
+    wait_upload(&a);
+    CHECK(!*a.notice.text);
+    snprintf(quoted, sizeof quoted, "'%s/%s'", a.upload.directory, a.upload.name);
+    check_paste(&a, peer, SDL_SCANCODE_PASTE, 0, quoted);
+
+    /* Later uploads share the directory but must never type into a new tab. */
+    CHECK(SDL_AppEvent(&a, &paste) == SDL_APP_CONTINUE && a.upload.data);
+    CHECK(!present_size(&a, 640, 300, 0) && a.notice.shown);
+    upload_key(&a, SDLK_RETURN, SDL_SCANCODE_RETURN);
+    CHECK(a.upload.deadline);
+    invalidate_target(&a);
+    wait_upload(&a);
+    CHECK(strstr(a.notice.text, "target changed"));
+    CHECK(!n2t_client_flush(a.client, 0) && !n2t_client_step(peer, 0));
+    CHECK(!stat(remote, &st) && st.st_size == sizeof contents);
+    snprintf(remote, sizeof remote, "%s/%s", a.upload.directory, a.upload.name);
+    CHECK(!stat(remote, &st) && st.st_size == 8);
+    host_text = "copied";
+    has_text = true;
+    upload_close(&a.upload);
+    CHECK(stat(a.upload.directory, &st) && errno == ENOENT);
+    CHECK(!setenv("PATH", saved, 1));
+    free(saved);
+    CHECK(!unlink(ssh) && !rmdir(dir));
+    keyboard_focus = NULL;
+}
+
 static void test_callbacks(void)
 {
     n2t_transport *viewer, *server;
@@ -1701,6 +1916,7 @@ static void test_callbacks(void)
     CHECK(a->renderer);
     a->window = SDL_CreateWindow("n2t", 32, 32, SDL_WINDOW_HIDDEN);
     CHECK(a->window);
+    test_desktop_ready(*a);
 #if SDL_VERSION_ATLEAST(3, 4, 0)
     test_scroll_wire(*a, peer);
 #endif
@@ -1735,6 +1951,7 @@ static void test_callbacks(void)
     CHECK(n2t_layout_get(map.levels.data) == SDL_GetKeyFromScancode(SDL_SCANCODE_A, 0, false));
     viewer_caps = 0;
     keyboard_focus = NULL;
+    test_upload(*a, peer);
     test_clipboard_wire(a, peer);
     /* Closing the writer early makes recv report ECONNRESET on macOS. */
     int title_pair[2];
@@ -1785,7 +2002,7 @@ static void check_picture_path(n2t_gui_renderer *r, const char *path)
 {
     n2t_gui_stats stats = {.fps = "FPS"};
     n2t_origin origin = {0};
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats, NULL));
     CHECK(!strcmp(stats.path, path) && !*stats.decoder);
 }
 
@@ -2007,7 +2224,7 @@ static void test_gpu_recovery(n2t_gui_renderer *r, SDL_Renderer *out)
 static void expect_waiting(n2t_gui_renderer *r, SDL_Renderer *out, const n2t_origin *origin,
                            SDL_Surface *waiting)
 {
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, origin, NULL, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     for (int y = 0; y < HEIGHT; ++y)
@@ -2025,7 +2242,7 @@ static void test_empty_draw_list(n2t_gui_renderer *r, SDL_Renderer *out)
     submit(r, ROOT, &b);
     submit(r, ROOT, &b); /* An explicit empty list clears the previous drawing. */
     n2t_draw_builder_free(&b);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     for (int y = 0; y < HEIGHT; ++y)
@@ -2038,7 +2255,7 @@ static void test_empty_draw_list(n2t_gui_renderer *r, SDL_Renderer *out)
 static void test_first_upload(n2t_gui_renderer *r, SDL_Renderer *out)
 {
     n2t_origin origin = n2t_origin_parse("unix:///test", false);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, "Waiting for a frame...", &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, "Waiting for a frame...", &origin, NULL, NULL));
     SDL_Surface *waiting = SDL_RenderReadPixels(out, NULL);
     CHECK(waiting);
     CHECK(!n2t_gui_renderer_configure(r, ROOT, WIDTH, HEIGHT));
@@ -2061,7 +2278,7 @@ static void test_first_upload(n2t_gui_renderer *r, SDL_Renderer *out)
     SDL_DestroySurface(waiting);
 
     CHECK(n2t_gui_renderer_retry_uploads(r));
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, 2, 0, 0x102030ff);
@@ -2623,7 +2840,7 @@ static void test_desktop(SDL_Renderer *out)
     /* A ready child must remain visible while its parent has no frame. */
     CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){N2T_GOGH_BASE09}));
     submit(r, FRONT, &b);
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &(n2t_origin){0}, NULL, NULL));
     SDL_Surface *child_only = SDL_RenderReadPixels(out, NULL);
     CHECK(child_only);
     expect_pixel(child_only, 19, 19, N2T_GOGH_BASE09);
@@ -2681,7 +2898,7 @@ static void test_desktop(SDL_Renderer *out)
     for (size_t i = 0; i < SDL_arraysize(viewer_cases); ++i) {
         n2t_origin origin = n2t_origin_parse(viewer_cases[i].uri, viewer_cases[i].read_only);
         int top = viewer_cases[i].top;
-        CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
+        CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &origin, NULL, NULL));
         s = SDL_RenderReadPixels(out, NULL);
         CHECK(s);
         for (int y = 0; y < top; ++y)
@@ -2696,14 +2913,14 @@ static void test_desktop(SDL_Renderer *out)
     n2t_theme custom = n2t_gui_theme(n2t_theme_gogh(), "readonly_badge=345678ff");
     CHECK(!n2t_gui_renderer_reload_look(r, NULL, 16, &custom));
     n2t_origin readonly = n2t_origin_parse("unix://", true);
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &readonly, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, NULL, &readonly, NULL, NULL));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, WIDTH - 1, 0, 0x345678ff);
     SDL_DestroySurface(s);
 
     n2t_origin origin = n2t_origin_parse("ssh://dev", false);
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, NULL, NULL));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     expect_pixel(s, WIDTH - 1, 0, origin.color);
@@ -2761,7 +2978,7 @@ static void test_viewer_text(SDL_Renderer *out)
     CHECK(!n2t_gui_renderer_commit_frame(r, ROOT));
     SDL_Surface *reference = snapshot(r, out);
 
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, NULL));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, NULL, NULL));
     SDL_Surface *s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
     int step = ch + ch / 2;
@@ -2771,7 +2988,7 @@ static void test_viewer_text(SDL_Renderer *out)
             expect_pixel(s, (WIDTH - 13 * cw) / 2 + i, y + j, pixel(reference, i, 5 * ch + j));
     SDL_DestroySurface(s);
 
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, WIDTH, HEIGHT, "Connecting...", &origin, &stats, NULL));
     CHECK(!SDL_RenderClipEnabled(out) && !SDL_RenderViewportSet(out));
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
@@ -2782,10 +2999,10 @@ static void test_viewer_text(SDL_Renderer *out)
             expect_pixel(s, x + i, top + 2 * pad + j, pixel(reference, i, j));
     SDL_DestroySurface(s);
 
-    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, ROOT, 0, WIDTH, HEIGHT, NULL, &origin, &stats, NULL));
     CHECK(!strcmp(stats.path, "Draw list") && !*stats.decoder);
     /* A narrow viewport clips the panel and keeps the trusted strip visible. */
-    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats));
+    CHECK(!n2t_gui_renderer_viewer(r, 0, 0, 4 * cw, top + 2 * ch, "Connecting...", &origin, &stats, NULL));
     CHECK(!*stats.path && !*stats.source && !*stats.decoder);
     s = SDL_RenderReadPixels(out, NULL);
     CHECK(s);
@@ -3382,7 +3599,7 @@ static void test_video(SDL_Renderer *gpu)
             a.root = ROOT;
             CHECK(!present(&a));
             n2t_gui_stats stats = {.fps = "FPS"};
-            CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+            CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats, NULL));
             CHECK(!*stats.path && !*stats.decoder);
             SDL_Surface *frame = snapshot(a.renderer, a.sdl);
             CHECK((pixel(frame, WIDTH / 2, HEIGHT / 2) >> 24) < 245);
@@ -3417,7 +3634,7 @@ static void test_video(SDL_Renderer *gpu)
         } else expect_pixel(target, WIDTH / 2, HEIGHT / 2 + N2T_GUI_ORIGIN_HEIGHT,
                             i == 2 ? 0x00ffffff : 0xffffffff);
         n2t_gui_stats stats = {.fps = "FPS"};
-        CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats));
+        CHECK(!n2t_gui_renderer_viewer(a.renderer, ROOT, 0, WIDTH, HEIGHT, NULL, &a.origin, &stats, NULL));
         CHECK(!strcmp(stats.source, "Src   160x96"));
         if (i == 2) CHECK(!strcmp(stats.path, "Raster tiles") && !*stats.decoder);
         else {

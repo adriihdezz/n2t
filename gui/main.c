@@ -28,7 +28,9 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 #include "n2t_fd_internal.h"
+#include "n2t_gui_upload.h"
 #include "n2t_log.h"
 #include "../tools/cli/native/desktop_title.h"
 #include <unistd.h>
@@ -56,7 +58,10 @@ typedef struct {
     bool stats_key;
     n2t_gui_config cfg;
     n2t_origin origin;
+    n2t_gui_notice notice;
 #ifndef __EMSCRIPTEN__
+    gui_upload upload;
+    Uint64 notice_until;
     int close_fd;
     bool connecting;
     pthread_t worker;
@@ -164,6 +169,7 @@ static int update_stats(app *a, Uint64 now, Uint64 received)
 static int present_size(app *a, int w, int h, uint32_t ack_stream)
 {
     a->dirty = false;
+    a->notice.shown = false;
     if (w <= 0 || h <= 0 || (SDL_GetWindowFlags(a->window) & SDL_WINDOW_MINIMIZED)) {
         a->stats.pending = false;
         return 0;
@@ -179,7 +185,7 @@ static int present_size(app *a, int w, int h, uint32_t ack_stream)
             snprintf(s->text.peers, sizeof s->text.peers, "Listed clients %u", a->sessions[a->next - 1].clients);
     }
     int rc = n2t_gui_renderer_viewer(a->renderer, a->root, ack_stream, w, h, status, &a->origin,
-                                     s->enabled ? &s->text : NULL);
+                                     s->enabled ? &s->text : NULL, &a->notice);
 #ifdef __linux__
     if (!rc && a->exact_stream && !status && h > n2t_gui_origin_height(&a->origin))
         n2t_video_trace("exact", a->exact_stream, a->exact_sequence, 0, NULL);
@@ -292,8 +298,6 @@ static int request_target(app *a)
 #ifndef __EMSCRIPTEN__
         a->deadline = 0;
         a->stable = SDL_GetTicks() + 2000;
-        if (a->close_fd >= 0 && !SDL_strncmp(a->cfg.connect_uri, "ssh://", 6))
-            send(a->close_fd, "R", 1, N2T_SEND_FLAGS);
 #endif
         int w, h;
         if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
@@ -303,7 +307,12 @@ static int request_target(app *a)
         int rc = desktop_event(a, &size);
         bool focused = (SDL_GetWindowFlags(a->window) & SDL_WINDOW_INPUT_FOCUS) != 0;
         n2t_gui_mapped_event focus = {.opcode = N2T_OP_FOCUS_EVENT, .focus = {focused}};
-        return rc ? rc : desktop_event(a, &focus);
+        if (!rc) rc = desktop_event(a, &focus);
+#ifndef __EMSCRIPTEN__
+        if (!rc && a->close_fd >= 0 && !SDL_strncmp(a->cfg.connect_uri, "ssh://", 6))
+            send(a->close_fd, "R", 1, N2T_SEND_FLAGS);
+#endif
+        return rc;
     }
     if (a->cfg.surface_id && !a->cfg.session_name) {
         a->detached = false;
@@ -359,6 +368,27 @@ static void invalidate_clipboard(app *a)
     ++a->clipboard.generation;
     SDL_free(a->clipboard.pushed);
     a->clipboard.pushed = NULL;
+}
+
+#ifndef __EMSCRIPTEN__
+static void upload_status(app *a, const char *status)
+{
+    SDL_free(a->upload.data);
+    a->upload.data = NULL;
+    a->upload.deadline = 0;
+    SDL_strlcpy(a->notice.text, status, sizeof a->notice.text);
+    a->notice_until = *status ? SDL_GetTicks() + 4000 : 0;
+    a->dirty = true;
+}
+#endif
+
+static void invalidate_target(app *a)
+{
+    invalidate_clipboard(a);
+#ifndef __EMSCRIPTEN__
+    if (a->upload.deadline) a->upload.target_lost = true;
+    else if (a->upload.data) upload_status(a, "");
+#endif
 }
 
 static void clear_gestures(app *a)
@@ -446,7 +476,7 @@ static int leave(app *a)
     a->exact_stream = 0;
 #endif
     int rc = a->session ? n2t_client_session_detach(a->client, a->session) : 0;
-    invalidate_clipboard(a);
+    invalidate_target(a);
     a->clipboard.host_changed = false;
     n2t_gui_renderer_reset(a->renderer);
     a->pending_move = false;
@@ -513,7 +543,7 @@ static int configure(app *a, uint32_t id, n2t_surface_configure m)
     a->dirty = true;
     if (id != a->root && (a->root || (a->cfg.surface_id && id != a->cfg.surface_id))) return 0;
     bool first = !a->root;
-    if (first) invalidate_clipboard(a);
+    if (first) invalidate_target(a);
     a->root = id;
     a->geometry = m;
     return first && writable(a) ? sync_viewer(a) : 0;
@@ -629,7 +659,9 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
             if (a->input_epoch != m.input_epoch) {
                 /* A focus-on-press may still need the matching button release. */
                 clear_gestures(a);
-                invalidate_clipboard(a);
+                /* The first focus after a drop can itself advance the epoch. */
+                if (!a->desktop_focused && a->focus_pending) invalidate_clipboard(a);
+                else invalidate_target(a);
                 if (a->clipboard_bound) a->clipboard.host_changed = false;
                 a->pending_move = false;
                 if (a->input_epoch) SDL_ClearComposition(a->window);
@@ -708,7 +740,7 @@ static int dispatch(app *a, n2t_header h, const uint8_t *p, size_t len, int *fd)
         if (id == a->session) {
             bool read_only = a->cfg.read_only || m.read_only;
             if (a->origin.read_only == read_only) return 0;
-            invalidate_clipboard(a);
+            invalidate_target(a);
             a->origin.read_only = read_only;
             a->dirty = true;
             if (writable(a)) return sync_viewer(a);
@@ -1058,9 +1090,181 @@ static int sync_clipboard(app *a)
     return rc;
 }
 
+#ifndef __EMSCRIPTEN__
+static bool upload_target(app *a)
+{
+    return a->ready && a->client && !a->origin.read_only &&
+           !strncmp(a->origin.label, "SSH ", 4) &&
+           (a->desktop ? a->desktop_has_layers : writable(a));
+}
+
+static void offer_upload(app *a, const char *name, void *data, size_t size)
+{
+    gui_upload *u = &a->upload;
+    u->data = data;
+    if (size > UPLOAD_MAX || !data) {
+        upload_status(a, size > UPLOAD_MAX ? "File exceeds the 25 MiB upload limit" :
+                                            "Cannot read file or clipboard image");
+        return;
+    }
+    u->size = size;
+    u->target_lost = false;
+    upload_name(u, name);
+    char display[256];
+    SDL_utf8strlcpy(display, name, sizeof display);
+    for (char *p = display; *p; ++p)
+        if ((unsigned char)*p < 32 || *p == 127) *p = '_';
+    snprintf(a->notice.text, sizeof a->notice.text,
+             "Upload to %s?\nFile: %s\n%zu bytes\nEnter/y: upload   Esc/n: cancel",
+             a->origin.label, display, size);
+    a->notice.shown = false;
+    a->notice_until = 0;
+    a->dirty = true;
+}
+
+static void drop_file(app *a, const char *path)
+{
+    if (!path || a->upload.data || !upload_target(a)) return;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        if (fd >= 0) close(fd);
+        upload_status(a, "Drop a readable regular file");
+        return;
+    }
+    /* Snapshot the file once so confirmation covers exactly these bytes. */
+    Uint8 *data = NULL;
+    if (st.st_size <= UPLOAD_MAX) {
+        data = SDL_malloc(st.st_size + 1);
+        for (off_t pos = 0; data && pos < st.st_size;) {
+            ssize_t n = read(fd, data + pos, st.st_size - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                SDL_free(data);
+                data = NULL;
+                break;
+            }
+            pos += n;
+        }
+    }
+    close(fd);
+    const char *base = strrchr(path, '/');
+    offer_upload(a, base ? base + 1 : path, data, st.st_size);
+}
+
+static void paste_image(app *a, uint64_t gesture)
+{
+    static const char *const types[][2] = {
+        {"image/png", "clipboard.png"}, {"image/jpeg", "clipboard.jpg"},
+        {"image/webp", "clipboard.webp"}, {"image/gif", "clipboard.gif"},
+        {"image/bmp", "clipboard.bmp"}
+    };
+    if (a->upload.data || !upload_target(a) || gesture != a->clipboard.generation ||
+        SDL_HasClipboardText()) return;
+    for (size_t i = 0; i < SDL_arraysize(types); ++i) {
+        if (!SDL_HasClipboardData(types[i][0])) continue;
+        size_t size = 0;
+        void *data = SDL_GetClipboardData(types[i][0], &size);
+        if (gesture == a->clipboard.generation && SDL_GetKeyboardFocus() == a->window &&
+            !a->upload.data && upload_target(a))
+            offer_upload(a, types[i][1], data, size);
+        else SDL_free(data);
+        return;
+    }
+}
+
+static bool same_upload_target(app *a)
+{
+    return !a->upload.target_lost && upload_target(a) && (!a->desktop || a->desktop_focused) &&
+           SDL_GetKeyboardFocus() == a->window;
+}
+
+static bool upload_event(app *a, const SDL_Event *event)
+{
+    gui_upload *u = &a->upload;
+    bool asking = u->data && !u->deadline;
+    if (event->type == SDL_EVENT_DROP_FILE) {
+        drop_file(a, event->drop.data);
+        return true;
+    }
+    if (event->type == SDL_EVENT_TEXT_EDITING) return asking;
+    if (event->type == SDL_EVENT_TEXT_INPUT) {
+        const char *text = event->text.text;
+        SDL_Keycode key = u->pending_text;
+        u->pending_text = SDLK_UNKNOWN;
+        return asking || (key && text && *text && !text[1] &&
+                          (SDL_Keycode)SDL_tolower((unsigned char)*text) == key);
+    }
+    if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+        (event->type == SDL_EVENT_KEY_UP && u->consumed && event->key.scancode == u->consumed)) {
+        u->consumed = SDL_SCANCODE_UNKNOWN;
+        u->pending_text = SDLK_UNKNOWN;
+        return event->type == SDL_EVENT_KEY_UP;
+    }
+    if (event->type != SDL_EVENT_KEY_DOWN) return false;
+    u->pending_text = SDLK_UNKNOWN;
+    if (u->consumed && event->key.scancode == u->consumed && event->key.repeat) {
+        u->pending_text = SDL_tolower(event->key.key);
+        return true;
+    }
+    if (!asking) return false;
+    SDL_Keycode key = n2t_gui_stop_key(event->key);
+    bool cancel = key == SDLK_ESCAPE || key == SDLK_N;
+    bool accept = key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_Y;
+    if (!cancel && !accept) return true;
+    u->consumed = event->key.scancode;
+    u->pending_text = key;
+    if (cancel) upload_status(a, "");
+    else if (a->notice.shown && same_upload_target(a)) {
+        if (upload_start(u, a->origin.label + 4)) {
+            strcpy(a->notice.text, "Uploading...");
+            a->dirty = true;
+        } else {
+            upload_close(u);
+            upload_status(a, "SSH upload failed");
+        }
+    }
+    return true;
+}
+
+static void poll_upload(app *a)
+{
+    gui_upload *u = &a->upload;
+    if (a->notice_until && SDL_GetTicks() >= a->notice_until) upload_status(a, "");
+    if (!u->deadline) return;
+    int rc = upload_step(u);
+    if (!rc) return;
+    if (rc < 0) {
+        upload_close(u);
+        upload_status(a, "SSH upload failed");
+        return;
+    }
+    char path[sizeof u->directory + sizeof u->name], quoted[sizeof path + 2];
+    snprintf(path, sizeof path, "%s/%s", u->directory, u->name);
+    if (!same_upload_target(a) || !shell_quote(quoted, sizeof quoted, path)) {
+        upload_status(a, "Uploaded, but the input target changed");
+        return;
+    }
+    /* A fresh Paste key distinguishes this commit from a duplicate clipboard commit. */
+    n2t_gui_mapped_event key = {.opcode = N2T_OP_KEY_EVENT,
+                                .key = {SDL_SCANCODE_PASTE, 0, N2T_KEY_ACTION_PRESS}};
+    n2t_gui_mapped_event text = {.opcode = N2T_OP_TEXT_INPUT, .text = {{quoted, strlen(quoted)}}};
+    rc = send_event(a, &key);
+    if (!rc) {
+        rc = send_event(a, &text);
+        key.key.action = N2T_KEY_ACTION_RELEASE;
+        if (send_event(a, &key)) rc = -EIO;
+    }
+    upload_status(a, rc ? "Cannot insert uploaded path" : "");
+}
+#endif
+
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
 {
     app *a = appstate;
+#ifndef __EMSCRIPTEN__
+    if (upload_event(a, event)) return SDL_APP_CONTINUE;
+#endif
     if (event->type == SDL_EVENT_KEYMAP_CHANGED && a->ready && SDL_GetKeyboardFocus() == a->window) {
         int rc = sync_keymap(a);
         return rc ? failure("keymap", rc) : SDL_APP_CONTINUE;
@@ -1100,7 +1304,10 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         !n2t_gui_translate_event(event, density, a->wayland ? &a->pinch_scale : NULL, &e))
         return SDL_APP_CONTINUE;
     if (e.quit) return SDL_APP_SUCCESS;
-    if (e.opcode == N2T_OP_FOCUS_EVENT) invalidate_clipboard(a);
+    if (e.opcode == N2T_OP_FOCUS_EVENT) {
+        if (e.focus.focused) invalidate_clipboard(a);
+        else invalidate_target(a);
+    }
     if (e.opcode == N2T_OP_RESIZE_EVENT) {
         a->dirty = true;
         e.resize.height -= SDL_min(e.resize.height, (uint32_t)n2t_gui_origin_height(&a->origin));
@@ -1161,6 +1368,9 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event)
         uint64_t gesture = ++a->clipboard.generation;
         uint32_t limit = n2t_client_get_info(a->client)->max_payload_len;
         char *text = SDL_GetClipboardText();
+#ifndef __EMSCRIPTEN__
+        if (!text || !*text) paste_image(a, gesture);
+#endif
         n2t_gui_mapped_event commit;
         if (n2t_gui_take_paste(&a->clipboard, gesture, text, limit, a->desktop, &commit) &&
             SDL_GetKeyboardFocus() == a->window) {
@@ -1280,7 +1490,7 @@ static int connect_viewer(app *a)
  * are reused. */
 static void reset_viewer(app *a)
 {
-    invalidate_clipboard(a);
+    invalidate_target(a);
     a->clipboard.outstanding = 0;
     a->clipboard.host_changed = false;
     cancel_handshake(a);
@@ -1439,14 +1649,14 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         a->gpu = false;
     }
 #endif
-    int rc = connect_viewer(a);
-    if (rc) return failure("connection setup", rc);
-    a->live_path = getenv("N2T_LIVE_CONFIG");
-    a->hide_mouse = n2t_gui_hide_mouse(getenv("N2T_TERM_HIDE_MOUSE"));
 #endif
     a->renderer = n2t_gui_renderer_create(a->sdl, path, size, &cfg->theme);
     if (!a->renderer) return failure("renderer", 0);
 #ifndef __EMSCRIPTEN__
+    int rc = connect_viewer(a);
+    if (rc) return failure("connection setup", rc);
+    a->live_path = getenv("N2T_LIVE_CONFIG");
+    a->hide_mouse = n2t_gui_hide_mouse(getenv("N2T_TERM_HIDE_MOUSE"));
     /* Managed writers also wait for the tab manager to assign keyboard focus. */
     if (flags & SDL_WINDOW_HIDDEN) a->show_by = SDL_GetTicks() + (a->desktop ? 2000 : 1000);
 #endif
@@ -1596,6 +1806,9 @@ SDL_AppResult SDL_AppIterate(void *appstate)
             a->stats.pending = a->stats.enabled;
         }
     }
+#ifndef __EMSCRIPTEN__
+    poll_upload(a);
+#endif
     if (a->stats.enabled && (rc = update_stats(a, SDL_GetTicksNS(), n2t_client_received_bytes(c))))
         return transport_error(a, "ping", rc);
     rc = n2t_client_flush(c, 0);
@@ -1633,6 +1846,8 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
     app *a = appstate;
     if (!a) return;
 #ifndef __EMSCRIPTEN__
+    upload_close(&a->upload);
+    SDL_free(a->upload.data);
     if (n2t_desktop_title_fd >= 0) {
         close(n2t_desktop_title_fd);
         n2t_desktop_title_fd = -1;
