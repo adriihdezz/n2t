@@ -37,9 +37,13 @@ bool n2t_gui_canvas_event(n2t_gui_mapped_event *e, SDL_Rect rect, int canvas_w, 
     float u = *x - rect.x, v = *y - rect.y;
     e->outside_canvas = u < 0 || u >= rect.w || v < 0 || v >= rect.h;
     if (e->outside_canvas) {
-        /* End a drag even if the button came up over a margin. */
-        if (wheel || (e->pointer.action != N2T_POINTER_ACTION_RELEASE &&
-                      e->pointer.action != N2T_POINTER_ACTION_LEAVE)) return false;
+        if (wheel) return false;
+        /* Only the selection owner can interpret a leave as continued dragging. */
+        if (e->left_drag) {
+            e->pointer.action = N2T_POINTER_ACTION_LEAVE;
+            e->pointer.button = 0;
+        } else if (e->pointer.action != N2T_POINTER_ACTION_RELEASE &&
+                   e->pointer.action != N2T_POINTER_ACTION_LEAVE) return false;
     }
     *x = SDL_clamp((double)u * canvas_w / rect.w, 0, nextafterf(canvas_w, 0));
     *y = SDL_clamp((double)v * canvas_h / rect.h, 0, nextafterf(canvas_h, 0));

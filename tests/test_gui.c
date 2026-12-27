@@ -1516,6 +1516,11 @@ static void test_desktop_stops(app a, n2t_client *peer)
     n2t_gui_mapped_event press = {.opcode = N2T_OP_POINTER_EVENT,
         .pointer = {.action = N2T_POINTER_ACTION_PRESS, .button = 1, .x = 5, .y = 9}};
     CHECK(!send_event(&a, &press) && a.pressed);
+    /* Board strokes and image pans must still receive a leave while pressed. */
+    desktop_leaves = 0;
+    n2t_gui_mapped_event leave = {.opcode = N2T_OP_POINTER_EVENT,
+        .pointer = {.action = N2T_POINTER_ACTION_LEAVE, .x = 5, .y = -1}};
+    CHECK(!send_event(&a, &leave) && desktop_leaves == 1 && a.pressed && !a.hovering);
     n2t_gui_mapped_event motion = {.opcode = N2T_OP_SCROLL_EVENT, .scroll_x = 7, .scroll_y = 10,
                                    .scroll = {1, 0, N2T_SCROLL_FINGER}};
     CHECK(!send_event(&a, &motion) && desktop_scrolls == 1);
@@ -1555,6 +1560,37 @@ static void test_desktop_stops(app a, n2t_client *peer)
     keyboard_focus = NULL;
     SDL_DestroyRenderer(a.sdl);
     SDL_DestroySurface(target);
+}
+
+static void test_drag_edges(app a, n2t_client *peer)
+{
+    a.root = ROOT;
+    a.geometry.width = 16;
+    a.geometry.height = N2T_GUI_ORIGIN_HEIGHT;
+    n2t_gui_mapped_event event = {.opcode = N2T_OP_POINTER_EVENT};
+    const n2t_pointer_event events[] = {
+        {.x = 13, .y = 2, .button = SDL_BUTTON_LEFT, .action = N2T_POINTER_ACTION_PRESS},
+        {.x = 13, .y = -3, .action = N2T_POINTER_ACTION_LEAVE},
+        {.x = 13, .y = 100, .button = SDL_BUTTON_LEFT, .action = N2T_POINTER_ACTION_MOVE},
+        {.x = 2, .y = 2, .button = SDL_BUTTON_LEFT, .action = N2T_POINTER_ACTION_MOVE},
+        {.x = 13, .y = 2, .button = SDL_BUTTON_LEFT, .action = N2T_POINTER_ACTION_RELEASE},
+        {.x = 13, .y = -3, .action = N2T_POINTER_ACTION_MOVE},
+    };
+    for (size_t i = 0; i < SDL_arraysize(events); i++) {
+        event.pointer = events[i];
+        CHECK(!send_event(&a, &event));
+        CHECK(!n2t_client_flush(a.client, 0));
+        n2t_bytes data = receive_event(peer, ROOT, N2T_OP_POINTER_EVENT);
+        n2t_pointer_event p;
+        CHECK(n2t_decode_pointer_event(&p, data.data, data.len) == (int)data.len);
+        if (i >= 1 && i <= 3) {
+            CHECK(!a.hovering && a.pressed && p.action == N2T_POINTER_ACTION_LEAVE && !p.button);
+            if (i == 3) CHECK(p.x == 0 && p.y == 2);
+            else CHECK(p.x == 5 && p.y == (i == 1 ? 0 : nextafterf(a.geometry.height, 0)));
+        } else if (i == 5) {
+            CHECK(!a.hovering && !a.pressed && p.action == N2T_POINTER_ACTION_LEAVE);
+        } else CHECK(p.action == events[i].action);
+    }
 }
 
 static void test_margin_stops(app a, n2t_client *peer)
@@ -1638,6 +1674,7 @@ static void test_callbacks(void)
     test_scroll_wire(*a, peer);
 #endif
     test_desktop_stops(*a, peer);
+    test_drag_edges(*a, peer);
     test_margin_stops(*a, peer);
     /* A focus removal can leave just the tab strip at epoch 3. */
     a->desktop = a->desktop_has_layers = true;

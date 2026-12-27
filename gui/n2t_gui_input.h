@@ -13,7 +13,7 @@
 
 typedef struct n2t_gui_mapped_event {
     uint16_t opcode; /* Zero for local signals. */
-    bool quit, clipboard_sync, paste, outside_canvas;
+    bool quit, clipboard_sync, paste, outside_canvas, left_drag;
     union {
         n2t_clipboard_set clipboard;
         n2t_key_event key;

@@ -1360,8 +1360,14 @@ int main(int argc, char **argv)
     drain_app(&a);
     assert(a.size.width == 1000 && a.size.height == 600);
     assert(a.pointer.x == 900 && a.pointer.y == 550);
+    INPUT((&x), POINTER_EVENT, pointer_event, 900, -20, 0, N2T_POINTER_ACTION_LEAVE, 0);
+    output(&x);
+    drain_app(&a);
+    assert(a.pointer.action == N2T_POINTER_ACTION_LEAVE && a.pointer.x == 900 && !a.pointer.y);
     INPUT((&x), POINTER_EVENT, pointer_event, 900, 550, 1, N2T_POINTER_ACTION_RELEASE, 0);
     output(&x);
+    drain_app(&a);
+    assert(a.pointer.action == N2T_POINTER_ACTION_RELEASE && a.pointer.button == 1);
     x.manager = bind_manager(51, 1, false, 0);
     manager(&x);
     assert(x.focus == a.root && x.generation[b.root]);

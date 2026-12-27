@@ -895,6 +895,9 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
         int w, h;
         if (!SDL_GetRenderOutputSize(a->sdl, &w, &h)) return -EIO;
         SDL_Rect content = n2t_gui_content(w, h, &a->origin);
+        e->left_drag = !wheel && (a->pressed & SDL_BUTTON_LMASK) &&
+                       (e->pointer.action == N2T_POINTER_ACTION_MOVE ||
+                        e->pointer.action == N2T_POINTER_ACTION_LEAVE);
         if (!wheel && e->pointer.action == N2T_POINTER_ACTION_RELEASE &&
             e->pointer.button && SDL_RectEmpty(&content)) {
             e->pointer.x = a->pointer.x;
@@ -935,10 +938,9 @@ static int send_event(app *a, n2t_gui_mapped_event *e)
                 a->pressed &= ~mask;
         }
         if (e->pointer.action == N2T_POINTER_ACTION_LEAVE) clear_hover(a);
-        else {
-            a->hovering = true;
+        else a->hovering = true;
+        if (a->hovering || e->left_drag)
             a->pointer = (SDL_FPoint){e->pointer.x, e->pointer.y};
-        }
         int rc = a->desktop ? desktop_event(a, e) : n2t_client_send_pointer(c, id, &e->pointer);
         if (!rc && !a->desktop) submitted(a, e);
         if (rc || !a->hovering || !e->outside_canvas || a->pressed) return rc;
