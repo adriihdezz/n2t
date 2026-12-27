@@ -264,6 +264,14 @@ static int run(app *a)
             }
             if (h.target_id == a->surface && (rc = dispatch(a, h.opcode, p, n))) return rc;
         }
+        int64_t now = now_ms();
+        /* Drain queued releases before repeating, including across batch boundaries. */
+        if (!a->done && !closed && received < N2T_TERM_INPUT_BATCH &&
+            !n2t_term_input_paused(a->term)) {
+            rc = n2t_term_repeat(a->term, now);
+            if (rc) return rc;
+            a->frame.dirty |= n2t_term_needs_redraw(a->term);
+        }
         /* When the PTY falls behind, leave incoming frames in the client
          * or transport. Keep sending output without stepping the reader. */
         bool paused = n2t_term_input_paused(a->term);
@@ -272,7 +280,6 @@ static int run(app *a)
             if (rc && rc != -EAGAIN) return rc;
         }
         bool retry = !paused && received == N2T_TERM_INPUT_BATCH;
-        int64_t now = now_ms();
         if (next_check >= 0 && now >= next_check) {
             n2t_live_config cfg;
             if (n2t_live_read(path, &last, &cfg)) {
@@ -333,6 +340,8 @@ static int run(app *a)
         if (fds[3].fd < 0 && (wake < 0 || wake > now + 100)) wake = now + 100;
         int64_t drag = n2t_term_drag_deadline(a->term);
         if (drag && (wake < 0 || drag < wake)) wake = drag;
+        int64_t repeat = n2t_term_repeat_deadline(a->term);
+        if (!paused && !closed && repeat && (wake < 0 || repeat < wake)) wake = repeat;
         int64_t blink = a->frame.blink_deadline;
         if (!a->frame.dirty && blink && (wake < 0 || blink < wake)) wake = blink;
         int64_t sync_deadline = a->frame.sync_deadline;

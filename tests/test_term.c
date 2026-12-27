@@ -201,6 +201,13 @@ static void send_key(n2t_term *t, unsigned hid, unsigned mods, unsigned action)
     assert(!n2t_term_handle_key(t, &key));
 }
 
+static void repeat_once(n2t_term *t)
+{
+    int64_t due = n2t_term_repeat_deadline(t);
+    assert(due && !n2t_term_repeat(t, due - 1) && n2t_term_repeat_deadline(t) == due);
+    assert(!n2t_term_repeat(t, due) && n2t_term_repeat_deadline(t) == due + 40);
+}
+
 static void streaming_selection(bool manual)
 {
     n2t_term *t = start_selection("stty -echo; printf '\\033[24;1Hkeep'; read line; "
@@ -1104,7 +1111,8 @@ static void scroll_test(void)
     const unsigned keys[] = {0x70052, 0x52, 0x51, 0x4b, 0x4a, 0x4e, 0x4d, 0x4a};
     const char *tops[] = {"36", "35", "36", "12", "00", "24", "37", "00"};
     for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
-        send_key(t, keys[i], N2T_MODIFIER_SHIFT, i == 1 ? N2T_KEY_ACTION_REPEAT : N2T_KEY_ACTION_PRESS);
+        if (i == 1) repeat_once(t);
+        else send_key(t, keys[i], N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
         assert(n2t_term_needs_redraw(t));
         render_frame(t, &s);
         assert(!strncmp(s.rows[0], tops[i], 2));
@@ -1275,12 +1283,68 @@ static void scroll_report_test(void)
     n2t_term_destroy(t);
 }
 
+static void repeat_test(void)
+{
+    n2t_term *t = start("stty raw -echo; printf READY; "
+                        "want=$(printf '\\177\\177\\177aaa\\033[A\\033[3~\\033[3~éé雪界\\177'); "
+                        "IFS= read -r got; [ \"$got\" = \"$want\" ] && printf MATCH");
+    screen s = {0};
+    until(t, &s, "READY");
+    const unsigned keys[] = {0x2a, 4};
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned id = keys[i];
+        int64_t before = now_ms();
+        EVENT(KEY_EVENT, key_event, id, 0, N2T_KEY_ACTION_PRESS);
+        int64_t after = now_ms();
+        if (id == 4) {
+            assert(!n2t_term_repeat_deadline(t));
+            TEXT("a");
+        }
+        int64_t due = n2t_term_repeat_deadline(t);
+        assert(due >= before + 400 && due <= after + 400);
+        EVENT(KEY_EVENT, key_event, id, 0, N2T_KEY_ACTION_REPEAT);
+        if (id == 4) TEXT("a");
+        assert(n2t_term_repeat_deadline(t) == due);
+        repeat_once(t);
+        repeat_once(t);
+        EVENT(KEY_EVENT, key_event, 0x70000 | id, 0, N2T_KEY_ACTION_RELEASE);
+        assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, due + 80));
+    }
+
+    EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_PRESS);
+    EVENT(KEY_EVENT, key_event, 0x4c, 0, N2T_KEY_ACTION_PRESS);
+    EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_RELEASE);
+    repeat_once(t);
+    EVENT(KEY_EVENT, key_event, 0xe1, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
+    assert(!n2t_term_repeat_deadline(t));
+    SOURCE(1, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 8, 0, N2T_KEY_ACTION_PRESS);
+    SOURCE(1, 1, N2T_OP_TEXT_INPUT);
+    TEXT("é");
+    SOURCE(2, 1, N2T_OP_KEY_EVENT);
+    EVENT(KEY_EVENT, key_event, 8, 0, N2T_KEY_ACTION_RELEASE);
+    repeat_once(t);
+    SOURCE(1, 1, 0);
+    assert(!n2t_term_repeat_deadline(t));
+    EVENT(KEY_EVENT, key_event, 4, 0, N2T_KEY_ACTION_PRESS);
+    EVENT(TEXT_EDITING, text_editing, {"x", 1}, 0, 1);
+    TEXT("雪界");
+    assert(!n2t_term_repeat_deadline(t));
+    EVENT(KEY_EVENT, key_event, 0x2a, 0, N2T_KEY_ACTION_PRESS);
+    assert(n2t_term_repeat_deadline(t) && !n2t_term_handle_focus(t, false));
+    assert(!n2t_term_repeat_deadline(t) && !n2t_term_repeat(t, INT64_MAX));
+    TEXT("\n");
+    until(t, &s, NULL);
+    assert(contains(&s, "MATCH"));
+    n2t_term_destroy(t);
+}
+
 static void keyboard_test(void)
 {
     /* Neovim enables Kitty disambiguation and event reporting. SDL sends
      * physical keys separately from layout/IME commits, including repeats. */
     n2t_term *t = start("export LC_ALL=C; stty raw -echo; printf '\\033[>3uREADY'; "
-                        "want=$(printf '\\033[1;1:1A\\033[1;2:2A\\033[1;2:3A"
+                        "want=$(printf '\\033[1;1:1A\\033[1;1:2A\\033[1;2:3A"
                         ":q!aa\\033[113;1:3ué雪界\\033[99;5u"
                         "\\033[99;5:2u\\033[99;5:3u\\033[97;1:3u\\r'); "
                         "got=$(head -c ${#want}); "
@@ -1338,6 +1402,7 @@ static void keyboard_test(void)
     EVENT(KEY_EVENT, key_event, 0x52, 0, N2T_KEY_ACTION_RELEASE);
     SOURCE(2, 1, N2T_OP_KEY_EVENT);
     EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_REPEAT);
+    repeat_once(t);
     SOURCE(2, 1, N2T_OP_KEY_EVENT);
     EVENT(KEY_EVENT, key_event, 0x52, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_RELEASE);
     send_key(t, 0x33, N2T_MODIFIER_SHIFT, N2T_KEY_ACTION_PRESS);
@@ -1350,6 +1415,7 @@ static void keyboard_test(void)
     assert(!n2t_term_handle_text(t, "a", 1));
     send_key(t, 0x14, 0, N2T_KEY_ACTION_REPEAT);
     assert(!n2t_term_handle_text(t, "a", 1));
+    repeat_once(t);
     send_key(t, 0x14, 0, N2T_KEY_ACTION_RELEASE);
     send_key(t, 0x34, 0, N2T_KEY_ACTION_PRESS); /* dead key */
     send_key(t, 0x08, 0, N2T_KEY_ACTION_PRESS);
@@ -1358,6 +1424,7 @@ static void keyboard_test(void)
     /* A sender can include the keyboard page in the HID usage. */
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_PRESS);
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_REPEAT);
+    repeat_once(t);
     send_key(t, 0x70006, N2T_MODIFIER_CTRL, N2T_KEY_ACTION_RELEASE);
     /* Replace blocked slots, then cycle through all typing slots. */
     for (unsigned i = 1; i <= 129; i++) {
@@ -2283,6 +2350,7 @@ int main(int argc, char **argv)
     scroll_report_test();
     capture_test();
     interrupt_test();
+    repeat_test();
     keyboard_test();
     mode_test();
     paste_gesture_test();

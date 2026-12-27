@@ -4,6 +4,7 @@
 #include "n2t_grid.h"
 #include "n2t_io_internal.h"
 #include "n2t_paste.h"
+#include "n2t_utf8.h"
 #include "vt_selection.h"
 #include "vt_render.h"
 #include <ghostty/vt.h>
@@ -27,7 +28,17 @@ struct viewer_input {
     uint64_t epoch;
     uint32_t viewer;
     enum { TYPING, PASTE_PENDING, PASTE_BLOCKED, CANCELLED } state;
-    bool composing, awaiting_text;
+    bool composing, awaiting_text, skip_repeat_text;
+};
+
+struct key_repeat {
+    int64_t deadline;
+    n2t_input_source source;
+    n2t_key_event key;
+    bool waiting;
+    /* shortcut: one layout grapheme up to 32 bytes, grow for longer key mappings. */
+    char text[32];
+    size_t len;
 };
 
 struct viewer_scroll {
@@ -53,6 +64,7 @@ struct n2t_term {
     int64_t click_ms;
     /* shortcut: 64 outstanding local presses, grow if writers need more. */
     struct local_key local_keys[64];
+    struct key_repeat repeat;
     uint8_t app_buttons;
     n2t_input_source source;
     struct viewer_input inputs[65]; /* Slot zero is the untagged attachment. */
@@ -434,10 +446,29 @@ int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_byte
     return eof;
 }
 
-int n2t_term_handle_text(n2t_term *t, const char *text, size_t len)
+static int type_text(n2t_term *t, struct viewer_input *v, const char *text, size_t len)
 {
+    struct key_repeat *r = &t->repeat;
+    bool single = text && len && len <= sizeof r->text && (unsigned char)*text >= 32 &&
+                  *text != 127 && n2t_utf8_next(text, len, NULL) == len;
+    if (v->skip_repeat_text) {
+        v->skip_repeat_text = false;
+        if (single) return 0;
+    }
+    if (r->waiting && r->source.viewer_id == v->viewer) {
+        r->waiting = false;
+        if (single) {
+            memcpy(r->text, text, len);
+            r->len = len;
+        } else r->deadline = 0;
+    }
     int rc = len && text ? before_input(t) : 0;
     return rc ? rc : send_input(t, text, len);
+}
+
+int n2t_term_handle_text(n2t_term *t, const char *text, size_t len)
+{
+    return type_text(t, &t->inputs[0], text, len);
 }
 
 static struct viewer_input *viewer_input(n2t_term *t, uint32_t viewer, uint16_t kind)
@@ -486,17 +517,19 @@ static void cancel_pointer(n2t_term *t)
 
 void n2t_term_cancel_input(n2t_term *t)
 {
+    t->repeat = (struct key_repeat){0};
     t->source = (n2t_input_source){0};
     for (size_t i = 0; i < sizeof t->inputs / sizeof t->inputs[0]; i++) {
         t->inputs[i].composing = false;
         t->inputs[i].awaiting_text = false;
+        t->inputs[i].skip_repeat_text = false;
         if (t->inputs[i].state == PASTE_PENDING) t->inputs[i].state = PASTE_BLOCKED;
     }
     memset(t->scrolls, 0, sizeof t->scrolls);
     cancel_pointer(t);
 }
 
-static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source source);
+static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source);
 
 int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_t n)
 {
@@ -514,10 +547,14 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
         if (next.kind && next.kind != N2T_OP_KEY_EVENT && next.kind != N2T_OP_TEXT_INPUT &&
             next.kind != N2T_OP_TEXT_EDITING) return 0;
         struct viewer_input *v = viewer_input(t, next.viewer_id, 0);
+        if (next.viewer_id == t->repeat.source.viewer_id &&
+            (!next.kind || next.epoch != t->repeat.source.epoch))
+            t->repeat = (struct key_repeat){0};
         if (!next.kind) {
             if (v) {
                 v->composing = false;
                 v->awaiting_text = false;
+                v->skip_repeat_text = false;
                 v->state = (v->state == PASTE_PENDING || v->state == PASTE_BLOCKED)
                          ? PASTE_BLOCKED : CANCELLED;
                 v->epoch = next.epoch;
@@ -540,15 +577,18 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
     if (op == N2T_OP_KEY_EVENT) {
         n2t_key_event key;
         if (n2t_decode_key_event(&key, p, n) != (int)n) return -EPROTO;
-        return handle_key(t, &key, source);
+        return input_key(t, key, source);
     }
     if (op == N2T_OP_TEXT_EDITING) {
         n2t_text_editing edit;
         if (n2t_decode_text_editing(&edit, p, n) != (int)n) return -EPROTO;
         /* A new composition starts independent typing. Empty preedit only clears it. */
         bool composing = n2t_valid_text(edit.text) && edit.text.len;
+        if (composing && t->repeat.source.viewer_id == source.viewer_id)
+            t->repeat = (struct key_repeat){0};
         struct viewer_input *v = viewer_input(t, source.viewer_id, composing ? op : 0);
         if (!v) return 0;
+        v->skip_repeat_text = false;
         v->composing = composing;
         if (composing) v->state = TYPING;
         else if (v->state == PASTE_PENDING) v->state = PASTE_BLOCKED;
@@ -563,7 +603,7 @@ int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_
     v->awaiting_text = false;
     if (v->state == PASTE_BLOCKED || v->state == CANCELLED) return 0;
     if (v->state == TYPING)
-        return valid ? n2t_term_handle_text(t, e.text.data, e.text.len) : 0;
+        return valid ? type_text(t, v, e.text.data, e.text.len) : 0;
     /* A cancelled or duplicate commit must not fall through as ordinary typing. */
     v->state = PASTE_BLOCKED;
     int rc = n2t_term_paste(t, e.text.data, e.text.len);
@@ -702,16 +742,22 @@ static int scroll_lines(n2t_term *t, int lines)
 
 int n2t_term_handle_key(n2t_term *t, const n2t_key_event *key)
 {
-    return handle_key(t, key, (n2t_input_source){0});
+    return input_key(t, *key, (n2t_input_source){0});
 }
 
-static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source source)
+static bool text_key(uint32_t id)
+{
+    /* Silent locks, function keys and system controls have no SDL text commit. */
+    return id >= 4 && !(id >= 0x28 && id <= 0x2b) && !(id >= 0x39 && id <= 0x53) &&
+           id != 0x58 && id != 0x65 && id != 0x66 && !(id >= 0x68 && id <= 0x84) &&
+           ((id <= 0x89 && id != 0x88) || id == 0xb6 || id == 0xb7);
+}
+
+static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source source,
+                      struct viewer_input *v)
 {
     uint32_t id = key->hid_usage, mods = key->modifiers;
-    if (id >> 16 == 7) id &= 0xffff;
-    if (key->action > N2T_KEY_ACTION_REPEAT) return -EINVAL;
     bool release = key->action == N2T_KEY_ACTION_RELEASE;
-    struct viewer_input *v = viewer_input(t, source.viewer_id, 0);
     /* Only the press decides whether the shortcut belongs to us. */
     struct local_key *slot = NULL;
     if (key->action != N2T_KEY_ACTION_PRESS) mods = 0;
@@ -750,6 +796,7 @@ static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source so
         if (slot && key->action == N2T_KEY_ACTION_PRESS)
             *slot = (struct local_key){source.viewer_id, id, mods};
         if (release) return 0;
+        if (paste || copy || !slot) t->repeat.deadline = 0;
         if (paste) {
             if (!v && key->action == N2T_KEY_ACTION_PRESS)
                 v = viewer_input(t, source.viewer_id, N2T_OP_KEY_EVENT);
@@ -766,21 +813,60 @@ static int handle_key(n2t_term *t, const n2t_key_event *key, n2t_input_source so
     }
     uint8_t data[128];
     size_t len;
-    int rc = n2t_vt_encode_key(t->vt, id, key->modifiers, key->action, NULL, 0, data, sizeof data, &len);
+    struct key_repeat *r = &t->repeat;
+    int rc = n2t_vt_encode_key(t->vt, id, key->modifiers, key->action,
+                               r->text, key->action == N2T_KEY_ACTION_REPEAT ? r->len : 0,
+                               data, sizeof data, &len);
     if (!rc && !release && id < 0xe0) {
         if (len) rc = before_input(t);
-        /* Silent locks, function keys and system controls have no SDL text commit. */
-        else if (id >= 4 && !(id >= 0x39 && id <= 0x53) && id != 0x65 && id != 0x66 &&
-                 !(id >= 0x68 && id <= 0x84) &&
-                 ((id <= 0x89 && id != 0x88) || id == 0xb6 || id == 0xb7)) {
+        else if (text_key(id) && key->action == N2T_KEY_ACTION_PRESS) {
             if (!v) v = viewer_input(t, source.viewer_id, N2T_OP_KEY_EVENT);
             if (v) {
                 v->state = TYPING;
                 v->awaiting_text = true;
-            }
-        }
+                r->waiting = r->deadline != 0;
+            } else r->deadline = 0;
+        } else r->deadline = 0;
     }
     return rc ? rc : send_input(t, data, len);
+}
+
+static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source)
+{
+    if (key.action > N2T_KEY_ACTION_REPEAT) return -EINVAL;
+    if (key.hid_usage >> 16 == 7) key.hid_usage &= 0xffff;
+    uint32_t id = key.hid_usage;
+    struct viewer_input *v = viewer_input(t, source.viewer_id, 0);
+    /* SDL sends a separate text commit with each printable auto-repeat. */
+    if (v) v->skip_repeat_text = key.action == N2T_KEY_ACTION_REPEAT && text_key(id) && !v->composing;
+    if (key.action == N2T_KEY_ACTION_REPEAT) return 0;
+
+    struct key_repeat *r = &t->repeat;
+    if (key.action == N2T_KEY_ACTION_PRESS) {
+        *r = (struct key_repeat){0};
+        if (id >= 4 && id < 0xe0 && id != 0x39 && id != 0x47 && id != 0x53 &&
+            !(v && v->composing)) {
+            r->key = (n2t_key_event){id, key.modifiers, N2T_KEY_ACTION_REPEAT};
+            r->source = source;
+            r->deadline = now_ms() + 400;
+        }
+    } else if (id == r->key.hid_usage && source.viewer_id == r->source.viewer_id) {
+        *r = (struct key_repeat){0};
+    }
+    return handle_key(t, &key, source, v);
+}
+
+int64_t n2t_term_repeat_deadline(const n2t_term *t)
+{
+    return t->repeat.waiting ? 0 : t->repeat.deadline;
+}
+
+int n2t_term_repeat(n2t_term *t, int64_t now)
+{
+    int64_t due = n2t_term_repeat_deadline(t);
+    if (!due || now < due) return 0;
+    t->repeat.deadline = now + 40;
+    return handle_key(t, &t->repeat.key, t->repeat.source, NULL);
 }
 
 static int begin_selection(n2t_term *t, uint32_t pos)
