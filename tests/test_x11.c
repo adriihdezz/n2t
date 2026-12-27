@@ -2,6 +2,7 @@
 #include "n2t_client.h"
 #include "n2t_keymap.h"
 #include "capture_probe.h"
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -14,6 +15,7 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utf8proc/utf8proc.h>
 
 static int app(void) {
     const char *name = getenv("DISPLAY");
@@ -159,6 +161,70 @@ static void background(unsigned w, unsigned h) {
     next(N2T_OP_FRAME_COMMIT);
 }
 
+static KeySym next_press(Display *d) {
+    for (;;) {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type == MappingNotify) XRefreshKeyboardMapping(&e.xmapping);
+        if (e.type == KeyPress) return XLookupKeysym(&e.xkey, 0);
+    }
+}
+
+static void exhaust_spares(Display *d, Window window) {
+    XSelectInput(d, window, KeyPressMask);
+    XSync(d, False);
+    // Keep every physical layout key populated so empty non-modifiers are spares.
+    uint8_t levels[N2T_LAYOUT_BYTES] = {'b'};
+    for (unsigned i = 1; i < N2T_LAYOUT_KEYS; i++) levels[16 * i] = 'x';
+    assert(!n2t_client_send_keymap(viewer, id, &(n2t_keymap){{levels, sizeof levels}}));
+    assert(!n2t_client_send_text(viewer, id, "b") && !n2t_client_flush(viewer, 1000));
+    assert(next_press(d) == XK_b && XKeysymToKeycode(d, XK_b) == 38);
+
+    XkbDescPtr map = XkbGetMap(d, XkbAllClientInfoMask, XkbUseCoreKbd);
+    assert(map && map->map && map->map->modmap);
+    unsigned spares = 0;
+    for (int k = map->min_key_code; k <= map->max_key_code; k++) {
+        bool empty = !map->map->modmap[k];
+        for (int j = 0; j < XkbKeyNumSyms(map, k); j++)
+            if (XkbKeySym(map, k, j) != NoSymbol) empty = false;
+        if (empty) spares++;
+    }
+    XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+    assert(spares > 0);
+    enum { first = 0x4e00, sym = 0x1000000 | first };
+    uint8_t text[3 * (256 + 2) + 1] = {0};
+    for (unsigned i = 0; i < spares + 2; i++) {
+        assert(!XKeysymToKeycode(d, sym + i));
+        assert(utf8proc_encode_char(first + i, text + 3 * i) == 3);
+    }
+    assert(!n2t_client_send_text(viewer, id, (char *)text));
+    // The two overflow symbols must be skipped before the repeat and mapped key.
+    assert(!n2t_client_send_text(viewer, id, "一b") && !n2t_client_flush(viewer, 1000));
+    for (unsigned i = 0; i < spares; i++) assert(next_press(d) == sym + i);
+    assert(next_press(d) == sym);
+    assert(next_press(d) == XK_b);
+    printf("X11 used %u spare keycodes, dropped U+%04X and U+%04X\n", spares, first + spares, first + spares + 1);
+}
+
+static void check_spare_warning(const char *dir) {
+    char path[128], line[4096];
+    snprintf(path, sizeof path, "%s/n2t/n2t.log", dir);
+    FILE *log = fopen(path, "r");
+    assert(log);
+    unsigned warnings = 0;
+    while (fgets(line, sizeof line, log))
+        if (strstr(line, "n2t-x11 WARN no spare X11 keycode, skipping text symbol")) warnings++;
+    assert(!ferror(log) && warnings == 1);
+    fclose(log);
+    assert(!unlink(path));
+    snprintf(path, sizeof path, "%s/n2t/n2t.log.lock", dir);
+    assert(!unlink(path));
+    snprintf(path, sizeof path, "%s/n2t/crash.log", dir);
+    assert(!unlink(path));
+    snprintf(path, sizeof path, "%s/n2t", dir);
+    assert(!rmdir(path));
+}
+
 static void exercise(const char *self, const char *codec, bool interrupt) {
     viewer = NULL;
     char dir[] = "/tmp/n2t-x11-XXXXXX";
@@ -197,6 +263,7 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         close(fds[1]);
         setenv("WAYLAND_DISPLAY", "host", 1);
         setenv("WAYLAND_SOCKET", "99", 1);
+        if (!codec) assert(!setenv("XDG_STATE_HOME", dir, 1));
         assert(!setenv("N2T_BACKGROUND_FPS", interrupt ? "false" : "1", 1));
         if (interrupt)
             execl(BIN_DIR "/n2t-x11", "n2t-x11", "--session", sid, "--width", "64", "--height", "48",
@@ -281,11 +348,14 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
         XSync(d, False);
         next(N2T_OP_FRAME_COMMIT);
         assert(milliseconds() - start >= (interrupt ? 400 : 900) && captures(counter) == before + 1);
-        XCloseDisplay(d);
         if (interrupt) {
             assert(!n2t_client_surface_detach(viewer, id) && !n2t_client_flush(viewer, 1000));
             usleep(50000);
-        } else assert(!n2t_client_send_focus(viewer, id, true));
+        } else {
+            assert(!n2t_client_send_focus(viewer, id, true));
+            exhaust_spares(d, window);
+        }
+        XCloseDisplay(d);
     }
     close(counter);
     if (interrupt) assert(!kill(plugin, SIGTERM));
@@ -315,6 +385,7 @@ static void exercise(const char *self, const char *codec, bool interrupt) {
     }
     int status;
     assert(waitpid(plugin, &status, 0) == plugin && status == 0);
+    if (!codec) check_spare_warning(dir);
     assert(kill(-xvfb, 0) == -1 && errno == ESRCH);
     assert(access(lock, F_OK) == -1 && errno == ENOENT);
     assert(access(socket, F_OK) == -1 && errno == ENOENT);

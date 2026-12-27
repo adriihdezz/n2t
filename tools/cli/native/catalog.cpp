@@ -362,6 +362,18 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
         std::rotate(ids.begin(), first, first + 1);
     string deferred;
     int reads = 0;
+    auto reserve_read = [&](const string &id, J &row) {
+        if (reads < 256 && now() < deadline) {
+            ++reads;
+            return true;
+        }
+        if (manifests_only)
+            throw runtime_error("incomplete plugin scan");
+        if (deferred.empty())
+            deferred = id;
+        row["reason"] = "deferred";
+        return false;
+    };
     for (auto &id : ids) {
         auto &tiers = claims[id];
         string pin = cfg.get("plugin_overrides." + id, "").asString();
@@ -400,19 +412,24 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                     row["reason"] = safe(e.what());
                     continue;
                 }
-                if (manifests_only && (++reads > 256 || now() >= deadline))
-                    throw runtime_error("incomplete plugin scan");
+                if (sidecar >= 0 && !reserve_read(id, row))
+                    continue;
                 try {
-                    if (manifests_only) {
-                        row["descriptor"] = descriptor(manifest(sidecar), id);
-                        continue;
+                    string data, manifest_hash;
+                    if (sidecar >= 0) {
+                        data = manifest(sidecar);
+                        if (manifests_only) {
+                            row["descriptor"] = descriptor(data, id);
+                            continue;
+                        }
+                        manifest_hash = digest(data);
                     }
                     auto key = digest(path + identity);
                     string cache = dir + "/" + digest(path);
                     J d;
                     try {
                         auto saved = read_private(cache, limit);
-                        if (saved["key"] == key) {
+                        if (saved["key"] == key && saved.get("manifest", "") == manifest_hash) {
                             validate_descriptor(saved["descriptor"], id);
                             d = saved["descriptor"];
                         }
@@ -420,24 +437,21 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                         // A missing or unreadable cache entry never authorizes a launch.
                     }
                     if (d.isNull()) {
-                        if (reads >= 256 || now() >= deadline) {
-                            if (deferred.empty())
-                                deferred = id;
-                            row["reason"] = "deferred";
-                            continue;
+                        if (sidecar < 0) {
+                            if (!reserve_read(id, row))
+                                continue;
+                            if (launch)
+                                throw runtime_error("plugin changed, refresh catalog");
+                            data = probe(executable, path, deadline);
                         }
-                        ++reads;
-                        if (launch && sidecar < 0)
-                            throw runtime_error("plugin changed, refresh catalog");
-                        d = descriptor(sidecar >= 0 ? manifest(sidecar)
-                                                    : probe(executable, path, deadline),
-                                       id);
-                        publish(cache, obj({{"key", key}, {"descriptor", d}}));
+                        d = descriptor(data, id);
+                        publish(cache, obj({{"key", key}, {"manifest", manifest_hash},
+                                            {"descriptor", d}}));
                     }
                     if (d["roles"][0] == "app")
                         launch_settings(row["settings"], cfg, id);
                     row["descriptor"] = d;
-                    row["revision"] = digest(key + dump(d));
+                    row["revision"] = digest(key + manifest_hash + dump(d));
                     if (launch) {
                         for (auto &v : d["required_env"])
                             if (env(str(v)).empty())
@@ -566,8 +580,15 @@ J local_viewer(string id)
     auto eligible = [](const J &r) {
         return !r.isMember("reason") && r["descriptor"]["roles"][0] == "viewer";
     };
-    auto first = std::find_if(rows.begin(), rows.end(), eligible);
-    if (first != rows.end() && std::none_of(std::next(first), rows.end(), eligible)) {
+    // Keep SDL as the default when both bundled viewers are installed.
+    bool have_sdl = std::any_of(rows.begin(), rows.end(), [&](const J &r) {
+        return eligible(r) && r["id"] == "sdl" && r["tier"] == "standard";
+    });
+    auto candidate = [&](const J &r) {
+        return eligible(r) && !(have_sdl && r["id"] == "tui" && r["tier"] == "standard");
+    };
+    auto first = std::find_if(rows.begin(), rows.end(), candidate);
+    if (first != rows.end() && std::none_of(std::next(first), rows.end(), candidate)) {
         for (auto &v : (*first)["descriptor"]["required_env"])
             if (env(str(v)).empty())
                 throw runtime_error("missing environment variable " + str(v));

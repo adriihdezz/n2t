@@ -47,8 +47,10 @@ static char *layout_source(n2t_bytes levels, bool *third)
     for (unsigned i = 0; i < N2T_LAYOUT_KEYS; i++) {
         const uint8_t *p = levels.data + i * 16;
         xkb_keysym_t sym[4];
-        for (unsigned j = 0; j < 4; j++)
-            sym[j] = xkb_utf32_to_keysym(n2t_layout_get(p + j * 4));
+        for (unsigned j = 0; j < 4; j++) {
+            uint32_t codepoint = n2t_layout_get(p + j * 4);
+            sym[j] = codepoint ? xkb_utf32_to_keysym(codepoint) : XKB_KEY_NoSymbol;
+        }
         if ((sym[2] && sym[2] != sym[0]) || (sym[3] && sym[3] != sym[1])) *third = true;
         fprintf(f, "replace key <%s> { [ ", hid_names[n2t_layout_hid(i)]);
         for (unsigned j = 0; j < 4; j++) {
