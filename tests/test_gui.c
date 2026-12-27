@@ -1214,9 +1214,8 @@ static void test_restore_write(app *a, n2t_client *peer)
     CHECK(!n2t_client_step(peer, 0));
 }
 
-static int test_titles(app *a)
+static void test_titles(app *a, int pair[2])
 {
-    int pair[2];
     CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
     char value[32];
     snprintf(value, sizeof value, "%d", pair[0]);
@@ -1228,11 +1227,9 @@ static int test_titles(app *a)
     CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
     CHECK(write(pair[1], "old\n", 4) == 4);
     CHECK(write(pair[1], "new\n", 4) == 4);
-    CHECK(!close(pair[1]));
     CHECK(SDL_AppIterate(a) == SDL_APP_CONTINUE);
     CHECK(!strcmp(SDL_GetWindowTitle(a->window), "new"));
     CHECK(n2t_desktop_title_fd == pair[0]);
-    return pair[0];
 }
 
 static void test_empty_release(app *a, n2t_client *peer)
@@ -1739,7 +1736,9 @@ static void test_callbacks(void)
     viewer_caps = 0;
     keyboard_focus = NULL;
     test_clipboard_wire(a, peer);
-    int title_fd = test_titles(a);
+    /* Closing the writer early makes recv report ECONNRESET on macOS. */
+    int title_pair[2];
+    test_titles(a, title_pair);
     a->origin = n2t_origin_parse("unix://", false);
     test_stats(a, peer);
     test_empty_release(a, peer);
@@ -1752,7 +1751,8 @@ static void test_callbacks(void)
     test_transport_recovery(a);
     SDL_AppQuit(a, SDL_APP_SUCCESS);
     CHECK(n2t_desktop_title_fd == -1);
-    check_closed(title_fd);
+    check_closed(title_pair[0]);
+    CHECK(!close(title_pair[1]));
     n2t_client_destroy(peer);
     SDL_DestroySurface(target);
 }
