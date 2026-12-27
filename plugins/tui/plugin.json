@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tui",
+  "name": "Terminal viewer",
+  "description": "View text grids in a truecolor terminal. Press Ctrl+] to leave.",
+  "version": "0.1",
+  "roles": ["viewer"],
+  "protocol_version": "1.2",
+  "min_protocol": "1.0",
+  "capabilities": {"required": ["DRAW_LIST"], "optional": ["SHARING"]},
+  "arguments": []
+}
