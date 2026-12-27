@@ -19,8 +19,13 @@ static int (*put)(json *);
 int picker_load_json(void)
 {
     if (parse) return 0;
+#ifdef __APPLE__
+    void *lib = dlopen("libjson-c.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/opt/homebrew/lib/libjson-c.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
     void *lib = dlopen("libjson-c.so.5", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libjson-c.so", RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!lib) return -ENOSYS;
     *(void **)(&get) = dlsym(lib, "json_pointer_get");
     *(void **)(&string) = dlsym(lib, "json_object_get_string");
@@ -88,7 +93,7 @@ int picker_application(picker_ui *p, n2t_catalog_item item)
             rc = -EPROTO;
             break;
         }
-        char **options = reallocarray(r->options, r->fields + 1, sizeof *options);
+        char **options = realloc(r->options, (r->fields + 1) * sizeof *options);
         if (!options) {
             rc = -ENOMEM;
             break;

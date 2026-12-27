@@ -843,8 +843,10 @@ static void favorite_launch(void)
 
 static void folder_rows(void)
 {
-    char tmp[] = "/tmp/n2t-picker-XXXXXX", path[128], link[128];
-    assert(mkdtemp(tmp));
+    char pattern[] = "/tmp/n2t-picker-XXXXXX", path[128], link[128];
+    assert(mkdtemp(pattern));
+    char *tmp = realpath(pattern, NULL);
+    assert(tmp);
     snprintf(path, sizeof path, "%s/orchid.猫", tmp);
     snprintf(link, sizeof link, "%s/alias", tmp);
     assert(!mkdir(path, 0700) && !symlink(path, link));
@@ -878,14 +880,16 @@ static void folder_rows(void)
     assert(!setenv("N2T_REMOTE_PERSISTENT", "1", 1) && launch_persistent("term", false));
     assert(!setenv("N2T_REMOTE_PERSISTENT", "0", 1) && !launch_persistent("board", true));
     unsetenv("N2T_REMOTE_PERSISTENT");
+    const char *saved_home = getenv("HOME");
+    char *old_home = saved_home ? strdup(saved_home) : NULL;
+    assert(!saved_home || old_home);
+    assert(!unsetenv("HOME"));
     picker_ui p = {.folders = true};
     assert(!folder(&p, link) && !folder(&p, path) && p.count == 1);
     assert(!p.rows[0].persistent);
     p.current = p.rows;
     char *dir = realpath(path, NULL);
     assert(dir && !strcmp(p.current->value[LABEL], dir) && !strcmp(p.current->value[ALIASES], dir));
-    const char *saved_home = getenv("HOME");
-    char *old_home = saved_home ? strdup(saved_home) : NULL;
     assert(!setenv("HOME", tmp, 1));
     assert(!setenv("N2T_PERSISTENT_term", "1", 1));
     picker_ui ph = {.folders = true};
@@ -909,6 +913,7 @@ static void folder_rows(void)
     free((void *)args.data);
     picker_free(&p);
     assert(!unlink(link) && !rmdir(path) && !rmdir(tmp));
+    free(tmp);
 }
 #else
 #include "../plugins/picker/desktop.h"

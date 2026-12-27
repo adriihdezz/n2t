@@ -12,7 +12,11 @@
 #define n2t_shm_attach map_buffer
 #include "n2t_shm.h"
 #undef n2t_shm_attach
+#ifdef __APPLE__
+extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("_n2t_shm_attach");
+#else
 extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
+#endif
 
 #include <SDL3_ttf/SDL_ttf.h>
 #include "n2t_utf8.h"

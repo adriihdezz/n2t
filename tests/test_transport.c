@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,14 +31,23 @@
 
 static int fd_count(void)
 {
-    DIR *dir = opendir("/dev/fd");
-    CHECK(dir);
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int count = 0;
+        errno = 0;
+        while (readdir(dir))
+            ++count;
+        CHECK(errno == 0);
+        CHECK(closedir(dir) == 0);
+        return count;
+    }
+    struct rlimit lim;
+    int max = getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur < 4096
+              ? (int)lim.rlim_cur : 4096;
     int count = 0;
-    errno = 0;
-    while (readdir(dir))
-        ++count;
-    CHECK(errno == 0);
-    CHECK(closedir(dir) == 0);
+    for (int fd = 0; fd < max; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF)
+            ++count;
     return count;
 }
 
@@ -372,7 +382,16 @@ static void finish(n2t_transport *client, int listener)
     wait_ready(listener, POLLIN);
 }
 
-static char socket_path[] = "/tmp/n2t-test-XXXXXX.sock";
+static const char *test_tmpdir(void)
+{
+#ifdef __ANDROID__
+    const char *dir = getenv("TMPDIR");
+    if (dir && *dir) return dir;
+#endif
+    return "/tmp";
+}
+
+static char socket_path[N2T_SOCKET_PATH_CAP];
 
 static void cleanup_socket(void)
 {
@@ -419,6 +438,8 @@ static void test_unix(void)
     CHECK(n2t_transport_unix_listen(path, 4) == -ENAMETOOLONG);
     CHECK(!n2t_transport_unix_connect(path) && errno == ENAMETOOLONG);
 
+    int n = snprintf(socket_path, sizeof socket_path, "%s/n2t-test-XXXXXX.sock", test_tmpdir());
+    CHECK(n > 0 && (size_t)n < sizeof socket_path);
     int tmp = mkstemps(socket_path, 5);
     CHECK(tmp >= 0);
     int rc = n2t_transport_unix_listen(socket_path, 4);
@@ -563,6 +584,8 @@ static int fake_ssh(int argc, char **argv)
         }
         if (!strcmp(argv[1], "-O")) {
             CHECK(argc == 7 && !strcmp(argv[2], "check") && !strcmp(argv[4], option));
+            *strrchr(option, '/') = 0;
+            CHECK(access(option + strlen("ControlPath="), X_OK) == 0);
             CHECK(!isatty(0) && !isatty(1) && !isatty(2));
             CHECK(write(log, "C", 1) == 1);
             return strcmp(scenario, "live") != 0;
@@ -602,7 +625,7 @@ static int fake_ssh(int argc, char **argv)
     return 0;
 }
 
-static char ssh_dir[] = "/tmp/ntXXXXXX";
+static char ssh_dir[128];
 static char ssh_path[sizeof ssh_dir + 4];
 
 static void cleanup_ssh(void)
@@ -712,8 +735,9 @@ static void test_ssh_master(void)
     close(saved);
     close(tty);
     close(master);
-    char dir[128];
-    snprintf(dir, sizeof dir, "%s/n2t-%lu", ssh_dir, (unsigned long)getuid());
+    char dir[sizeof ssh_dir + sizeof "/n2t-4294967295"];
+    int n = snprintf(dir, sizeof dir, "%s/n2t-%lu", ssh_dir, (unsigned long)getuid());
+    CHECK(n > 0 && (size_t)n < sizeof dir);
     struct stat st;
     CHECK(!lstat(dir, &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
     CHECK(!rmdir(dir));
@@ -725,8 +749,20 @@ static void test_ssh(void)
     int nullfd = open("/dev/null", O_RDONLY);
     CHECK(saved >= 0 && nullfd >= 0 && dup2(nullfd, 0) == 0);
     close(nullfd);
+    int n = snprintf(ssh_dir, sizeof ssh_dir, "%s/ntXXXXXX", test_tmpdir());
+    CHECK(n > 0 && (size_t)n < sizeof ssh_dir);
     CHECK(mkdtemp(ssh_dir));
+#ifdef __ANDROID__
+    /* Leave room for OpenSSH's expanded control socket name under Termux. */
+    /* The fake ssh inherits this descriptor to resolve /proc/self/fd after exec. */
+    int runtime = open(ssh_dir, O_RDONLY | O_DIRECTORY);
+    CHECK(runtime >= 0);
+    char short_dir[32];
+    snprintf(short_dir, sizeof short_dir, "/proc/self/fd/%d", runtime);
+    CHECK(!setenv("XDG_RUNTIME_DIR", short_dir, 1));
+#else
     CHECK(!setenv("XDG_RUNTIME_DIR", ssh_dir, 1));
+#endif
     CHECK(!unsetenv("N2T_SSH_CONTROL_PATH") && !unsetenv("N2T_SSH_AUTO"));
     CHECK(!unsetenv("N2T_TEST_MASTER"));
     CHECK(atexit(cleanup_ssh) == 0);
@@ -789,6 +825,9 @@ static void test_ssh(void)
     CHECK(sigaction(SIGCHLD, &old, NULL) == 0);
     n2t_transport_destroy(t);
     test_ssh_master();
+#ifdef __ANDROID__
+    CHECK(close(runtime) == 0);
+#endif
     CHECK(dup2(saved, 0) == 0);
     close(saved);
     CHECK(unlink(ssh_path) == 0);

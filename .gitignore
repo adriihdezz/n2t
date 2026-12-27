@@ -10,6 +10,7 @@
 /.codex/
 .cache/
 .zig-cache/
+__pycache__/
 zig-out/
 zig-pkg/
 *.log
