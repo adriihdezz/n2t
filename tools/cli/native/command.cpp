@@ -74,7 +74,8 @@ return {
         hide_mouse = true,
         colors = {},
     },
-    picker = { colors = {} },
+    -- Opt into SSH session search with hosts = { "dev", "prod" }.
+    picker = { colors = {}, hosts = {} },
     gui = { colors = {} },
 
     -- Shared Base16 colors. Override individual colors in each plugin above.
@@ -143,7 +144,7 @@ J defaults()
                 app[field] = value == "true";
             else
                 app[field] = value;
-        } else if (key == "picker.colors" || key == "gui.colors" || key == "viewer" ||
+        } else if (key == "picker.colors" || key == "picker.hosts" || key == "gui.colors" || key == "viewer" ||
                    key.rfind("theme.", 0) == 0 || key.rfind("desktop.", 0) == 0 ||
                    key.rfind("plugin_overrides.", 0) == 0 || key == "prefix" || key == "leader" ||
                    key == "background_fps" || key.rfind("window.", 0) == 0 ||
@@ -733,6 +734,41 @@ static void connect_app(Args args)
 }
 int command(Args argv)
 try {
+    if (argv.size() == 2 && argv[0] == "_picker_list") {
+        const auto &host = argv[1];
+        if (!valid_host(host))
+            throw runtime_error("invalid SSH destination");
+        // Use the short, list-only RPC path. Never replay pending releases during search.
+        auto sessions = request(host, "list", obj({{"_resume", true}}))["sessions"];
+        if (!sessions.isArray())
+            throw runtime_error("Invalid session list");
+        Rows rows;
+        std::set<unsigned> ids;
+        for (const auto &session : sessions) {
+            if (!session.isObject() || session["id"].type() == Json::realValue ||
+                session.get("managed", true) != true ||
+                session["program"] == "raw" || !session["launch_id"].isString())
+                continue;
+            auto uuid = session["launch_id"].asString();
+            if (uuid.size() != 32 || uuid.find_first_not_of("0123456789abcdef") != string::npos)
+                continue;
+            Rows entry;
+            try {
+                entry = snapshot(arr({session}), host, "running");
+            } catch (const runtime_error &) {
+                continue;
+            }
+            auto &row = entry.front();
+            if (!printable(row[1]) || !ids.insert(session["id"].asUInt()).second)
+                continue;
+            row[0] = host + " " + row[0] + " " + uuid;
+            row[1] = "[" + (host == "local" ? "ssh:local" : host) + "] " + row[1];
+            row[6] = "remote";
+            rows.push_back(std::move(row));
+        }
+        auto data = encode(rows);
+        return data.size() <= limit && (std::cout << data << std::flush) ? 0 : 1;
+    }
     if (!argv.empty() && (argv[0] == "--connect" || argv[0].rfind("--connect=", 0) == 0))
         connect_app(std::move(argv));
     if (argv == Args{"_rpc"}) {
@@ -826,6 +862,8 @@ try {
         return connect_picker(opts.flags.get("prefix", env("N2T_PICKER_PREFIX")).asString());
     }
     auto host = opts.flags.get("host", "").asString(), prefix = env("N2T_PICKER_PREFIX");
+    auto picker_launch = env("N2T_PICKER_LAUNCH");
+    unsetenv("N2T_PICKER_LAUNCH");
     unsetenv("N2T_PICKER_PREFIX");
     Call call = [host](string op, J kw) { return request(host, op, kw); };
     auto op = opts.op;
@@ -915,7 +953,9 @@ try {
     }
     auto acquire = call;
     if (!viewer.isNull() && (desktop || env("N2T_TAB_SOCKET").empty()))
-        acquire = [call, desktop, live_prefix, &opts, &prefix, &cfg](string op, J kw) {
+        acquire = [call, desktop, live_prefix, &opts, &prefix, &cfg, &picker_launch](string op, J kw) {
+            if (op == "attach" && !picker_launch.empty())
+                kw["launch_id"] = picker_launch;
             if (has({"launch", "attach", "continue"}, op)) {
                 kw["_window"] = true;
                 if (desktop) {
@@ -931,7 +971,7 @@ try {
                             if (live_prefix && op != "continue")
                                 prefix.clear();
                             return view(std::move(call), std::move(result), std::move(host),
-                                        std::move(prefix), readonly, cfg, viewer);
+                                        std::move(prefix), readonly, cfg, viewer, picker_launch);
                         });
 }
 catch (const exception &e) {

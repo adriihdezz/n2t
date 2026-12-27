@@ -1526,6 +1526,7 @@ static Process ssh_rpc(const string &host)
                                "-oUpdateHostKeys=no"});
     cmd.insert(cmd.end(), {"--", host, remote_binary(host) + " _rpc"});
     Process ssh(std::move(cmd));
+    ssh.capture_limit = limit;
     ssh.unset = {"N2T_PLUGIN_PATH"};
     return ssh;
 }
@@ -1534,31 +1535,18 @@ static J remote_request(const string &host, const J &args, int seconds)
 {
     auto ssh = ssh_rpc(host);
     struct Diagnostics {
-        std::unique_ptr<FILE, int (*)(FILE *)> file{nullptr, fclose};
-        ~Diagnostics()
-        {
-            if (!file)
-                return;
-            rewind(file.get());
-            char buf[4096];
-            while (auto n = fread(buf, 1, sizeof buf, file.get()))
-                fwrite(buf, 1, n, stderr);
-        }
+        string text;
+        ~Diagnostics() { fwrite(text.data(), 1, text.size(), stderr); }
     } errors;
-    if (!remote_paths.count(host)) {
-        errors.file.reset(tmpfile());
-        if (errors.file)
-            ssh.dup_fds.emplace_back(fileno(errors.file.get()), STDERR_FILENO);
-    }
     auto input = dump(args);
     string reply;
-    bool retried = false;
+    size_t initial_errors = 0;
     try {
-        reply = ssh.capture(input, seconds);
+        reply = ssh.capture(input, seconds, &errors.text);
     } catch (const ProcessExit &e) {
         if (e.status != 127)
             throw;
-        ssh.dup_fds.clear();
+        initial_errors = errors.text.size();
         // Keep the first command literal for ForceCommand installations.
         ssh.args.back() = R"sh(
 p="$HOME/.local/bin/n2t"
@@ -1569,18 +1557,16 @@ fi
 case "$p" in /*) [ -f "$p" ] && [ -x "$p" ] && printf '%s' "$p" || exit 127 ;;
     *) exit 127 ;;
 esac)sh";
-        auto path = ssh.capture("", seconds);
+        auto path = ssh.capture("", seconds, &errors.text);
         if (path.empty() || path.front() != '/' || path.find_first_of("\n\r\0", 0, 3) != string::npos)
             throw runtime_error("invalid remote n2t path");
         remote_paths[host] = path;
-        reply = ssh_rpc(host).capture(input, seconds);
-        retried = true;
+        reply = ssh_rpc(host).capture(input, seconds, &errors.text);
     }
     auto data = parse(reply);
     if (data.isMember("error"))
         throw runtime_error(str(data["error"]));
-    if (retried)
-        errors.file.reset();
+    errors.text.erase(0, initial_errors);
     return data;
 }
 

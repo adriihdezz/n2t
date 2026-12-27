@@ -272,11 +272,7 @@ int picker_tab_step(picker *p, bool *dirty)
     if (!titles) return 0;
     int rc = picker_index(&p->ui);
     if (rc) return rc;
-    picker_match(&p->ui);
-    row *r = p->ui.current;
-    if (!r || r->match >= p->ui.hits || p->ui.matches[r->match] != r)
-        r = p->ui.hits ? p->ui.matches[0] : NULL;
-    picker_select(&p->ui, r);
+    picker_rematch(&p->ui);
     return 0;
 }
 

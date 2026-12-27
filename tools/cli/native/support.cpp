@@ -452,28 +452,81 @@ pid_t Process::spawn(int io) const
     }
     return pid;
 }
-string Process::capture(string input, int seconds) const
+string Process::capture(string input, int seconds, string *diagnostics) const
 {
     int pair[2];
     check(n2t_socketpair(SOCK_STREAM, pair, false));
     Fd parent(pair[0]), child(pair[1]);
-    if (seconds)
-        timeout(parent, seconds);
-    auto pid = spawn(child);
+    check(n2t_configure_fd(parent, true));
+    Fd errors;
+    pid_t pid;
+    if (diagnostics) {
+        check(n2t_pipe(pair, false));
+        errors = Fd(pair[0]);
+        Fd writer(pair[1]);
+        check(n2t_configure_fd(errors, true));
+        Process command = *this;
+        command.dup_fds.emplace_back(writer, STDERR_FILENO);
+        pid = command.spawn(child);
+    } else
+        pid = spawn(child);
     child = Fd();
     double deadline = now() + seconds;
     string out;
     try {
-        send_data(parent, input);
-        shutdown(parent, SHUT_WR);
-        for (;;) {
-            if (seconds && (!readable(parent, std::max(0, int((deadline - now()) * 1000))) ||
-                            now() > deadline))
+        size_t sent = 0;
+        pollfd streams[] = {{parent, POLLIN, 0}, {errors, POLLIN, 0}};
+        if (input.empty())
+            shutdown(parent, SHUT_WR);
+        else
+            streams[0].events |= POLLOUT;
+        while (streams[0].fd >= 0 || streams[1].fd >= 0) {
+            int ms = seconds ? std::max(0, int((deadline - now()) * 1000)) : -1;
+            int rc = poll(streams, 2, ms);
+            if (rc < 0 && errno == EINTR)
+                continue;
+            if (!check(rc) || (seconds && now() > deadline))
                 throw runtime_error("Session command timed out");
-            auto s = packet_data(parent, 16384);
-            if (s.empty())
-                break;
-            out += s;
+            for (auto &stream : streams) {
+                if (!stream.revents)
+                    continue;
+                // SSH may fill either output before it starts reading the request.
+                if ((stream.events & POLLOUT) && (stream.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                    auto n = send(parent, input.data() + sent, input.size() - sent, N2T_SEND_FLAGS);
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                        n = 0;
+                    else if (!check(n, "send"))
+                        throw runtime_error("socket closed");
+                    sent += n;
+                    if (sent == input.size()) {
+                        shutdown(parent, SHUT_WR);
+                        stream.events &= ~POLLOUT;
+                        if (!stream.events)
+                            stream.fd = -1;
+                    }
+                }
+                if (!(stream.events & POLLIN) || !(stream.revents & ~POLLOUT))
+                    continue;
+                char buf[16384];
+                auto count = read(stream.fd, buf, sizeof buf);
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                    continue;
+                size_t n = check(count);
+                if (!n) {
+                    stream.events &= ~POLLIN;
+                    if (!stream.events)
+                        stream.fd = -1;
+                } else if (stream.fd == errors) {
+                    // Keep draining after truncation so stderr cannot block the reply.
+                    constexpr size_t cap = 64 * 1024;
+                    if (diagnostics->size() < cap)
+                        diagnostics->append(buf, std::min(n, cap - diagnostics->size()));
+                } else {
+                    if (n > capture_limit - out.size())
+                        throw runtime_error("Session command output too large");
+                    out.append(buf, n);
+                }
+            }
         }
         while (seconds && !exited(pid)) {
             if (now() > deadline)

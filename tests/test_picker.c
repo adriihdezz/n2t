@@ -1,5 +1,6 @@
 #ifndef N2T_PICKER_INTEGRATION
 #include "../plugins/picker/catalog.c"
+#include "../plugins/picker/remote.c"
 #include "n2t_sandbox.h"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -852,6 +853,191 @@ static void hosted_overview(void)
 }
 
 #ifndef N2T_PICKER_INTEGRATION
+static int fake_list(const char *host)
+{
+    if (access(getenv("PICKER_OFFLINE"), F_OK)) {
+        if (strcmp(host, "down")) return 0;
+        const char recovered[] = "down 2 0123456789abcdef0123456789abcdef\0[down] Back\0"
+                                 "Pinned term\0Running\0term\0\0remote\0";
+        return fwrite(recovered, 1, sizeof recovered - 1, stdout) != sizeof recovered - 1;
+    }
+    if (!strcmp(host, "slow")) pause();
+    if (strcmp(host, "dev")) return 1;
+    const char data[] = "dev 1 0123456789abcdef0123456789abcdef\0[dev] Compiler\0"
+                        "Pinned term\0Running\0term\0\0remote\0";
+    return fwrite(data, 1, sizeof data - 1, stdout) != sizeof data - 1;
+}
+
+static bool displayed(picker_ui *p, const char *label)
+{
+    assert(!picker_layout(p, 80, 24));
+    n2t_bytes data;
+    n2t_draw_iter it;
+    n2t_draw_command cmd;
+    assert(!n2t_draw_builder_finish(&p->draw, &data));
+    assert(!n2t_draw_iter_init(&it, data.data, data.len));
+    while (n2t_draw_iter_next(&it, &cmd) > 0) {
+        if (cmd.header.opcode != N2T_DRAW_CELL_GRID_DELTA) continue;
+        char text[sizeof p->origin.label];
+        if (equals(badge_run(&it, cmd.body.cell_grid_delta, p->grid, text).text, label)) return true;
+    }
+    return false;
+}
+
+static void overview_attention(void)
+{
+    picker_ui p = {.overview = true, .grid = {10, 20}};
+    const char *names[] = {"Idle", "Working", "Waiting", "Done", "Error"};
+    for (int i = N2T_ACTIVITY_IDLE; i <= N2T_ACTIVITY_ERROR; i++) {
+        row *r = picker_append(&p, (const char *[]){"1", names[i], "", i < 2 ? "A" : "B",
+                                                  "term", "", ""});
+        assert(r);
+        r->activity = i;
+    }
+    assert(!picker_init(&p, NULL) && p.hits == 5);
+    assert(displayed(&p, "a Attention") && displayed(&p, "…"));
+    commit_text(&p, "a");
+    assert(p.attention_only && p.hits == 3 && p.group_count == 1 && p.current == p.rows + 2);
+    commit_text(&p, "l");
+    assert(displayed(&p, "a Attention [on]") && p.card_count == 3);
+    for (int i = 0; i < 3; i++) assert(p.cards[i].member == p.rows + i + 2);
+    assert(displayed(&p, "!") && displayed(&p, "✓") && displayed(&p, "×"));
+    commit_text(&p, "H");
+    assert(!p.done && p.current == p.rows + 3);
+    commit_text(&p, "a");
+    assert(!p.attention_only && p.hits == 5 && p.current == p.rows + 3);
+    p.frame = 7;
+    commit_text(&p, "a");
+    p.current->activity = N2T_ACTIVITY_IDLE;
+    picker_rematch(&p);
+    assert(p.current == p.rows + 2 && p.guard_frame == 8);
+    for (const char *cmd = "dpxry"; *cmd; cmd++) {
+        commit_text(&p, (char[]){*cmd, 0});
+        assert(!p.done && !p.action && !p.confirm && !p.renaming);
+    }
+    press(&p, 76, CTRL);
+    press(&p, 19, CTRL | N2T_MODIFIER_SHIFT);
+    press(&p, 40, 0);
+    assert(!p.done && !p.confirm);
+    p.guard_frame = 0;
+    commit_text(&p, "r");
+    assert(p.renaming);
+    p.current->activity = N2T_ACTIVITY_IDLE;
+    picker_rematch(&p);
+    assert(!p.renaming && p.current == p.rows + 4 && p.guard_frame == 8);
+    p.frame = p.guard_frame = 0;
+    p.rows[2].activity = N2T_ACTIVITY_ATTENTION;
+    p.rows[3].activity = N2T_ACTIVITY_DONE;
+    commit_text(&p, "a");
+    p.read_only = true;
+    commit_text(&p, "a");
+    commit_text(&p, "/");
+    commit_text(&p, "a");
+    assert(p.attention_only && p.searching && p.hits == 1 && p.current == p.rows + 2);
+    press(&p, 41, 0);
+    assert(!p.searching && p.hits == 3);
+    for (int i = 2; i < 5; i++) p.rows[i].activity = N2T_ACTIVITY_IDLE;
+    picker_rematch(&p);
+    assert(!p.hits && !p.current && !p.group_count);
+    assert(displayed(&p, "No tabs need attention") && !p.card_count);
+    assert(displayed(&p, "a Attention [on]"));
+    press(&p, 40, 0);
+    assert(!p.done);
+    commit_text(&p, "a");
+    assert(!p.attention_only && p.hits == 5 && p.current && displayed(&p, "a Attention"));
+    picker_free(&p);
+}
+
+static void cross_host(const char *self)
+{
+    picker_search search = {0};
+    assert(!setenv("N2T_CLI", self, 1) && !unsetenv("N2T_PICKER_HOSTS"));
+    picker_search_start(&search);
+    assert(!search.count);
+    char marker[] = "/tmp/n2t-picker-offline-XXXXXX";
+    int fd = mkstemp(marker);
+    assert(fd >= 0 && !close(fd) && !setenv("PICKER_OFFLINE", marker, 1));
+    assert(!setenv("N2T_PICKER_HOSTS", "slow,dev,down", 1));
+    picker_search_start(&search);
+    assert(search.pending == 3);
+    picker_ui p = {.grid = {10, 20}, .offline = search.offline};
+    assert(picker_append(&p, (const char *[]){"1", "Notes", "", "Running", "term", "", ""}));
+    assert(!picker_init(&p, NULL) && p.hits == 1 && displayed(&p, "[local] Notes"));
+    commit_text(&p, "dev");
+    assert(!p.hits);
+    for (int i = 0; i < 2000 && search.pending > 1; ++i) {
+        assert(!picker_search_step(&search, &p, false));
+        usleep(1000);
+    }
+    assert(search.pending == 1 && p.hits == 1 && displayed(&p, "[dev] Compiler"));
+    assert(displayed(&p, "Offline [down]"));
+    press(&p, 41, 0);
+    assert(p.hits == 2 && !strcmp(p.current->value[KEY], "1"));
+    commit_text(&p, "compiler");
+    assert(p.hits == 1 && !strcmp(p.current->value[CHOOSER], "remote"));
+    press(&p, 76, CTRL);
+    assert(!p.confirm);
+    for (int i = 0; i < 6000 && search.pending; ++i) {
+        assert(!picker_search_step(&search, &p, false));
+        usleep(1000);
+    }
+    assert(!search.pending);
+    assert(displayed(&p, "Offline [down] [slow]"));
+    press(&p, 40, 0);
+    assert(p.done && !strcmp(p.action, "accept") &&
+           !strcmp(p.current->value[KEY], "dev 1 0123456789abcdef0123456789abcdef"));
+    picker_free(&p);
+    /* A better fuzzy match arrives between clicks at the same coordinates. */
+    p = (picker_ui){.grid = {10, 20}, .offline = search.offline};
+    assert(picker_append(&p, (const char *[]){"1", "C o m p", "", "Running", "term", "", ""}));
+    assert(!picker_init(&p, NULL));
+    commit_text(&p, "comp");
+    assert(p.hits == 1 && !picker_layout(&p, 80, 24));
+    box_rect list = picker_pixels(&p, p.list);
+    picker_click(&p, list.x, list.y, false);
+    assert(!picker_search_step(&search, &p, true) && !picker_layout(&p, 80, 24));
+    assert(p.hits == 2 && p.current == p.matches[1] && !strcmp(p.matches[0]->value[CHOOSER], "remote"));
+    picker_click(&p, list.x, list.y, true);
+    assert(!p.done && !p.action);
+    picker_click(&p, list.x, list.y, false);
+    /* An unrelated host and an empty reply leave the clicked session in place. */
+    char rows[] = "other 3 0123456789abcdef0123456789abcdef\0[other] Docs\0"
+                  "Pinned term\0Running\0term\0\0remote";
+    FILE *reply = fmemopen(rows, sizeof rows, "r");
+    assert(reply && !picker_merge(&p, reply) && !picker_merge(&p, reply));
+    assert(!fclose(reply) && !picker_layout(&p, 80, 24));
+    picker_click(&p, list.x, list.y, true);
+    assert(p.done && !strcmp(p.current->value[KEY], "dev 1 0123456789abcdef0123456789abcdef"));
+    picker_free(&p);
+    p = (picker_ui){.grid = {10, 20}, .offline = search.offline};
+    for (int i = 0; i < 32; ++i)
+        assert(picker_append(&p, (const char *[]){"app:term", "Terminal", "", "Apps", "term", "", ""}));
+    assert(!picker_init(&p, NULL));
+    press(&p, 42, 0);
+    commit_text(&p, "draft");
+    assert(p.form && !picker_search_step(&search, &p, true));
+    assert(p.hits == 33 && p.form == p.rows && p.current == p.form &&
+           !strcmp(p.inputs[NAME].text, "draft"));
+    press(&p, 41, 0);
+    press(&p, 62, 0);
+    assert(p.done && !strcmp(p.action, "refresh"));
+    picker_free(&p);
+    assert(!unlink(marker) && !n2t_sandbox_no_fs());
+    picker_search_refresh(&search);
+    picker_search_refresh(&search);
+    p = (picker_ui){.grid = {10, 20}, .offline = search.offline};
+    assert(!picker_init(&p, NULL) && !*p.offline);
+    for (int i = 0; i < 2000 && search.pending; ++i) {
+        assert(!picker_search_step(&search, &p, false));
+        usleep(1000);
+    }
+    assert(!search.pending && !*p.offline && p.hits == 1 && displayed(&p, "[down] Back"));
+    picker_free(&p);
+    picker_search_close(&search);
+    unsetenv("N2T_CLI");
+    unsetenv("N2T_PICKER_HOSTS");
+}
+
 static void favorite_launch(void)
 {
     const char descriptor[] =
@@ -1246,8 +1432,16 @@ int main(int argc, char **argv)
     assert(argc == 2);
     integration(argv[1]);
 #else
-    (void)argc;
-    (void)argv;
+    if (argc == 3 && !strcmp(argv[1], "_picker_list")) return fake_list(argv[2]);
+    overview_attention();
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        cross_host(argv[0]);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     folder_rows();
     favorite_launch();
 #endif

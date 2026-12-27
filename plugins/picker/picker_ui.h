@@ -2,6 +2,7 @@
 #define PICKER_UI_H
 #include "picker_core.h"
 #include "../../gui/n2t_origin.h"
+#include "n2t_activity.h"
 #include "n2t_grid.h"
 #include <stdio.h>
 
@@ -20,6 +21,7 @@ typedef struct {
     char *caption;
     uint32_t session, viewers;
     uint8_t uuid[16];
+    n2t_activity activity;
     bool persistent, pinned, spectator;
     char **options;
     size_t fields;
@@ -45,7 +47,8 @@ typedef struct {
     box_rect caret;
     card cards[OVERVIEW_CARDS];
     size_t card_count, *groups, group_count;
-    row *clicked;
+    const char *clicked_key;
+    uint8_t clicked_uuid[16];
     n2t_draw_builder draw;
     int error;
     n2t_picker *core;
@@ -53,13 +56,14 @@ typedef struct {
     size_t hits;
     size_t count, capacity;
     const char *host, *action, *message;
-    bool overview, tree, renaming, searching, running, folders, browsing, done;
+    const char *offline;
+    bool overview, attention_only, tree, renaming, searching, running, folders, browsing, done;
     enum { CONFIRM_NONE, CONFIRM_STOP, CONFIRM_UNPIN } confirm;
     entry *inputs;
     int extra;
     char *schema;
     n2t_grid grid;
-    uint64_t guard_frame;
+    uint64_t frame, guard_frame;
     bool changed;
     int focus, first, width, height;
     box_rect list, browse;
@@ -70,8 +74,10 @@ row *picker_append(picker_ui *p, const char *values[COLUMNS]);
 int picker_move_tab(picker_ui *p, const char *action);
 int picker_index(picker_ui *p);
 void picker_match(picker_ui *p);
+void picker_rematch(picker_ui *p);
 void picker_select(picker_ui *p, row *r);
 int picker_init(picker_ui *p, FILE *input);
+int picker_merge(picker_ui *p, FILE *input);
 void picker_free(picker_ui *p);
 int picker_layout(picker_ui *p, int cols, int rows);
 box_rect picker_pixels(picker_ui *p, box_rect box);

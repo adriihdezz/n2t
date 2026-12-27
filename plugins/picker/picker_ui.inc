@@ -91,7 +91,7 @@ void picker_select(picker_ui *p, row *r)
 {
     if (r == p->current) return;
     p->confirm = CONFIRM_NONE;
-    if (p->clicked != r) p->clicked = NULL;
+    p->clicked_key = NULL;
     p->current = r;
     p->form = NULL;
     p->focus = SEARCH;
@@ -138,7 +138,7 @@ void picker_match(picker_ui *p)
     n2t_picker_handle_key(p->core, &clear);
     p->changed = true;
     p->hits = p->card_count = p->group_count = 0;
-    p->clicked = NULL;
+    if (p->overview) p->clicked_key = NULL;
     if (*p->inputs[SEARCH].text) {
         char *key = n2t_utf8_search_key(p->inputs[SEARCH].text);
         if (!key) {
@@ -155,7 +155,7 @@ void picker_match(picker_ui *p)
     for (size_t i = 0; i < n2t_picker_count(p->core); ++i) {
         row *r = p->rows + n2t_picker_at(p->core, i)->index;
         if (p->groups)
-            r->matched = !r->app;
+            r->matched = !r->app && (!p->attention_only || n2t_needs_attention(r->activity));
         else if (!p->running || !r->app) {
             r->match = p->hits;
             p->matches[p->hits++] = r;
@@ -176,8 +176,19 @@ void picker_match(picker_ui *p)
     }
 }
 
+void picker_rematch(picker_ui *p)
+{
+    picker_match(p);
+    row *r = p->current;
+    if (r && r->match < p->hits && p->matches[r->match] == r) return;
+    picker_select(p, p->hits ? p->matches[0] : NULL);
+    p->renaming = false;
+    if (p->frame && p->current != r) p->guard_frame = p->frame + 1;
+}
+
 static void filter_rows(picker_ui *p)
 {
+    p->clicked_key = NULL;
     picker_match(p);
     p->first = 0;
     picker_select(p, p->hits ? p->matches[0] : NULL);
@@ -196,7 +207,7 @@ int picker_title_bytes(const char *title, size_t limit)
 
 static void finish(picker_ui *p, const char *action)
 {
-    if (p->guard_frame && !strcmp(action, "accept")) return;
+    if (p->guard_frame && strcmp(action, "refresh")) return;
     if (p->read_only && strcmp(action, "refresh") &&
         (strcmp(action, "accept") || !p->current || p->current->app || p->folders))
         return;
@@ -458,6 +469,13 @@ static void overview_rows(picker_ui *p)
                 int marker = pinned && w >= 8 ? 2 : 0;
                 if (pad && !strcmp(r->value[PROMPT], "focused")) marker_text(p, x, y, 1, ACCENT, "●");
                 int space = access_marker(p, r, x + pad, y, w - 2 * pad - marker);
+                if (r->activity && space > 0) {
+                    static const char *const marks[] = {"", "…", "!", "✓", "×"};
+                    static const int colors[] = {0, 13, 10, 11, 8};
+                    marker_text(p, x + pad + space - 1, y, 1,
+                                p->core->theme.base[colors[r->activity]], marks[r->activity]);
+                    space -= 2;
+                }
                 text(p, x + pad, y, space, active ? p->core->selected_fg : FIELD_TEXT, label(r));
                 if (marker) marker_text(p, x + w - pad - 1, y, 1, p->core->theme.tab_pin, "◆");
             }
@@ -567,7 +585,7 @@ void picker_confirm_pointer(picker_ui *p, n2t_ui *ui, const n2t_pointer_event *e
                             uint64_t prompt_frame, uint64_t presented)
 {
     if (!prompt_frame || presented < prompt_frame) return;
-    p->clicked = NULL;
+    p->clicked_key = NULL;
     n2t_ui_feed_pointer(ui, event);
     p->error = confirm_modal(p, ui);
 }
@@ -586,6 +604,7 @@ int picker_layout(picker_ui *p, int cols, int rows)
     n2t_draw_builder_reset(&p->draw);
     p->error = n2t_draw_builder_clear(&p->draw, &(n2t_draw_clear){BG});
     const char *hint = p->host ? p->host : "";
+    int hint_offset = 0;
     if (!cols || !rows) return p->error;
     if (p->renaming) {
         int y = MAX(0, (bottom - 3) / 2);
@@ -624,16 +643,27 @@ int picker_layout(picker_ui *p, int cols, int rows)
                 search_width = right_label(p, pad, top, width, TEXT, status);
             else
                 search_width = right_label(p, pad, top, width, TEXT, total);
+            if (p->overview && !p->message && (!p->searching || p->attention_only)) {
+                const char *toggle = p->searching       ? "Attention only"
+                                     : p->attention_only ? "a Attention [on]"
+                                                         : "a Attention";
+                int len = MIN(width, (int)strlen(toggle));
+                text(p, pad, bottom, len, p->attention_only ? ACCENT : MUTED, toggle);
+                hint_offset = len + 2;
+            }
             if (p->read_only)
                 hint = "Arrows / hjkl Move   Enter Open   Esc Close";
+            else if (p->attention_only)
+                hint = "hjkl Focus   r Rename   p ◆ Pin   d Detach   x Stop";
             else
-                hint = "hjkl Focus   Shift+hjkl Move   r Rename   p ◆ Pin   d Detach   x Stop";
-            if (n2t_utf8_width(hint, strlen(hint)) > width) hint = "Enter Open   Esc Close";
+                hint = "hjkl Focus  Shift+hjkl Move  r Rename  p ◆ Pin  d Detach  x Stop";
+            if (n2t_utf8_width(hint, strlen(hint)) > width - hint_offset)
+                hint = "Enter Open   Esc Close";
         } else {
             list_rows(p);
             if (p->current && p->current->app)
                 hint = "Enter Launch   Backspace Configure   ↑/↓ or Ctrl+P/N Move   Esc Close";
-            else if (p->folders || p->read_only)
+            else if (p->folders || p->read_only || (p->current && *p->current->value[CHOOSER]))
                 hint = "Enter Open   ↑/↓ or Ctrl+P/N Move   Esc Close";
             else
                 hint = "Enter Open   ↑/↓ or Ctrl+P/N Move   Ctrl+Shift+P Pin   ^Del Stop";
@@ -643,9 +673,12 @@ int picker_layout(picker_ui *p, int cols, int rows)
         input(p, SEARCH, (box_rect){pad + label_cols, top, search_width - label_cols, 1});
         if (p->searching && (p->groups || *p->inputs[SEARCH].text))
             hint = "Esc Clear search   ↑/↓ Move   Enter Select";
-        if (!p->hits) hint = p->searching ? "No matches   Esc Clear search" : "No matches";
+        if (!p->hits)
+            hint = p->searching ? "No matches   Esc Clear search"
+                   : p->attention_only ? "No tabs need attention" : "No matches";
+        if (p->offline && *p->offline) hint = p->offline;
     }
-    text(p, pad, bottom, width, MUTED, p->message ? p->message : hint);
+    text(p, pad + hint_offset, bottom, width - hint_offset, MUTED, p->message ? p->message : hint);
     return p->error;
 }
 
@@ -756,8 +789,8 @@ void picker_key(picker_ui *p, n2t_key_event k)
     } else if (key == 62 && !repeat) {
         if (!p->folders) finish(p, "refresh");
     } else if (ctrl && (key == 76 || (key == 19 && shift))) {
-        if (!p->folders && !p->form && p->current && !p->current->app && !repeat && !p->read_only &&
-            !*p->current->value[CHOOSER]) {
+        if (!p->guard_frame && !p->folders && !p->form && p->current && !p->current->app &&
+            !repeat && !p->read_only && !*p->current->value[CHOOSER]) {
             if (key == 19)
                 toggle_pin(p);
             else {
@@ -801,17 +834,27 @@ void picker_key(picker_ui *p, n2t_key_event k)
     }
 }
 
+static void click_row(picker_ui *p, row *r)
+{
+    picker_select(p, r);
+    /* Remote keys include host, session and launch UUID. Local UUIDs are separate. */
+    p->clicked_key = r->value[KEY];
+    memcpy(p->clicked_uuid, r->uuid, sizeof r->uuid);
+}
+
 void picker_click(picker_ui *p, float x, float y, bool twice)
 {
-    row *previous = p->clicked;
-    p->clicked = NULL;
+    bool repeat = twice && p->clicked_key && p->current &&
+                  !strcmp(p->clicked_key, p->current->value[KEY]) &&
+                  !memcmp(p->clicked_uuid, p->current->uuid, sizeof p->clicked_uuid);
+    p->clicked_key = NULL;
     if (p->renaming || !isfinite(x) || !isfinite(y) || x < 0 || y < 0 ||
         x >= (float)p->width * p->grid.cw || y >= (float)p->height * p->grid.ch)
         return;
     if (p->confirm) return;
     int col_index = x / p->grid.cw, line_index = y / p->grid.ch;
     /* The first click can move another card under the pointer. */
-    if (!p->tree && twice && previous && previous == p->current) {
+    if (p->overview && repeat) {
         accept_row(p);
         return;
     }
@@ -823,8 +866,7 @@ void picker_click(picker_ui *p, float x, float y, bool twice)
         if (p->overview) {
             for (size_t i = 0; i < p->card_count; ++i) {
                 if (!inside(col_index, line_index, &p->cards[i].box)) continue;
-                p->clicked = p->cards[i].member;
-                picker_select(p, p->clicked);
+                click_row(p, p->cards[i].member);
                 break;
             }
         } else {
@@ -836,9 +878,10 @@ void picker_click(picker_ui *p, float x, float y, bool twice)
                 }
             }
             if (line < p->hits) {
-                picker_select(p, p->matches[line]);
-                if (!p->local) p->clicked = p->current;
-                if (twice) accept_row(p);
+                if (repeat && p->matches[line] == p->current)
+                    accept_row(p);
+                else
+                    click_row(p, p->matches[line]);
             }
         }
         return;
@@ -870,6 +913,12 @@ static void overview_key(picker_ui *p, unsigned key)
         p->searching = true;
         return;
     }
+    if (action == CMD_ATTENTION && p->overview) {
+        p->message = NULL;
+        p->attention_only = !p->attention_only;
+        picker_rematch(p);
+        return;
+    }
     if (!r) return;
     switch (action) {
     case CMD_LEFT:
@@ -893,8 +942,9 @@ static void overview_key(picker_ui *p, unsigned key)
     default:
         break;
     }
-    if (p->read_only ||
-        (*r->value[CHOOSER] && (p->local || action < CMD_MOVE_LEFT || action > CMD_MOVE_RIGHT)))
+    bool moving = action >= CMD_MOVE_LEFT && action <= CMD_MOVE_RIGHT;
+    if (p->guard_frame || p->read_only || (p->attention_only && moving) ||
+        (*r->value[CHOOSER] && (p->local || !moving)))
         return;
     switch (action) {
     case CMD_RENAME:
@@ -968,6 +1018,15 @@ int picker_init(picker_ui *p, FILE *input)
     p->inputs = calloc(PATH + 1, sizeof(entry));
     if (!p->inputs) return -ENOMEM;
     int rc = input ? read_rows(p, input) : 0;
+    if (!rc && p->offline) {
+        for (size_t i = 0; i < p->count; ++i) {
+            row *r = p->rows + i;
+            if (r->app) continue;
+            r->caption = malloc(sizeof "[local] " + strlen(r->value[LABEL]));
+            if (!r->caption) return -ENOMEM;
+            sprintf(r->caption, "[local] %s", r->value[LABEL]);
+        }
+    }
     if (!rc) rc = picker_index(p);
     if (!rc && p->count && !(p->matches = calloc(p->count, sizeof(row *)))) rc = -ENOMEM;
     if (!rc && (p->overview || p->tree) && !(p->groups = calloc(p->count + 1, sizeof(size_t))))
@@ -985,6 +1044,24 @@ int picker_init(picker_ui *p, FILE *input)
             break;
         }
     }
+    return 0;
+}
+
+int picker_merge(picker_ui *p, FILE *input)
+{
+    /* Appending can relocate rows while the user is editing a launch form. */
+    size_t selected = p->current ? (size_t)(p->current - p->rows) : SIZE_MAX;
+    bool form = p->form != NULL;
+    int rc = read_rows(p, input);
+    if (rc) return rc;
+    p->current = selected == SIZE_MAX ? NULL : p->rows + selected;
+    if (form) p->form = p->current;
+    row **matches = realloc(p->matches, p->capacity * sizeof *matches);
+    if (!matches) return -ENOMEM;
+    p->matches = matches;
+    rc = picker_index(p);
+    if (rc) return rc;
+    picker_rematch(p);
     return 0;
 }
 

@@ -266,8 +266,25 @@ for key, value in pairs(cfg) do
     elseif key == "picker" or key == "gui" then
         assert(type(value) == "table", key .. " should be a table")
         for name, v in pairs(value) do
-            assert(name == "colors", "unknown CLI setting " .. key .. "." .. tostring(name))
-            plugin_colors(key, v)
+            if key == "picker" and name == "hosts" then
+                assert(type(v) == "table", "picker.hosts should be an array of SSH hosts")
+                local count, seen = 0, {}
+                for _ in pairs(v) do count = count + 1 end
+                assert(count <= 32, "too many picker.hosts")
+                local alias = "[%w_][%w_.-]*"
+                for i = 1, count do
+                    local host = v[i]
+                    assert(type(host) == "string" and #host <= 255 and
+                           (host:match("^" .. alias .. "$") or host:match("^" .. alias .. "@" .. alias .. "$")),
+                           "invalid picker.hosts entry")
+                    assert(not seen[host], "duplicate picker.hosts entry")
+                    seen[host] = true
+                end
+                emit("picker.hosts", table.concat(v, ","), "string")
+            else
+                assert(name == "colors", "unknown CLI setting " .. key .. "." .. tostring(name))
+                plugin_colors(key, v)
+            end
         end
     elseif key == "background_fps" then
         background_fps(key, value)

@@ -140,18 +140,67 @@ struct Process {
     string cwd;
     bool daemon = false;
     bool supervised = false;
+    size_t capture_limit = SIZE_MAX;
     int pass = -1;
     vector<std::pair<int, int>> dup_fds;
     Args unset;
     explicit Process(Args a) : args(std::move(a)) {}
     int executable = -1;
     pid_t spawn(int io = -1) const;
-    string capture(string input = "", int seconds = 0) const;
+    string capture(string input = "", int seconds = 0, string *diagnostics = nullptr) const;
 };
 bool cloexec_from_three();
 void exec_checked(int, char **, char **);
 int wait_child(pid_t);
 bool exited(pid_t);
+struct PendingViewer {
+    Fd confirmation;
+    pid_t pid = 0;
+    double deadline = 0;
+
+    void start(Process &launch)
+    {
+        int pair[2];
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        confirmation = Fd(pair[0]);
+        Fd report(pair[1]);
+        launch.dup_fds.emplace_back(report, 3);
+        deadline = now() + 30;
+        pid = launch.spawn();
+    }
+
+    void cancel()
+    {
+        confirmation = Fd();
+        if (!pid)
+            return;
+        // The daemon starts a new process group containing both the CLI and its viewer.
+        kill(-pid, SIGTERM);
+        for (double end = now() + 0.1; !exited(pid) && now() < end;)
+            usleep(1000);
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        pid = 0;
+    }
+
+    bool confirmed(bool disconnected, bool readable)
+    {
+        if (!disconnected && now() < deadline) {
+            if (!readable)
+                return false;
+            char result;
+            if (recv(confirmation, &result, 1, MSG_DONTWAIT) == 1 && result == 'A') {
+                confirmation = Fd();
+                return true;
+            }
+        }
+        cancel();
+        return false;
+    }
+
+    ~PendingViewer() { cancel(); }
+};
+
 extern std::map<string, Fd> leases;
 void reap_ssh_leases();
 int ssh_lease_worker(const string &host);
@@ -206,6 +255,7 @@ struct Tabs {
     J previews = arr();
     void present();
     string picker_mode;
+    Fd picker_notify;
     Rows picker_rows;
     J picker_apps;
     J tree, loose_order;
@@ -239,6 +289,6 @@ struct Tabs {
     int run(string, Process &);
     void finish(string);
 };
-int view(Call, J, string, string, bool, const J &cfg, const J &viewer);
+int view(Call, J, string, string, bool, const J &cfg, const J &viewer, const string &picker_launch = {});
 int view_picker(Call, string, string, string, const J &, const J &viewer, const Args &);
 } // namespace cli

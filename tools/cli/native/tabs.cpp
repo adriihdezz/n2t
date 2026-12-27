@@ -1063,43 +1063,6 @@ static Process popout_process(const string &payload, bool spectator)
     return launch;
 }
 
-struct PendingPopout {
-    Fd confirmation;
-    pid_t pid = 0;
-    double deadline = 0;
-
-    void cancel()
-    {
-        confirmation = Fd();
-        if (!pid)
-            return;
-        // The daemon starts a new process group containing both the CLI and its viewer.
-        kill(-pid, SIGTERM);
-        for (double end = now() + 0.1; !exited(pid) && now() < end;)
-            usleep(1000);
-        kill(-pid, SIGKILL);
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-        pid = 0;
-    }
-
-    bool confirmed(bool disconnected, bool readable)
-    {
-        if (!disconnected && now() < deadline) {
-            if (!readable)
-                return false;
-            char result;
-            if (recv(confirmation, &result, 1, MSG_DONTWAIT) == 1 && result == 'A') {
-                confirmation = Fd();
-                return true;
-            }
-        }
-        cancel();
-        return false;
-    }
-
-    ~PendingPopout() { cancel(); }
-};
-
 int Tabs::run(string dir, Process &gui)
 {
     // Delegate desktop actions through the current lease, including mixed-access windows.
@@ -1203,7 +1166,7 @@ int Tabs::run(string dir, Process &gui)
         if (desktop) {
             // SDL keeps the output alive until we acknowledge by closing the socket.
             vector<pid_t> launched;
-            PendingPopout pending;
+            PendingViewer pending;
             uint32_t last_window_seq = 0;
             char event[5], last_ack = 'A';
             string payload, pending_title;
@@ -1242,6 +1205,11 @@ int Tabs::run(string dir, Process &gui)
                     if (message != "R")
                         break;
                     ready = true;
+                    if (picker_notify >= 0) {
+                        if (send(picker_notify, "A", 1, N2T_SEND_FLAGS) != 1)
+                            throw runtime_error("picker attach cancelled");
+                        picker_notify = Fd();
+                    }
                 }
                 if (fds[2].revents) {
                     auto n = send(title_writer, pending_title.data(), pending_title.size(), N2T_SEND_FLAGS);
@@ -1328,15 +1296,6 @@ int Tabs::run(string dir, Process &gui)
                     event[0] = last_ack = popout ? 'F' : 'A';
                     try {
                         auto launch = popout ? popout_process(payload, spectator) : Process({binary, "term"});
-                        Fd report;
-                        if (popout) {
-                            int pair[2];
-                            check(n2t_socketpair(SOCK_STREAM, pair, false));
-                            pending.confirmation = Fd(pair[0]);
-                            report = Fd(pair[1]);
-                            launch.dup_fds.emplace_back(report, 3);
-                            pending.deadline = now() + 30;
-                        }
                         if (!effective_prefix().empty())
                             launch.args.insert(launch.args.end(), {"--prefix", effective_prefix()});
                         if (!host.empty())
@@ -1344,7 +1303,7 @@ int Tabs::run(string dir, Process &gui)
                         launch.unset = {"N2T_TAB_SOCKET"};
                         launch.daemon = true;
                         if (popout)
-                            pending.pid = launch.spawn();
+                            pending.start(launch);
                         else
                             launched.push_back(launch.spawn());
                     } catch (const exception &e) {
@@ -1502,7 +1461,8 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
         throw;
     }
 }
-int view(Call call, J result, string host, string prefix, bool readonly, const J &cfg, const J &viewer)
+int view(Call call, J result, string host, string prefix, bool readonly, const J &cfg,
+         const J &viewer, const string &picker_launch)
 {
     Tabs tabs(call, result, host, readonly, cfg, prefix);
     try {
@@ -1511,6 +1471,14 @@ int view(Call call, J result, string host, string prefix, bool readonly, const J
         if (!tabs.desktop && !tabs.window.empty())
             tabs.displayed.insert(str(result["token"]));
         validate(tabs.current());
+        if (!picker_launch.empty()) {
+            if (tabs.current()["launch_id"] != picker_launch)
+                throw runtime_error("picker session was replaced");
+            if (!tabs.desktop || !desktop_viewer(viewer))
+                throw runtime_error("remote picker requires a desktop viewer");
+            tabs.picker_notify = Fd(3);
+            check(n2t_configure_fd(tabs.picker_notify, false));
+        }
         if (lease_lost(result))
             throw runtime_error("SSH viewer lease ended before opening the tab");
         if (tabs.desktop || !bundled(viewer))

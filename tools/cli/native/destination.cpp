@@ -5,6 +5,7 @@ extern "C" {
 #include "n2t_commands.h"
 }
 #include <array>
+#include <memory>
 #include <sodium.h>
 #include <sstream>
 #include <utility>
@@ -174,6 +175,7 @@ struct Host {
     std::map<string, Pending> pending;
     struct Window {
         Fd listener, io, checkpoint, router, event_listener, events;
+        std::unique_ptr<PendingViewer> remote;
         bool desktop_mode = false, readonly = false, restoring = false, switching = false;
         uint64_t output_view_id = 0, manager = 0, ui = 0, commands_ui = 0;
         uint32_t session_id = 0, bootstrap = 0;
@@ -347,6 +349,7 @@ struct Host {
         }
     };
     std::map<string, Window> windows;
+    vector<pid_t> remote_viewers;
     uint64_t serial = 0;
     n2t_string keep(string value)
     {
@@ -721,6 +724,7 @@ struct Host {
         if (!w.picker_mode.empty())
             n2t_server_desktop_clear_previews(s, w.output_view_id);
         w.overview = Window::Overview();
+        w.remote.reset();
         w.io = Fd();
         w.status.clear();
         if (w.popping_out) {
@@ -781,6 +785,10 @@ struct Host {
     static Env launch_env(const J &cfg, const Window &w)
     {
         Env vars;
+        if (w.context.empty() && has({"all", "running"}, w.picker_mode)) {
+            vars["N2T_PICKER_HOSTS"] = cfg.get("picker.hosts", "").asString();
+            vars["N2T_CLI"] = binary;
+        }
         vars["N2T_LAUNCH_TIMEOUT"] = cfg.get("timeout", w.timeout).asString();
         vars["N2T_REMOTE_PERSISTENT"] = w.context.empty() ? "" :
             to_string(cfg.get("remote_persistent", w.remote_persistent).asBool());
@@ -797,6 +805,7 @@ struct Host {
         Process p({str(selected["path"])});
         p.executable = exe;
         plugin_env(p);
+        p.unset.push_back("N2T_PICKER_HOSTS");
         p.vars["N2T_DESKTOP_ORIGIN"] = w.context.find("://") == string::npos ? uri(w.context) : w.context;
         p.vars.merge(launch_env(cfg, w));
         if (w.picker_mode == "folders") {
@@ -997,8 +1006,18 @@ struct Host {
         }
         if (!w.pid)
             start_plugin(s, w);
-        if (!readable(w.io))
+        if (!readable(w.io)) {
+            if (w.remote && w.remote->confirmation >= 0 && w.status.empty()) {
+                // Keep the viewer cancellable until the picker accepts readiness.
+                if (w.remote->confirmed(false, readable(w.remote->confirmation)))
+                    send_data(w.io, "A");
+                else if (!w.remote->pid) {
+                    w.remote.reset();
+                    send_data(w.io, "F");
+                }
+            }
             return true;
+        }
         auto data = packet_data(w.io, 1024);
         if (data.empty() || w.status.size() + data.size() > 4096)
             return false;
@@ -1007,6 +1026,45 @@ struct Host {
             auto line = w.status.substr(0, end);
             w.status.erase(0, end + 1);
             if (!w.picker_mode.empty()) {
+                if (line == "remote-cancel") {
+                    w.remote.reset();
+                    continue;
+                }
+                if (line == "remote-attached") {
+                    if (!w.remote || w.remote->confirmation >= 0)
+                        return false;
+                    remote_viewers.push_back(std::exchange(w.remote->pid, 0));
+                    w.remote.reset();
+                    continue;
+                }
+                if (line.rfind("remote ", 0) == 0) {
+                    std::istringstream input(line.substr(7));
+                    string host, uuid, extra;
+                    int64_t id;
+                    auto hosts = "," + cfg.get("picker.hosts", "").asString() + ",";
+                    if (w.remote || !w.context.empty() || !has({"all", "running"}, w.picker_mode) ||
+                        !(input >> host >> id >> uuid) || input >> extra || id <= 0 || id > UINT32_MAX ||
+                        host.find(',') != string::npos || hosts.find("," + host + ",") == string::npos ||
+                        uuid.size() != 32 || uuid.find_first_not_of("0123456789abcdef") != string::npos)
+                        return false;
+                    // This desktop picker runs in SDL even when the configured default differs.
+                    Process viewer({binary, "--host", host, "attach", to_string(id), "--viewer", "sdl"});
+                    viewer.vars["N2T_PICKER_LAUNCH"] = uuid;
+                    if (w.readonly)
+                        viewer.args.push_back("--read-only");
+                    if (!w.prefix.empty())
+                        viewer.args.insert(viewer.args.end(), {"--prefix", w.prefix});
+                    viewer.daemon = true;
+                    try {
+                        w.remote = std::make_unique<PendingViewer>();
+                        w.remote->start(viewer);
+                    } catch (const exception &e) {
+                        warn(e.what());
+                        w.remote.reset();
+                        send_data(w.io, "F");
+                    }
+                    continue;
+                }
                 if (line == "cancel") {
                     if (w.checkpoint < 0)
                         return false;
@@ -1303,6 +1361,10 @@ int destination(int fd)
         if (request_ready || now() >= poll_config) {
             poll_config = now() + 0.5;
             h.reload(s);
+            auto &children = h.remote_viewers;
+            children.erase(std::remove_if(children.begin(), children.end(), [](pid_t pid) {
+                return waitpid(pid, nullptr, WNOHANG) == pid;
+            }), children.end());
         }
         if (h.listener >= 0 && readable(h.listener)) {
             auto t = n2t_transport_unix_accept(h.listener);

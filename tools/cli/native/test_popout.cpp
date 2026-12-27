@@ -8,7 +8,7 @@ static void cancel_launch(bool disconnected)
 {
     Process child({"sleep", "30"});
     child.supervised = true;
-    PendingPopout pending;
+    PendingViewer pending;
     auto pid = pending.pid = child.spawn();
     pending.deadline = now() + 30;
     assert(!pending.confirmed(false, false) && pending.pid == pid);

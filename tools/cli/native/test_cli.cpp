@@ -525,6 +525,20 @@ void arguments()
     fs::create_directory(path.parent_path());
     std::ofstream(path) << R"(return {folder_roots={"~/my projects", "/srv/code"}})";
     REQUIRE(defaults()["folder_roots"] == arr({"~/my projects", "/srv/code"}));
+    REQUIRE(defaults().get("picker.hosts", "") == "");
+    std::ofstream(path) << "return {picker={hosts={}}}";
+    REQUIRE(defaults()["picker.hosts"] == "");
+    std::ofstream(path) << R"(return {picker={hosts={"dev","me@prod-1.example"},colors={fg="abcdef"}}})";
+    cfg = defaults();
+    REQUIRE(cfg["picker.hosts"] == "dev,me@prod-1.example" && cfg["picker.colors"] == "fg=abcdefff");
+    for (auto hosts : {"'dev'", "{1}", "{''}", "{[2]='dev'}", "{dev=true}", "{'dev','dev'}",
+                       "{'-oProxyCommand=x'}", "{'dev prod'}", "{'a,b'}", "{'me@-dev'}",
+                       "{'dev\\nprod'}", "{'x;id'}", "{string.rep('a', 256)}"}) {
+        std::ofstream(path) << "return {picker={hosts=" << hosts << "}}";
+        Errors errors;
+        fails(defaults);
+        REQUIRE(errors.text().find("picker.hosts") != string::npos);
+    }
     std::ofstream(path) << R"(return {leader=false, mappings={["desktop.help"]={"?", "Ctrl+="},
                                 ["term.paste"]=false, ["overview.persist"]=""}})";
     cfg = defaults();
@@ -857,6 +871,38 @@ int ssh(Args args)
         REQUIRE(args.back() == "n2t _rpc");
     std::ofstream("requests", std::ios::app) << input.str() << "\n";
     const auto rpc = parse(input.str());
+    if (rpc["op"] == "attach" && fs::remove("fail-attach")) {
+        std::cout << R"({"error":"session unavailable"})";
+        return 0;
+    }
+    if (rpc["op"] == "list" && fs::remove("mixed-list")) {
+        std::cerr << string(2 * limit, 'x');
+        std::cout << R"({"sessions":[
+            {"id":1,"name":"unmanaged\tsession","program":"raw","managed":false,"persistent":true,
+             "launch_id":"fedcba9876543210fedcba9876543210"},
+            {"id":3,"name":"bad\tname","program":"term","persistent":true,
+             "launch_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"id":4,"name":"legacy","program":"raw","persistent":true},
+            {"id":5,"name":"bad launch","program":"term","persistent":true,"launch_id":"bad"},
+            {"id":1.0,"name":"decimal","program":"term","managed":true,"persistent":true,
+             "launch_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"id":1e0,"name":"exponent","program":"term","managed":true,"persistent":true,
+             "launch_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            42,
+            {"id":2,"name":"work","program":"term","managed":true,"persistent":true,
+             "launch_id":"0123456789abcdef0123456789abcdef"}]})";
+        return 0;
+    }
+    if (rpc["op"] == "list" && fs::exists("large-list")) {
+        string reply = R"({"sessions":[]})";
+        reply.resize(limit, ' ');
+        std::cout << reply;
+        if (fs::exists("overflow")) {
+            std::cout << ' ' << std::flush;
+            pause(); // The reader must reject the extra byte without waiting for EOF.
+        }
+        return 0;
+    }
     if (rpc["op"] == "present" && rpc["close"] == true && fs::remove("fail-window"))
         return 255;
     if (rpc["op"] == "release" && !rpc["context"].isNull() && fs::remove("fail-release"))
@@ -941,7 +987,10 @@ int gui(Args args)
             REQUIRE(!args.empty() && args.back() == "--read-only");
             args.pop_back();
         }
-        bool remote = !env("REMOTE").empty();
+        bool picker_attach = !env("TEST_PICKER_ATTACH").empty();
+        bool remote = !env("REMOTE").empty() && (!picker_attach || args.at(1).rfind("ssh://", 0) == 0);
+        if (picker_attach && remote && fs::remove(fs::path(env("REMOTE")) / "fail-viewer"))
+            return 1;
         REQUIRE(args.size() == 2 && args[0] == "--connect" &&
                 args[1].rfind(remote ? "ssh://me@dev/n2t _view " : "unix://", 0) == 0);
         for (auto key : {"N2T_TAB_FD", "N2T_TAB_SOCKET", "N2T_TABS", "N2T_CLOSE_FILE"})
@@ -1050,6 +1099,47 @@ int gui(Args args)
                 tap(40);
             }
             wait_scene(false);
+            if (picker_attach) {
+                int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
+                auto race = fs::path(env("REMOTE")) / "cancel-race";
+                if (remote) {
+                    if (fs::is_socket(race)) {
+                        auto peer = connect_to(race, SOCK_STREAM, 5);
+                        REQUIRE(packet_data(peer, 1) == "R");
+                        send_data(fd, "R");
+                        REQUIRE(packet_data(peer, 1).empty());
+                        return 1;
+                    }
+                    send_data(fd, "R");
+                } else {
+                    bool cancel = env("TEST_PICKER_ATTACH") == "cancel";
+                    Fd listener = cancel ? listen_on(race, SOCK_STREAM) : Fd();
+                    tap(44, N2T_MODIFIER_CTRL);
+                    tap(26);
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        wait_scene(true, false, "[me@dev] retry");
+                        tap(81);
+                        tap(40);
+                        if (cancel) {
+                            REQUIRE(readable(listener, 4000));
+                            Fd peer(check(n2t_accept(listener, false)));
+                            // Release the viewer's ready signal alongside Esc. It must be reaped.
+                            tap(41);
+                            send_data(peer, "R");
+                            REQUIRE(readable(peer, 3000) && packet_data(peer, 1).empty());
+                            break;
+                        }
+                        if (attempt < 2) {
+                            wait_scene(true, false, "Remote attach failed");
+                            tap(62);
+                        }
+                    }
+                    wait_scene(false);
+                }
+                send_data(fd, "C");
+                REQUIRE(packet_data(fd, 1).empty());
+                return 0;
+            }
             if (env("TEST_FOLDERS") == "1") {
                 auto observer = desktop_observer();
                 auto active = [&] {
@@ -1153,6 +1243,8 @@ int gui(Args args)
                     REQUIRE(now() < deadline);
                     usleep(10000);
                 }
+                tap(40); // Still looking at the Stop prompt. Ignore Enter until the new frame.
+                wait_scene(true, false, "1 tab");
                 tap(40);
                 wait_scene(false);
                 REQUIRE(active() == board);
@@ -1533,6 +1625,28 @@ void remote(bool config)
             run({"board", "--host", "me@dev", "--detach", "--timeout", "0"});
             auto rows = list();
             REQUIRE(rows.size() == 1 && rows[0]["persistent"].asBool());
+            auto choices = run({"_picker_list", "me@dev"});
+            auto key = "me@dev " + rows[0]["id"].asString() + " " + str(rows[0]["launch_id"]);
+            REQUIRE(choices.find(key + '\0' + "[me@dev] " + str(rows[0]["name"])) == 0);
+            {
+                std::ofstream(remote / "mixed-list") << "1";
+                Errors errors;
+                auto mixed = run({"_picker_list", "me@dev"});
+                REQUIRE(mixed.find("me@dev 2 0123456789abcdef0123456789abcdef") == 0);
+                REQUIRE(mixed.find("[me@dev] work") != string::npos);
+                REQUIRE(std::count(mixed.begin(), mixed.end(), '\0') == 7);
+                REQUIRE(errors.text() == string(64 * 1024, 'x'));
+            }
+            {
+                std::ofstream(remote / "large-list") << "1";
+                REQUIRE(run({"_picker_list", "me@dev"}).empty());
+                std::ofstream(remote / "overflow") << "1";
+                Errors errors;
+                fails([&] { run({"_picker_list", "me@dev"}); });
+                REQUIRE(errors.text().find("output too large") != string::npos);
+                fs::remove(remote / "large-list");
+                fs::remove(remote / "overflow");
+            }
             auto data = launches();
             REQUIRE(data.size() == 3 && data[0]["program"] == "music-box");
             REQUIRE(data[1]["timeout"] == 7 && data[2]["timeout"] == 0);
@@ -1659,6 +1773,17 @@ void remote(bool config)
             auto windows = launches();
             REQUIRE(windows.size() == before + 2 && windows[before]["program"] == "board" &&
                     windows[before + 1]["program"] == "term");
+            run({"--host", "me@dev", "board", "--detach", "--name", "retry"});
+            fs::create_directories(box.root / "n2t");
+            std::ofstream(box.root / "n2t/cli.lua") << "return {viewer='tui',picker={hosts={'me@dev'}}}";
+            std::ofstream(remote / "fail-attach") << "1";
+            std::ofstream(remote / "fail-viewer") << "1";
+            set("TEST_PICKER_ATTACH", "1");
+            run({"--viewer", "sdl", "board", "--temporary"});
+            set("TEST_PICKER_ATTACH", "cancel");
+            run({"--viewer", "sdl", "board", "--temporary"});
+            unsetenv("TEST_PICKER_ATTACH");
+            REQUIRE(!fs::exists(remote / "fail-attach") && !fs::exists(remote / "fail-viewer"));
         }
     } catch (...) {
         stop();
@@ -2472,6 +2597,13 @@ void tab_tests()
 {
     {
         Window w;
+        auto viewer = local_viewer("tui");
+        fails([&] { view(w.call, w.attach(2), "dev", "", false, {}, viewer, "2"); },
+              "requires a desktop viewer");
+        REQUIRE(w.releases.size() == 1 && w.releases[0]["reason"] == "lost");
+    }
+    {
+        Window w;
         w.rows[3]["program"] = "raw";
         w.rows[3].removeMember("launch_id");
         w.offer(2);
@@ -3130,6 +3262,12 @@ int main(int argc, char **argv)
             return 0;
         }
 #endif
+        if (args == Args{"--capture-duplex"}) {
+            std::cerr << string(256 * 1024, 'e');
+            std::cout << string(512 * 1024, 'o') << std::flush;
+            std::cout << std::cin.rdbuf();
+            return 0;
+        }
         if (args == Args{"--check-missing-logger"}) {
             struct stat err{}, null{};
             REQUIRE(!fstat(STDERR_FILENO, &err) && !stat("/dev/null", &null));
@@ -3145,6 +3283,13 @@ int main(int argc, char **argv)
             return failed_term(args);
         REQUIRE(argc == 3);
         binary = fs::canonical(args.front()) / "n2t";
+        {
+            Process child({self, "--capture-duplex"});
+            child.capture_limit = limit;
+            string input(512 * 1024, 'i'), errors;
+            REQUIRE(child.capture(input, 5, &errors) == string(512 * 1024, 'o') + input);
+            REQUIRE(errors == string(64 * 1024, 'e'));
+        }
         // A build under /tmp cannot itself be a trusted development root.
         string pattern = env("HOME") + "/.n2t-test-XXXXXX";
         REQUIRE(mkdtemp(pattern.data()));

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "desktop.h"
+#include "remote.h"
+#include "n2t_fd_internal.h"
 #include "../tabs/tabs_core.h"
 #include "n2t_client.h"
 #include "n2t_sandbox.h"
@@ -27,11 +29,11 @@ typedef struct {
     n2t_client *manager, *producer;
     uint32_t request, surface, room;
     int leases;
-    bool watching, stale, switching, catalog;
+    bool watching, stale, switching, catalog, attaching;
     tabs_state *tabs;
     picker_root *roots;
     uint32_t width, height;
-    uint64_t generation, frame, caps, prompt_frame, presented;
+    uint64_t generation, caps, prompt_frame, presented;
     n2t_desktop_event state, original;
     uint8_t *snapshot, *saved;
     n2t_management_reply reply;
@@ -39,6 +41,7 @@ typedef struct {
     int64_t last_click_ms;
     float last_click_x, last_click_y;
     picker_ui ui;
+    picker_search search;
     n2t_ui prompt;
     char error[256];
 } desktop;
@@ -59,6 +62,30 @@ static int receive(n2t_client *c, n2t_header *h, const uint8_t **data, size_t *l
         return -EPROTO;
     }
     return 0;
+}
+
+static row *session_row(picker_ui *p, uint32_t session, const uint8_t *uuid)
+{
+    for (size_t i = 0; i < p->count; i++)
+        if (p->rows[i].session == session && !memcmp(p->rows[i].uuid, uuid, 16))
+            return &p->rows[i];
+    return NULL;
+}
+
+static void activity(desktop *d, uint32_t session, n2t_event_publish event)
+{
+    if (event.topic.len != sizeof N2T_ACTIVITY_TOPIC - 1 ||
+        memcmp(event.topic.data, N2T_ACTIVITY_TOPIC, event.topic.len) ||
+        event.payload.len != 17 || event.payload.data[16] > N2T_ACTIVITY_ERROR)
+        return;
+    picker_ui *p = &d->ui;
+    row *r = session_row(p, session, event.payload.data);
+    if (!r || r->activity == event.payload.data[16]) return;
+    bool was_visible = n2t_needs_attention(r->activity);
+    r->activity = event.payload.data[16];
+    p->changed = true;
+    if (p->attention_only && was_visible != n2t_needs_attention(r->activity))
+        picker_rematch(p);
 }
 
 /* One outstanding manager request. Source and geometry snapshots may precede any reply. */
@@ -93,6 +120,13 @@ static int reply(desktop *d, int rc, unsigned opcode)
                 d->ui.changed = true;
             }
             if (!opcode || opcode == h.opcode) return 0;
+            continue;
+        }
+        if (h.opcode == N2T_OP_EVENT_PUBLISH) {
+            n2t_event_publish event;
+            if (n2t_decode_event_publish(&event, data, len) != (int)len) return -EPROTO;
+            activity(d, h.target_id, event);
+            if (!opcode) return 0;
             continue;
         }
         if (h.opcode == N2T_OP_SESSION_EVENT) {
@@ -205,6 +239,10 @@ static int sessions(desktop *d, picker_ui *p)
             r->pinned = info.persistent;
             r->viewers = info.viewers;
             memcpy(r->uuid, info.launch_id.data, 16);
+            if (p->overview) {
+                row *old = session_row(&d->ui, r->session, r->uuid);
+                if (old) r->activity = old->activity;
+            }
         }
     }
     /* Before indexing, match holds the checkpoint position of each live session. */
@@ -261,8 +299,10 @@ static int load(desktop *d)
 {
     picker_ui *old = &d->ui;
     picker_ui p = {.grid = n2t_grid_env(),
+                   .offline = d->search.count ? d->search.offline : NULL,
                    .origin = old->origin,
                    .overview = old->overview,
+                   .attention_only = old->attention_only,
                    .tree = old->tree,
                    .running = old->running,
                    .folders = old->folders,
@@ -271,6 +311,7 @@ static int load(desktop *d)
     if (!rc && d->catalog && !p.read_only) rc = catalog(d, &p);
     p.read_only |= old->read_only;
     if (!rc) rc = picker_init(&p, NULL);
+    if (!rc && old->core) rc = picker_search_step(&d->search, &p, true);
     if (!rc && p.folders && !p.count) p.message = "No permitted folder launches";
     if (rc) {
         picker_free(&p);
@@ -282,6 +323,7 @@ static int load(desktop *d)
         picker_match(&p);
         picker_select(&p, p.hits ? p.matches[0] : NULL);
     }
+    bool replaced = old->core && (old->current || p.current);
     if (old->current) {
         for (size_t i = 0; i < p.hits; i++) {
             row *r = p.matches[i];
@@ -289,6 +331,7 @@ static int load(desktop *d)
                 memcmp(r->uuid, old->current->uuid, 16))
                 continue;
             picker_select(&p, r);
+            replaced = false;
             if (p.groups && !p.read_only && (old->renaming || old->confirm) &&
                 !strcmp(r->value[LABEL], old->current->value[LABEL]) &&
                 (old->confirm != CONFIRM_UNPIN || (r->pinned && !r->viewers))) {
@@ -300,7 +343,9 @@ static int load(desktop *d)
             break;
         }
     }
-    p.guard_frame = old->confirm && !p.confirm ? d->frame + 1 : old->guard_frame;
+    p.frame = old->frame;
+    p.guard_frame = replaced || (old->confirm && !p.confirm) || (old->renaming && !p.renaming)
+                        ? p.frame + 1 : old->guard_frame;
     picker_free(old);
     *old = p;
     return 0;
@@ -638,9 +683,19 @@ static int action(desktop *d)
     if (!a) return 0;
     p->done = false;
     p->action = NULL;
-    if (!strcmp(a, "refresh")) return refresh(d);
+    if (!strcmp(a, "refresh")) {
+        picker_search_refresh(&d->search);
+        return refresh(d);
+    }
     if (!r) return -EINVAL;
     int rc;
+    if (!strcmp(r->value[CHOOSER], "remote")) {
+        if (strcmp(a, "accept")) return -EACCES;
+        if (printf("remote %s\n", r->value[KEY]) < 0 || fflush(stdout)) return -EIO;
+        d->attaching = true;
+        p->message = "Connecting to remote session…   Esc Cancel";
+        return 0;
+    }
     if (!strcmp(a, "accept")) {
         if (r->app || p->folders) {
             if (p->read_only) return -EACCES;
@@ -713,6 +768,9 @@ static int input(desktop *d)
     picker_ui *p = &d->ui;
     if (h.opcode == N2T_OP_ERROR) return -EPROTO;
     if (h.target_id != d->surface) return 0;
+    if (d->attaching && (h.opcode == N2T_OP_TEXT_INPUT || h.opcode == N2T_OP_POINTER_EVENT ||
+                         h.opcode == N2T_OP_SCROLL_EVENT))
+        return 0;
 #define READ(type, v)                                                                              \
     n2t_##type v;                                                                                  \
     if (n2t_decode_##type(&v, data, len) != (int)len) return -EPROTO
@@ -733,6 +791,13 @@ static int input(desktop *d)
     case N2T_OP_KEY_EVENT: {
         READ(key_event, k);
         if (k.action == N2T_KEY_ACTION_RELEASE) return 0;
+        if (d->attaching) {
+            if (k.hid_usage == 41) {
+                if (puts("remote-cancel") < 0 || fflush(stdout)) return -EIO;
+                p->done = true;
+            }
+            return 0;
+        }
         picker_key(p, k);
         break;
     }
@@ -824,13 +889,13 @@ static int run(desktop *d)
             rc = picker_layout(p, n2t_grid_cols(p->grid, d->width),
                                n2t_grid_rows(p->grid, d->height));
             if (!rc) rc = n2t_client_send_draw_list(d->producer, d->surface, &p->draw);
-            if (!rc) rc = n2t_client_frame_commit(d->producer, d->surface, ++d->frame);
+            if (!rc) rc = n2t_client_frame_commit(d->producer, d->surface, ++p->frame);
             /* A coalesced redraw can be the first visible frame of this prompt. */
             if (!p->confirm || !p->width || !p->height)
                 d->prompt_frame = 0;
             else if (!d->prompt_frame) {
                 n2t_ui_init(&d->prompt, NULL, p->grid.cw, p->grid.ch);
-                d->prompt_frame = d->frame;
+                d->prompt_frame = p->frame;
             }
             if (!rc) rc = n2t_client_flush(d->producer, 5000);
             p->changed = false;
@@ -839,12 +904,35 @@ static int run(desktop *d)
             if (p->changed) continue;
         }
         if (d->stale) continue;
+        if (d->search.pending) {
+            rc = picker_search_step(&d->search, p, false);
+            if (rc) return rc;
+            if (p->changed) continue;
+        }
         int ui = n2t_client_step(d->producer, 0), manager = n2t_client_step(d->manager, 0);
         if (ui < 0 || manager < 0) return ui < 0 ? ui : manager;
+        /* Drain queued input, including Esc, before accepting a ready viewer. */
+        if (d->attaching && !ui) {
+            char result;
+            ssize_t n = recv(STDIN_FILENO, &result, 1, MSG_DONTWAIT);
+            if (n == 1) {
+                if (result == 'A') {
+                    if (puts("remote-attached") < 0 || fflush(stdout)) return -EIO;
+                    break;
+                }
+                d->attaching = false;
+                p->message = "Remote attach failed. Press F5 to refresh.";
+                p->changed = true;
+                continue;
+            } else if (!n || (errno != EAGAIN && errno != EINTR))
+                return -EIO;
+        }
         if (!ui && !manager) {
             struct pollfd fds[] = {{n2t_client_fd(d->producer), POLLIN, 0},
-                                   {n2t_client_fd(d->manager), POLLIN, 0}};
-            if (poll(fds, 2, -1) < 0 && errno != EINTR) return -errno;
+                                   {n2t_client_fd(d->manager), POLLIN, 0},
+                                   {d->search.pending ? d->search.control : -1, POLLIN, 0},
+                                   {d->attaching ? STDIN_FILENO : -1, POLLIN, 0}};
+            if (poll(fds, 4, -1) < 0 && errno != EINTR) return -errno;
             continue;
         }
         if (manager) {
@@ -917,7 +1005,7 @@ int picker_desktop(n2t_picker_mode mode, const char *endpoint)
     int rc = d.manager ? n2t_client_handshake(d.manager, N2T_CLIENT_ROLE_PLUGIN,
                                               required | N2T_CAP_SESSION_MANAGE |
                                                   N2T_CAP_SESSION_WATCH | N2T_CAP_SESSION_LAUNCH |
-                                                  N2T_CAP_CATALOG,
+                                                  N2T_CAP_CATALOG | (d.ui.overview ? N2T_CAP_PUBSUB : 0),
                                               "n2t-picker")
                        : -errno;
     if (!rc) {
@@ -951,8 +1039,12 @@ int picker_desktop(n2t_picker_mode mode, const char *endpoint)
         rc = picker_load_json();
         if (!rc && d.ui.folders) rc = picker_open_roots(&d.roots);
     }
+    if (!rc && manager >= 0 && (mode == PICKER_ALL || mode == PICKER_RUNNING) &&
+        (d.leases < 0 || !n2t_configure_fd(d.leases, false)))
+        picker_search_start(&d.search);
     if (!rc) rc = n2t_sandbox_no_fs();
     if (!rc) rc = run(&d);
+    picker_search_close(&d.search);
     if (d.surface) {
         int restored = sync_layout(&d, true);
         if (restored && d.chosen.session) {
@@ -961,7 +1053,6 @@ int picker_desktop(n2t_picker_mode mode, const char *endpoint)
         }
         if (!rc) rc = restored;
     }
-    picker_free(&d.ui);
     n2t_client_destroy(d.producer);
     n2t_client_destroy(d.manager);
     picker_close_roots(d.roots);
@@ -980,6 +1071,7 @@ int picker_desktop(n2t_picker_mode mode, const char *endpoint)
         }
         if (fflush(stdout) || ferror(stdout)) rc = -EIO;
     }
+    picker_free(&d.ui);
     if (rc) fprintf(stderr, "n2t-picker: %s %s\n", strerror(-rc), d.error);
     return rc != 0;
 }
