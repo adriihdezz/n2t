@@ -1814,8 +1814,13 @@ static void test_upload(app a, n2t_client *peer)
                      "[ \"$1\" = -- ] && [ \"$2\" = me@dev ] || exit 1\n"
                      "export TMPDIR=relative PREFIX=\"$PATH\"\n"
                      "if [ -d \"$PATH/preferred\" ]; then TMPDIR=\"$PATH/preferred\"; fi\n"
-                     "PATH=/usr/bin:/bin exec /bin/sh -c \"$3\"\n", f) >= 0);
+                     "PATH=\"$PATH:/usr/bin:/bin\" exec /bin/sh -c \"$3\"\n", f) >= 0);
     CHECK(!fclose(f) && !chmod(ssh, 0700));
+    char head[128];
+    snprintf(head, sizeof head, "%s/head", dir);
+    f = fopen(head, "w");
+    CHECK(f && fputs("#!/bin/sh\n[ \"$1\" = -c ] && [ \"$2\" = 0 ] && exit 99\nexec /usr/bin/head \"$@\"\n", f) >= 0);
+    CHECK(!fclose(f) && !chmod(head, 0700));
     char *saved = strdup(getenv("PATH") ? getenv("PATH") : "");
     CHECK(saved && !setenv("PATH", dir, 1));
 
@@ -1948,7 +1953,7 @@ static void test_upload(app a, n2t_client *peer)
     }
     CHECK(!setenv("PATH", saved, 1));
     free(saved);
-    CHECK(!unlink(ssh) && !rmdir(dir));
+    CHECK(!unlink(ssh) && !unlink(head) && !rmdir(dir));
     keyboard_focus = NULL;
 }
 

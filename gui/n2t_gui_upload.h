@@ -34,7 +34,7 @@ static const char upload_command[] =
     "cleanup() { rm -rf -- \"$d\"; }; trap cleanup 0; trap \"exit 1\" HUP INT TERM; "
     "chmod 700 \"$d\"; "
     "while read -r size name && [ -n \"$size\" ]; do "
-    "f=$d/$name; head -c \"$size\" > \"$f\"; "
+    "f=$d/$name; if [ \"$size\" -eq 0 ]; then : > \"$f\"; else head -c \"$size\" > \"$f\"; fi; "
     "[ \"$(wc -c < \"$f\")\" -eq \"$size\" ] || exit 1; "
     "printf \"%s\\n\" \"$d\"; done'";
 
