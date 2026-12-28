@@ -101,6 +101,10 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 - [x] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
 - [x] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
 
+- [ ] **Desktop entry.** Let users install a `.desktop` file and application
+  icon to launch `n2t` from desktop app pickers and launchers. Match the
+  Wayland `app_id` and X11 `WM_CLASS` to the entry so window managers, docks
+  and taskbars show the `n2t` logo while it runs.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional
