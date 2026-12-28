@@ -187,12 +187,44 @@ static void check_size(n2t_term *t, int cols, int rows)
     assert(size.ws_col == cols && size.ws_row == rows);
 }
 
-static void finish(n2t_term *t, pid_t pid)
+#define finish(t, pid) finish_at(t, pid, __func__, __LINE__)
+static void finish_at(n2t_term *t, pid_t pid, const char *caller, int line)
 {
-    for (int i = 0; i < 200 && n2t_term_alive(t); i++) usleep(5000);
+    /* Darwin can wait for pending PTY output to drain before the child exits. */
+    int64_t end = deadline(1000);
+    bool eof = false;
+    while (n2t_term_alive(t)) {
+        int ms = remaining(end);
+        if (!ms) {
+            fprintf(stderr, "%s:%d timed out waiting for child %ld\n", caller, line, (long)pid);
+            break;
+        }
+        struct pollfd fd = {n2t_term_fd(t), POLLIN | (n2t_term_want_write(t) ? POLLOUT : 0), 0};
+        int rc = poll(&fd, eof ? 0 : 1, ms < 5 ? ms : 5);
+        if (rc < 0 && errno == EINTR) continue;
+        assert(rc >= 0);
+        if (!rc) continue;
+        bool dirty, title, cwd;
+        n2t_bytes clip;
+        rc = n2t_term_poll_pty(t, &dirty, &title, &cwd, &clip);
+        assert(rc >= 0);
+        free((void *)clip.data);
+        eof = rc == 1;
+    }
     assert(!n2t_term_alive(t));
     n2t_term_destroy(t);
     reaped(pid);
+}
+
+static void finish_pending_output_test(void)
+{
+    /* Require a status reply even if the PTY can buffer all 256 KiB. */
+    n2t_term *t = start("stty raw -echo min 1 time 0; "
+                        "dd if=/dev/zero bs=1024 count=256 2>/dev/null && printf '\\033[5n'; "
+                        "dd bs=1 count=4 >/dev/null 2>&1");
+    struct pollfd fd = {n2t_term_fd(t), POLLIN, 0};
+    assert(poll(&fd, 1, 2000) == 1 && (fd.revents & POLLIN));
+    finish(t, n2t_term_pid(t));
 }
 
 static void send_key(n2t_term *t, unsigned hid, unsigned mods, unsigned action)
@@ -2342,6 +2374,7 @@ int main(int argc, char **argv)
     sync_output_test(false, true);
     burst_frame_test();
     frame_budget_test();
+    finish_pending_output_test();
     click_test(false);
     click_test(true);
     held_click_test();
