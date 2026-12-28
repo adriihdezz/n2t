@@ -1749,31 +1749,71 @@ static void check_paste(app *a, n2t_client *peer, uint32_t usage, uint16_t mods,
     CHECK(key.hid_usage == usage && key.action == N2T_KEY_ACTION_RELEASE);
 }
 
+static void test_upload_receipt(void)
+{
+    gui_upload u = {.deadline = SDL_GetTicks() + 3000};
+    n2t_transport *remote;
+    CHECK(!n2t_transport_socketpair(&u.ssh, &remote));
+    const char valid[] = "/data/local/tmp/café b'$(id)/n2t.aB01234567";
+    for (size_t i = 0; i < sizeof valid - 1; ++i) {
+        CHECK(n2t_transport_write(remote, valid + i, 1) == 1);
+        CHECK(!upload_step(&u));
+    }
+    CHECK(!upload_step(&u));
+    CHECK(n2t_transport_write(remote, "\n", 1) == 1);
+    CHECK(upload_step(&u) == 1 && !strcmp(u.directory, valid));
+
+    static const char *invalid[] = {
+        "\n", "relative/n2t.0123456789\n", "/tmp/xn2t.0123456789\n",
+        "/tmp/n2t.012345678\n", "/tmp/n2t.01234567890\n", "/tmp/n2t.abc;$(id)z\n",
+        "/a\rb/n2t.0123456789\n", "/a\033b/n2t.0123456789\n", "/a\177b/n2t.0123456789\n",
+        "/caf\xc3/n2t.0123456789\n",
+        "/tmp/n2t.0123456789\nextra", "/a\n/n2t.0123456789\n",
+    };
+    for (size_t i = 0; i < SDL_arraysize(invalid); ++i) {
+        u.received = 0;
+        size_t len = strlen(invalid[i]);
+        CHECK(n2t_transport_write(remote, invalid[i], len) == (ssize_t)len);
+        CHECK(upload_step(&u) == -EPROTO);
+    }
+    u.received = 0;
+    const char nul[] = "/a\0b/n2t.0123456789\n";
+    CHECK(n2t_transport_write(remote, nul, sizeof nul - 1) == sizeof nul - 1);
+    CHECK(upload_step(&u) == -EPROTO);
+    u.received = 0;
+    char oversized[sizeof u.directory + 1];
+    memset(oversized, '/', sizeof oversized);
+    const char suffix[] = "n2t.0123456789\n";
+    memcpy(oversized + sizeof oversized - (sizeof suffix - 1), suffix, sizeof suffix - 1);
+    CHECK(n2t_transport_write(remote, oversized, sizeof oversized) == sizeof oversized);
+    CHECK(upload_step(&u) == -EPROTO);
+    upload_close(&u);
+    n2t_transport_destroy(remote);
+}
+
 static void test_upload(app a, n2t_client *peer)
 {
-    char quoted[300];
+    test_upload_receipt();
+    char remote[sizeof a.upload.directory + sizeof a.upload.name], quoted[4 * sizeof remote + 2];
     CHECK(shell_quote(quoted, sizeof quoted, "a b'c$HOME`id`\nx"));
     CHECK(!strcmp(quoted, "'a b'\\''c$HOME`id`\nx'"));
     CHECK(shell_quote(quoted, 3, "") && !strcmp(quoted, "''"));
     CHECK(!shell_quote(quoted, 6, "'"));
 
-    gui_upload bad = {.deadline = SDL_GetTicks() + 3000};
-    n2t_transport *remote_end;
-    CHECK(!n2t_transport_socketpair(&bad.ssh, &remote_end));
-    const char forged[] = "/tmp/n2t.abc;$(id)z\n";
-    CHECK(n2t_transport_write(remote_end, forged, sizeof forged - 1) == sizeof bad.directory);
-    CHECK(upload_step(&bad) == -EPROTO);
-    upload_close(&bad);
-    n2t_transport_destroy(remote_end);
-
-    char dir[] = "/tmp/n2t-upload-XXXXXX", path[128], ssh[128];
+    char dir[] = "/tmp/n2t upload'$(id)-XXXXXX", path[128], ssh[128];
     CHECK(mkdtemp(dir));
+    char preferred[128], fallback[128];
+    snprintf(preferred, sizeof preferred, "%s/preferred", dir);
+    snprintf(fallback, sizeof fallback, "%s/tmp", dir);
+    CHECK(!mkdir(preferred, 0700) && !mkdir(fallback, 0700));
     /* Only the stand-in is on PATH. Execute the exact remote command locally. */
     snprintf(ssh, sizeof ssh, "%s/ssh", dir);
     FILE *f = fopen(ssh, "w");
     CHECK(f && fputs("#!/bin/sh\n"
                      "while [ $# -gt 3 ]; do shift; done\n"
                      "[ \"$1\" = -- ] && [ \"$2\" = me@dev ] || exit 1\n"
+                     "export TMPDIR=relative PREFIX=\"$PATH\"\n"
+                     "if [ -d \"$PATH/preferred\" ]; then TMPDIR=\"$PATH/preferred\"; fi\n"
                      "PATH=/usr/bin:/bin exec /bin/sh -c \"$3\"\n", f) >= 0);
     CHECK(!fclose(f) && !chmod(ssh, 0700));
     char *saved = strdup(getenv("PATH") ? getenv("PATH") : "");
@@ -1851,12 +1891,13 @@ static void test_upload(app a, n2t_client *peer)
     CHECK(!*a.notice.text);
     struct stat st;
     CHECK(!stat(a.upload.directory, &st) && (st.st_mode & 0777) == 0700);
-    char remote[288], buf[16];
+    CHECK(!strncmp(a.upload.directory, preferred, strlen(preferred)));
+    char buf[16];
     snprintf(remote, sizeof remote, "%s/%s", a.upload.directory, a.upload.name);
     fd = open(remote, O_RDONLY);
     CHECK(fd >= 0 && read(fd, buf, sizeof buf) == sizeof contents && !close(fd));
     CHECK(!memcmp(buf, contents, sizeof contents));
-    snprintf(quoted, sizeof quoted, "'%s'", remote);
+    CHECK(shell_quote(quoted, sizeof quoted, remote));
     check_paste(&a, peer, SDL_SCANCODE_PASTE, 0, quoted);
     CHECK(!n2t_client_step(peer, 0));
 
@@ -1870,7 +1911,9 @@ static void test_upload(app a, n2t_client *peer)
     upload_key(&a, SDLK_RETURN, SDL_SCANCODE_RETURN);
     wait_upload(&a);
     CHECK(!*a.notice.text);
-    snprintf(quoted, sizeof quoted, "'%s/%s'", a.upload.directory, a.upload.name);
+    char clipboard[sizeof remote];
+    snprintf(clipboard, sizeof clipboard, "%s/%s", a.upload.directory, a.upload.name);
+    CHECK(shell_quote(quoted, sizeof quoted, clipboard));
     check_paste(&a, peer, SDL_SCANCODE_PASTE, 0, quoted);
 
     /* Later uploads share the directory but must never type into a new tab. */
@@ -1889,6 +1932,20 @@ static void test_upload(app a, n2t_client *peer)
     has_text = true;
     upload_close(&a.upload);
     CHECK(stat(a.upload.directory, &st) && errno == ENOENT);
+    CHECK(!rmdir(preferred));
+    for (int i = 0; i < 2; ++i) {
+        gui_upload probe = {.name = "probe"};
+        CHECK(upload_start(&probe, "me@dev"));
+        int rc;
+        while (!(rc = upload_step(&probe))) SDL_Delay(1);
+        CHECK(rc == 1);
+        const char *parent = i ? "/tmp" : fallback;
+        CHECK(!strncmp(probe.directory, parent, strlen(parent)));
+        CHECK(!strncmp(probe.directory + strlen(parent), "/n2t.", 5));
+        probe.deadline = 0;
+        upload_close(&probe);
+        if (!i) CHECK(!rmdir(fallback));
+    }
     CHECK(!setenv("PATH", saved, 1));
     free(saved);
     CHECK(!unlink(ssh) && !rmdir(dir));

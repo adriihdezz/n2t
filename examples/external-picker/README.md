@@ -13,8 +13,11 @@ host. A viewer displays its surface. The descriptor offers protocol 1.1 with a 1
 ```
 
 - `--socket PATH` and `--connect unix://[PATH]` are alternatives.
-  The default is `$XDG_RUNTIME_DIR/n2t.sock` or `/tmp/n2t-UID.sock`.
   A bare absolute path also works with `--connect`.
+  The default is `$XDG_RUNTIME_DIR/n2t.sock`. If that variable is unset or
+  empty, Android and Termux look for `n2t.sock` under an absolute `$TMPDIR`,
+  then under an existing absolute `$PREFIX/tmp` directory. macOS uses
+  `$TMPDIR/n2t.sock`. The final fallback is `/tmp/n2t-UID.sock`.
 - `--session ID` joins an assigned UI room. Omit it to create a room named
   **Alt Picker**. Attach a viewer to that room to interact.
 - By default one PLUGIN connection requests drawing and management.

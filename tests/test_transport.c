@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "n2t_shm.h"
 #include "n2t_fd_internal.h"
+#include "n2t_tmp_internal.h"
 #include "n2t_transport.h"
 
 #include <dirent.h>
@@ -385,10 +386,11 @@ static void finish(n2t_transport *client, int listener)
 static const char *test_tmpdir(void)
 {
 #ifdef __ANDROID__
-    const char *dir = getenv("TMPDIR");
-    if (dir && *dir) return dir;
-#endif
+    static char prefix_tmp[PATH_MAX];
+    return n2t_tmp_dir(prefix_tmp);
+#else
     return "/tmp";
+#endif
 }
 
 static char socket_path[N2T_SOCKET_PATH_CAP];
@@ -402,6 +404,14 @@ static void cleanup_socket(void)
 static void test_default_socket_path(void)
 {
     char path[N2T_SOCKET_PATH_CAP + 1];
+    char prefix[N2T_SOCKET_PATH_CAP];
+    int n = snprintf(prefix, sizeof prefix, "%s/ntXXXXXX", test_tmpdir());
+    CHECK(n > 0 && (size_t)n < sizeof prefix && mkdtemp(prefix));
+    char tmp[sizeof prefix + sizeof "/tmp"];
+    snprintf(tmp, sizeof tmp, "%s/tmp", prefix);
+    char fallback[64];
+    snprintf(fallback, sizeof fallback, "/tmp/n2t-%lu.sock", (unsigned long)getuid());
+    CHECK(!mkdir(tmp, 0700) && !setenv("PREFIX", prefix, 1));
     CHECK(setenv("TMPDIR", "/private/temp/", 1) == 0);
     CHECK(setenv("XDG_RUNTIME_DIR", "/run/user", 1) == 0);
     CHECK(n2t_default_socket_path(path, sizeof path) == 0);
@@ -409,15 +419,27 @@ static void test_default_socket_path(void)
     CHECK(n2t_default_socket_path(path, strlen(path)) == -ENAMETOOLONG);
 
     CHECK(setenv("XDG_RUNTIME_DIR", "", 1) == 0);
-#if defined(__APPLE__) || defined(__ANDROID__)
     CHECK(n2t_default_socket_path(path, sizeof path) == 0);
+#if defined(__APPLE__) || defined(__ANDROID__)
     CHECK(!strcmp(path, "/private/temp/n2t.sock"));
+    CHECK(!setenv("TMPDIR", "/tmp", 1));
+    CHECK(!n2t_default_socket_path(path, sizeof path));
+    CHECK(!strcmp(path, "/tmp/n2t.sock"));
+#else
+    CHECK(!strcmp(path, fallback));
 #endif
     CHECK(unsetenv("TMPDIR") == 0);
-    char expected[64];
-    snprintf(expected, sizeof expected, "/tmp/n2t-%lu.sock", (unsigned long)getuid());
     CHECK(n2t_default_socket_path(path, sizeof path) == 0);
+#ifdef __ANDROID__
+    char expected[sizeof tmp + sizeof "/n2t.sock"];
+    snprintf(expected, sizeof expected, "%s/n2t.sock", tmp);
     CHECK(!strcmp(path, expected));
+#else
+    CHECK(!strcmp(path, fallback));
+#endif
+    CHECK(!rmdir(tmp) && !rmdir(prefix));
+    CHECK(n2t_default_socket_path(path, sizeof path) == 0);
+    CHECK(!strcmp(path, fallback));
 
     char dir[N2T_SOCKET_PATH_CAP - sizeof "/n2t.sock" + 2];
     memset(dir, 'x', sizeof dir);
@@ -554,8 +576,9 @@ static int fake_ssh(int argc, char **argv)
         const char *hash = !strcmp(host, "user@box") ? "ba4c7f698bc212c3" :
                            !strcmp(host, "user@box2") ? "520f71587ac62f83" : "171bc963afc32d94";
         char option[128];
-        snprintf(option, sizeof option, "ControlPath=%s/n2t-%lu/%s-%%C",
-                 getenv("XDG_RUNTIME_DIR"), (unsigned long)getuid(), hash);
+        int n = snprintf(option, sizeof option, "ControlPath=%s/n2t-%lu/%s-%%C",
+                         getenv("N2T_TEST_RUNTIME"), (unsigned long)getuid(), hash);
+        CHECK(n > 0 && (size_t)n < sizeof option);
         int log = atoi(getenv("N2T_TEST_LOG_FD"));
         if (!strcmp(argv[1], "-T")) {
             CHECK(!strcmp(argv[3], "BatchMode=yes"));
@@ -681,7 +704,7 @@ static void record_exit(int sig, siginfo_t *info, void *context)
 
 static char *self;
 
-static void test_ssh_master(void)
+static void test_ssh_master(const char *runtime)
 {
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
@@ -695,10 +718,18 @@ static void test_ssh_master(void)
     CHECK(!setenv("N2T_TEST_LOG_FD", fd, 1));
     int nullfd = open("/dev/null", O_WRONLY);
     CHECK(nullfd >= 0);
+    char tmp[sizeof ssh_dir + sizeof "/tmp"];
+    snprintf(tmp, sizeof tmp, "%s/tmp", runtime);
+    CHECK(!mkdir(tmp, 0700) && !setenv("PREFIX", runtime, 1));
+    /* A usable directory whose expanded ControlPath would exceed sun_path. */
+    char overlong[sizeof ssh_dir + 40];
+    int size = snprintf(overlong, sizeof overlong, "%s/./././././././././././././././.", runtime);
+    CHECK(size > 0 && (size_t)size < sizeof overlong);
     const char *cases[][2] = {
         {"password", "GCBIT"}, {"key", "GCBT"}, {"live", "GCT"}, {"denied", "GCBI"},
         {"configured", "GT"}, {"query-failed", "GT"},
-        {"batch", "GT"}, {"disabled", "T"}, {"redirected", "T"}, {"supplied", "T"}
+        {"batch", "GT"}, {"disabled", "T"}, {"redirected", "T"}, {"overlong", "GCBIT"},
+        {"overlong-tmp", "GCBIT"}, {"supplied", "T"}
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
         const char *scenario = cases[i][0];
@@ -708,6 +739,11 @@ static void test_ssh_master(void)
         CHECK(!setenv("N2T_TEST_MASTER", scenario, 1));
         CHECK(!setenv("N2T_SSH_BATCH", !strcmp(scenario, "batch") ? "1" : "0", 1));
         CHECK(!setenv("N2T_SSH_AUTO", !strcmp(scenario, "disabled") ? "0" : "1", 1));
+        int use_tmp = !strcmp(scenario, "overlong");
+        int use_prefix = !strcmp(scenario, "overlong-tmp");
+        CHECK(!setenv("XDG_RUNTIME_DIR", use_tmp || use_prefix ? overlong : runtime, 1));
+        CHECK(!setenv("TMPDIR", use_tmp ? runtime : overlong, 1));
+        CHECK(!setenv("N2T_TEST_RUNTIME", use_prefix ? tmp : runtime, 1));
         if (!strcmp(scenario, "supplied")) {
             CHECK(!setenv("N2T_SSH_CONTROL_HOST", "test.invalid", 1));
             CHECK(!setenv("N2T_SSH_CONTROL_PATH", "existing", 1));
@@ -735,12 +771,14 @@ static void test_ssh_master(void)
     close(saved);
     close(tty);
     close(master);
-    char dir[sizeof ssh_dir + sizeof "/n2t-4294967295"];
+    char dir[sizeof tmp + sizeof "/n2t-4294967295"];
     int n = snprintf(dir, sizeof dir, "%s/n2t-%lu", ssh_dir, (unsigned long)getuid());
     CHECK(n > 0 && (size_t)n < sizeof dir);
     struct stat st;
     CHECK(!lstat(dir, &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
     CHECK(!rmdir(dir));
+    snprintf(dir, sizeof dir, "%s/n2t-%lu", tmp, (unsigned long)getuid());
+    CHECK(!rmdir(dir) && !rmdir(tmp));
 }
 
 static void test_ssh(void)
@@ -759,9 +797,6 @@ static void test_ssh(void)
     CHECK(runtime >= 0);
     char short_dir[32];
     snprintf(short_dir, sizeof short_dir, "/proc/self/fd/%d", runtime);
-    CHECK(!setenv("XDG_RUNTIME_DIR", short_dir, 1));
-#else
-    CHECK(!setenv("XDG_RUNTIME_DIR", ssh_dir, 1));
 #endif
     CHECK(!unsetenv("N2T_SSH_CONTROL_PATH") && !unsetenv("N2T_SSH_AUTO"));
     CHECK(!unsetenv("N2T_TEST_MASTER"));
@@ -824,9 +859,11 @@ static void test_ssh(void)
     CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     CHECK(sigaction(SIGCHLD, &old, NULL) == 0);
     n2t_transport_destroy(t);
-    test_ssh_master();
 #ifdef __ANDROID__
+    test_ssh_master(short_dir);
     CHECK(close(runtime) == 0);
+#else
+    test_ssh_master(ssh_dir);
 #endif
     CHECK(dup2(saved, 0) == 0);
     close(saved);
@@ -849,6 +886,19 @@ static void run(const char *name, void (*test)(void))
         printf("SKIP %s (%s)\n", name, strerror(skipped));
     else
         printf("PASS %s\n", name);
+}
+
+static void run_isolated(const char *name, void (*test)(void))
+{
+    CHECK(!fflush(stdout));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        run(name, test);
+        exit(EXIT_SUCCESS);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
 int main(int argc, char **argv)
@@ -875,8 +925,8 @@ int main(int argc, char **argv)
     run("tcp refused", test_refused);
     self = realpath(argv[0], NULL);
     CHECK(self);
-    run("ssh", test_ssh);
+    run_isolated("ssh", test_ssh);
     free(self);
-    run("default socket path", test_default_socket_path);
+    run_isolated("default socket path", test_default_socket_path);
     return 0;
 }

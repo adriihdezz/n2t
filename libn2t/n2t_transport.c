@@ -2,6 +2,7 @@
 #include "n2t_transport.h"
 #include "n2t_io_internal.h"
 #include "n2t_fd_internal.h"
+#include "n2t_tmp_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -619,21 +620,22 @@ int n2t_transport_finish_connect(n2t_transport *t)
     return connect_result(t->wfd, &t->pending);
 }
 
-static const char *runtime_dir(void)
-{
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-#if defined(__APPLE__) || defined(__ANDROID__)
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-#endif
-    return dir && *dir ? dir : NULL;
-}
-
 int n2t_default_socket_path(char *out, size_t cap)
 {
     if (!out) return -EINVAL;
-    const char *dir = runtime_dir();
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+#ifdef __ANDROID__
+    char prefix_tmp[PATH_MAX];
+    if (!dir || !*dir) {
+        dir = getenv("TMPDIR");
+        if (!dir || *dir != '/')
+            dir = n2t_prefix_tmp_dir(prefix_tmp);
+    }
+#elif defined(__APPLE__)
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+#endif
     if (cap > N2T_SOCKET_PATH_CAP) cap = N2T_SOCKET_PATH_CAP;
-    int n = dir
+    int n = dir && *dir
         ? snprintf(out, cap, "%s%sn2t.sock", dir, dir[strlen(dir) - 1] == '/' ? "" : "/")
         : snprintf(out, cap, "/tmp/n2t-%lu.sock", (unsigned long)getuid());
     return n < 0 || (size_t)n >= cap ? -ENAMETOOLONG : 0;
@@ -855,27 +857,34 @@ fail:
     return -1;
 }
 
-static int ssh_control_option(const char *host, char *option, size_t cap)
+static int ssh_control_dir(const char *base, char dir[N2T_SOCKET_PATH_CAP])
 {
-    const char *base = runtime_dir();
-    char dir[N2T_SOCKET_PATH_CAP];
     if (!base || *base != '/' || strpbrk(base, "%$\\'\" \t\r\n"))
-        base = "/tmp";
-    int n = snprintf(dir, sizeof dir, "%s/n2t-%lu", base, (unsigned long)getuid());
+        return 0;
+    int n = snprintf(dir, N2T_SOCKET_PATH_CAP, "%s/n2t-%lu", base, (unsigned long)getuid());
     /* Allow for /, the destination hash and dash, expanded %C, OpenSSH's temporary suffix and NUL. */
-    if (n < 0 || (size_t)n + 1 + 17 + 40 + 17 + 1 > sizeof dir)
-        snprintf(dir, sizeof dir, "/tmp/n2t-%lu", (unsigned long)getuid());
+    if (n < 0 || (size_t)n + 1 + 17 + 40 + 17 + 1 > N2T_SOCKET_PATH_CAP)
+        return 0;
     if (mkdir(dir, 0700) && errno != EEXIST)
         return 0;
     struct stat st;
-    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
-        (st.st_mode & 0777) != 0700)
+    return !lstat(dir, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+           (st.st_mode & 0777) == 0700;
+}
+
+static int ssh_control_option(const char *host, char *option, size_t cap)
+{
+    char dir[N2T_SOCKET_PATH_CAP], prefix_tmp[PATH_MAX];
+    if (!ssh_control_dir(getenv("XDG_RUNTIME_DIR"), dir) &&
+        !ssh_control_dir(getenv("TMPDIR"), dir) &&
+        !ssh_control_dir(n2t_prefix_tmp_dir(prefix_tmp), dir) &&
+        !ssh_control_dir("/tmp", dir))
         return 0;
     /* %C alone can merge distinct aliases or ambiguous host/port pairs. */
     uint64_t hash = UINT64_C(14695981039346656037);
     for (const unsigned char *p = (const unsigned char *)host; *p; ++p)
         hash = (hash ^ *p) * UINT64_C(1099511628211);
-    n = snprintf(option, cap, "ControlPath=%s/%016llx-%%C", dir, (unsigned long long)hash);
+    int n = snprintf(option, cap, "ControlPath=%s/%016llx-%%C", dir, (unsigned long long)hash);
     return n > 0 && (size_t)n < cap;
 }
 

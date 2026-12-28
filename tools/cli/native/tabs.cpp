@@ -1,4 +1,5 @@
 #include "management.hpp"
+#include "n2t_tmp_internal.h"
 #include <utf8proc/utf8proc.h>
 #include <fstream>
 
@@ -1441,7 +1442,8 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
             tabs.finish(!tabs.desktop && status == 0 ? "close" : "lost");
             return status;
         }
-        auto tmp = (fs::temp_directory_path() / "n2t-view-XXXXXX").string();
+        char prefix_tmp[PATH_MAX];
+        auto tmp = string(n2t_tmp_dir(prefix_tmp)) + "/n2t-view-XXXXXX";
         if (!mkdtemp(tmp.data()))
             check(-1, "mkdtemp");
         dir = tmp;

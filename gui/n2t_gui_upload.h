@@ -1,6 +1,7 @@
 #ifndef N2T_GUI_UPLOAD_H
 #define N2T_GUI_UPLOAD_H
 
+#include "n2t_paste.h"
 #include "n2t_transport.h"
 #include <SDL3/SDL.h>
 #include <errno.h>
@@ -12,7 +13,7 @@ enum { UPLOAD_MAX = 25 * 1024 * 1024 };
 
 typedef struct {
     n2t_transport *ssh;
-    char directory[sizeof "/tmp/n2t.XXXXXXXXXX"];
+    char directory[4096];
     unsigned serial;
     char name[256];
     Uint8 *data;
@@ -26,7 +27,10 @@ typedef struct {
 /* One private directory per viewer. The command never contains user data.
  * Wait for a receipt before sending another header or the empty quit line. */
 static const char upload_command[] =
-    "sh -c 'set -eC; umask 077; d=$(mktemp -d /tmp/n2t.XXXXXXXXXX); "
+    "sh -c 'set -eC; umask 077; tmp=/tmp; "
+    "case $TMPDIR in /*) tmp=$TMPDIR ;; "
+    "*) case $PREFIX in /*) if [ -d \"$PREFIX/tmp\" ]; then tmp=$PREFIX/tmp; fi ;; esac ;; esac; "
+    "d=$(mktemp -d \"${tmp%/}/n2t.XXXXXXXXXX\"); "
     "cleanup() { rm -rf -- \"$d\"; }; trap cleanup 0; trap \"exit 1\" HUP INT TERM; "
     "chmod 700 \"$d\"; "
     "while read -r size name && [ -n \"$size\" ]; do "
@@ -97,12 +101,20 @@ static int upload_step(gui_upload *u)
     ssize_t n = n2t_transport_read(u->ssh, u->directory + u->received, sizeof u->directory - u->received);
     if (n == -EAGAIN) return 0;
     if (n <= 0) return -EIO;
-    u->received += n;
-    if (u->received < sizeof u->directory) return 0;
-    if (memcmp(u->directory, "/tmp/n2t.", 9) || u->directory[u->received - 1] != '\n') return -EPROTO;
-    for (size_t i = 9; i < u->received - 1; ++i)
-        if (!SDL_isalnum((unsigned char)u->directory[i])) return -EPROTO;
-    u->directory[u->received - 1] = 0;
+    if (u->directory[0] != '/') return -EPROTO;
+    size_t end = u->received + n;
+    bool complete = u->directory[end - 1] == '\n';
+    size_t len = complete ? end - 1 : end;
+    for (size_t i = u->received; i < len; ++i)
+        if (SDL_iscntrl((unsigned char)u->directory[i])) return -EPROTO;
+    u->received = end;
+    if (!complete) return end == sizeof u->directory ? -EPROTO : 0;
+    if (!n2t_paste_valid(u->directory, len)) return -EPROTO;
+    u->directory[len] = 0;
+    const char *base = strrchr(u->directory, '/') + 1;
+    if (strncmp(base, "n2t.", 4) || strlen(base + 4) != 10) return -EPROTO;
+    for (const char *p = base + 4; *p; ++p)
+        if (!SDL_isalnum((unsigned char)*p)) return -EPROTO;
     return 1;
 }
 #endif

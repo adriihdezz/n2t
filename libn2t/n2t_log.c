@@ -1,4 +1,5 @@
 #include "n2t_log.h"
+#include "n2t_tmp_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -183,10 +184,9 @@ int n2t_log_init(const char *name)
     copy_component(component, name && *name ? name : "n2t");
     if (try_dir(getenv("XDG_STATE_HOME"), "n2t") &&
         try_dir(getenv("HOME"), ".local/state/n2t")) {
-        char suffix[64];
+        char suffix[64], prefix_tmp[PATH_MAX];
         snprintf(suffix, sizeof suffix, "n2t-%lu", (unsigned long)geteuid());
-        const char *tmp = getenv("TMPDIR");
-        try_dir(tmp && *tmp == '/' ? tmp : "/tmp", suffix);
+        try_dir(n2t_tmp_dir(prefix_tmp), suffix);
     }
     errno = saved;
     return dir_fd < 0 ? -1 : 0;

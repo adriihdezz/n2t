@@ -1239,7 +1239,7 @@ static void poll_upload(app *a)
         upload_status(a, "SSH upload failed");
         return;
     }
-    char path[sizeof u->directory + sizeof u->name], quoted[sizeof path + 2];
+    char path[sizeof u->directory + sizeof u->name], quoted[4 * sizeof path + 2];
     snprintf(path, sizeof path, "%s/%s", u->directory, u->name);
     if (!same_upload_target(a) || !shell_quote(quoted, sizeof quoted, path)) {
         upload_status(a, "Uploaded, but the input target changed");

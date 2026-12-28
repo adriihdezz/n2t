@@ -156,6 +156,21 @@ def run(reader, writer, session, label, count):
                     break
 
 
+def default_socket_path():
+    runtime = os.getenv("XDG_RUNTIME_DIR")
+    if not runtime and sys.platform == "darwin":
+        runtime = os.getenv("TMPDIR")
+    elif not runtime and sys.platform in ("android", "linux"):
+        prefix = os.getenv("PREFIX", "")
+        if (sys.platform == "android" or hasattr(sys, "getandroidapilevel") or os.getenv("__ANDROID__")
+                or os.getenv("TERMUX_VERSION") or prefix.startswith("/data/data/com.termux/")):
+            runtime = os.getenv("TMPDIR", "")
+            if not os.path.isabs(runtime):
+                tmp = os.path.join(prefix, "tmp")
+                runtime = tmp if os.path.isabs(tmp) and os.path.isdir(tmp) else None
+    return os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+
+
 def main():
     parser = argparse.ArgumentParser(
         allow_abbrev=False, epilog="Use --n2t-describe alone to print the discovery descriptor.")
@@ -180,10 +195,8 @@ def main():
     if args.connect == "stdio://":
         return run(sys.stdin.buffer, sys.stdout.buffer, *launch)
     if args.connect.startswith("unix://"):
-        runtime = os.getenv("XDG_RUNTIME_DIR")
-        default = os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
         sock = socket.socket(socket.AF_UNIX)
-        sock.connect(args.socket or args.connect[7:] or default)
+        sock.connect(args.socket or args.connect[7:] or default_socket_path())
     elif args.connect.startswith("tcp://"):
         uri = urlsplit(args.connect)
         if not uri.hostname or not uri.port or uri.username is not None or uri.path or uri.query or uri.fragment:

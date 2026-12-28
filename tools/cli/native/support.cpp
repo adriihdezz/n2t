@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "n2t_tmp_internal.h"
 #include <climits>
 #include <sodium.h>
 #include <sys/file.h>
@@ -122,7 +123,11 @@ bool is_private(const fs::path &path)
 }
 string directory(string type)
 {
-    string path = env("XDG_RUNTIME_DIR", "/tmp") + "/n2t-" + type + "-" + to_string(getuid());
+    char prefix_tmp[PATH_MAX];
+    string base = env("XDG_RUNTIME_DIR");
+    if (base.empty())
+        base = n2t_tmp_dir(prefix_tmp);
+    string path = base + "/n2t-" + type + "-" + to_string(getuid());
     if (mkdir(path.c_str(), 0700) < 0 && errno != EEXIST)
         check(-1, path);
     if (!is_private(path))

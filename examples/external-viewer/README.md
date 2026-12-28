@@ -12,8 +12,11 @@ descriptor without opening a display or connection.
 
 - Use one of `--connect URI`, `--socket /absolute/path`, `--stdio` or
   `--fd N` (an inherited duplex descriptor). A bare absolute path and
-  `stdio://` also work with `--connect`. The default `unix://` uses
-  `$XDG_RUNTIME_DIR/n2t.sock` or `/tmp/n2t-UID.sock`. TCP is plaintext.
+  `stdio://` also work with `--connect`. TCP is plaintext.
+  The default `unix://` uses `$XDG_RUNTIME_DIR/n2t.sock`. If that variable
+  is unset or empty, Android and Termux look for `n2t.sock` under an absolute
+  `$TMPDIR`, then under an existing absolute `$PREFIX/tmp` directory. macOS
+  uses `$TMPDIR/n2t.sock`. The final fallback is `/tmp/n2t-UID.sock`.
 - `--session` takes a decimal ID or an exact name. Omit it to use the
   first listed session. `--surface ID` selects a surface in that session.
   The default is the first configured surface.

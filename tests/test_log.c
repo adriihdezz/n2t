@@ -3,6 +3,7 @@
 #define _XOPEN_SOURCE 700
 #include "n2t_log.h"
 #include "n2t_sandbox.h"
+#include "n2t_tmp_internal.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -42,11 +43,18 @@ static void test_paths(void)
 {
     char root[PATH_MAX], state[PATH_MAX], tmp[128];
     assert(getcwd(root, sizeof root));
+    assert(mkdir("tmp", 0700) == 0 && setenv("PREFIX", root, 1) == 0);
     assert(setenv("TMPDIR", root, 1) == 0);
     assert(unsetenv("HOME") == 0 && unsetenv("XDG_STATE_HOME") == 0);
     snprintf(tmp, sizeof tmp, "n2t-%lu/n2t.log", (unsigned long)geteuid());
     assert(n2t_log_init("tmp") == 0);
     check_path(tmp);
+
+    assert(setenv("TMPDIR", "relative", 1) == 0);
+    snprintf(tmp, sizeof tmp, "tmp/n2t-%lu/n2t.log", (unsigned long)geteuid());
+    assert(n2t_log_init("prefix") == 0);
+    check_path(tmp);
+    check_mode(tmp, 0600);
 
     assert(setenv("HOME", root, 1) == 0);
     assert(setenv("XDG_STATE_HOME", "relative", 1) == 0);
@@ -360,9 +368,8 @@ static int cleanup(const char *file, const struct stat *st, int type, struct FTW
 
 int main(void)
 {
-    const char *tmp = getenv("TMPDIR");
-    char root[PATH_MAX];
-    int n = snprintf(root, sizeof root, "%s/n2t-log-XXXXXX", tmp && *tmp == '/' ? tmp : "/tmp");
+    char root[PATH_MAX], prefix_tmp[PATH_MAX];
+    int n = snprintf(root, sizeof root, "%s/n2t-log-XXXXXX", n2t_tmp_dir(prefix_tmp));
     assert(n > 0 && (size_t)n < sizeof root);
     umask(077);
     assert(mkdtemp(root) && chdir(root) == 0);

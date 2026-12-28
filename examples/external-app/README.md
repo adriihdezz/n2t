@@ -46,7 +46,11 @@ invalid JSON. The counter should be available alongside the diagnostic.
 ```
 
 Replace 42 with a session ID accessible on the direct listener. Managed launches receive a scoped socket URI. The manager supplies both connection
-and session even for SSH launches. Bare `unix://` uses `$XDG_RUNTIME_DIR/n2t.sock`
-or falls back to `/tmp/n2t-<uid>.sock`. Direct connections also accept
+and session even for SSH launches. Direct connections also accept
 `--socket PATH`, `--connect unix:///path`, `--connect stdio://` (binary streams)
 or `--connect tcp://HOST:PORT` (plain TCP on trusted networks only).
+
+Bare `unix://` uses `$XDG_RUNTIME_DIR/n2t.sock` first. If that variable is
+unset or empty, Android and Termux use an absolute `$TMPDIR`, then an
+existing absolute `$PREFIX/tmp` directory. macOS uses `$TMPDIR`. The socket
+in each directory is `n2t.sock`. The final fallback is `/tmp/n2t-UID.sock`.

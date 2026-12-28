@@ -1,4 +1,6 @@
 #include "cli.hpp"
+#include "n2t_tmp_internal.h"
+#include "n2t_transport.h"
 #include <sstream>
 
 namespace cli
@@ -96,8 +98,8 @@ void host_policy(Process &ssh, string host, string dir)
     ssh.args.insert(
         ssh.args.end(),
         {"-o", strict ? "StrictHostKeyChecking=yes" : "StrictHostKeyChecking=ask", "-o",
-         "UserKnownHostsFile=" + dir + "/known_hosts" + (files == "none" ? "" : " " + files), "--",
-         host});
+         "UserKnownHostsFile=\"" + dir + "/known_hosts\"" + (files == "none" ? "" : " " + files),
+         "--", host});
 }
 } // namespace
 
@@ -109,7 +111,7 @@ int connect_picker(string prefix)
     int signals[] = {SIGINT, SIGHUP, SIGTERM};
     for (int i = 0; i < 3; ++i)
         sigaction(signals[i], &action, &previous[i]);
-    char dir[] = "/tmp/n2t-connect-XXXXXX";
+    string dir;
     struct Cleanup {
         char *path;
         int *signals;
@@ -132,9 +134,17 @@ int connect_picker(string prefix)
         return 0;
     auto login = login_destination(answer);
 
-    if (!(cleanup.path = mkdtemp(dir)))
+    char prefix_tmp[PATH_MAX];
+    dir = string(n2t_tmp_dir(prefix_tmp)) + "/n2t-connect-XXXXXX";
+    // OpenSSH expands tokens and environment variables even in quoted paths.
+    if (dir.find_first_of("%$\\\"'\t\r\n\v\f") != string::npos)
+        throw runtime_error("unsupported SSH temporary directory");
+    // OpenSSH binds a temporary socket with a dot and 16 random characters.
+    if (dir.size() + sizeof("/control") + 17 > N2T_SOCKET_PATH_CAP)
+        throw runtime_error("SSH control socket path too long");
+    if (!(cleanup.path = mkdtemp(dir.data())))
         check(-1, "mkdtemp");
-    string path = string(dir) + "/control";
+    string path = dir + "/control";
     Process ssh({"ssh", "-M", "-N", "-T", "-n", "-S", path, "-o", "ControlPersist=no", "-o",
                  "ForkAfterAuthentication=no", "-o", "BatchMode=no", "-o", "UpdateHostKeys=no"});
     host_policy(ssh, login, dir);

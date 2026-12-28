@@ -447,19 +447,33 @@ local function command_line(command)
     assert(f:close())
     return line
 end
+local function fallback_dir(system)
+    local tmp=os.getenv("TMPDIR")
+    if system=="Darwin" then return tmp end
+    local prefix=os.getenv("PREFIX") or ""
+    local termux=(os.getenv("TERMUX_VERSION") or "")~="" or prefix:match("^/data/data/com%.termux/")
+    if system=="Android" or system=="Linux" and (termux or (os.getenv("__ANDROID__") or "")~=""
+        or os.execute('[ "$(uname -o 2>/dev/null)" = Android ]')) then
+        if tmp and tmp:sub(1,1)=="/" then return tmp end
+        if prefix:sub(1,1)=="/" and os.execute('test -d "$PREFIX/tmp"') then
+            return prefix:gsub("/?$","/").."tmp"
+        end
+    end
+end
 function p.connect_unix(path)
     local system
     if not path then
         local root=os.getenv("XDG_RUNTIME_DIR")
         if not root or root=="" then
             system=command_line("uname -s")
-            if system=="Darwin" then root=os.getenv("TMPDIR") end
+            root=fallback_dir(system)
         end
         if root and root~="" then path=root:gsub("/?$","/").."n2t.sock"
         else path="/tmp/n2t-"..command_line("id -u")..".sock" end
     end
     if #path>=104 then
-        assert(#path<108 and (system or command_line("uname -s"))=="Linux","socket path too long")
+        system=system or command_line("uname -s")
+        assert(#path<108 and (system=="Linux" or system=="Android"),"socket path too long")
     end
     local sock=assert(require("socket.unix").stream())
     assert(sock:connect(path))

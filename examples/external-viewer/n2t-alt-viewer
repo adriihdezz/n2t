@@ -148,6 +148,21 @@ class Screen:
         print("\033[H" + "\r\n".join(rows), end="", file=self.terminal, flush=True)
 
 
+def default_socket_path():
+    runtime = os.getenv("XDG_RUNTIME_DIR")
+    if not runtime and sys.platform == "darwin":
+        runtime = os.getenv("TMPDIR")
+    elif not runtime and sys.platform in ("android", "linux"):
+        prefix = os.getenv("PREFIX", "")
+        if (sys.platform == "android" or hasattr(sys, "getandroidapilevel") or os.getenv("__ANDROID__")
+                or os.getenv("TERMUX_VERSION") or prefix.startswith("/data/data/com.termux/")):
+            runtime = os.getenv("TMPDIR", "")
+            if not os.path.isabs(runtime):
+                tmp = os.path.join(prefix, "tmp")
+                runtime = tmp if os.path.isabs(tmp) and os.path.isdir(tmp) else None
+    return os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+
+
 def connect(args, stack):
     uri = args.connect
     if args.stdio or uri == "stdio://":
@@ -162,8 +177,7 @@ def connect(args, stack):
     else:
         path = uri[7:] if uri.startswith("unix://") else uri
         if not path:
-            runtime = os.getenv("XDG_RUNTIME_DIR")
-            path = os.path.join(runtime, "n2t.sock") if runtime else f"/tmp/n2t-{os.getuid()}.sock"
+            path = default_socket_path()
         if not path.startswith("/"):
             raise ValueError("expected an absolute Unix socket path")
         sock = stack.enter_context(socket.socket(socket.AF_UNIX))

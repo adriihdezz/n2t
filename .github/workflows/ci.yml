@@ -82,9 +82,13 @@ jobs:
 
       - name: Build headless apps and run portable tests
         run: |
-          docker run --rm --security-opt seccomp:unconfined \
+          docker run --rm --security-opt seccomp:unconfined --tmpfs /tmp:ro \
             -v "$GITHUB_WORKSPACE:/src:ro" termux/termux-docker:x86_64 \
             /data/data/com.termux/files/usr/bin/bash -lec '
+              if touch /tmp/n2t-probe 2>/dev/null; then
+                echo "Expected /tmp to be read-only" >&2
+                exit 1
+              fi
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
                 clang make pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
@@ -94,6 +98,30 @@ jobs:
                 echo "Running $test"
                 "$test"
               done
+
+              set -o pipefail
+              check_cli() {
+                echo "Checking CLI runtime directories under $1"
+                build/n2t plugins --viewers |
+                  grep "^local[[:space:]]tui[[:space:]]viewer[[:space:]].*[[:space:]]selected$"
+                test -d "$1/n2t-catalog-$UID"
+                test -d "$1/n2t-manager-$UID"
+                if output=$(build/n2t --host fixture --viewer tui picker --running 2>&1); then
+                  echo "TUI picker unexpectedly succeeded" >&2
+                  exit 1
+                fi
+                grep -F "This viewer has no embedded picker" <<< "$output"
+              }
+
+              unset XDG_RUNTIME_DIR
+              export TMPDIR="$PREFIX/tmp/t"
+              mkdir -m 700 "$TMPDIR"
+              check_cli "$TMPDIR"
+              export XDG_RUNTIME_DIR="$PREFIX/tmp/x"
+              mkdir -m 700 "$XDG_RUNTIME_DIR"
+              check_cli "$XDG_RUNTIME_DIR"
+              unset XDG_RUNTIME_DIR TMPDIR
+              check_cli "$PREFIX/tmp"
             ' bash $PORTABLE_TESTS
 
   freebsd:
@@ -141,4 +169,5 @@ jobs:
             echo "Running $test"
             "$test"
           done
+          echo "Running tests/bin/test_term"
           tests/bin/test_term build/n2t-term
