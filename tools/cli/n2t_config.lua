@@ -1,24 +1,9 @@
--- Trusted user config. Emit one typed value per line for the native CLI.
-local dir = arg[1]:match("^(.*/)") or "./"
-local module, init = dir .. "?.lua", dir .. "?/init.lua"
-local paths = {module, init}
-for path in (package.path .. ";"):gmatch("(.-);") do
-    if path ~= module and path ~= init then paths[#paths + 1] = path end
-end
-package.path = table.concat(paths, ";")
-local cfg = dofile(arg[1])
-assert(type(cfg) == "table", "expected a returned table")
-local defaults = {
-    apps = {},
-    discover_desktop_apps = false,
-}
-for k, v in pairs(defaults) do
-    if cfg[k] == nil then cfg[k] = v end
-end
+-- Emit one typed value per line for the native CLI, or updated source on request.
+local updating = arg[2] == "update"
 local lines = {}
 local function emit(key, value, kind)
     assert(type(value) == kind, key .. " should be a " .. kind)
-    lines[#lines + 1] = key .. "=" .. tostring(value) .. "\n"
+    if not updating then lines[#lines + 1] = key .. "=" .. tostring(value) .. "\n" end
 end
 local function id(value)
     assert(type(value) == "string" and #value <= 63 and value:match("^[a-z][a-z0-9_-]*$"),
@@ -204,9 +189,12 @@ local function app(key, value)
     end
 end
 
-for key, value in pairs(cfg) do
+local function validate(key, value)
     if key == "apps" then
-        if type(value) ~= "table" then
+        if updating then
+            assert(type(value) == "table", "apps should be a table")
+            for k, v in pairs(value) do app(k, v) end
+        elseif type(value) ~= "table" then
             io.stderr:write("n2t: apps should be a table\n")
         else
             for k, v in pairs(value) do
@@ -248,6 +236,10 @@ for key, value in pairs(cfg) do
             local root = value[i]
             assert(type(root) == "string" and root ~= "" and not root:find("%c"),
                    "invalid folder_roots entry")
+            if updating then
+                assert(root == "~" or root:match("^~/") or root:match("^/"),
+                       "expected an absolute or ~/ path in folder_roots")
+            end
             emit("folder_root", root, "string")
         end
     elseif key == "theme" then
@@ -363,4 +355,218 @@ for key, value in pairs(cfg) do
         error("unknown CLI setting " .. tostring(key))
     end
 end
-io.write(table.concat(lines))
+
+if not updating then
+    -- Normal loading supports trusted Lua and modules next to the config.
+    local dir = arg[1]:match("^(.*/)") or "./"
+    local module, init = dir .. "?.lua", dir .. "?/init.lua"
+    local paths = {module, init}
+    for path in (package.path .. ";"):gmatch("(.-);") do
+        if path ~= module and path ~= init then paths[#paths + 1] = path end
+    end
+    package.path = table.concat(paths, ";")
+    local cfg = dofile(arg[1])
+    assert(type(cfg) == "table", "expected a returned table")
+    if cfg.apps == nil then cfg.apps = {} end
+    if cfg.discover_desktop_apps == nil then cfg.discover_desktop_apps = false end
+    for key, value in pairs(cfg) do validate(key, value) end
+    return io.write(table.concat(lines))
+end
+
+local begin_ref = "-- BEGIN n2t config reference (generated)"
+local end_ref = "-- END n2t config reference"
+
+-- Parse data only. Keep the byte after each opening brace so inserts never
+-- need to rewrite a field, a separator or a trailing comment.
+local function parse(source)
+    local pos, layout = 1, {}
+    local function long_string()
+        local equals = source:match("^%[(=*)%[", pos)
+        if not equals then return false end
+        local _, last = source:find("]" .. equals .. "]", pos + #equals + 2, true)
+        pos = assert(last, "unterminated long string or comment") + 1
+        return true
+    end
+    local ref_start, ref_end
+    local function skip()
+        while true do
+            pos = source:match("^%s*()", pos)
+            if source:sub(pos, pos + 1) ~= "--" then return end
+            local first = pos
+            pos = pos + 2
+            if not long_string() then
+                pos = source:find("[\r\n]", pos) or #source + 1
+                local line = source:sub(first, pos - 1)
+                if line == begin_ref then
+                    assert(not ref_start, "duplicate config reference")
+                    ref_start = first
+                elseif line == end_ref then
+                    assert(ref_start and not ref_end, "unexpected end of config reference")
+                    ref_end = pos
+                end
+            end
+        end
+    end
+    local function take(pattern)
+        skip()
+        local token = source:match("^" .. pattern, pos)
+        if token then pos = pos + #token end
+        return token
+    end
+    local compile = loadstring or load
+    local function scalar()
+        skip()
+        local first = pos
+        local quote = take("['\"]")
+        if quote then
+            while true do
+                pos = assert(source:find("[" .. quote .. "\\]", pos), "unterminated string")
+                if source:sub(pos, pos) == quote then break end
+                pos = pos + 2
+            end
+            pos = pos + 1
+        elseif not long_string() then
+            if take("nil") then return nil end
+            if take("false") then return false end
+            if take("true") then return true end
+            local number = take("[%d.][%w.]*[eEpP][+-]%d+") or take("[%d.][%w.]*")
+            return assert(tonumber(number), "expected literal at byte " .. pos)
+        end
+        -- Only an isolated quoted string reaches Lua's escape decoder.
+        return assert(compile("return " .. source:sub(first, pos - 1)))()
+    end
+    local function literal(depth)
+        if not take("{") then return scalar() end
+        assert(depth <= 32, "config nested too deeply")
+        -- Lua drops nil values, but their keys still count as written.
+        local values, keys, index = {}, {}, 0
+        layout[values] = {at = pos, keys = keys}
+        while not take("}") do
+            local key
+            if not source:match("^%[=*%[", pos) and take("%[") then
+                key = scalar()
+                assert(key ~= nil, "nil table key")
+                assert(take("%]") and take("="), "expected [key] = value")
+            else
+                local first = pos
+                key = take("[%a_][%w_]*")
+                if not key or not take("=") then
+                    pos, index = first, index + 1
+                    key = index
+                end
+            end
+            assert(not keys[key], "duplicate key " .. tostring(key))
+            keys[key] = true
+            values[key] = literal(depth + 1)
+            if not take("[,;]") then
+                assert(take("}"), "expected a literal table at byte " .. pos)
+                break
+            end
+        end
+        layout[values].last = pos - 1
+        return values
+    end
+    assert(take("return"), "config update requires a literal returned table")
+    local cfg = literal(1)
+    assert(type(cfg) == "table", "expected a returned table")
+    take(";")
+    skip()
+    assert(pos > #source, "unexpected text after returned table")
+    -- Check Lua syntax (including reserved names) without running the chunk.
+    assert(compile(source, "@" .. arg[1]))
+    for key, value in pairs(cfg) do validate(key, value) end
+    if ref_start then
+        assert(ref_start > layout[cfg].last and ref_end, "invalid config reference")
+        for line in source:sub(ref_start, ref_end - 1):gmatch("[^\r\n]+") do
+            assert(line:sub(1, 2) == "--", "unexpected text in config reference")
+        end
+    end
+    return cfg, layout, ref_start, ref_end
+end
+
+local header = assert(io.read("*l"), "missing template length")
+assert(header:match("^%d+$"), "invalid template length")
+local size, input = tonumber(header), assert(io.read("*a"))
+assert(size > 0 and size < #input, "incomplete config update")
+local template, source = input:sub(1, size), input:sub(size + 1)
+local cfg, layout, ref_start, ref_end = parse(source)
+local function normalized(text)
+    return text:gsub("\r\n", "\n"):match("^(.*[^\n])")
+end
+if normalized(source) == normalized(template) then return assert(io.write(source)) end
+local defaults, spans = parse(template)
+
+-- Only these fields have the same fallback in an existing file. Never merge
+-- starter favorites, inherited colors, launch overrides or array entries.
+local fields = {
+    root = "leader background_fps discover_desktop_apps " ..
+           "folder_roots tabs term picker gui theme apps mappings",
+    tabs = "position show_single indicator_height padding colors",
+    term = "font_size padding cursor_style cursor_blink copy_on_select hide_mouse colors",
+    picker = "hosts colors",
+    gui = "colors",
+}
+defaults.tabs.position = "bottom"
+if layout[cfg].keys.prefix then defaults.leader = nil end
+
+local newline = source:match("\r?\n") or source:match("\r") or "\n"
+local edits = {}
+local function fill(section, current, fallback, indent)
+    local added = {}
+    local at = current and layout[current].at
+    local pad = at and source:match("^[ \t]*\r?\n([ \t]+)[^%s}]", at) or indent .. "    "
+    for key in fields[section]:gmatch("%S+") do
+        local value = fallback[key]
+        local present = current and layout[current].keys[key]
+        local text
+        if fields[key] and (not present or current[key] ~= nil) then
+            text = fill(key, current and current[key], value, pad)
+        elseif not present and value ~= nil then
+            if key == "folder_roots" then
+                local span = spans[value]
+                text = template:sub(span.at - 1, span.last):gsub("\r?\n", newline)
+            elseif type(value) == "table" then
+                text = "{}"
+            elseif type(value) == "string" then
+                text = string.format("%q", value)
+            else
+                text = tostring(value)
+            end
+        end
+        if text then added[#added + 1] = newline .. pad .. key .. " = " .. text .. "," end
+    end
+    local body = table.concat(added)
+    if not current then return "{" .. body .. newline .. indent .. "}" end
+    if body == "" then return end
+    local space, next_char = source:match("^([ \t]*)(.)", at)
+    if next_char ~= "\r" and next_char ~= "\n" then
+        local align = next_char == "}" and indent or pad
+        body = body .. newline .. align:sub(#space + 1)
+    end
+    edits[#edits + 1] = {at = at, text = body}
+end
+fill("root", cfg, defaults, "")
+
+-- Keep examples separate from live settings. Even a bare CR ends a Lua
+-- line comment, so prefix every physical line of the shared template.
+local reference = {begin_ref, "-- Edit the table above using these examples. Updates replace this block."}
+local apps = spans[defaults.apps]
+for offset, line in template:gmatch("()([^\r\n]+)") do
+    -- Keep app examples, excluding the starter favorites and their host paths.
+    if offset < apps.at or offset + #line > apps.last or line:match("^%s*%-%-") then
+        reference[#reference + 1] = "-- " .. line:gsub("^(%s*)%-%- ?", "%1")
+    end
+end
+reference[#reference + 1] = end_ref
+local block = table.concat(reference, newline)
+if ref_start then
+    source = source:sub(1, ref_start - 1) .. block .. source:sub(ref_end)
+else
+    source = source .. newline .. block .. newline
+end
+table.sort(edits, function(a, b) return a.at > b.at end)
+for _, edit in ipairs(edits) do
+    source = source:sub(1, edit.at - 1) .. edit.text .. source:sub(edit.at)
+end
+parse(source)
+assert(io.write(source))

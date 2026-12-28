@@ -6,7 +6,9 @@
 #include <netinet/in.h>
 #include <cerrno>
 #include <sstream>
+#include <sys/file.h>
 #include <tuple>
+#include <utility>
 
 namespace cli
 {
@@ -25,105 +27,197 @@ string config_path()
         home = fs::path(env("HOME")) / ".config";
     return home.is_absolute() ? (home / "n2t/cli.lua").string() : "";
 }
+static J starter_profile()
+{
+    J cfg = obj({{"leader", "C-Space"}, {"prefix", "C-Space"},
+                 {"discover_desktop_apps", false}, {"background_fps", "2"},
+                 {"folder_roots", arr({"~/Documents", "~/code", "~/.config", "~/Downloads",
+                                       "~/uni", "~"})},
+                 {"tabs.position", "top"}, {"tabs.show_single", true},
+                 {"tabs.indicator_height", "2"}, {"tabs.padding", "10"},
+                 {"term.font_size", to_string(N2T_GUI_DEFAULT_FONT_SIZE)}, {"term.padding", "0"},
+                 {"term.cursor_style", "block"}, {"term.cursor_blink", false},
+                 {"term.copy_on_select", true}, {"term.hide_mouse", true},
+                 {"tabs.colors", ""}, {"term.colors", ""}, {"picker.colors", ""}, {"gui.colors", ""},
+                 {"picker.hosts", ""}});
+    size_t i = 0;
+    for (string rgb : {"141617", "282828", "1d2021", "928374", "a89984", "d4be98", "ddc7a1", "ffffff",
+                       "ea6962", "e78a4e", "d8a657", "a9b665", "89b482", "7daea3", "d3869b", "4b5f9b"})
+        cfg[string("theme.base0") + "0123456789abcdef"[i++]] = rgb + "ff";
+
+    auto &apps = cfg["apps"];
+    auto add = [&](string id, string name, J cmd, int fps, string backend = "wl") {
+        apps[id] = obj({{"name", name}, {"cmd", cmd}, {"background_fps", to_string(fps)},
+                        {"backend", backend}, {"reuse", false}});
+    };
+    add("vlc", "VLC", arr({"vlc"}), 2, "x11");
+    add("helium", "Helium", arr({"helium"}), 2);
+    add("zathura", "Zathura", arr({"zathura"}), 0);
+    add("sioyek", "Sioyek", arr({"sioyek"}), 0);
+    fs::path home = env("HOME");
+    if (home.is_absolute() && printable(home.string())) {
+        auto game = home / ".local/share/Steam/steamapps/common/Balatro";
+        add("balatro", "Balatro", arr({"love", game.string()}), 1);
+    }
+    add("mpv", "mpv", arr({"mpv", "--player-operation-mode=pseudo-gui"}), 2);
+    add("obsidian", "Obsidian", arr({"obsidian"}), 0);
+    add("firefox", "Firefox", arr({"firefox", "--no-remote", "-P", "n2t"}), 2);
+    add("gimp", "GIMP", arr({"gimp"}), 0);
+    add("libreoffice", "LibreOffice", arr({"libreoffice"}), 0);
+    add("kdenlive", "Kdenlive", arr({"kdenlive"}), 1);
+    add("pavucontrol", "Volume Control", arr({"pavucontrol"}), 2);
+    for (auto id : {"helium", "obsidian", "firefox"})
+        apps[id]["persistent"] = true;
+    return cfg;
+}
+
 static string default_cli_config()
 {
-    return R"LUA(-- n2t CLI and desktop configuration
+    const auto cfg = starter_profile();
+    std::ostringstream out;
+    out << R"LUA(-- n2t CLI and desktop configuration
 -- Location: $XDG_CONFIG_HOME/n2t/cli.lua (default: ~/.config/n2t/cli.lua)
 -- local c = require("palette") -- optional, then use e.g. colors = { cursor = c.base05 }
 
 return {
     -- Command leader chord (set leader = false to disable).
-    leader = "C-Space", -- prefix is an alias, leader wins
+    leader = "C-Space",
+    -- prefix = "C-Space", -- compatibility alias, leader wins
     -- Seconds to wait for a lost viewer to reconnect before stopping temporary sessions.
     timeout = 30,
     -- Persist sessions started over SSH by default.
     remote_persistent = true,
+    -- persistent = { term = true, web = false }, -- override local program defaults
+    -- viewer = "sdl", -- select a viewer when several are installed
+    -- plugin_overrides = { term = "standard" }, -- "standard" or "user"
+    -- desktop = {
+    --     picker = "default-picker", overview = "default-picker",
+    --     tabs = "tabs", commands = "commands",
+    -- },
     window = { width = 1280, height = 800 },
-    background_fps = 2,
+    background_fps = 2, -- 1 to 60, 0 to pause, false for no throttling
     -- Show installed .desktop applications in the picker.
     discover_desktop_apps = false,
 
     -- Root directories shown in `n2t picker --folders`.
     folder_roots = {
-        "~/Documents",
-        "~/code",
-        "~/.config",
-        "~/Downloads",
-        "~/uni",
-        "~",
-    },
+)LUA";
+    for (auto &root : cfg["folder_roots"])
+        out << "        " << dump(root) << ",\n";
+    out << R"LUA(    },
 
+    -- Colors accept #RRGGBB or #RRGGBBAA. Omitted colors inherit the theme.
     tabs = {
-        position = "bottom",
-        height = 32,
+        position = "top", -- "top" or "bottom"
+        -- height = 32, -- omit to fit the font
         show_single = true,
         indicator_height = 2, -- 0 hides the line
         padding = 10,
-        colors = {},
+        -- pin = "◆", -- "" hides the marker
+        colors = {
+            -- bg = "#161615", active_bg = "#262522", inactive_bg = "#161615",
+            -- fg = "#f5eedb", inactive_fg = "#928374", indicator = "#df91ac",
+            -- border = "#2c2a26", pin = "#a9b665", readonly_badge = "#a33b32",
+        },
     },
     term = {
-        -- font_path = "Iosevka NFM", -- file path or Fontconfig family name (e.g. "monospace")
-        font_size = )LUA" + to_string(N2T_GUI_DEFAULT_FONT_SIZE) + R"LUA(, -- matches Foot's Iosevka NFM at 22 pt (96 DPI)
+        -- font_path = "Iosevka NFM", -- file path or Fontconfig family name
+        font_size = )LUA" << N2T_GUI_DEFAULT_FONT_SIZE << R"LUA(,
+        -- cell_w = 15, -- omit both dimensions to measure the font
+        -- cell_h = 37,
         -- shell = "/usr/bin/fish", -- defaults to $SHELL or /bin/sh
         padding = 0,
-        cursor_style = "block", -- block, beam or underline
+        cursor_style = "block", -- block, beam (alias bar) or underline
         cursor_blink = false,
         copy_on_select = true,
         scrollback = 10000,
-        -- selection = "d4be98/3c3836",
+        -- selection = "d4be98/3c3836", -- foreground/background, omit for translucent selection
         hide_mouse = true,
-        colors = {},
+        colors = {
+            -- bg = "#141617", fg = "#d4be98", cursor = "#ddc7a1",
+            -- selection_bg = "#1d2021", selection_fg = "#d4be98",
+            -- palette = {
+            --     "#928374", "#ea6962", "#a9b665", "#d8a657", "#7daea3", "#d3869b", "#89b482", "#ddc7a1",
+            --     "#928374", "#ea6962", "#a9b665", "#d8a657", "#7daea3", "#d3869b", "#89b482", "#ddc7a1",
+            -- },
+        },
     },
-    -- Opt into SSH session search with hosts = { "dev", "prod" }.
-    picker = { colors = {}, hosts = {} },
-    gui = { colors = {} },
+    picker = {
+        hosts = {}, -- opt into SSH session search with { "dev", "me@prod" }
+        colors = {
+            -- bg = "#141617", fg = "#d4be98", muted = "#a89984",
+            -- selected_bg = "#1d2021", selected_fg = "#df91ac", accent = "#df91ac",
+            -- cursor = "#ddc7a1", pin = "#a9b665", status_bg = "#282828",
+        },
+    },
+    gui = {
+        colors = {
+            -- bg = "#141617", fg = "#d4be98", accent = "#df91ac",
+            -- status_bg = "#282828", status_fg = "#d4be98", readonly_badge = "#a33b32",
+        },
+    },
 
-    -- Shared Base16 colors. Override individual colors in each plugin above.
+    -- Shared Gogh Base16 palette. Semantic colors override the palette.
     theme = {
-        base00 = "#141617",
-        base01 = "#282828",
-        base02 = "#1d2021",
-        base03 = "#928374",
-        base04 = "#a89984",
-        base05 = "#d4be98",
-        base06 = "#ddc7a1",
-        base07 = "#ffffff",
-        base08 = "#ea6962",
-        base09 = "#e78a4e",
-        base0a = "#d8a657",
-        base0b = "#a9b665",
-        base0c = "#89b482",
-        base0d = "#7daea3",
-        base0e = "#d3869b",
-        base0f = "#4b5f9b",
+)LUA";
+    for (auto &key : cfg.getMemberNames())
+        if (key.rfind("theme.", 0) == 0)
+            out << "        " << key.substr(6) << " = \"#" << str(cfg[key]).substr(0, 6) << "\",\n";
+    out << R"LUA(        -- bg = "#141617", fg = "#d4be98", cursor = "#ddc7a1",
+        -- border = "#2c2a26", accent = "#df91ac", selection = "#1d2021",
+        -- status_bg = "#282828", status_fg = "#d4be98",
+        -- tab_bg = "#161615", tab_active = "#262522", tab_inactive = "#161615",
+        -- tab_fg = "#f5eedb", tab_pin = "#a9b665",
     },
 
     apps = {
-        -- helium = { cmd = { "helium" }, reuse = true },
-        -- Create a dedicated profile with `firefox -CreateProfile n2t` first.
-        -- firefox = { cmd = { "firefox", "--no-remote", "-P", "n2t" } },
+        -- For Firefox, first create a dedicated profile with `firefox -CreateProfile n2t`.
+)LUA";
+    for (auto &id : cfg["apps"].getMemberNames()) {
+        auto &app = cfg["apps"][id];
+        auto &cmd = app["cmd"];
+        out << "        " << id << " = { name = " << dump(app["name"]) << ", cmd = { ";
+        for (Json::ArrayIndex i = 0; i < cmd.size(); ++i)
+            out << (i ? ", " : "") << dump(cmd[i]);
+        out << " }, background_fps = " << str(app["background_fps"]);
+        if (app["backend"] != "wl")
+            out << ", backend = " << dump(app["backend"]);
+        if (app.isMember("persistent"))
+            out << ", persistent = true";
+        out << " },\n";
+    }
+    out << R"LUA(
+        -- Full recipe. The short form is editor = { "gedit" }.
+        -- editor = {
+        --     name = "Editor", backend = "wl", cmd = { "gedit" },
+        --     env = { GDK_BACKEND = "wayland" },
+        --     persistent = false, reuse = false,
+        --     width = 1280, height = 720, background_fps = 2,
+        -- },
+        -- Optional GPU choices for systems with the corresponding tools installed.
+        -- offload = { cmd = { "prime-run", "love", "/path/to/game" } },
+        -- mesa = {
+        --     cmd = { "love", "/path/to/game" },
+        --     env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" },
+        -- },
     },
 
-    -- Optional overrides:
-    -- viewer = "sdl",
-    -- desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
-    -- persistent = { term = true, web = false },
-    -- plugin_overrides = { term = "standard" },
-    -- mappings = {
-    --     ["desktop.tab.next"] = "Tab",
-    --     ["desktop.tab.prev"] = "Shift+Tab",
-    --     ["desktop.persist"] = "p",
-    -- },
+    mappings = {
+        -- ["desktop.tab.new"] = "t",
+        -- ["desktop.help"] = { "?", "Ctrl+=" },
+        -- ["desktop.tab.detach"] = false, -- disable a binding
+    },
 }
 )LUA";
+    return out.str();
 }
 
 J defaults()
 {
-    J cfg = obj({{"prefix", "C-Space"}, {"apps", obj()}, {"discover_desktop_apps", false}});
     auto path = config_path();
     if (!fs::exists(path))
-        return cfg;
+        return starter_profile();
+    J cfg = obj({{"prefix", "C-Space"}, {"apps", obj()}, {"discover_desktop_apps", false}});
     auto dir = binary.parent_path();
     auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
     std::istringstream input(Process({lua, dir / "n2t_config.lua", path}).capture());
@@ -470,10 +564,12 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             (!paths.empty() && (paths.size() != 2 || paths[0] != "check" || !valid_host(paths[1]))))
             throw runtime_error("expected capabilities [check HOST] [--json]");
     } else if (op == "config") {
-        if (paths.size() != 1 || !has({"init", "default", "path"}, paths[0]))
-            throw runtime_error("expected config init [--force], default or path");
+        if (paths.size() != 1 || !has({"init", "update", "default", "path"}, paths[0]))
+            throw runtime_error("expected config init [--force], update, default or path");
         if (flags.isMember("force") && paths[0] != "init")
             throw runtime_error("--force is only valid with config init");
+        if (paths[0] == "update" && !flags.empty())
+            throw runtime_error("config update takes no flags");
     } else if (has(targeted, op) || op == "wait" || op == "capture") {
         if (paths.size() != 1)
             throw runtime_error(op + " requires ID_OR_NAME");
@@ -543,8 +639,9 @@ static void help(const J &app, string op, const J &rows)
         else if (op == "shutdown")
             std::cout << "shutdown\n";
         else if (op == "config")
-            std::cout << "config {init [--force],default,path}\n"
-                         "Show the config path, print default cli.lua, or write it.\n";
+            std::cout << "config {init [--force],update,default,path}\n"
+                         "Show the path, print defaults, or initialize cli.lua.\n"
+                         "Update adds missing settings to a literal Lua table and backs up changes.\n";
         else
             std::cout << R"HELP([-c | --continue] [COMMAND]
 
@@ -556,7 +653,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   --connect HOST|URI term [--session NAME]  Display a local shell on the server
   --connect HOST|URI wl -- COMMAND          Display a local Wayland app there
   capabilities [check HOST] [--json]  Inspect wire and runtime support locally or over SSH
-  config {init,default,path}      Generate or locate ~/.config/n2t/cli.lua
+  config {init,update,default,path}  Generate, update or locate ~/.config/n2t/cli.lua
   plugins [--viewers]             Show plugin selection and diagnostics
   plugins --installable           List optional installs (release launcher)
   plugins --installed             List installed extras (release launcher)
@@ -734,6 +831,127 @@ static void connect_app(Args args)
     execv(path.c_str(), argv.data());
     throw std::system_error(errno, std::generic_category(), path);
 }
+
+struct StagedConfig {
+    string tmp;
+    Fd fd;
+
+    explicit StagedConfig(const string &path)
+        : tmp((fs::path(path).parent_path() / ".cli.lua.XXXXXX").string()),
+          fd(check(mkstemp(tmp.data()), "cannot write " + path)) {}
+
+    ~StagedConfig()
+    {
+        if (!tmp.empty())
+            unlink(tmp.c_str());
+    }
+
+    void store(const string &data, mode_t mode, const struct stat *owner = nullptr)
+    {
+        for (size_t offset = 0; offset < data.size();) {
+            auto n = write(fd, data.data() + offset, data.size() - offset);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                throw std::system_error(n < 0 ? errno : EIO, std::generic_category(),
+                                        "cannot write " + tmp);
+            offset += n;
+        }
+        if (owner) {
+            struct stat staged{};
+            check(fstat(fd, &staged), tmp);
+            if (staged.st_uid != owner->st_uid || staged.st_gid != owner->st_gid)
+                check(fchown(fd, owner->st_uid, owner->st_gid), tmp);
+        }
+        check(fchmod(fd, mode), tmp);
+        check(fsync(fd), tmp);
+        check(close(std::exchange(fd.fd, -1)), tmp);
+    }
+
+    void replace(const string &path)
+    {
+        check(rename(tmp.c_str(), path.c_str()), "cannot write " + path);
+        tmp.clear();
+    }
+};
+
+static void init_config(const string &path, bool force)
+{
+    fs::create_directories(fs::path(path).parent_path());
+    StagedConfig file(path);
+    mode_t mask = umask(077);
+    umask(mask);
+    file.store(default_cli_config(), (force ? 0600 : 0644) & ~mask);
+    if (force)
+        file.replace(path);
+    else if (link(file.tmp.c_str(), path.c_str()) < 0) {
+        if (errno == EEXIST)
+            throw runtime_error("config already exists: " + path + " (use --force to overwrite)");
+        check(-1, "cannot write " + path);
+    }
+}
+
+static void update_config(const string &path)
+{
+    Fd fd(check(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK), path));
+    struct stat before{};
+    check(fstat(fd, &before), path);
+    if (!S_ISREG(before.st_mode))
+        throw runtime_error("expected a regular config file: " + path);
+    check(flock(fd, LOCK_EX | LOCK_NB), "cannot lock " + path);
+    auto read_source = [&] {
+        string source;
+        char buf[16384];
+        for (;;) {
+            auto n = pread(fd, buf, sizeof buf, source.size());
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (!check(n, path))
+                return source;
+            source.append(buf, n);
+        }
+    };
+    // Editors can ignore the lock or save by replacing the file.
+    auto verify = [&] {
+        struct stat st{};
+        check(lstat(path.c_str(), &st), path);
+        if (st.st_dev != before.st_dev || st.st_ino != before.st_ino || st.st_mode != before.st_mode ||
+            st.st_size != before.st_size || st.st_mtim.tv_sec != before.st_mtim.tv_sec ||
+            st.st_mtim.tv_nsec != before.st_mtim.tv_nsec || st.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+            st.st_ctim.tv_nsec != before.st_ctim.tv_nsec)
+            throw runtime_error("config changed during update: " + path);
+    };
+    auto source = read_source();
+    auto data = default_cli_config();
+    auto dir = binary.parent_path();
+    auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
+    auto candidate = Process({lua, dir / "n2t_config.lua", path, "update"})
+                         .capture(to_string(data.size()) + "\n" + data + source);
+    verify();
+    if (candidate == source)
+        return;
+    if (candidate.empty())
+        throw runtime_error("empty config update");
+
+    StagedConfig file(path), backup(path);
+    file.store(candidate, before.st_mode & 07777, &before);
+    backup.store(source, 0600);
+    if (read_source() != source)
+        throw runtime_error("config changed during update: " + path);
+    verify();
+    auto parent = fs::path(path).parent_path();
+    Fd parent_fd(check(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), parent.string()));
+    string name = path + ".bak";
+    for (size_t i = 1; link(backup.tmp.c_str(), name.c_str()) < 0; ++i) {
+        if (errno != EEXIST)
+            check(-1, "cannot back up " + path);
+        name = path + ".bak." + to_string(i);
+    }
+    check(fsync(parent_fd), parent.string());
+    verify();
+    file.replace(path);
+}
+
 int command(Args argv)
 try {
     if (argv.size() == 2 && argv[0] == "_picker_list") {
@@ -821,41 +1039,10 @@ try {
         auto path = config_path();
         if (path.empty())
             throw runtime_error("HOME or XDG_CONFIG_HOME is not set");
-        if (action == "path") {
-            std::cout << path << "\n";
-            return 0;
-        }
-        auto parent = fs::path(path).parent_path();
-        fs::create_directories(parent);
-        auto data = default_cli_config();
-        bool force = opts.flags.isMember("force");
-        auto tmp = (parent / ".cli.lua.XXXXXX").string();
-        int fd = force ? mkstemp(tmp.data())
-                       : open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd < 0 && !force && errno == EEXIST)
-            throw runtime_error("config already exists: " + path + " (use --force to overwrite)");
-        if (fd < 0)
-            throw std::system_error(errno, std::generic_category(), path);
-        int error = 0;
-        for (size_t offset = 0; offset < data.size();) {
-            auto n = write(fd, data.data() + offset, data.size() - offset);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0) {
-                error = n < 0 ? errno : EIO;
-                break;
-            }
-            offset += n;
-        }
-        if (close(fd) < 0 && !error)
-            error = errno;
-        if (!error && force && rename(tmp.c_str(), path.c_str()) < 0)
-            error = errno;
-        if (error) {
-            if (force)
-                unlink(tmp.c_str());
-            throw std::system_error(error, std::generic_category(), "cannot write " + path);
-        }
+        if (action == "update")
+            update_config(path);
+        else if (action == "init")
+            init_config(path, opts.flags.isMember("force"));
         std::cout << path << "\n";
         return 0;
     }

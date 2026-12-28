@@ -131,19 +131,34 @@ Standard SDL (`n2t` / `n2t-sdl`) defaults to Protocol 1.2 desktop output. The de
 
 With [CEF and a working Chromium sandbox](../plugins/web/README.md), choose **Web browser** in the picker or run `build/n2t web example.org`. Addresses without a scheme use HTTPS. Include `http://` for a plain HTTP server. Add `--no-shm` to send raster tiles from Web to the server instead of using local shared memory.
 
-The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default is `$XDG_RUNTIME_DIR/n2t.sock`. If that directory variable is unset or empty, macOS tries `$TMPDIR/n2t.sock` next. The fallback is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
+### Unix sockets and temporary files
+
+The server, C SDK, GUI, bridge and CLI use `n2t_default_socket_path()`. Lua follows the same rules. The default Unix socket is `$XDG_RUNTIME_DIR/n2t.sock`. If `$XDG_RUNTIME_DIR` is unset or empty, Android and Termux place `n2t.sock` in an absolute `$TMPDIR` or, failing that, an existing absolute `$PREFIX/tmp` directory. macOS uses `$TMPDIR/n2t.sock`. The final fallback on all platforms is `/tmp/n2t-<uid>.sock`. A path too long for `sun_path` fails instead of being truncated.
+
+For temporary files, n2t uses an absolute `$TMPDIR`, then an existing absolute `$PREFIX/tmp` directory, then `/tmp`. The native CLI prefers `$XDG_RUNTIME_DIR` for its catalog, manager and tabs directories, using the temporary directory only if `$XDG_RUNTIME_DIR` is unset or empty.
 
 On Linux, for local raster updates of at least 256 KiB, the server can send an immutable `memfd` snapshot to a same-UID viewer over a direct Unix socket. This requires `SHM` and `SHM_REPLAY` without `REMOTE_REPLAY`. The server allows two outstanding snapshots totaling at most 64 MiB per viewer and 256 MiB across viewers. For exact raster replay, smaller updates, exhausted budgets and remote paths (TCP, SSH and WebSocket) use inline tiles. GPU links and optional remote H.264 have separate eligibility rules.
 
 ### Configuration
 
-Run these commands on the host whose CLI settings you want to configure.
+Without a `cli.lua` file, n2t uses a portable profile with tabs at the top, a [29 px font chosen by the local viewer](#terminal-settings), the [Gogh palette](#colors) and [12 configured favorites](#wayland-apps-and-favorites).
+
+If `$XDG_CONFIG_HOME/n2t/cli.lua` exists, n2t reads the Lua table it returns. Omitted settings keep their previous defaults. For example, `return {}` still puts tabs at the bottom and defines no favorites. The portable favorites aren't merged into your `apps` table.
+
+Run these commands on the host whose settings you want to configure.
 
 - `n2t config path` prints the path to `cli.lua`, normally `~/.config/n2t/cli.lua`.
-- `n2t config default` prints the default Lua configuration without writing a file.
-- `n2t config init [--force]` creates the directory and writes the defaults to that path. Use `--force` only to replace an existing file. It overwrites all custom settings.
+- `n2t config default` prints the complete editable Lua template for the portable profile without writing a file.
+- `n2t config init` creates the directory and writes the same template to that path. Use `n2t config init --force` only to replace an existing file. It overwrites all custom settings.
+- `n2t config update` inserts missing settings into the original Lua source, preserving custom values, comments and formatting. It preserves the effective defaults of omitted settings, including bottom tabs and an empty favorites list if you left both unspecified. It leaves omitted `timeout` and `remote_persistent` settings unset so SSH destinations can inherit them. The viewer configuration supplies any missing window dimensions.
 
-The CLI reads a Lua table from `$XDG_CONFIG_HOME/n2t/cli.lua`. The starter config uses just this file. Here are the main defaults for new windows and sessions.
+The template shows automatic and inherited settings as commented examples. Leave them commented to let the viewer choose the font and measure cells, use the host shell and inherit colors from the theme. Uncomment only the overrides you want.
+
+**Updating safely.** `config update` accepts a literal `return { ... }` table, including nested tables. It refuses dynamic Lua such as `require` calls or computed values, unknown settings, invalid configurations, symlinks and missing files without writing anything. For dynamic configurations, compare your file with `n2t config default` and merge changes by hand.
+
+Before writing changes, the updater saves a private backup of the original. If the file is already up to date, it skips both the write and the backup.
+
+Here are the main window and session settings from the portable profile. Use the complete template to keep the favorites.
 
 ```lua
 -- local c = require("palette") -- optional, for example to use c.base05 below
@@ -154,7 +169,7 @@ return {
     remote_persistent = true,
     window = { width = 1280, height = 800 },
     tabs = {
-        position = "bottom", height = 32, show_single = true,
+        position = "top", show_single = true,
         indicator_height = 2, padding = 10, colors = {},
     },
     desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
@@ -193,7 +208,11 @@ Configure the tab strip on the destination in `tabs`.
 
 Run `n2t wl <cmd...>` on the app host to open a persistent tab. Put tab options before the command. Use `--` to separate the app and its arguments from bridge options.
 
-To run Firefox inside and outside n2t at the same time, create a dedicated profile once on the app host. Use it only inside n2t so the two instances never compete for the same profile lock.
+The portable profile configures VLC, Helium, Zathura, Sioyek, Balatro, mpv, Obsidian, Firefox, GIMP, LibreOffice, Kdenlive and Volume Control. Each favorite appears in **All** when its bridge is installed (`n2t-x11` for VLC, `n2t-wl` for the rest). Install the apps you want on the host that launches them.
+
+- **Balatro** is included only if `$HOME` is an absolute path with printable characters. It runs `love` on the directory `$HOME/.local/share/Steam/steamapps/common/Balatro`, which must contain `main.lua`. Without `cli.lua`, n2t uses the app host’s `$HOME` at launch. The generated configuration stores the absolute path using `$HOME` at generation time. Adjust the favorite if your Steam library is elsewhere.
+- **Kdenlive** runs `kdenlive` from the app host's `PATH`.
+- **Firefox** uses `firefox --no-remote -P n2t`. Create the named profile once on the app host and reserve it for n2t so a separate Firefox instance can run outside n2t without competing for the profile lock.
 
 ```sh
 firefox -CreateProfile n2t  # Run once
@@ -217,7 +236,7 @@ A focused writable viewer exchanges UTF-8 text with Wayland apps through the ses
 
 `n2t-x11` switches RandR modes as you resize the tab, up to the [Xvfb virtual screen limit](../plugins/x11/README.md) (normally 4096 × 4096). If VLC shows solid green video, try software decoding for that launch with `n2t-x11 -- vlc --avcodec-hw=none`.
 
-To add favorites, merge these fields into the table returned by `~/.config/n2t/cli.lua` on the destination. Use an argument list for a simple shortcut or a full table for a custom label, environment, persistence and initial size.
+To customize favorites, edit the `apps` table in the destination's `cli.lua`. If you have no file yet, run `n2t config init` first to keep the portable favorites. Merge the entries you want from this example. Use an argument list for a simple shortcut or a full table for a custom label, environment, persistence and initial size.
 
 ```lua
 return {
@@ -260,7 +279,7 @@ For native touchpad gestures, use an n2t server that supports gestures and launc
 
 Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default. On Linux, n2t honors [PrefersNonDefaultGPU=true](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) for discovered apps when it finds an executable `prime-run` on an absolute PATH entry. Explicit favorites take precedence.
 
-On an Intel/NVIDIA laptop with Intel as the default, put `prime-run` inside the favorite's command to offload just that app. For example, use `cmd = { "prime-run", "love", "/path/to/game" }` for NVIDIA or `cmd = { "love", "/path/to/game" }` for Intel. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
+The generated configuration leaves host-specific GPU recipes commented out. On an Intel/NVIDIA laptop with Intel as the default, put `prime-run` inside the favorite's command to offload just that app. For example, use `cmd = { "prime-run", "love", "/path/to/game" }` for NVIDIA or `cmd = { "love", "/path/to/game" }` for Intel. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
 
 The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
 
@@ -298,7 +317,7 @@ tail -F "$state/n2t.log"  # Press Ctrl+C to stop following
 cat "$state/crash.log"
 ```
 
-Check `n2t.log.1` for older entries. If neither state directory is usable, look in `${TMPDIR:-/tmp}/n2t-$(id -u)/`. Review `n2t.log` and any rotated logs before sharing them. Plugin and application stderr can contain private information.
+Check `n2t.log.1` for older entries. If neither state directory is usable, look in `n2t-$(id -u)/` under the host's [temporary directory](#unix-sockets-and-temporary-files). Review `n2t.log` and any rotated logs before sharing them. Plugin and application stderr can contain private information.
 
 ### Private installations
 
@@ -472,7 +491,7 @@ Run **`build/n2t connect`** locally to open the remote picker. Keep `n2t-connect
 
 The picker and its viewers reuse a private SSH connection for that exact `user@host`. OpenSSH checks your configured host keys. New approvals last only for this run, even if OpenSSH reports that it permanently added a key. On exit, the command closes the connection and removes its temporary files. If the connection drops and batch authentication fails, run `n2t connect` again.
 
-**SSH uploads.** Drop a local file into a writable SSH viewer or press **Ctrl+Shift+V** to paste a clipboard image. Clipboard text takes precedence. Check the destination, file name and size in the prompt, then press **Enter** to upload or **Esc** to cancel. Each upload is limited to 25 MiB. The viewer stores the file in a private remote temporary directory (`0700`), inserts its shell-quoted path and removes the directory and its contents when the viewer exits.
+**SSH uploads.** Drop a local file into a writable SSH viewer or press **Ctrl+Shift+V** to paste a clipboard image. Clipboard text takes precedence. Check the destination, file name and size in the prompt, then press **Enter** to upload or **Esc** to cancel. Each upload is limited to 25 MiB. The viewer stores the file in a private subdirectory (`0700`) of the remote host's [temporary directory](#unix-sockets-and-temporary-files), inserts its shell-quoted path and removes the subdirectory and its contents when the viewer exits.
 
 For initial images and exact repairs after video, the native remote viewer offers `RGB8_REPLAY`. The server can omit the alpha byte when every pixel in a tile is opaque and the result beats the usual raw or Zstd-compressed RGBA tile. Older peers, tiles with transparency and partial updates keep RGBA.
 
@@ -484,7 +503,11 @@ If you customize `UserKnownHostsFile`, use paths without spaces. For multiple fi
 
 For direct access, try `build/n2t --host user@hostname list` or `build/n2t --host user@192.0.2.10 nvim README.md`. An SSH alias is optional. `attach ID --read-only` opens a separate viewer and limits input there. It leaves the SSH account’s permissions unchanged.
 
-Direct `--host` commands, management requests and the GUI bridge use `ssh -T -o BatchMode=yes`. They require noninteractive authentication or an existing connection. To share a connection across separate commands on a trusted computer, optionally add this block to your local `~/.ssh/config`. Replace `host` with the same hostname or IP throughout and keep `~/.ssh` private.
+Direct `--host` commands, management requests and the GUI bridge use `ssh -T -o BatchMode=yes`. They require noninteractive authentication or an existing connection.
+
+In an interactive terminal with no configured `ControlPath`, n2t can set up automatic SSH multiplexing. It tries `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$PREFIX/tmp` and `/tmp` in order for a private control directory. The expanded socket path, including OpenSSH's temporary suffix, must fit OpenSSH's path limit. If no candidate fits, n2t uses ordinary batch SSH.
+
+To share a connection across separate commands on a trusted computer, optionally add this block to your local `~/.ssh/config`. Replace `host` with the same hostname or IP throughout and keep `~/.ssh` private.
 
 ```sshconfig
 Host host
@@ -533,11 +556,13 @@ Use h/j/k/l like ←/↓/↑/→. Press / to fuzzy-search filenames in the expan
 
 The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. Both already match n2t defaults. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
 
-The managed tab strip appears at the bottom of the window by default. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
+The portable profile puts the managed tab strip at the top. A `cli.lua` that omits `tabs.position`, like the tmux profile, keeps it at the bottom. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
 
 The profile does not import pane splitting, pane navigation, status formatting, vi copy mode, shell clipboard commands, fzf options or the script’s Neovim directory sync. If you run tmux inside n2t, use a different outer prefix such as `n2t --prefix C-b term` so Ctrl+Space reaches tmux.
 
 ### Colors
+
+The default Gogh palette uses `#141617` for the background, `#d4be98` for text and `#ddc7a1` for the cursor. The active tab uses `#262522` against a `#161615` strip. Run `n2t config default` to see all 16 Base16 colors.
 
 Set shared colors in `theme` in `~/.config/n2t/cli.lua`. Each plugin’s `colors` table overrides just the slots you specify. Omitted slots keep their existing theme defaults. Colors accept six RGB or eight RGBA hex digits with an optional `#`.
 
@@ -572,7 +597,9 @@ The viewer and Connect use the local profile. Save `cli.lua` on the destination 
 
 ### Terminal settings
 
-The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Live Overview. The local viewer defaults to a 29 px monospace font. Use `font_path` and `font_size` to change it. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
+The native interface uses the `term` profile for text throughout the window, including Neovim, tabs, dialogs, All, Running and Live Overview. The local viewer defaults to 29 px. With `font_path` unset, it tries `/usr/share/fonts/TTF/IosevkaNerdFontMono-Regular.ttf`, then Fontconfig’s `monospace` match when available, then common font paths for DejaVu Sans Mono, Adwaita Mono, IBM Plex Mono and Liberation Mono, in that order.
+
+Set `term.font_path` to a local font file or a Fontconfig family name and `term.font_size` to the size in pixels. The viewer measures the font to determine cell width and height unless you override them with `cell_w` and `cell_h`. The [shared grid](../plugins/imgui/n2t_grid.h) also sizes app controls. Web pages, document pixels, images and drawing canvases keep their own scale.
 
 [This sample profile](../contrib/foot.lua) maps Foot’s Iosevka NFM and Gogh settings to the `term` table in `~/.config/n2t/cli.lua`. Merge the table into an existing config or copy the sample if you have none. The font path is local to the viewer. For a configured `-Regular.ttf` or `-Regular.otf` file, the viewer looks for matching `-Bold`, `-Italic` and `-BoldItalic` files alongside it. It can also find matching faces through Fontconfig and synthesize missing styles. The sample rounds 22 pt at 96 DPI to 29 pixels. For automatic measurement, omit both `cell_w` and `cell_h`.
 

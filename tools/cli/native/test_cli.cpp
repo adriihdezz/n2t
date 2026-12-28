@@ -489,8 +489,6 @@ void automation_test()
 void arguments()
 {
     Sandbox box;
-    auto cfg = defaults();
-    REQUIRE(cfg["folder_roots"].isNull());
     {
         auto original = binary;
         binary = box.root / "n2t";
@@ -533,7 +531,7 @@ void arguments()
     std::ofstream(path) << "return {picker={hosts={}}}";
     REQUIRE(defaults()["picker.hosts"] == "");
     std::ofstream(path) << R"(return {picker={hosts={"dev","me@prod-1.example"},colors={fg="abcdef"}}})";
-    cfg = defaults();
+    auto cfg = defaults();
     REQUIRE(cfg["picker.hosts"] == "dev,me@prod-1.example" && cfg["picker.colors"] == "fg=abcdefff");
     for (auto hosts : {"'dev'", "{1}", "{''}", "{[2]='dev'}", "{dev=true}", "{'dev','dev'}",
                        "{'-oProxyCommand=x'}", "{'dev prod'}", "{'a,b'}", "{'me@-dev'}",
@@ -980,12 +978,19 @@ int gui(Args args)
         std::cout << "import\n";
         return 0;
     }
-    if (env("N2T_DESKTOP") != "0") {
-        if (env("TEST_SIZE") == "1") {
-            REQUIRE(args.size() == 6 && args[2] == "--height" && args[3] == "633" &&
-                    args[4] == "--width" && args[5] == "944");
-            return 0;
+    if (env("TEST_SIZE") == "1") {
+        REQUIRE(args.size() == 6 && args[2] == "--height" && args[3] == "633" &&
+                args[4] == "--width" && args[5] == "944");
+        return 0;
+    }
+    for (auto [flag, expected] : Env{{"--width", "1280"}, {"--height", "800"}}) {
+        auto it = std::find(args.begin() + std::min<size_t>(2, args.size()), args.end(), flag);
+        if (it != args.end()) {
+            REQUIRE(it + 1 != args.end() && it[1] == expected);
+            args.erase(it, it + 2);
         }
+    }
+    if (env("N2T_DESKTOP") != "0") {
         bool spectator = env("TEST_SPECTATOR") == "1";
         if (spectator) {
             REQUIRE(!args.empty() && args.back() == "--read-only");
@@ -1103,6 +1108,14 @@ int gui(Args args)
                 tap(40);
             }
             wait_scene(false);
+            if (env("TEST_TOP_TABS") == "1") {
+                n2t_desktop_layer app{}, strip{};
+                REQUIRE(n2t_decode_desktop_layer(&app, scene.layers.data, 40) == 40);
+                REQUIRE(n2t_decode_desktop_layer(&strip, scene.layers.data + 40, 40) == 40);
+                REQUIRE(strip.visible_y == 0 && strip.visible_h > 0);
+                REQUIRE(app.visible_y == int32_t(strip.visible_h) &&
+                        app.visible_h + strip.visible_h == scene.height);
+            }
             if (picker_attach) {
                 int fd = std::stoi(env("N2T_DESKTOP_CLOSE_FD"));
                 auto race = fs::path(env("REMOTE")) / "cancel-race";
@@ -1886,7 +1899,7 @@ void desktop_test()
     set("TEST_BINARY", binary);
     set("TEST_TARGET", result["session"]["id"].asString());
     Process picker({binary, "picker", "--running"});
-    picker.vars["TEST_PICKER"] = "1";
+    picker.vars = {{"TEST_PICKER", "1"}, {"TEST_TOP_TABS", "1"}};
     REQUIRE(wait_child(picker.spawn()) == 0);
     Process spectator({binary, "gui", "--read-only"});
     spectator.vars = {{"TEST_PICKER", "1"}, {"TEST_SPECTATOR", "1"}};
@@ -2290,7 +2303,8 @@ void live_config_test()
         REQUIRE(now() < end);
         usleep(10000);
     }
-    REQUIRE(read_live().find("base00") == string::npos);
+    REQUIRE(read_live().find("N2T_THEME=" + color_env(defaults()).at("N2T_THEME") + "\n") !=
+            string::npos);
     request("", "shutdown", obj());
     REQUIRE(!fs::exists(path));
 }
@@ -3005,7 +3019,7 @@ void picker_tests()
         REQUIRE(false);
     };
     run({""}, "dev", "folders");
-    REQUIRE(calls == Args({"folders"}) && params == obj({{"roots", J()}}));
+    REQUIRE(calls == Args({"folders"}) && params == obj({{"roots", cfg["folder_roots"]}}));
     REQUIRE(input == encode({{folder, "~/my project", "", "Folders", "", "", ""}}));
     cfg["folder_roots"] = arr({"~"});
     run({""}, "dev", "folders");
@@ -3048,13 +3062,15 @@ void picker_tests()
         fields[41].empty() &&
         Args(fields.begin() + 35, fields.begin() + 40) ==
             Args({"app:term", "Terminal", "Applications term app:term", "Applications", "term"}));
+    cfg["term.scrollback"] = "10000";
     for (string host : {"", "original"}) {
         run({reply("accept", "app:term", "", "--host=dev", "--width 80")}, host);
         REQUIRE(viewer_host == host);
         REQUIRE(params == obj({{"program", "term"},
                                {"grid", grid(cfg)},
                                {"name", J()},
-                               {"args", arr({"--cwd", "./--host=dev", "--width", "80"})},
+                               {"args", arr({"--cwd", "./--host=dev", "--width", "80",
+                                             "--scrollback", "10000"})},
                                {"persistent", !host.empty()},
                                {"timeout", 30},
                                {"detached", false}}));
@@ -3113,16 +3129,65 @@ void picker_tests()
 }
 } // namespace
 
+static string config_text(const fs::path &path)
+{
+    std::ifstream file(path);
+    REQUIRE(file);
+    return string(std::istreambuf_iterator<char>(file), {});
+}
+
+static void portable_config(const J &cfg, const fs::path &home)
+{
+    REQUIRE(cfg["prefix"] == "C-Space" && cfg["tabs.position"] == "top");
+    REQUIRE(cfg.get("tabs.height", "0") == "0");
+    REQUIRE(cfg["folder_roots"] == arr({"~/Documents", "~/code", "~/.config",
+                                       "~/Downloads", "~/uni", "~"}));
+    REQUIRE(!cfg.isMember("term.cell_w") && !cfg.isMember("term.cell_h"));
+    const auto &apps = cfg["apps"];
+    REQUIRE(cfg["discover_desktop_apps"] == false &&
+            apps.getMemberNames() == Args({"balatro", "firefox", "gimp", "helium", "kdenlive",
+                                          "libreoffice", "mpv", "obsidian", "pavucontrol", "sioyek",
+                                          "vlc", "zathura"}));
+    auto wl = obj({{"descriptor", parse(config_text(N2T_SOURCE_DIR "/plugins/wl/wl.n2t.json"))}});
+    Env vars;
+    auto balatro = launch_arguments(obj({{"recipe", apps["balatro"]}}), wl, {}, vars);
+    REQUIRE(balatro.size() >= 3 && balatro[balatro.size() - 3] == "--" &&
+            balatro[balatro.size() - 2] == "love");
+    REQUIRE(balatro[balatro.size() - 1] ==
+            (home / ".local/share/Steam/steamapps/common/Balatro").string());
+    auto kdenlive = launch_arguments(obj({{"recipe", apps["kdenlive"]}}), wl, {}, vars);
+    REQUIRE(kdenlive.size() >= 2 && kdenlive[kdenlive.size() - 2] == "--" &&
+            kdenlive[kdenlive.size() - 1] == "kdenlive");
+}
+
 static void config_subcommand_test()
 {
     Sandbox box;
-    auto unconfigured = defaults();
+    const auto unconfigured = defaults();
+    portable_config(unconfigured, box.root);
+    REQUIRE(!unconfigured.isMember("timeout") && !unconfigured.isMember("remote_persistent"));
+    REQUIRE(!unconfigured.isMember("term.scrollback"));
+    REQUIRE(!unconfigured.isMember("window.width") && !unconfigured.isMember("window.height"));
     auto expected = (box.root / "n2t/cli.lua").string();
     REQUIRE(Process({binary, "config", "path"}).capture() == expected + "\n");
     fails([] { command({"--host", "remote", "config", "path"}); }, "config is local");
     auto tmpl = Process({binary, "config", "default"}).capture();
+    REQUIRE(!fs::exists(fs::path(expected).parent_path()));
     REQUIRE(tmpl.find("leader = \"C-Space\"") != string::npos);
-    REQUIRE(tmpl.find("cell_w") == string::npos && tmpl.find("cell_h") == string::npos);
+    auto commented = [&](const string &example) {
+        std::istringstream lines(tmpl);
+        for (string line; std::getline(lines, line);) {
+            auto first = line.find_first_not_of(" \t");
+            if (first != string::npos && line.compare(first, 2, "--") == 0 &&
+                line.find(example, first + 2) != string::npos)
+                return true;
+        }
+        return false;
+    };
+    REQUIRE(commented("cell_w =") && commented("cell_h ="));
+    REQUIRE(commented("prime-run") && commented("__EGL_VENDOR_LIBRARY_FILENAMES"));
+    REQUIRE(commented("palette = {") && commented("tab_bg = \"#161615\"") &&
+            commented("tab_active = \"#262522\"") && commented("cursor = \"#ddc7a1\""));
     REQUIRE(tmpl.find("background_fps") != string::npos);
     REQUIRE(tmpl.find(R"lua(-- local c = require("palette"))lua") != string::npos);
     REQUIRE(tmpl.find("firefox -CreateProfile n2t") != string::npos);
@@ -3137,22 +3202,28 @@ static void config_subcommand_test()
     REQUIRE(fs::remove(expected));
     REQUIRE(fs::is_empty(box.root / "n2t"));
     REQUIRE(Process({binary, "config", "init"}).capture() == expected + "\n");
-    REQUIRE(fs::exists(expected));
-    auto cfg = defaults();
-    REQUIRE(cfg["prefix"] == "C-Space");
-    REQUIRE(cfg["timeout"] == unconfigured.get("timeout", 30));
-    REQUIRE(cfg["remote_persistent"] == unconfigured.get("remote_persistent", true));
+    REQUIRE(config_text(expected) == tmpl);
+    const auto cfg = defaults();
+    portable_config(cfg, box.root);
+    REQUIRE(cfg["timeout"] == 30 && cfg["remote_persistent"] == true);
+    REQUIRE(cfg["term.scrollback"] == "10000");
     REQUIRE(cfg["term.hide_mouse"] == unconfigured.get("term.hide_mouse", true));
     REQUIRE(cfg["term.copy_on_select"] == true);
     REQUIRE(cfg["term.font_size"] == to_string(N2T_GUI_DEFAULT_FONT_SIZE));
     REQUIRE(cfg["window.width"] == "1280" && cfg["window.height"] == "800");
-    REQUIRE(cfg["tabs.height"] == "32" && cfg["tabs.position"] == "bottom");
     REQUIRE(!cfg.isMember("tabs.pin"));
     REQUIRE(cfg["tabs.show_single"] == true && cfg["tabs.indicator_height"] == "2" &&
             cfg["tabs.padding"] == "10");
     REQUIRE(cfg["term.padding"] == "0" && cfg["term.cursor_style"] == "block");
     for (string plugin : {"tabs", "term", "picker", "gui"})
-        REQUIRE(cfg[plugin + ".colors"] == "");
+        REQUIRE(cfg[plugin + ".colors"].asString().empty());
+    for (char index : string("0123456789abcdef")) {
+        auto key = string("theme.base0") + index;
+        REQUIRE(cfg[key].asString().size() == 8);
+    }
+    REQUIRE(cfg["theme.base00"] == "141617ff" && cfg["theme.base05"] == "d4be98ff" &&
+            cfg["theme.base06"] == "ddc7a1ff");
+    REQUIRE(color_env(cfg) == color_env(unconfigured));
     REQUIRE(grid(cfg) == grid(unconfigured));
     for (string id : {"term", "wl", "x11", "web"}) {
         Env before, after;
@@ -3164,10 +3235,14 @@ static void config_subcommand_test()
         else
             REQUIRE(!before.count("N2T_TERM_COPY_ON_SELECT"));
     }
-    REQUIRE(!cfg.isMember("term.cell_w") && !cfg.isMember("term.cell_h"));
     std::ofstream(expected) << "return { timeout = 42 }";
     fails([] { command({"config", "init"}); }, "config already exists");
-    REQUIRE(defaults()["timeout"] == 42);
+    const auto partial = defaults();
+    REQUIRE(partial["timeout"] == 42 && partial["prefix"] == "C-Space" && partial["apps"].empty());
+    REQUIRE(!partial.isMember("folder_roots") && !partial.isMember("term.scrollback"));
+    REQUIRE(partial.get("tabs.position", "bottom") == "bottom" &&
+            partial.get("tabs.height", "0") == "0");
+    REQUIRE(color_env(partial).at("N2T_THEME").empty() && grid(partial) == grid(unconfigured));
     std::ifstream original(expected);
     REQUIRE(Process({binary, "config", "init", "--force"}).capture() == expected + "\n");
     string line;
@@ -3194,7 +3269,9 @@ static void config_subcommand_test()
     viewer_env(custom);
     REQUIRE(env("N2T_TERM_FONT_PATH") == "DejaVu Sans Mono" && env("N2T_TERM_FONT_SIZE") == "17");
     viewer_env(unconfigured);
-    REQUIRE(!getenv("N2T_TERM_FONT_PATH") && !getenv("N2T_TERM_FONT_SIZE"));
+    REQUIRE(!getenv("N2T_TERM_FONT_PATH"));
+    REQUIRE(env("N2T_TERM_FONT_SIZE", to_string(N2T_GUI_DEFAULT_FONT_SIZE)) ==
+            to_string(N2T_GUI_DEFAULT_FONT_SIZE));
     app_env(vars, custom, "term");
     REQUIRE(vars.at("N2T_TERM_FONT_SIZE") == "17");
     REQUIRE(vars.at("N2T_TERM_COPY_ON_SELECT") == "0");
@@ -3228,6 +3305,161 @@ static void config_subcommand_test()
     }
     REQUIRE(custom["apps"]["game"]["background_fps"] == "0");
     REQUIRE(custom["apps"]["music"]["background_fps"] == "false");
+}
+
+static void config_update_test()
+{
+    Sandbox box;
+    const fs::path path = config_path(), dir = path.parent_path(), backup = path.string() + ".bak";
+    const Process update({binary, "config", "update"});
+    auto reject = [&] {
+        string diagnostics;
+        fails([&] { update.capture("", 5, &diagnostics); }, "exited with status 1");
+        REQUIRE(!diagnostics.empty());
+    };
+    auto files = [&] {
+        std::set<fs::path> result;
+        for (auto &entry : fs::directory_iterator(dir))
+            result.insert(entry.path());
+        return result;
+    };
+    auto info = [](const fs::path &file) {
+        struct stat st{};
+        check(lstat(file.c_str(), &st));
+        return st;
+    };
+    fs::create_directory(dir);
+    reject();
+    REQUIRE(fs::is_empty(dir));
+
+    const string original = R"LUA(-- user header
+return {
+    prefix = 'C-b', -- keep the legacy chord
+    timeout = 0, remote_persistent = false, background_fps = false,
+    folder_roots = {}, persistent = {}, -- keep these empty
+    window = { width = 911 }, -- my width
+    tabs = {
+        -- keep these tab overrides
+        show_single = false, indicator_height = 0, pin = '',
+        colors = { fg = '#ABCDEF' }, -- my color
+    },
+    term = { copy_on_select = false, padding = 0, scrollback = 0 },
+    picker = { hosts = {} },
+    apps = {
+        editor = { cmd = { 'editor', '--new' }, persistent = false, env = { EMPTY = '' } },
+    },
+}
+-- user footer
+)LUA";
+    std::ofstream(path) << original;
+    check(chmod(path.c_str(), 0640));
+    const auto legacy = defaults();
+    update.capture("", 5);
+    const auto updated = config_text(path);
+    const auto cfg = defaults();
+    REQUIRE(updated != original && files() == std::set<fs::path>{path, backup});
+    REQUIRE(config_text(backup) == original && (info(backup).st_mode & 0777) == 0600);
+    REQUIRE((info(path).st_mode & 0777) == 0640);
+    for (auto literal : {"-- user header", "-- user footer", "prefix = 'C-b', -- keep the legacy chord",
+                         "timeout = 0, remote_persistent = false, background_fps = false,",
+                         "folder_roots = {}, persistent = {}, -- keep these empty",
+                         "width = 911", "-- my width", "-- keep these tab overrides",
+                         "show_single = false, indicator_height = 0, pin = '',",
+                         "fg = '#ABCDEF' }, -- my color",
+                         "copy_on_select = false, padding = 0, scrollback = 0", "hosts = {}",
+                         "cmd = { 'editor', '--new' }", "persistent = false, env = { EMPTY = '' }"})
+        REQUIRE(updated.find(literal) != string::npos);
+    REQUIRE(cfg["prefix"] == "C-b" && cfg["timeout"] == 0 && cfg["remote_persistent"] == false);
+    REQUIRE(cfg["folder_roots"] == arr() && cfg["picker.hosts"] == "");
+    REQUIRE(cfg["window.width"] == "911" && !cfg.isMember("window.height"));
+    REQUIRE(cfg["tabs.position"] == "bottom" && cfg["tabs.padding"] == "10");
+    REQUIRE(cfg["tabs.show_single"] == false && cfg["tabs.indicator_height"] == "0" &&
+            cfg["tabs.pin"] == "" && cfg["tabs.colors"] == "fg=abcdefff");
+    REQUIRE(cfg["term.copy_on_select"] == false && cfg["term.padding"] == "0" &&
+            cfg["term.scrollback"] == "0");
+    REQUIRE(cfg["apps"] == legacy["apps"] && cfg["apps"].size() == 1 &&
+            cfg["apps"]["editor"]["env"]["EMPTY"] == "");
+    REQUIRE(color_env(cfg) == color_env(legacy) && grid(cfg) == grid(legacy));
+    for (auto id : {"term", "wl"}) {
+        Env before, after;
+        app_env(before, legacy, id);
+        app_env(after, cfg, id);
+        REQUIRE(before == after);
+    }
+
+    auto unchanged = [&] {
+        const auto entries = files();
+        const auto before = info(path);
+        const auto time = fs::last_write_time(path);
+        const auto contents = config_text(path);
+        return [&, entries, before, time, contents] {
+            const auto st = info(path);
+            REQUIRE(st.st_ino == before.st_ino && st.st_mode == before.st_mode &&
+                    fs::last_write_time(path) == time);
+            REQUIRE(config_text(path) == contents && files() == entries);
+        };
+    };
+    auto no_write = unchanged();
+    update.capture("", 5);
+    no_write();
+    REQUIRE(config_text(backup) == original);
+
+    const string sparse = "return {}\n";
+    std::ofstream(path) << sparse;
+    const auto omitted = defaults();
+    update.capture("", 5);
+    const auto filled = defaults();
+    REQUIRE(filled["apps"].empty() && filled["tabs.position"] == "bottom" &&
+            filled.get("tabs.height", "0") == "0");
+    REQUIRE(!filled.isMember("timeout") && !filled.isMember("remote_persistent"));
+    REQUIRE(!filled.isMember("window.width") && !filled.isMember("window.height"));
+    REQUIRE(!filled.isMember("term.cell_w") && !filled.isMember("term.cell_h") &&
+            !filled.isMember("term.scrollback") && !filled.isMember("term.selection"));
+    REQUIRE(color_env(filled) == color_env(omitted) && grid(filled) == grid(omitted));
+    REQUIRE(config_text(backup) == original && (info(path).st_mode & 0777) == 0640);
+    auto entries = files();
+    REQUIRE(entries.erase(path) == 1 && entries.erase(backup) == 1 && entries.size() == 1);
+    const auto next_backup = *entries.begin();
+    REQUIRE(config_text(next_backup) == sparse && (info(next_backup).st_mode & 0777) == 0600);
+
+    std::ofstream(path) << "return { tabs = { pin = nil } }";
+    update.capture("", 5);
+    REQUIRE(config_text(path).find("pin = nil") != string::npos);
+    REQUIRE(!defaults().isMember("tabs.pin"));
+
+    const auto marker = box.root / "evaluated";
+    for (const string &invalid :
+         Args{"return { tabs = {", "return { unknown = true }", "return { tabs = { unknown = 1 } }",
+              "return { window = { height = 0 } }", "return { apps = { editor = { cmd = {} } } }",
+              "return { folder_roots = { 'relative/path' } }",
+              "return { timeout = 10 + 20 }", "return require('settings')",
+              "local f = assert(io.open(" + dump(marker.string()) + ", 'w')); f:close(); return {}"}) {
+        std::ofstream(path) << invalid;
+        auto verify = unchanged();
+        reject();
+        verify();
+        REQUIRE(!fs::exists(marker));
+    }
+
+    fs::remove(path);
+    const auto target = dir / "real.lua";
+    for (bool dangling : {false, true}) {
+        if (!dangling)
+            std::ofstream(target) << sparse;
+        fs::create_symlink(target, path);
+        const auto before = files();
+        const auto inode = info(path).st_ino;
+        reject();
+        REQUIRE(files() == before && info(path).st_ino == inode && fs::read_symlink(path) == target);
+        if (dangling)
+            REQUIRE(!fs::exists(target));
+        else
+            REQUIRE(config_text(target) == sparse);
+        fs::remove(path);
+        if (!dangling)
+            fs::remove(target);
+    }
+    REQUIRE(config_text(backup) == original && config_text(next_backup) == sparse);
 }
 
 int main(int argc, char **argv)
@@ -3287,6 +3519,13 @@ int main(int argc, char **argv)
             return failed_term(args);
         REQUIRE(argc == 3);
         binary = fs::canonical(args.front()) / "n2t";
+        if (args.back() == "--config-only") {
+            config_subcommand_test();
+            std::cout << "Native CLI config default and init tests passed\n";
+            config_update_test();
+            std::cout << "Native CLI config update tests passed\n";
+            return 0;
+        }
         {
             Process child({self, "--capture-duplex"});
             child.capture_limit = limit;
@@ -3346,6 +3585,7 @@ int main(int argc, char **argv)
         picker_tests();
         favorite_apps(plugins);
         config_subcommand_test();
+        config_update_test();
         std::cout << "Native CLI tests passed\n";
     } catch (const exception &e) {
         std::cerr << argv[0] << ": " << e.what() << "\n";
