@@ -1,8 +1,10 @@
-# n2t
+# <img src="site/assets/logo.svg" alt="n2t" width="150">
 
-n2t puts terminals, Wayland/X11 apps and games in shareable tabs on Linux, locally or over SSH. Start a build on your desktop, detach, then check its progress from your laptop in the same shell.
+**Pick up where you left off.**
 
-**Pre-alpha.** Pinned tabs stay live while the host, server and apps keep running. A reboot ends them.
+n2t keeps terminals, browsers and Linux GUI apps together in one native workspace. Start a build on your desktop, detach, then reconnect over SSH from your laptop or check the same shell from your phone with `n2t-tui`.
+
+[![Watch two terminals, Firefox, a video and Balatro in one take (37.8 s, 1080p60).](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.webp)](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.mp4)
 
 ## Quick start
 
@@ -12,9 +14,13 @@ On a Linux desktop, run this in an empty directory to open the [nightly](https:/
 curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t && chmod +x n2t && ./n2t
 ```
 
-To verify the launcher before running it, follow the [guide](docs/guide.md#quick-start). The launcher downloads and verifies a matching app and runtime. If unavailable, it tries a [source build](docs/guide.md#building-from-source).
+[Verify the launcher](docs/guide.md#quick-start) before running it. It checks the app and runtime automatically and falls back to a [source build](docs/guide.md#building-from-source) if needed.
 
-[![Watch n2t in one continuous take (37.8 s, 1080p60). Display a PNG inline in n2t-term, open a terminal in the server folder, scroll through code in Firefox, watch Bad Apple!!, play a hand of Balatro and switch tabs in Live Overview.](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.webp)](https://raw.githubusercontent.com/hugoocoto/n2t/main/site/assets/demo.mp4)
+- **Fast.** Terminals send drawing commands over SSH. Press `Ctrl+Space`, then `o`, to switch tabs in Live Overview.
+- **Native.** Run Wayland and X11 apps beside your shell. Use `n2t --viewer tui` for terminal sessions in Termux.
+- **Customizable.** Configure each plugin in Lua, track jobs with OSC 7501 badges and automate terminal checks with `n2t capture` and `n2t wait`.
+
+**Pre-alpha.** Pinned tabs stay live while the host, server and apps keep running. A reboot ends them.
 
 ## Docs
 

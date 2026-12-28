@@ -1,6 +1,10 @@
 # n2t guide
 
-n2t runs terminals and graphical apps in tabs. The server keeps sessions on the host. A viewer displays them locally or over SSH.
+**Pick up where you left off.**
+
+n2t keeps terminals, browsers and graphical apps together in tabs on a Linux host. Start a build on your desktop, then press **Ctrl+Space**, release both keys and press **d** to detach and pin your writable tabs. Reconnect over SSH from your laptop or check the same shell from your phone with `n2t --host user@host attach ID --viewer tui` in Termux.
+
+On the desktop, press **Ctrl+Space**, then **o**, to open Live Overview. It shows up to nine live previews and can filter jobs by OSC 7501 activity. Configure individual plugins in Lua or automate terminal checks with `n2t capture` and `n2t wait`.
 
 [Quick start](#quick-start) · [Headless](#termux-and-headless-hosts) · [Source builds](#building-from-source) · [Shortcuts](#tabs-and-picker) · [Persistence and SSH](#persistence-and-ssh) · [Development](#development-and-verification)
 
