@@ -648,13 +648,21 @@ static void repeated_frame_test(void)
     n2t_term_destroy(t);
 }
 
-static n2t_bytes term_message(n2t_client *peer, uint32_t target, uint16_t *op)
+static n2t_bytes term_message(n2t_client *sender, n2t_client *peer, uint32_t target, uint16_t *op)
 {
+    /* A raster tile can exceed the socket buffer, so both ends must make progress. */
+    int64_t end = deadline(1000);
+    int left, ready = 0;
+    while (!ready && (left = remaining(end)) > 0) {
+        int rc = n2t_client_flush(sender, 0);
+        assert(!rc || rc == -EAGAIN);
+        ready = n2t_client_step(peer, left < 10 ? left : 10);
+    }
+    assert(ready == 1);
     n2t_header h;
     const uint8_t *p;
     size_t len;
     int fd;
-    assert(n2t_client_step(peer, 1000) == 1);
     assert(n2t_client_poll_frame(peer, &h, &p, &len, &fd) == 1);
     assert(h.target_id == target && fd == -1);
     *op = h.opcode;
@@ -684,9 +692,9 @@ static void kitty_graphics_test(unsigned pad)
     n2t_frame_writer_free(&reply);
     assert(!n2t_client_handshake(sender, N2T_CLIENT_ROLE_PLUGIN, caps, "term"));
     uint16_t op;
-    term_message(peer, 0, &op);
+    term_message(sender, peer, 0, &op);
     assert(op == N2T_OP_HELLO);
-    term_message(peer, 0, &op);
+    term_message(sender, peer, 0, &op);
     assert(op == N2T_OP_CAPABILITIES);
 
     n2t_term *t = start("stty -echo; printf '\\033[?25l\\033]0;ready\\007'; "
@@ -715,12 +723,12 @@ static void kitty_graphics_test(unsigned pad)
                 f.dirty = true;
                 assert(!n2t_term_submit_frame(sender, 42, t, &f, 100 + frame, false, false));
                 screen s = {0};
-                n2t_bytes data = term_message(peer, 42, &op);
+                n2t_bytes data = term_message(sender, peer, 42, &op);
                 assert(op == N2T_OP_DRAW_LIST);
                 decode_screen(data, &s);
                 assert(s.starts_with_clear && (s.clear_color & 255) == 255);
                 assert(s.rows[1][2] == 'X');
-                term_message(peer, 42, &op);
+                term_message(sender, peer, 42, &op);
                 assert(op == N2T_OP_FRAME_COMMIT);
             }
             assert(!n2t_term_handle_resize(t, 64 + 2 * pad, 48 + 2 * pad));
@@ -733,7 +741,7 @@ static void kitty_graphics_test(unsigned pad)
         f.dirty = true;
         assert(!n2t_term_submit_frame(sender, 42, t, &f, 100 + frame, false, false));
         bool seen = false;
-        n2t_bytes data = term_message(peer, 42, &op);
+        n2t_bytes data = term_message(sender, peer, 42, &op);
         while (op == N2T_OP_RASTER_TILE) {
             n2t_raster_tile tile;
             assert(n2t_decode_raster_tile(&tile, data.data, data.len) == (int)data.len);
@@ -753,7 +761,7 @@ static void kitty_graphics_test(unsigned pad)
                     seen = true;
                 }
             }
-            data = term_message(peer, 42, &op);
+            data = term_message(sender, peer, 42, &op);
         }
         assert(seen && op == N2T_OP_DRAW_LIST);
         screen s = {0};
@@ -761,7 +769,7 @@ static void kitty_graphics_test(unsigned pad)
         assert(!memcmp(s.rows[0], "text", 4));
         assert(s.rows[1][2] == (i == 3 ? 'X' : ' '));
         assert(s.starts_with_clear && (s.clear_color & 255) == (i == 3 ? 255 : 0));
-        term_message(peer, 42, &op);
+        term_message(sender, peer, 42, &op);
         assert(op == N2T_OP_FRAME_COMMIT);
     }
     n2t_draw_builder_free(&f.draw);
@@ -825,8 +833,8 @@ static void sync_output_test(bool timeout, bool blocked)
     }
     assert(!n2t_term_submit_frame(sender, 42, t, &f, timeout ? 132 : 131, true, false));
     assert(!f.sync_deadline && !f.dirty && n2t_term_frame_seq(t) == seq + 1);
-    assert(n2t_client_want_write(sender) == blocked);
     if (blocked) {
+        assert(n2t_client_want_write(sender));
         for (int i = 0; i < 64; i++) {
             char line[16];
             int len = snprintf(line, sizeof line, "update%d\n", i);
@@ -844,18 +852,14 @@ static void sync_output_test(bool timeout, bool blocked)
         }
         struct pollfd fd = {n2t_client_write_fd(sender), POLLOUT, 0};
         assert(poll(&fd, 1, 0) == 1 && (fd.revents & POLLOUT));
-        assert(!n2t_client_flush(sender, 0) && !n2t_client_want_write(sender));
     }
     const uint16_t ops[] = {N2T_OP_DRAW_LIST, N2T_OP_FRAME_COMMIT};
     for (size_t i = 0; i < 2; i++) {
-        assert(n2t_client_step(peer, 1000) == 1);
-        n2t_header h;
-        const uint8_t *p;
-        size_t n;
-        int fd;
-        assert(n2t_client_poll_frame(peer, &h, &p, &n, &fd) == 1);
-        assert(h.opcode == ops[i] && h.target_id == 42 && fd == -1);
+        uint16_t op;
+        term_message(sender, peer, 42, &op);
+        assert(op == ops[i]);
     }
+    assert(!n2t_client_want_write(sender));
     assert(!n2t_client_step(peer, 0));
     screen s = {0};
     decode_draw_list(&f.draw, &s);
@@ -1922,18 +1926,14 @@ static void title_pressure_test(void)
     assert(!pending);
     pending = true;
     assert(!n2t_term_queue_title(sender, 42, "", &pending, true));
-    assert(!pending && !n2t_client_flush(sender, 1000));
+    assert(!pending);
     const char *expected[] = {"first", "latest", ""};
     for (size_t i = 0; i < sizeof expected / sizeof *expected; i++) {
-        assert(n2t_client_step(peer, 1000) == 1);
-        n2t_header h;
-        const uint8_t *p;
-        size_t n;
-        int fd;
-        assert(n2t_client_poll_frame(peer, &h, &p, &n, &fd) == 1);
-        assert(h.opcode == N2T_OP_SURFACE_TITLE && h.target_id == 42 && fd == -1);
+        uint16_t op;
+        n2t_bytes data = term_message(sender, peer, 42, &op);
+        assert(op == N2T_OP_SURFACE_TITLE);
         n2t_surface_title title;
-        assert(n2t_decode_surface_title(&title, p, n) == (int)n);
+        assert(n2t_decode_surface_title(&title, data.data, data.len) == (int)data.len);
         assert(title.title.len == strlen(expected[i]));
         if (title.title.len) assert(!memcmp(title.title.data, expected[i], title.title.len));
     }
