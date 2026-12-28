@@ -1,0 +1,43 @@
+name: Lines of code
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: loc-stats
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install cloc 2.10
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/AlDanial/cloc/eb5cef64db2b2d4380f501568cc584b7cab4ba50/cloc -o "$RUNNER_TEMP/cloc"
+          sudo install -m 755 "$RUNNER_TEMP/cloc" /usr/local/bin/cloc
+          test "$(cloc --version)" = 2.10
+      - name: Generate report
+        run: |
+          python3 tools/loc_report.py "$RUNNER_TEMP/loc-report"
+          cat "$RUNNER_TEMP/loc-report/loc.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish to loc-stats
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$(mktemp -d "$RUNNER_TEMP/loc-stats.XXXXXXXX")"
+          git init -b loc-stats
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp "$RUNNER_TEMP/loc-report/"{loc.md,loc-prod.json,loc-total.json} .
+          git add loc.md loc-prod.json loc-total.json
+          git commit -m "docs: update LOC report for $GITHUB_SHA"
+          git -c 'credential.https://github.com.helper=!gh auth git-credential' push --force \
+            "https://github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/loc-stats

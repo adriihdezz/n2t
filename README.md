@@ -1,5 +1,8 @@
 # <img src="site/assets/logo.svg" alt="n2t" width="150">
 
+[![Production LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-prod.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+[![Total LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-total.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+
 **Pick up where you left off.**
 
 n2t keeps terminals, browsers and Linux GUI apps together in one native workspace. Start a build on your desktop, detach, then reconnect over SSH from your laptop or check the same shell from your phone with `n2t-tui`.
