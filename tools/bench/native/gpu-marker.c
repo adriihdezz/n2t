@@ -292,6 +292,9 @@ bool SDL_RenderPresent(SDL_Renderer *renderer)
 static struct wl_shm *shm;
 static struct wl_compositor *compositor;
 static struct wl_subcompositor *subs;
+static struct wl_surface *surface;
+static struct wl_subsurface *sub;
+static struct wl_display *display;
 
 static void bind_global(void *data, struct wl_registry *registry, uint32_t name,
                         const char *interface, uint32_t version)
@@ -315,22 +318,26 @@ static void wait_patch(void)
     exit(1);
 }
 
-/* SDL queues full damage on its own surface even while paused. */
-static void partial_updates(SDL_Window *window)
+/* A normal SDL parent commit must register the empty child before the pause. */
+static void prepare_updates(SDL_Window *window)
 {
     SDL_PropertiesID props = SDL_GetWindowProperties(window);
-    struct wl_display *d = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
+    display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, NULL);
     struct wl_surface *parent = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, NULL);
-    if (!d || !parent) exit(1);
-    struct wl_registry *registry = wl_display_get_registry(d);
+    if (!display || !parent) exit(1);
+    struct wl_registry *registry = wl_display_get_registry(display);
     static const struct wl_registry_listener listener = {.global = bind_global};
     wl_registry_add_listener(registry, &listener, NULL);
-    if (wl_display_roundtrip(d) < 0 || !shm || !compositor || !subs) exit(1);
+    if (wl_display_roundtrip(display) < 0 || !shm || !compositor || !subs) exit(1);
     wl_registry_destroy(registry);
-    struct wl_surface *surface = wl_compositor_create_surface(compositor);
-    struct wl_subsurface *sub = wl_subcompositor_get_subsurface(subs, surface, parent);
+    surface = wl_compositor_create_surface(compositor);
+    sub = wl_subcompositor_get_subsurface(subs, surface, parent);
     wl_subsurface_set_desync(sub);
+}
 
+/* SDL queues full damage on its own surface even while paused. */
+static void partial_updates(void)
+{
     enum { stride = 260, area = stride * 301, size = area * 4 };
     int fd = memfd_create("marker", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, 2 * size)) exit(1);
@@ -360,7 +367,7 @@ static void partial_updates(SDL_Window *window)
         wl_surface_attach(surface, i == 2 ? NULL : buffers[i], 0, 0);
         if (i != 2) wl_surface_damage(surface, r.x, r.y, r.w, r.h);
         wl_surface_commit(surface);
-        if (wl_display_roundtrip(d) < 0) exit(1);
+        if (wl_display_roundtrip(display) < 0) exit(1);
     }
     munmap(pixels, 2 * size);
     wl_buffer_destroy(buffers[0]);
@@ -383,6 +390,9 @@ int main(void)
         return 1;
     }
     SDL_SetRenderVSync(r, 1);
+#ifdef INTEGRITY
+    prepare_updates(w);
+#endif
     Uint8 frame = 0, red = 0, green = 0;
     for (;;) {
         SDL_Event e;
@@ -393,7 +403,7 @@ int main(void)
         if (!access("hold", F_OK)) {
 #ifdef INTEGRITY
             if (!unlink("pause-request")) fprintf(stderr, "Paused marker %u %u\n", frame, red);
-            if (!unlink("patch")) partial_updates(w);
+            if (!unlink("patch")) partial_updates();
 #endif
             SDL_Delay(10);
             continue;

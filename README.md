@@ -8,17 +8,15 @@ n2t keeps terminals, browsers and Linux GUI apps together in one native workspac
 
 ## Quick start
 
-On a Linux desktop, run this in an empty directory to [verify the launcher](docs/guide.md#quick-start) and open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker.
+On a Linux desktop, run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker.
 
 ```sh
-nightly=https://github.com/hugoocoto/n2t/releases/download/nightly
-curl -fLO "$nightly/n2t" &&
-  curl -fLO "$nightly/n2t.sha256" &&
-  sha256sum -c n2t.sha256 &&
-  chmod +x n2t && ./n2t
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t && chmod +x n2t && ./n2t
 ```
 
-The launcher checks the app and runtime automatically and falls back to a [source build](docs/guide.md#building-from-source) if needed.
+To verify the launcher before running it, follow the [checksum instructions](docs/guide.md#quick-start). The launcher checks the app and runtime automatically and falls back to a [source build](docs/guide.md#building-from-source) if needed.
+
+To add n2t to your application menu, run `./n2t install desktop`. Run it again if the launcher path changes. For a source build, run `build/n2t install desktop`. The CLI uses the compiled-in build directory to find standard plugins. Keep the build in place or rebuild at the new location before reinstalling the entry.
 
 - **Fast.** Terminals send drawing commands over SSH. Press `Ctrl+Space`, then `o`, to switch tabs in Live Overview.
 - **Native.** Run Wayland and X11 apps beside your shell. Use `n2t --viewer tui` for terminal sessions in Termux.

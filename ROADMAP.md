@@ -32,10 +32,10 @@ Include results in a [GitHub pull request against `main`](CONTRIBUTING.md#submit
 
 ### Outstanding validation
 
-- [ ] In a live X11 application, commit multi-character input and check AltGr symbols before and after switching keyboard layouts.
+- [x] Verify multi-character UTF-8 commits and AltGr symbols in a live GTK 4 X11 application. All 48 full-buffer comparisons matched exactly across Arch and Debian as the keyboard layout switched from Spanish to German and back to Spanish.
 - [x] Exhaust the finite pool of spare X11 keycodes. On `debian` with Xvfb, exhausting all 19 spares logged a warning and dropped U+4E13 and U+4E14. Reusing a spare and typing a mapped key both worked.
 - [x] Rerun the full headless suites on a host with unrestricted Unix sockets and peer credentials. Passed on `debian`.
-- [ ] On GPU hardware, verify default delivery to the Wayland bridge and local writer, raster fallback during faults and recovery after faults clear.
+- [x] Verify default DMA-BUF delivery from the Wayland bridge to the local writer on Intel UHD and NVIDIA RTX 2050. In managed sessions, frames continued changing during raster fallback after an injected release failure. GPU delivery resumed in 1.146 s on Intel and 1.141 s on NVIDIA. No physical GPU reset was tested.
 
 ## Work after stabilization
 
@@ -82,11 +82,15 @@ checks 57 distinct fps in each of ten trials and cannot establish sustained 60 f
 
 ### M7.1 physical and network checks
 
-- [ ] On the original Hyprland desktop load the [Foot profile](contrib/foot.lua). Check the 29 px font and 15 × 37 cells, Gogh colors, selection, block cursor and pointer hiding and restoration. Try each physical Ctrl key with Space then `c`. Check focus, Return to cancel the stop prompt with both sessions intact, then `y` to stop only the selected session.
+- [x] Verify the [Foot profile](contrib/foot.lua) on the original Hyprland desktop. The 29 px font, 15 × 37 cells, sampled Gogh colors, selection and block cursor matched. Typing hid the pointer and motion restored it. A separate Xvfb check verified all 16 palette colors. Injecting Ctrl+Space then `c` through SDL opened and focused tab 2 with either Ctrl key. Return canceled the stop prompt with both sessions and the selected tab intact. Confirming with `y` stopped only the selected session and restored focus to the original tab. Physical Ctrl actuation remains unverified.
 
 - [ ] Repeat the red/green full-screen workload with a physical key actuator and display sensor or high-speed camera. Record refresh rate, input and display timestamps, first key after idle and median and p95 over the same six warmups and 20 retained keys. Check camera frame alignment and uncertainty using [Friston and Steed](https://veiv.cs.ucl.ac.uk/people/students/105-publications/publications-2014/408-measuring-latency-in-virtual-environments.html). Xvfb stops at framebuffer readback.
 
-- [ ] On a real WAN SSH host, open a terminal, add a second viewer, interrupt and restore connectivity, then check session identity, tab state, read-only behavior and continued input. Record path, RTT, recovery time and each viewer's traffic. Repeat with a slow peer. Local namespaces do not establish production reachability or recovery.
+- [x] Verify two-host SSH reconnection from Arch to Debian over a Wi-Fi LAN. Mean RTT was 4.289 ms across 30 pings (trial means 3.945–4.535 ms). Both viewers reconnected in all three trials. After the proxy restored connectivity, terminal content returned in 561.76–658.55 ms for the writer and 555.39–1,043.25 ms for the spectator. Session IDs, launch IDs and shell PIDs stayed unchanged. The spectator stayed read-only and the writer could still send input.
+
+- [x] Restore the writer's tabs and active selection on SSH reconnect. Both `work` and `mnt` survived all three Arch-to-Debian LAN retests after a 600 ms interruption, including one with the spectator capped at 8 KiB/s. The writer's first command reached the still-active `mnt` shell, and both tabs accepted input after switching. Session IDs, launch IDs and shell PIDs matched across reconnects. The spectator reconnected and rejected input. After connectivity returned, terminal content recovered in 844.72–904.86 ms for the writer and 886.00–1,472.13 ms for the spectator. Mean RTT was 17.350 ms across 30 pings.
+
+- [ ] On a real WAN SSH host, open a terminal, add a second viewer, interrupt and restore connectivity, then check session identity, tab state, read-only behavior and continued input. Record path, RTT, recovery time and each viewer's traffic. Repeat with a slow peer. LAN and local namespace tests do not establish WAN reachability or recovery.
 
 For shipped desktop behavior and configuration see the [guide](docs/guide.md) and [display pipelines](docs/pipelines.md).
 
@@ -101,10 +105,10 @@ For shipped desktop behavior and configuration see the [guide](docs/guide.md) an
 - [x] **Pop out tab to a new GUI window.** Add a GUI command (complementing `Leader+Shift+d`) that detaches the active tab and opens it in a new GUI window while keeping the remaining tabs in the original window. Support both writable and read-only tabs.
 - [x] **TUI viewer (`n2t-tui`).** Add a terminal-based viewer plugin (`--viewer tui`, advertising `DRAW_LIST` without `RASTER_TILE`) that renders draw-list apps such as terminals over ANSI/truecolor and displays a clear error/placeholder when viewing graphical surfaces.
 
-- [ ] **Desktop entry.** Let users install a `.desktop` file and application
-  icon to launch `n2t` from desktop app pickers and launchers. Match the
-  Wayland `app_id` and X11 `WM_CLASS` to the entry so window managers, docks
-  and taskbars show the `n2t` logo while it runs.
+- [x] **Desktop entry.** `n2t install desktop` installs the desktop entry and
+  icon for the current user. The SDL viewer and connect picker both report
+  `n2t` for Wayland `app_id` and X11 `WM_CLASS`. On the live Hyprland desktop,
+  both native Wayland windows also reported `n2t` for `class` and `initialClass`.
 - [ ] **Follow mode.** Decide whether to support it. Define consent,
   privacy, input authority and how either participant can exit.
 - [ ] **Animations.** Once core functionality is complete, consider optional
