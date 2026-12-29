@@ -53,7 +53,7 @@ static bool load_config(n2t_commands *commands, const char *path, const char *pr
     char *source = NULL;
     size_t cap = 0;
     ssize_t n = getdelim(&source, &cap, 0, f);
-    bool ok = n > 0 && feof(f) && n2t_commands_load(commands, source, prefix, NULL);
+    bool ok = n > 0 && feof(f) && n2t_commands_load_with_path(commands, source, path, prefix, NULL);
     if (!ok) fprintf(stderr, "Cannot load configuration from %s\n", path);
     free(source);
     fclose(f);

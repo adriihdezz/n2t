@@ -109,7 +109,7 @@ struct Host {
     string live_env = dir + "/live.env";
     string config = config_path();
     struct stat last{}, failed{};
-    bool loaded = false, exists = false, failed_exists = false;
+    bool loaded = false, exists = false, failed_exists = false, failed_strict = false;
     double retry_config = 0, config_delay = 1;
     int config_errno = 0;
     string config_error;
@@ -880,10 +880,12 @@ struct Host {
         }
         w.pid = start_child(p, w.io);
     }
-    void reload(n2t_server *s, bool startup = false)
+    enum class Reload { poll, startup, manual };
+    string reload(n2t_server *s, Reload mode = Reload::poll)
     try {
-        if (config_errno && now() < retry_config)
-            return;
+        bool force = mode == Reload::manual;
+        if (!force && config_errno && now() < retry_config)
+            return {};
         struct stat st{};
         bool found = !stat(config.c_str(), &st);
         int error = !found && errno != ENOENT ? errno : 0;
@@ -892,30 +894,34 @@ struct Host {
                    other.st_size == st.st_size && other.st_mtim.tv_sec == st.st_mtim.tv_sec &&
                    other.st_mtim.tv_nsec == st.st_mtim.tv_nsec;
         };
-        if (retry_config && error == config_errno && (error || matches(failed, failed_exists))) {
-            if (now() < retry_config)
-                return;
+        bool retry = retry_config && error == config_errno && (error || matches(failed, failed_exists));
+        if (retry) {
+            if (!force && now() < retry_config)
+                return {};
         } else {
             retry_config = 0;
             config_delay = 1;
             config_error.clear();
             config_errno = error;
-            if (!error && loaded && matches(last, exists))
-                return;
+            if (!force && !error && loaded && matches(last, exists))
+                return {};
         }
+        bool strict = force || (retry && failed_strict);
         J next, next_grid;
         string diagnostics;
         std::set<Window *> restart;
         try {
             if (error)
                 throw std::system_error(error, std::generic_category(), config);
-            next = load_defaults(&diagnostics);
+            next = load_defaults(&diagnostics, strict);
             if (!windows.empty())
                 next_grid = grid(next);
             auto before = color_env(cfg), after = color_env(next);
             bool refresh = applied_grid != next_grid || before["N2T_THEME"] != after["N2T_THEME"] ||
                            before["N2T_PICKER_COLORS"] != after["N2T_PICKER_COLORS"];
             bool roots = cfg.get("folder_roots", J()) != next.get("folder_roots", J());
+            bool apps = cfg.get("apps", J()) != next["apps"] ||
+                        cfg.get("discover_desktop_apps", false) != next["discover_desktop_apps"];
             std::set<string> validate;
             for (string slot : {"tabs", "commands", "picker", "overview"}) {
                 auto key = "desktop." + slot;
@@ -930,6 +936,7 @@ struct Host {
                 if (!w.pid)
                     continue;
                 if (refresh || w.picker_mode.empty() || (roots && w.picker_mode == "folders") ||
+                    (apps && !w.readonly && w.picker_mode == "all") ||
                     launch_env(cfg, w) != launch_env(next, w)) {
                     restart.insert(&w);
                     validate.insert(w.slot());
@@ -946,16 +953,21 @@ struct Host {
         } catch (const exception &e) {
             failed = st;
             failed_exists = found;
+            failed_strict = strict;
             retry_config = now() + config_delay;
             config_delay = std::min(30.0, config_delay * 2);
-            diagnostics += e.what();
-            if (diagnostics != config_error) {
-                warn(diagnostics);
-                config_error = std::move(diagnostics);
+            if (diagnostics.empty() || !dynamic_cast<const ProcessExit *>(&e)) {
+                if (!diagnostics.empty() && diagnostics.back() != '\n')
+                    diagnostics += '\n';
+                diagnostics += string(e.what()) + "\n";
             }
-            if (startup)
+            if (diagnostics != config_error) {
+                std::cerr << "n2t: " << diagnostics;
+                config_error = diagnostics;
+            }
+            if (mode == Reload::startup)
                 write_live(cfg);
-            return;
+            return diagnostics;
         }
         std::cerr << diagnostics;
         retry_config = 0;
@@ -983,8 +995,10 @@ struct Host {
                 warn(e.what());
             }
         }
+        return {};
     } catch (const exception &e) {
         warn(e.what());
+        return string(e.what()) + "\n";
     }
 
     void overview_input(Window &w)
@@ -1251,6 +1265,11 @@ struct Host {
     void command(n2t_server *s, n2t_transport *control, J q)
     {
         int fd = n2t_transport_get_fd(control);
+        if (q["config_reload"] == true) {
+            auto error = reload(s, Reload::manual);
+            send_data(fd, dump(obj({{"reloaded", error.empty()}, {"diagnostics", error}})) + "\n");
+            return;
+        }
         if (q.isMember("catalog_settings")) {
             // Return only the launch defaults captured in this exact catalog snapshot.
             J settings = obj();
@@ -1391,7 +1410,7 @@ int destination(int fd)
         throw runtime_error("cannot start destination server");
     h.server = s;
     n2t_server_set_supervisor(s, &supervisor);
-    h.reload(s, true);
+    h.reload(s, Host::Reload::startup);
     double poll_config = now() + 0.5;
     int rc;
     while ((rc = n2t_server_step(s, 10)) >= 0) {
@@ -1405,6 +1424,7 @@ int destination(int fd)
             } catch (const exception &) {
                 // A failed viewer socket must not tear down unrelated applications.
                 bool json = request.isMember("window") || request.isMember("start") ||
+                            request.isMember("config_reload") ||
                             request.isMember("catalog_settings");
                 send_data(fd, json ? "false\n" : "!");
             }

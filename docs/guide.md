@@ -151,18 +151,21 @@ On Linux, for local raster updates of at least 256 KiB, the server can send an i
 
 ### Configuration
 
-Without a `cli.lua` file, n2t uses a portable profile with tabs at the top, a [29 px font chosen by the local viewer](#terminal-settings), the [Gogh palette](#colors) and [12 configured favorites](#wayland-apps-and-favorites).
+With no `cli.lua`, n2t uses the same portable profile that `n2t config default` prints and `n2t config init` writes. It puts tabs at the top and sets a [29 px font](#terminal-settings), the [Gogh palette](#colors), [11 favorites](#wayland-apps-and-favorites) and [five folder roots](#folder-terminals). It explicitly sets `timeout = 30` seconds, `remote_persistent = true` and `term.scrollback = 10000` lines.
 
-If `$XDG_CONFIG_HOME/n2t/cli.lua` exists, n2t reads the Lua table it returns. Omitted settings keep their previous defaults. For example, `return {}` still puts tabs at the bottom and defines no favorites. The portable favorites aren't merged into your `apps` table.
+If `$XDG_CONFIG_HOME/n2t/cli.lua` exists, n2t uses the table it returns. Omitted settings keep their previous fallbacks. For example, `return {}` puts tabs at the bottom, defines no favorites and keeps the legacy folder roots, including `~/uni`.
+
+Over SSH, a destination with a partial file inherits omitted `timeout` and `remote_persistent` settings from the client. A direct `n2t --host dev term` launch can also inherit the client’s `term.scrollback` when the destination omits it. With no file on the destination, the portable profile supplies all three values.
 
 Run these commands on the host whose settings you want to configure.
 
 - `n2t config path` prints the path to `cli.lua`, normally `~/.config/n2t/cli.lua`.
 - `n2t config default` prints the complete editable Lua template for the portable profile without writing a file.
 - `n2t config init` creates the directory and writes the same template to that path. Use `n2t config init --force` only to replace an existing file. It overwrites all custom settings.
-- `n2t config update` inserts missing settings into the original Lua source, preserving custom values, comments and formatting. It preserves the effective defaults of omitted settings, including bottom tabs and an empty favorites list if you left both unspecified. It leaves omitted `timeout` and `remote_persistent` settings unset so SSH destinations can inherit them. The viewer configuration supplies any missing window dimensions.
+- `n2t config update` adds missing settings using the existing fallbacks. It keeps your values, comments and formatting, and refreshes a commented reference block. It leaves your favorites alone and keeps omitted `timeout`, `remote_persistent`, `term.scrollback` and window dimensions unset.
+- `n2t config reload` [rereads the configuration](#reloading-the-configuration) on a running local managed destination.
 
-The template shows automatic and inherited settings as commented examples. Leave them commented to let the viewer choose the font and measure cells, use the host shell and inherit colors from the theme. Uncomment only the overrides you want.
+The template leaves the `window` override commented so the viewer supplies the initial dimensions. Uncomment it to request a specific size. Other commented settings let the viewer choose the font and measure cells, use the host shell and inherit colors from the theme.
 
 **Updating safely.** `config update` accepts a literal `return { ... }` table, including nested tables. It refuses dynamic Lua such as `require` calls or computed values, unknown settings, invalid configurations, symlinks and missing files without writing anything. For dynamic configurations, compare your file with `n2t config default` and merge changes by hand.
 
@@ -175,14 +178,15 @@ Here are the main window and session settings from the portable profile. Use the
 return {
     leader = "C-Space",
     timeout = 30,
-    persistent = {},
     remote_persistent = true,
-    window = { width = 1280, height = 800 },
+    -- persistent = { term = true, web = false },
+    -- window = { width = 1280, height = 800 },
+    folder_roots = { "~/Documents", "~/code", "~/.config", "~/Downloads", "~" },
     tabs = {
         position = "top", show_single = true,
         indicator_height = 2, padding = 10, colors = {},
     },
-    desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
+    -- desktop = { picker = "default-picker", tabs = "tabs", commands = "commands" },
     background_fps = 2,
     term = {
         font_size = 29,
@@ -201,11 +205,22 @@ return {
 }
 ```
 
-- **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Changing `folder_roots`, `theme` or `picker.colors` restarts an open folder picker with the new settings. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
+#### Reloading the configuration
+
+The managed desktop watches `cli.lua` for changes. Run `n2t config reload` to force a fresh read after editing an imported Lua module or changing `cli.lua` without changing its size, modification time or inode.
+
+This command is available only through the CLI. Run it on the destination host itself, without `--host` or other flags. It prints `reloaded` on success. If the local managed destination is stopped, the command fails without starting it.
+
+Reload validates the entire `apps` table. A single invalid favorite, such as `editor = { cmd = {} }`, rejects the whole change. If reading or validating the configuration fails, the command reports the error and the running desktop keeps its previous configuration. Fix the file and run the command again.
+
+- **Live updates** apply to the local viewer’s theme, font and pointer hiding, the running terminal’s theme and `term.selection`, and the desktop’s tabs and shortcuts. Other plugins can keep their initial colors. Use `leader` for the command chord. It takes precedence over the compatibility alias `prefix`. Set either to `false` to disable the chord.
+- **Open pickers** refresh when their settings change. Favorites and desktop app discovery affect **All**. Changes to `picker.hosts` refresh local **All** and **Running**. Changing `folder_roots` refreshes **Folders**. Changes to `theme` or `picker.colors` refresh the open picker.
 - **New sessions** use the destination’s shell, cursor, scrollback, grid, `term.padding`, `term.copy_on_select`, background frame rate and session lifetime settings. Set `persistent = { term = true, board = false }` to override local program defaults. Over SSH, `remote_persistent` controls the default for all programs. The destination’s `timeout` and `remote_persistent` take precedence over local settings. The CLI, new-tab shortcut and both pickers use `timeout` in seconds after the last viewer is lost. Set it to `0` for immediate expiry. Explicit launch flags take precedence.
 - **New windows** use the local viewer and initial SDL window dimensions in pixels. Explicit `n2t gui --width` and `--height` options win. App surface dimensions are independent. SSH windows keep their initial local viewer appearance.
 
-The `desktop` entries select installed plugin IDs for each role. The picker also handles Overview.
+#### Desktop and tabs
+
+The `desktop` entries select installed plugin IDs for each role. The picker also handles Overview by default.
 
 Configure the tab strip on the destination in `tabs`.
 
@@ -218,10 +233,9 @@ Configure the tab strip on the destination in `tabs`.
 
 Run `n2t wl <cmd...>` on the app host to open a persistent tab. Put tab options before the command. Use `--` to separate the app and its arguments from bridge options.
 
-The portable profile configures VLC, Helium, Zathura, Sioyek, Balatro, mpv, Obsidian, Firefox, GIMP, LibreOffice, Kdenlive and Volume Control. Each favorite appears in **All** when its bridge is installed (`n2t-x11` for VLC, `n2t-wl` for the rest). Install the apps you want on the host that launches them.
+The portable profile configures VLC, Helium, Zathura, Sioyek, mpv, Obsidian, Firefox, GIMP, LibreOffice, Kdenlive and Volume Control. Each favorite appears in **All** when its bridge is installed (`n2t-x11` for VLC, `n2t-wl` for the rest). Install the apps you want on the host that launches them.
 
-- **Balatro** is included only if `$HOME` is an absolute path with printable characters. It runs `love` on the directory `$HOME/.local/share/Steam/steamapps/common/Balatro`, which must contain `main.lua`. Without `cli.lua`, n2t uses the app host’s `$HOME` at launch. The generated configuration stores the absolute path using `$HOME` at generation time. Adjust the favorite if your Steam library is elsewhere.
-- **Kdenlive** runs `kdenlive` from the app host's `PATH`.
+- **Kdenlive** runs `kdenlive` from the app host’s `PATH`. The template also includes a commented AppImage example. Replace its placeholder with the path to your executable before enabling it.
 - **Firefox** uses `firefox --no-remote -P n2t`. Create the named profile once on the app host and reserve it for n2t so a separate Firefox instance can run outside n2t without competing for the profile lock.
 
 ```sh
@@ -253,7 +267,7 @@ return {
   apps = {
     helium = { cmd = { "helium" }, reuse = true },
     zathura = { "zathura" },
-    vlc = { cmd = { "vlc" }, background_fps = false },
+    vlc = { backend = "x11", cmd = { "vlc" }, background_fps = false },
     xeyes = { backend = "x11", cmd = { "xeyes" }, background_fps = 0 },
     browser = {
       name = "Firefox",
@@ -289,7 +303,9 @@ For native touchpad gestures, use an n2t server that supports gestures and launc
 
 Set `discover_desktop_apps = true` to include installed `.desktop` apps in **All**. Discovery is off by default. On Linux, n2t honors [PrefersNonDefaultGPU=true](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html) for discovered apps when it finds an executable `prime-run` on an absolute PATH entry. Explicit favorites take precedence.
 
-The generated configuration leaves host-specific GPU recipes commented out. On an Intel/NVIDIA laptop with Intel as the default, put `prime-run` inside the favorite's command to offload just that app. For example, use `cmd = { "prime-run", "love", "/path/to/game" }` for NVIDIA or `cmd = { "love", "/path/to/game" }` for Intel. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
+The template includes three commented Balatro examples. To enable one, uncomment it in the `apps` table and replace `/path/to/Balatro` with the directory containing `main.lua` on the app host. If you use an example from the `config update` reference block, copy it into `apps` first. Updates replace that block.
+
+On an Intel/NVIDIA laptop with Intel as the default, use `cmd = { "prime-run", "love", "/path/to/Balatro" }` to offload just that app to NVIDIA. The plain `love` command uses the default GPU. For EGL apps, `env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" }` selects Mesa for the bridge and app if that file exists. This selects Intel only when Intel is the active Mesa device. GPU selection works with normal raster delivery. The `N2T_GPU_LINK` setting controls how frames reach the viewer.
 
 The build detects `wayland-server`, `wayland-protocols`, `xkbcommon` and `pixman-1` and uses `wayland-scanner`. The [integration test](../tests/test_wl.c) also needs `wayland-client`.
 
@@ -548,7 +564,9 @@ To fit one viewer without asking the app to resize, run `build/n2t-gui --session
 
 ### Folder terminals
 
-Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter, use ↑/↓ to select, then press Enter. Esc cancels. The picker searches the active host’s home directory, Documents, code, .config, Downloads and uni, including one level of subdirectories. To replace the roots, add `folder_roots = {"~/code", "~/projects", "/srv/work"}` to the table returned by the destination’s `cli.lua`. The SSH host expands `~` for remote sessions.
+Press **Ctrl+Space**, then **f**, or run `n2t picker --folders`. Type to filter, use ↑/↓ to select, then press Enter. Esc cancels.
+
+The portable profile searches `~/Documents`, `~/code`, `~/.config`, `~/Downloads` and `~`, including one level of subdirectories. An existing `cli.lua` that omits `folder_roots` also searches inside `~/uni`. Running `n2t config update` preserves that behavior. To replace the roots, set `folder_roots = {"~/code", "~/projects", "/srv/work"}` in the destination’s `cli.lua`. The SSH host expands `~` for remote sessions.
 
 In the default desktop, each folder selection starts a separate terminal session, even when you select the same directory through a symlink. Existing shells keep their working directory and pin state. New folder terminals use the usual `term` settings. By default they are temporary locally and persistent over SSH.
 
@@ -564,7 +582,7 @@ Use h/j/k/l like ←/↓/↑/→. Press / to fuzzy-search filenames in the expan
 
 ### tmux settings
 
-The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. Both already match n2t defaults. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
+The [tmux profile](../contrib/tmux.lua) maps the prefix and folder roots from `tmux.conf` and `tmux-session-dispensary.sh`. It uses the default prefix and the legacy folder roots. To combine it with the [Foot profile](../contrib/foot.lua), put `prefix`, `folder_roots` and `term` in the same returned table.
 
 The portable profile puts the managed tab strip at the top. A `cli.lua` that omits `tabs.position`, like the tmux profile, keeps it at the bottom. Tabs are numbered from one and renumber on close. The terminal supports truecolor, mouse and focus events. Hyprland manages desktop shortcuts and Neovim keeps its own mappings.
 
@@ -603,7 +621,7 @@ Use `base00` through `base0f` to change related colors together, including the t
 
 `term.colors.palette` takes all 16 ANSI colors in order, either as a Lua array indexed 1 through 16 or with explicit keys `[0]` through `[15]`. The terminal uses RGB for its base colors, cursor and ANSI palette. Each selection color falls back to its half of `term.selection` (`"RRGGBB/RRGGBB"`, foreground first). With only one color set and no `term.selection`, the other uses the terminal foreground or `theme.selection`. With neither configured, the usual translucent highlight remains.
 
-The viewer and Connect use the local profile. Save `cli.lua` on the destination to reload the running desktop, including after changing an imported module. A failed reload keeps the previous configuration.
+The viewer and Connect use the local profile. After editing an imported module such as `palette.lua`, run [`n2t config reload`](#reloading-the-configuration) on the destination host. You can leave `cli.lua` untouched.
 
 ### Terminal settings
 

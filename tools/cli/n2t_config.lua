@@ -1,5 +1,6 @@
 -- Emit one typed value per line for the native CLI, or updated source on request.
 local updating = arg[2] == "update"
+local strict = updating or arg[2] == "strict"
 local lines = {}
 local function emit(key, value, kind)
     assert(type(value) == kind, key .. " should be a " .. kind)
@@ -192,7 +193,7 @@ end
 
 local function validate(key, value)
     if key == "apps" then
-        if updating then
+        if strict then
             assert(type(value) == "table", "apps should be a table")
             for k, v in pairs(value) do app(k, v) end
         elseif type(value) ~= "table" then
@@ -236,10 +237,8 @@ local function validate(key, value)
         for i = 1, count do
             local root = value[i]
             assert(text(root), "invalid folder_roots entry")
-            if updating then
-                assert(root == "~" or root:match("^~/") or root:match("^/"),
-                       "expected an absolute or ~/ path in folder_roots")
-            end
+            assert(root == "~" or root:match("^~/") or root:match("^/"),
+                   "expected an absolute or ~/ path in folder_roots")
             emit("folder_root", root, "string")
         end
     elseif key == "theme" then
@@ -521,8 +520,8 @@ local function fill(section, current, fallback, indent)
             text = fill(key, current and current[key], value, pad)
         elseif not present and value ~= nil then
             if key == "folder_roots" then
-                local span = spans[value]
-                text = template:sub(span.at - 1, span.last):gsub("\r?\n", newline)
+                -- Existing files inherit the picker fallback, including ~/uni.
+                text = '{ "~/Documents", "~/code", "~/.config", "~/Downloads", "~/uni", "~" }'
             elseif type(value) == "table" then
                 text = "{}"
             elseif type(value) == "string" then

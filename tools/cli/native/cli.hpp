@@ -214,7 +214,7 @@ int show_capabilities(const string &host, bool json);
 int serve(int);
 int destination(int);
 string config_path();
-J load_defaults(string *diagnostics);
+J load_defaults(string *diagnostics, bool strict = false);
 inline J defaults() { return load_defaults(nullptr); }
 Env color_env(const J &);
 J grid(const J &);

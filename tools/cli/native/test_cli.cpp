@@ -608,6 +608,12 @@ void arguments()
         Errors errors;
         fails(defaults);
     }
+    for (auto root : {"relative/path", "~other/code"}) {
+        std::ofstream(path) << "return {folder_roots={'" << root << "'}}";
+        Errors errors;
+        fails(defaults);
+        REQUIRE(errors.text().find("expected an absolute or ~/ path in folder_roots") != string::npos);
+    }
     std::ofstream(path) << "return {persistent={nvim=false, term=true}}";
     cfg = defaults();
     REQUIRE(!cfg["persistent.nvim"].asBool() && cfg["persistent.term"].asBool());
@@ -1131,7 +1137,7 @@ int gui(Args args)
             };
             uint32_t app_stream = 0, label_stream = 0;
             auto wait_scene = [&](bool picker, bool app_frame = false, const char *label = nullptr,
-                                  uint32_t previous_label_stream = 0) {
+                                  uint32_t previous_label_stream = 0, const char *absent_label = nullptr) {
                 auto end = now() + 5;
                 uint32_t matched_stream = 0;
                 for (;;) {
@@ -1148,8 +1154,10 @@ int gui(Args args)
                         h.opcode == N2T_OP_DRAW_LIST && h.target_id == label_stream) {
                         auto text = draw_text(data, len);
                         if ((picker || text.find("Commands") != string::npos) &&
-                            text.find(label) != string::npos)
+                            text.find(label) != string::npos) {
+                            REQUIRE(!absent_label || text.find(absent_label) == string::npos);
                             matched_stream = h.target_id;
+                        }
                     }
                     if (h.opcode == N2T_OP_FRAME_COMMIT) {
                         n2t_frame_commit frame{};
@@ -1190,6 +1198,16 @@ int gui(Args args)
                     }
                 }
             };
+            if (env("TEST_RELOAD_PICKER") == "1") {
+                wait_scene(true, false, "Original Reload App");
+                auto next = config_path() + ".next";
+                std::ofstream(next)
+                    << "return {apps={reload_app={name='Updated Reload App',cmd={'fixture'}}}}";
+                fs::rename(next, config_path());
+                wait_scene(true, false, "Updated Reload App", 0, "Original Reload App");
+                close_window();
+                return 0;
+            }
             if (select) {
                 wait_scene(true);
                 tap(40);
@@ -2216,6 +2234,11 @@ exec "$N2T_PLUGIN_PATH/n2t-board" --connect "$url" --session "$id"
 APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
 )";
     check(chmod(x11.c_str(), 0755));
+    std::ofstream(config) << "return {apps={reload_app={name='Original Reload App',cmd={'fixture'}}}}";
+    Process picker({binary, "picker"});
+    picker.vars["TEST_RELOAD_PICKER"] = "1";
+    REQUIRE(wait_child(picker.spawn()) == 0);
+    request("", "shutdown", obj());
     std::ofstream(config) << "return {term={font_size=29}}";
     auto launched = Process({binary, "wl", "--detach", "--background-fps", "7", "--", "xterm",
                              "--cwd", "/nonexistent/application/path"}).capture("", 10);
@@ -2563,6 +2586,103 @@ void live_config_test()
     fails([&] { load_defaults(&diagnostics); }, "timed out");
 }
 
+void manual_config_reload_test()
+{
+    Sandbox box;
+    const Process reload({binary, "config", "reload"});
+    auto reject = [&] {
+        string diagnostics;
+        fails([&] { reload.capture("", 5, &diagnostics); }, "exited with status 1");
+        return diagnostics;
+    };
+    const string inactive = "n2t: no running managed destination\n";
+    auto manager = directory("manager");
+    REQUIRE(reject() == inactive);
+    REQUIRE(!fs::exists(manager + "/control") && !fs::exists(box.root / "n2t.sock"));
+
+    const fs::path cli = config_path(), module = cli.parent_path() / "settings.lua";
+    fs::create_directory(cli.parent_path());
+    const string source = "return require('settings')\n";
+    std::ofstream(cli) << source;
+    const auto modified = fs::last_write_time(cli);
+    const auto settings = [](int timeout, string color) {
+        return "return {timeout=" + to_string(timeout) + ",theme={base00='" + color + "'}}\n";
+    };
+    std::ofstream(module) << settings(17, "123456");
+    auto catalog_timeout = [] {
+        return application(request("", "catalog", obj({{"id", "board"}}))["rows"],
+                           "board")["settings"]["timeout"];
+    };
+    REQUIRE(catalog_timeout() == 17 && fs::is_socket(manager + "/control"));
+    REQUIRE(reject() == inactive);
+    REQUIRE(request("", "status", obj())["running"] == false && !fs::exists(manager + "/picker"));
+
+    auto app = request("", "launch", obj({{"program", "board"}, {"args", arr()}}))["session"];
+    auto live = manager + "/live.env";
+    auto check_state = [&](int timeout, string color) {
+        REQUIRE(config_text(live).find("N2T_THEME=base00=" + color + "ff\n") != string::npos);
+        REQUIRE(catalog_timeout() == timeout);
+        const auto sessions = request("", "list", obj())["sessions"];
+        REQUIRE(sessions.size() == 1 && sessions[0]["launch_id"] == app["launch_id"]);
+    };
+    check_state(17, "123456");
+    std::ofstream(module) << settings(23, "abcdef");
+    auto rpc = Process({binary, "_rpc"}).capture(R"({"op":"config_reload"})", 5);
+    REQUIRE(parse(rpc)["error"] == "unknown manager operation: config_reload");
+    check_state(17, "123456");
+    REQUIRE(reload.capture("", 5) == "reloaded\n");
+    REQUIRE(fs::last_write_time(cli) == modified && config_text(cli) == source);
+    check_state(23, "abcdef");
+
+    std::ofstream(cli) << "return {\n  timeout = }\n";
+    string lua_diagnostics;
+    fails([&] { load_defaults(&lua_diagnostics, true); }, "exited with status 1");
+    auto parse_error = reject();
+    REQUIRE(parse_error == lua_diagnostics &&
+            parse_error.find(cli.string() + ":2: unexpected symbol near '}'") != string::npos);
+    check_state(23, "abcdef");
+    std::ofstream(cli) << source;
+    reload.capture("", 5);
+    std::ofstream(module) << R"(local f=assert(io.open(os.getenv('HOME')..'/attempts','a'))
+        f:write('x') f:close()
+        return {timeout=41,theme={base00='444444'},apps={broken={cmd={}}}})";
+    auto app_error = reject();
+    REQUIRE(app_error.find("missing command\n") != string::npos);
+    auto attempts = box.root / "attempts";
+    for (auto end = now() + 4; config_text(attempts).size() < 2;) {
+        REQUIRE(now() < end);
+        usleep(10000);
+    }
+    check_state(23, "abcdef");
+
+    std::ofstream(module) << settings(42, "444444");
+    reload.capture("", 5);
+    check_state(42, "444444");
+
+    request("", "shutdown", obj());
+    auto standalone = box.root / "n2t.sock";
+    auto pid = Process({binary, "server", "run"}).spawn();
+    auto stop = [&] {
+        kill(pid, SIGTERM);
+        wait_child(pid);
+    };
+    try {
+        for (auto end = now() + 3; !fs::is_socket(standalone);) {
+            REQUIRE(now() < end);
+            usleep(10000);
+        }
+        REQUIRE(reject() == inactive && !fs::exists(manager + "/control"));
+        request("", "catalog", obj({{"id", "board"}}));
+        REQUIRE(fs::is_socket(manager + "/control") && request("", "status", obj())["running"] == true);
+        REQUIRE(reject() == inactive && !fs::exists(manager + "/picker"));
+        request("", "shutdown", obj());
+    } catch (...) {
+        stop();
+        throw;
+    }
+    stop();
+}
+
 void rejected_ssh_replies()
 {
     Sandbox box;
@@ -2905,6 +3025,8 @@ void folder_tests()
     for (auto &root : roots)
         REQUIRE(labels.count("~/" + root) && labels.count("~/" + root + "/child"));
     REQUIRE(discover(arr({"~/other"})) == std::set<string>({"~/other", "~/other/my project"}));
+    REQUIRE(discover(arr({(home / "other").string(), "~/other"})) ==
+            std::set<string>({"~/other", "~/other/my project"}));
 
     auto launch = [](fs::path path, bool persistent, bool folder = true) {
         auto kw = obj({{"program", "term"},
@@ -3724,13 +3846,17 @@ void picker_tests()
     run({reply("accept", folder)}, "", "folders");
     REQUIRE(calls == Args({"folders", "launch"}) && viewer_host.empty() && prefix == "C-b");
     REQUIRE(params["program"] == "term" && params["persistent"] == false &&
-            params["folder"] == folder && params["args"] == arr({"--cwd", folder}));
+            params["folder"] == folder &&
+            params["args"] == arr({"--cwd", folder, "--scrollback", "10000"}));
     REQUIRE(params["timeout"] == 30);
     cfg["persistent.term"] = true;
     cfg["timeout"] = 0;
     run({reply("accept", folder)}, "", "folders");
     REQUIRE(params["persistent"] == true && params["timeout"] == 0);
     cfg.removeMember("timeout");
+    // A partial destination config inherits remote_persistent from the client.
+    fs::create_directory(box.root / "n2t");
+    std::ofstream(config_path()) << "return {}";
     cfg["remote_persistent"] = false;
     run({reply("accept", folder)}, "dev", "folders");
     REQUIRE(viewer_host == "dev" && params["persistent"] == false);
@@ -3738,6 +3864,7 @@ void picker_tests()
     cfg["remote_persistent"] = true;
     run({reply("accept", folder)}, "dev", "folders");
     REQUIRE(params["persistent"] == true);
+    fs::remove(config_path());
     run({reply("accept", "app:nvim", " work ", "~/a b", "\"$(literal)\" --temporary")}, "dev",
         "running");
     REQUIRE(calls == Args({"list", "launch"}) && viewer_host == "dev");
@@ -3831,25 +3958,23 @@ void picker_tests()
 }
 } // namespace
 
-static void portable_config(const J &cfg, const fs::path &home)
+static void portable_config(const J &cfg)
 {
     REQUIRE(cfg["prefix"] == "C-Space" && cfg["tabs.position"] == "top");
     REQUIRE(cfg.get("tabs.height", "0") == "0");
-    REQUIRE(cfg["folder_roots"] == arr({"~/Documents", "~/code", "~/.config",
-                                       "~/Downloads", "~/uni", "~"}));
+    REQUIRE(cfg["folder_roots"] == arr({"~/Documents", "~/code", "~/.config", "~/Downloads", "~"}));
+    REQUIRE(cfg["timeout"] == 30 && cfg["remote_persistent"] == true);
+    REQUIRE(cfg["term.scrollback"] == "10000");
+    REQUIRE(!cfg.isMember("window.width") && !cfg.isMember("window.height"));
     REQUIRE(!cfg.isMember("term.cell_w") && !cfg.isMember("term.cell_h"));
     const auto &apps = cfg["apps"];
     REQUIRE(cfg["discover_desktop_apps"] == false &&
-            apps.getMemberNames() == Args({"balatro", "firefox", "gimp", "helium", "kdenlive",
+            apps.getMemberNames() == Args({"firefox", "gimp", "helium", "kdenlive",
                                           "libreoffice", "mpv", "obsidian", "pavucontrol", "sioyek",
                                           "vlc", "zathura"}));
     auto wl = obj({{"descriptor", parse(config_text(N2T_SOURCE_DIR "/plugins/wl/wl.n2t.json"))}});
     Env vars;
-    auto balatro = launch_arguments(obj({{"recipe", apps["balatro"]}}), wl, {}, vars);
-    REQUIRE(balatro.size() >= 3 && balatro[balatro.size() - 3] == "--" &&
-            balatro[balatro.size() - 2] == "love");
-    REQUIRE(balatro[balatro.size() - 1] ==
-            (home / ".local/share/Steam/steamapps/common/Balatro").string());
+    REQUIRE(apps["kdenlive"]["cmd"] == arr({"kdenlive"}));
     auto kdenlive = launch_arguments(obj({{"recipe", apps["kdenlive"]}}), wl, {}, vars);
     REQUIRE(kdenlive.size() >= 2 && kdenlive[kdenlive.size() - 2] == "--" &&
             kdenlive[kdenlive.size() - 1] == "kdenlive");
@@ -3859,10 +3984,7 @@ static void config_subcommand_test()
 {
     Sandbox box;
     const auto unconfigured = defaults();
-    portable_config(unconfigured, box.root);
-    REQUIRE(!unconfigured.isMember("timeout") && !unconfigured.isMember("remote_persistent"));
-    REQUIRE(!unconfigured.isMember("term.scrollback"));
-    REQUIRE(!unconfigured.isMember("window.width") && !unconfigured.isMember("window.height"));
+    portable_config(unconfigured);
     auto expected = (box.root / "n2t/cli.lua").string();
     REQUIRE(Process({binary, "config", "path"}).capture() == expected + "\n");
     fails([] { command({"--host", "remote", "config", "path"}); }, "config is local");
@@ -3881,6 +4003,8 @@ static void config_subcommand_test()
     };
     REQUIRE(commented("cell_w =") && commented("cell_h ="));
     REQUIRE(commented("prime-run") && commented("__EGL_VENDOR_LIBRARY_FILENAMES"));
+    REQUIRE(commented("balatro =") && commented("balatro_nvidia =") && commented("balatro_intel ="));
+    REQUIRE(commented("window ="));
     REQUIRE(commented("palette = {") && commented("tab_bg = \"#161615\"") &&
             commented("tab_active = \"#262522\"") && commented("cursor = \"#ddc7a1\""));
     REQUIRE(tmpl.find("background_fps") != string::npos);
@@ -3899,13 +4023,10 @@ static void config_subcommand_test()
     REQUIRE(Process({binary, "config", "init"}).capture() == expected + "\n");
     REQUIRE(config_text(expected) == tmpl);
     const auto cfg = defaults();
-    portable_config(cfg, box.root);
-    REQUIRE(cfg["timeout"] == 30 && cfg["remote_persistent"] == true);
-    REQUIRE(cfg["term.scrollback"] == "10000");
-    REQUIRE(cfg["term.hide_mouse"] == unconfigured.get("term.hide_mouse", true));
+    REQUIRE(cfg == unconfigured);
+    REQUIRE(cfg["term.hide_mouse"] == true);
     REQUIRE(cfg["term.copy_on_select"] == true);
     REQUIRE(cfg["term.font_size"] == to_string(N2T_GUI_DEFAULT_FONT_SIZE));
-    REQUIRE(cfg["window.width"] == "1280" && cfg["window.height"] == "800");
     REQUIRE(!cfg.isMember("tabs.pin"));
     REQUIRE(cfg["tabs.show_single"] == true && cfg["tabs.indicator_height"] == "2" &&
             cfg["tabs.padding"] == "10");
@@ -4112,6 +4233,7 @@ return {
     const auto filled = defaults();
     REQUIRE(filled["apps"].empty() && filled["tabs.position"] == "bottom" &&
             filled.get("tabs.height", "0") == "0");
+    REQUIRE(filled["folder_roots"] == arr({"~/Documents", "~/code", "~/.config", "~/Downloads", "~/uni", "~"}));
     REQUIRE(!filled.isMember("timeout") && !filled.isMember("remote_persistent"));
     REQUIRE(!filled.isMember("window.width") && !filled.isMember("window.height"));
     REQUIRE(!filled.isMember("term.cell_w") && !filled.isMember("term.cell_h") &&
@@ -4295,6 +4417,7 @@ int main(int argc, char **argv)
         startup_tests();
         bridge_signal_test();
         live_config_test();
+        manual_config_reload_test();
         rejected_ssh_replies();
         management_tests();
         desktop_test();

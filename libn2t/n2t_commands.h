@@ -55,6 +55,9 @@ bool n2t_commands_available(n2t_commands *commands, const char *id, bool availab
 /* Trusted Lua source returning Config. NULL prefix overrides mean absent. */
 bool n2t_commands_load(n2t_commands *commands, const char *source, const char *cli_prefix,
                        const char *saved_prefix);
+/* Resolve Lua modules beside the source file before searching the usual paths. */
+bool n2t_commands_load_with_path(n2t_commands *commands, const char *source, const char *path,
+                                 const char *cli_prefix, const char *saved_prefix);
 /* Re-resolve after changes and before dispatch. Advance epoch on focus,
  * authority or target change. Returns number of conflicting event chords. */
 size_t n2t_commands_resolve(n2t_commands *commands, const n2t_command_focus *focus);

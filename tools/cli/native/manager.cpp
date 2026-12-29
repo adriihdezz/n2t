@@ -15,7 +15,7 @@ namespace
 {
 const Args operations = {"start",   "status", "list",   "shutdown", "launch", "attach",
                          "release", "pin",    "unpin",  "toggle",   "stop",   "continue",
-                         "folders", "renew",  "rename", "catalog",  "present"};
+                         "folders", "renew",  "rename", "catalog",  "present", "config_reload"};
 const Args acquisitions = {"launch", "attach", "continue"};
 // Four GUI retries can each spend two seconds verifying identity and five connecting.
 constexpr int ssh_lease_seconds = 45;
@@ -997,6 +997,12 @@ struct Manager : Legacy {
     }
     J dispatch(string op, J kw, bool timed)
     {
+        if (op == "config_reload") {
+            if (!pipe || !started)
+                throw runtime_error("no running managed destination");
+            send_data(fd(), dump(obj({{"config_reload", true}})) + "\n");
+            return read_line(fd());
+        }
         if (!pipe) {
             if (op == "catalog")
                 return catalog_page(kw);
@@ -1695,7 +1701,7 @@ J request(string host, string op, J kw, bool rpc)
         return host.empty() ? versions(all)
                             : remote_request(host, obj({{"op", op}, {"all", all}}), 15);
     }
-    if (!has(operations, op))
+    if (!has(operations, op) || (op == "config_reload" && (rpc || !host.empty())))
         throw runtime_error("unknown manager operation: " + op);
     bool closing = op == "present" && kw["close"] == true;
     // Keep the owner alive until a normal desktop close reaches the destination.
@@ -1836,7 +1842,7 @@ J request(string host, string op, J kw, bool rpc)
     }
     auto dir = directory("manager"), path = dir + "/control";
     Fd lock;
-    if (op != "renew")
+    if (op != "renew" && op != "config_reload")
         lock = lock_file(dir + "/lock");
     // Keep the connection alive as the lease. A local CLI crash signals EOF.
     for (auto i = leases.begin(); i != leases.end();)
@@ -1850,6 +1856,8 @@ J request(string host, string op, J kw, bool rpc)
     } catch (const std::system_error &e) {
         if (!absent(e.code().value()))
             throw;
+        if (op == "config_reload")
+            throw runtime_error("no running managed destination");
         if (has({"status", "list", "shutdown"}, op))
             return unmanaged(op);
         if (op == "stop")
@@ -1869,6 +1877,9 @@ J request(string host, string op, J kw, bool rpc)
     // Never replay an operation once the request could have reached the manager.
     send_data(conn, dump(arr({op, kw})) + "\n");
     auto reply = read_line(conn);
+    if (op == "config_reload" && (reply["error"] == "invalid manager request" ||
+                                  reply["error"] == "unknown manager operation: config_reload"))
+        throw runtime_error("running manager does not support config reload. Restart it to upgrade.");
     if (op == "catalog" && reply["error"] == "invalid manager request")
         return catalog_page(kw);
     if (!reply["error"].isNull())

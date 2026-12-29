@@ -3,6 +3,7 @@
 #include "n2t_keys.h"
 #include "n2t_draw.h"
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -910,6 +911,38 @@ static void overlays(void)
     close(ui[0]);
 }
 
+static void write_lua(const char *path, const char *source)
+{
+    FILE *f = fopen(path, "w");
+    assert(f && fputs(source, f) >= 0 && !fclose(f));
+}
+
+static void config_modules(void)
+{
+    char dir[] = "/tmp/n2t-commands-XXXXXX", path[128], keys[128], nested[128], init[128], other[128];
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof path, "%s/cli.lua", dir);
+    snprintf(keys, sizeof keys, "%s/keys.lua", dir);
+    snprintf(nested, sizeof nested, "%s/bindings", dir);
+    snprintf(init, sizeof init, "%s/bindings/init.lua", dir);
+    snprintf(other, sizeof other, "%s/bindings/keys.lua", dir);
+    assert(!mkdir(nested, 0700));
+    write_lua(path, "return require('keys')");
+    write_lua(keys, "return {leader='C-b', mappings=require('bindings')}");
+    write_lua(init, "return {['desktop.help']='F1'}");
+    write_lua(other, "error('loaded keys from LUA_PATH')");
+
+    char command[1024], output[128] = {0};
+    snprintf(command, sizeof command,
+             "LUA_PATH='%s/bindings/?.lua' \"" COMMANDS_BIN "\" --config '%s' --route <<'EOF'\n"
+             "key b 1 1 0\nkey b 1 0 0\nkey F1 0 1 0\nEOF", dir, path);
+    FILE *child = popen(command, "r");
+    assert(child && fread(output, 1, sizeof output, child) < sizeof output && !pclose(child));
+    assert(!strcmp(output, "consume\nconsume\ninvoke desktop.help\n"));
+    assert(!unlink(other) && !unlink(init) && !rmdir(nested));
+    assert(!unlink(keys) && !unlink(path) && !rmdir(dir));
+}
+
 static void routing(void)
 {
     FILE *child = popen(
@@ -970,6 +1003,7 @@ int main(void)
     modes();
     stop_releases();
     stop_and_access();
+    config_modules();
     overlays();
     routing();
     malformed_routes();

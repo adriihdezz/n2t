@@ -34,12 +34,13 @@ string config_path()
 static J starter_profile()
 {
     J cfg = obj({{"leader", "C-Space"}, {"prefix", "C-Space"},
+                 {"timeout", 30}, {"remote_persistent", true},
                  {"discover_desktop_apps", false}, {"background_fps", "2"},
-                 {"folder_roots", arr({"~/Documents", "~/code", "~/.config", "~/Downloads",
-                                       "~/uni", "~"})},
+                 {"folder_roots", arr({"~/Documents", "~/code", "~/.config", "~/Downloads", "~"})},
                  {"tabs.position", "top"}, {"tabs.show_single", true},
                  {"tabs.indicator_height", "2"}, {"tabs.padding", "10"},
                  {"term.font_size", to_string(N2T_GUI_DEFAULT_FONT_SIZE)}, {"term.padding", "0"},
+                 {"term.scrollback", "10000"},
                  {"term.cursor_style", "block"}, {"term.cursor_blink", false},
                  {"term.copy_on_select", true}, {"term.hide_mouse", true},
                  {"tabs.colors", ""}, {"term.colors", ""}, {"picker.colors", ""}, {"gui.colors", ""},
@@ -58,11 +59,6 @@ static J starter_profile()
     add("helium", "Helium", arr({"helium"}), 2);
     add("zathura", "Zathura", arr({"zathura"}), 0);
     add("sioyek", "Sioyek", arr({"sioyek"}), 0);
-    fs::path home = env("HOME");
-    if (home.is_absolute() && printable(home.string())) {
-        auto game = home / ".local/share/Steam/steamapps/common/Balatro";
-        add("balatro", "Balatro", arr({"love", game.string()}), 1);
-    }
     add("mpv", "mpv", arr({"mpv", "--player-operation-mode=pseudo-gui"}), 2);
     add("obsidian", "Obsidian", arr({"obsidian"}), 0);
     add("firefox", "Firefox", arr({"firefox", "--no-remote", "-P", "n2t"}), 2);
@@ -88,9 +84,9 @@ return {
     leader = "C-Space",
     -- prefix = "C-Space", -- compatibility alias, leader wins
     -- Seconds to wait for a lost viewer to reconnect before stopping temporary sessions.
-    timeout = 30,
+    timeout = )LUA" << dump(cfg["timeout"]) << R"LUA(,
     -- Persist sessions started over SSH by default.
-    remote_persistent = true,
+    remote_persistent = )LUA" << dump(cfg["remote_persistent"]) << R"LUA(,
     -- persistent = { term = true, web = false }, -- override local program defaults
     -- viewer = "sdl", -- select a viewer when several are installed
     -- plugin_overrides = { term = "standard" }, -- "standard" or "user"
@@ -98,7 +94,7 @@ return {
     --     picker = "default-picker", overview = "default-picker",
     --     tabs = "tabs", commands = "commands",
     -- },
-    window = { width = 1280, height = 800 },
+    -- window = { width = 1280, height = 800 },
     background_fps = 2, -- 1 to 60, 0 to pause, false for no throttling
     -- Show installed .desktop applications in the picker.
     discover_desktop_apps = false,
@@ -134,7 +130,7 @@ return {
         cursor_style = )LUA" << dump(cfg["term.cursor_style"]) << R"LUA(, -- block, beam (alias bar) or underline
         cursor_blink = )LUA" << dump(cfg["term.cursor_blink"]) << R"LUA(,
         copy_on_select = )LUA" << dump(cfg["term.copy_on_select"]) << R"LUA(,
-        scrollback = 10000,
+        scrollback = )LUA" << str(cfg["term.scrollback"]) << R"LUA(,
         -- selection = "d4be98/3c3836", -- foreground/background, omit for translucent selection
         hide_mouse = true,
         colors = {
@@ -198,11 +194,23 @@ return {
         --     persistent = false, reuse = false,
         --     width = 1280, height = 720, background_fps = 2,
         -- },
-        -- Optional GPU choices for systems with the corresponding tools installed.
-        -- offload = { cmd = { "prime-run", "love", "/path/to/game" } },
-        -- mesa = {
-        --     cmd = { "love", "/path/to/game" },
+        -- Replace /path/to/Balatro with the directory containing main.lua.
+        -- balatro = {
+        --     name = "Balatro", backend = "wl", background_fps = 1,
+        --     cmd = { "love", "/path/to/Balatro" },
+        -- },
+        -- balatro_nvidia = {
+        --     name = "Balatro (NVIDIA)", backend = "wl", background_fps = 1,
+        --     cmd = { "prime-run", "love", "/path/to/Balatro" },
+        -- },
+        -- balatro_intel = {
+        --     name = "Balatro (Intel)", backend = "wl", background_fps = 1,
+        --     cmd = { "love", "/path/to/Balatro" },
         --     env = { __EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json" },
+        -- },
+        -- kdenlive_appimage = {
+        --     name = "Kdenlive (AppImage)", backend = "wl", background_fps = 1,
+        --     cmd = { "/path/to/kdenlive.AppImage" },
         -- },
     },
 
@@ -216,7 +224,7 @@ return {
     return out.str();
 }
 
-J load_defaults(string *diagnostics)
+J load_defaults(string *diagnostics, bool strict)
 {
     auto path = config_path();
     if (!fs::exists(path))
@@ -224,8 +232,10 @@ J load_defaults(string *diagnostics)
     J cfg = obj({{"prefix", "C-Space"}, {"apps", obj()}, {"discover_desktop_apps", false}});
     auto dir = binary.parent_path();
     auto lua = cached_release() ? dir / "runtime/bin/lua" : fs::path("lua");
-    std::istringstream input(
-        Process({lua, dir / "n2t_config.lua", path}).capture("", diagnostics ? 3 : 0, diagnostics));
+    Process loader({lua, dir / "n2t_config.lua", path});
+    if (strict)
+        loader.args.push_back("strict");
+    std::istringstream input(loader.capture("", diagnostics ? 3 : 0, diagnostics));
     for (string line; std::getline(input, line);) {
         auto eq = line.find('=');
         if (eq == string::npos)
@@ -570,12 +580,12 @@ Options::Options(Args args, J catalog_rows, Call lookup) : rows(std::move(catalo
             (!paths.empty() && (paths.size() != 2 || paths[0] != "check" || !valid_host(paths[1]))))
             throw runtime_error("expected capabilities [check HOST] [--json]");
     } else if (op == "config") {
-        if (paths.size() != 1 || !has({"init", "update", "default", "path"}, paths[0]))
-            throw runtime_error("expected config init [--force], update, default or path");
+        if (paths.size() != 1 || !has({"init", "update", "default", "path", "reload"}, paths[0]))
+            throw runtime_error("expected config init [--force], update, default, path or reload");
         if (flags.isMember("force") && paths[0] != "init")
             throw runtime_error("--force is only valid with config init");
-        if (paths[0] == "update" && !flags.empty())
-            throw runtime_error("config update takes no flags");
+        if (has({"update", "reload"}, paths[0]) && !flags.empty())
+            throw runtime_error("config " + paths[0] + " takes no flags");
     } else if (has(targeted, op) || op == "wait" || op == "capture") {
         if (paths.size() != 1)
             throw runtime_error(op + " requires ID_OR_NAME");
@@ -645,9 +655,10 @@ static void help(const J &app, string op, const J &rows)
         else if (op == "shutdown")
             std::cout << "shutdown\n";
         else if (op == "config")
-            std::cout << "config {init [--force],update,default,path}\n"
+            std::cout << "config {init [--force],update,default,path,reload}\n"
                          "Show the path, print defaults, or initialize cli.lua.\n"
-                         "Update adds missing settings to a literal Lua table and backs up changes.\n";
+                         "Update adds missing settings to a literal Lua table and backs up changes.\n"
+                         "Reload re-reads cli.lua and its modules on the running local managed destination.\n";
         else
             std::cout << R"HELP([-c | --continue] [COMMAND]
 
@@ -659,7 +670,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   --connect HOST|URI term [--session NAME]  Display a local shell on the server
   --connect HOST|URI wl -- COMMAND          Display a local Wayland app there
   capabilities [check HOST] [--json]  Inspect wire and runtime support locally or over SSH
-  config {init,update,default,path}  Generate, update or locate ~/.config/n2t/cli.lua
+  config {init,update,default,path,reload}  Manage or reload ~/.config/n2t/cli.lua
   plugins [--viewers]             Show plugin selection and diagnostics
   plugins --installable           List optional installs (release launcher)
   plugins --installed             List installed extras (release launcher)
@@ -1123,6 +1134,17 @@ try {
         return show_capabilities(opts.paths.empty() ? "" : opts.paths[1], opts.flags.isMember("json"));
     if (opts.op == "config") {
         auto action = opts.paths[0];
+        if (action == "reload") {
+            auto result = request("", "config_reload", obj());
+            if (!result["reloaded"].isBool())
+                throw runtime_error("invalid config reload reply");
+            if (!result["reloaded"].asBool()) {
+                std::cerr << result["diagnostics"].asString();
+                return 1;
+            }
+            std::cout << "reloaded\n";
+            return 0;
+        }
         if (action == "default") {
             std::cout << default_cli_config();
             return 0;

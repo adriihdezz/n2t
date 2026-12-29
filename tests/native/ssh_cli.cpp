@@ -265,8 +265,10 @@ void ssh_tests()
     test("remote coordinator loss expires active and hidden leases", [] {
         Remote f(true);
         f.env["N2T_SSH_LEASES"] = "1";
-        fs::create_directories(f.cwd / ".config/n2t");
+        for (auto home : {f.cwd, f.remote})
+            fs::create_directories(home / ".config/n2t");
         write_file(f.cwd / ".config/n2t/cli.lua", "return {remote_persistent=false}");
+        write_file(f.remote / ".config/n2t/cli.lua", "return {}");
         auto shell_pid = f.remote / "shell.pid";
         write_file(f.shell, R"sh(#!/bin/sh
 echo $$ > "$HOME/shell.pid"
@@ -315,38 +317,39 @@ exec cat
             fs::create_directories(home / ".config/n2t");
         write_file(f.cwd / ".config/n2t/cli.lua", "return {timeout=7,remote_persistent=false}");
         auto config = f.remote / ".config/n2t/cli.lua";
-        write_file(config, "return {timeout=0,remote_persistent=true}");
         write_file(f.shell, R"sh(#!/bin/sh
 pwd > "$HOME/started"
 printf '\033[48;2;0;255;0mREADY\033[0m\r\n'
 exec cat
 )sh", true);
+        auto close_and_check = [&](Process &viewer, Window w, const Rows &rows, bool persistent,
+                                   unsigned timeout) {
+            for (auto &row : rows) {
+                CHECK(row["program"] == "term" && row["viewers"] == 1 &&
+                      row["persistent"] == persistent);
+                if (!persistent)
+                    f.command({"pin", row["id"].asString()});
+            }
+            wm_request(w);
+            CHECK(viewer.wait(10) == 0);
+            CHECK(f.sessions().size() == rows.size());
+            // Unpin without viewers to observe the launch grace period.
+            for (auto &row : rows)
+                f.command({"unpin", row["id"].asString()});
+            if (timeout) {
+                auto expiring = f.sessions();
+                CHECK(expiring.size() == rows.size());
+                for (auto &row : expiring) {
+                    auto remaining = row["expires_in"].asUInt();
+                    CHECK(remaining >= timeout - 1 && remaining <= timeout);
+                    f.command({"stop", row["id"].asString()});
+                }
+            }
+            CHECK(f.sessions().empty());
+        };
         for (bool overridden : {true, false}) {
-            if (!overridden)
-                CHECK(fs::remove(config));
-            auto close_and_check = [&](Process &viewer, Window w, const Rows &rows) {
-                for (auto &row : rows) {
-                    CHECK(row["program"] == "term" && row["viewers"] == 1 &&
-                          row["persistent"] == overridden);
-                    if (!overridden)
-                        f.command({"pin", row["id"].asString()});
-                }
-                wm_request(w);
-                CHECK(viewer.wait(10) == 0);
-                CHECK(f.sessions().size() == rows.size());
-                // Unpin without viewers to observe the launch grace period.
-                for (auto &row : rows)
-                    f.command({"unpin", row["id"].asString()});
-                if (!overridden) {
-                    auto expiring = f.sessions();
-                    CHECK(expiring.size() == rows.size());
-                    for (auto &row : expiring) {
-                        CHECK(row["expires_in"].asUInt() >= 6 && row["expires_in"].asUInt() <= 7);
-                        f.command({"stop", row["id"].asString()});
-                    }
-                }
-                CHECK(f.sessions().empty());
-            };
+            write_file(config, overridden ? "return {timeout=0,remote_persistent=true}" : "return {}");
+            unsigned timeout = overridden ? 0 : 7;
             auto [direct, window] = f.open({"term"});
             f.term(1, overridden);
             focus(window);
@@ -356,7 +359,7 @@ exec cat
                 tabs = f.sessions();
                 return tabs.size() == 2 && viewers(tabs) == vector<int>{1, 1};
             }, "remote new tab");
-            close_and_check(direct, window, tabs);
+            close_and_check(direct, window, tabs, overridden, timeout);
             fs::remove(f.remote / "started");
             auto &viewer = f.launch({"picker", "--folders"});
             wait_for([&] {
@@ -378,7 +381,14 @@ exec cat
             CHECK(!XCheckTypedWindowEvent(display, w, UnmapNotify, &event));
             auto terminal = f.single();
             CHECK(terminal["name"] != folder.filename().string());
-            close_and_check(viewer, w, {terminal});
+            close_and_check(viewer, w, {terminal}, overridden, timeout);
+        }
+        for (bool initialized : {true, false}) {
+            CHECK(fs::remove(config));
+            if (initialized)
+                run({build / "n2t", "config", "init"}, environment(f.remote), f.remote);
+            auto [viewer, window] = f.open({"term"});
+            close_and_check(viewer, window, {f.single()}, true, 30);
         }
     });
     test("remote Files search and preview", [] {

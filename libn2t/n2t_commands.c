@@ -477,12 +477,33 @@ invalid:
 
 bool n2t_commands_load(n2t_commands *r, const char *source, const char *cli, const char *saved)
 {
+    return n2t_commands_load_with_path(r, source, NULL, cli, saved);
+}
+
+static int set_module_path(lua_State *L, const char *path)
+{
+    if (luaL_loadstring(L,
+        "local dir = (...):match('^(.*/)') or './' "
+        "local module, init = dir .. '?.lua', dir .. '?/init.lua' "
+        "local paths = {module, init} "
+        "for p in (package.path .. ';'):gmatch('(.-);') do "
+        "  if p ~= module and p ~= init then paths[#paths + 1] = p end "
+        "end "
+        "package.path = table.concat(paths, ';')")) return -1;
+    lua_pushstring(L, path);
+    return lua_pcall(L, 1, 0, 0);
+}
+
+bool n2t_commands_load_with_path(n2t_commands *r, const char *source, const char *path,
+                                 const char *cli, const char *saved)
+{
     lua_State *L = luaL_newstate();
     if (!L) return false;
     luaL_openlibs(L);
     config *cfg = calloc(1, sizeof *cfg);
     bool ok = false;
-    if (luaL_loadstring(L, source ? source : "return {}") || lua_pcall(L, 0, 1, 0)) {
+    if ((path && set_module_path(L, path)) ||
+        luaL_loadstring(L, source ? source : "return {}") || lua_pcall(L, 0, 1, 0)) {
         const char *error = lua_tostring(L, -1);
         if (r->log) fprintf(r->log, "%s Config: %s\n", r->host, error ? error : "Lua error");
     } else if (cfg && read_config(L, r, cfg, cli, saved)) {
