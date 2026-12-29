@@ -103,27 +103,22 @@ button {
 }
 .nav-inner { flex-wrap: wrap; justify-content: space-between; padding-block: 10px; font-size: 14px; gap: 6px 12px; }
 .brand img { height: 28px; }
+.nav-home, .nav-links { justify-content: center; }
 .nav-links {
-  order: 1;
-  width: 100%;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 0 6px;
+  gap: 6px 12px;
   font-size: clamp(11px, 3.2vw, 14px);
 }
-.nav-links a { padding-block: 5px; }
-.github { margin-left: auto; }
+.nav-links a:not(.nav-cta) { padding-block: 5px; }
 .github::after, a.doc-link::after { content: " ↗"; color: var(--accent); }
-.nav-links a:hover, .github:hover { color: var(--accent); }
+.nav-links a:not(.nav-cta):hover { color: var(--accent); }
 
 .nav-cta {
   padding: 8px 16px;
-  color: var(--bg);
-  background: var(--text-strong);
-  border-radius: 6px;
-  font-weight: 600;
+  color: var(--white);
+  font-weight: 700;
 }
-.nav-cta:hover { background: var(--accent); }
+.nav-cta:hover { text-decoration: underline; }
 
 /* 09 Dark Mirror */
 .hero { position: relative; padding: clamp(36px, 5vw, 72px) 0 44px; }
@@ -407,16 +402,18 @@ footer {
 .kit section > p { font-size: 16px; color: var(--muted); }
 
 @media (min-width: 601px) {
-  .nav-links { justify-content: center; gap: 22px; }
   :where(#features) .cards, .doc-list, .metrics, .guarantees { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .swatches { grid-template-columns: repeat(3, 1fr); }
   .code-block { padding: 22px; }
 }
+@media (width < 801px) {
+  .nav-home { flex-direction: column; padding-block: 5px; line-height: 1.25; }
+}
 @media (min-width: 801px) {
   html { scroll-padding-top: 78px; }
   .nav-inner { height: 70px; flex-wrap: nowrap; gap: 20px; }
-  .nav-links { order: 0; width: auto; margin: auto; }
-  .github { margin-left: 0; }
+  .nav-home, .nav-links { gap: 16px; }
+  .nav-links { flex-wrap: nowrap; }
 }
 @media (min-width: 901px) {
   .cards, .doc-list, .scales { grid-template-columns: repeat(3, minmax(0, 1fr)); }
