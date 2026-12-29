@@ -235,10 +235,10 @@ for tag in "" v2 v3; do
     N2T_BINARY_DIR="$assets" N2T_BINARY_TAG="$tag" tools/dist.sh package "$root/pkg"
     app_sha=$(sha256sum < "$assets/$app" | cut -d' ' -f1)
     if [[ $version == nightly ]]; then
-        for file in LICENSE LICENSE.LGPL LICENSING.md site/assets/favicon.svg; do
+        for file in LICENSE LICENSE.LGPL LICENSING.md site/assets/favicon.svg site/assets/app-icon.svg; do
             unzip -p "$root/pkg/n2t-source.zip" "n2t-source/$file" | cmp - "$file"
         done
-        echo 'PASS source package license texts, scope and desktop icon'
+        echo 'PASS source package license texts, scope, favicon and desktop icon'
         # A partial next upload must leave the published launcher usable on a cold cache.
         cp "$assets/$app" "$assets/${app%.tar.gz}-$app_sha.tar.gz"
         cp "$assets/$runtime" "$assets/${runtime%.tar.gz}-$runtime_sha.tar.gz"

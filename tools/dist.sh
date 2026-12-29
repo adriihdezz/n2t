@@ -14,7 +14,7 @@ inputs=(
     plugins/keymap.h plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
     contrib/{foot,nvim-yank,tmux}.lua
-    site/assets/favicon.svg
+    site/assets/favicon.svg site/assets/app-icon.svg
     video/{main.c,README.md}
     {gui,gui/wasm,libn2t,server}/*.{c,h}
     plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,tui,web,wl}/*.[ch]

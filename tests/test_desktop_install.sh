@@ -10,7 +10,7 @@ unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 entry=$XDG_DATA_HOME/applications/n2t.desktop
 icon=$XDG_DATA_HOME/icons/hicolor/scalable/apps/n2t.svg
 "$build/n2t" install desktop
-cmp site/assets/favicon.svg "$icon"
+cmp site/assets/app-icon.svg "$icon"
 for field in Type=Application Name=n2t "Exec=\"$build/n2t\"" Icon=n2t Terminal=false StartupWMClass=n2t; do
     grep -Fxq "$field" "$entry"
 done
@@ -24,7 +24,7 @@ mv "$icon" "$root/old"
 ln -s "$root/old" "$icon"
 "$build/n2t" _install_desktop "$launcher"
 [[ ! -L $icon ]]
-cmp site/assets/favicon.svg "$icon"
+cmp site/assets/app-icon.svg "$icon"
 grep -Fxq "Exec=env \"$root/nightly 100%%/n2t\"" "$entry"
 
 # A relative launcher can traverse a directory symlink before walking up a level.
