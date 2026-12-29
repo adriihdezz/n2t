@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
-#define _XOPEN_SOURCE 700
+#undef NDEBUG
 #include "n2t_log.h"
 #include "n2t_sandbox.h"
 #include "n2t_tmp_internal.h"
@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../libn2t/n2t_log.c"
 
 #define LOG "state/n2t/n2t.log"
 #define CRASH "state/n2t/crash.log"
@@ -74,6 +77,13 @@ static void test_paths(void)
     check_mode(LOG ".lock", 0600);
     check_mode(CRASH, 0600);
 
+    /* Hold the exclusive lock across reset_log() as a busy rotator would. */
+    int busy = dup(crash_fd);
+    assert(busy >= 0 && flock(busy, LOCK_EX | LOCK_NB) == 0);
+    assert(n2t_log_init("busy-crash") == 0);
+    check_path(".local/state/n2t/n2t.log");
+    assert(close(busy) == 0);
+
     assert(chmod("state/n2t", 0755) == 0);
     assert(n2t_log_init("public-dir") == 0);
     check_path(".local/state/n2t/n2t.log");
@@ -119,22 +129,14 @@ static void test_paths(void)
 
 static void test_records(void)
 {
-    int found = 0;
-    for (int fd = 3; fd < 256; fd++) {
-        struct stat st;
-        if (fstat(fd, &st))
-            continue;
-        const char *paths[] = {"state/n2t", CRASH, LOG ".lock", LOG};
-        for (int i = 0; i < 4; i++) {
-            struct stat file;
-            assert(stat(paths[i], &file) == 0);
-            if (file.st_dev == st.st_dev && file.st_ino == st.st_ino) {
-                assert(fcntl(fd, F_GETFD) == FD_CLOEXEC);
-                found++;
-            }
-        }
+    const char *paths[] = {"state/n2t", CRASH, LOG ".lock", LOG};
+    const int fds[] = {dir_fd, crash_fd, lock_fd, fallback_fd};
+    for (size_t i = 0; i < sizeof fds / sizeof *fds; ++i) {
+        struct stat expected, actual;
+        assert(stat(paths[i], &expected) == 0 && fstat(fds[i], &actual) == 0);
+        assert(expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino);
+        assert(fcntl(fds[i], F_GETFD) == FD_CLOEXEC);
     }
-    assert(found == 4);
     errno = EDOM;
     n2t_log_msg(N2T_LOG_WARN, "answer=%d%c", 42, 0);
     assert(errno == EDOM);
@@ -231,8 +233,8 @@ static void test_lock_contention(void)
 {
     assert(truncate(LOG, 0) == 0);
     assert(truncate(CRASH, LIMIT + 1) == 0);
-    int ready[2];
-    assert(pipe(ready) == 0);
+    int ready[2], resume[2];
+    assert(pipe(ready) == 0 && pipe(resume) == 0);
     int fd = open(LOG ".lock", O_WRONLY);
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
     assert(fd >= 0 && fcntl(fd, F_SETLK, &lock) == 0);
@@ -241,25 +243,41 @@ static void test_lock_contention(void)
     if (!pid) {
         alarm(1);
         close(ready[0]);
+        close(resume[1]);
         assert(n2t_log_init("busy") == 0);
         check_path(LOG);
         assert(n2t_log_crash_init() == 0);
         assert(check_mode(CRASH, 0600).st_size == LIMIT + 1);
-        n2t_log_msg(N2T_LOG_ERROR, "locked");
-        assert(check_mode(LOG, 0600).st_size == 0);
+        alarm(5);
         assert(write(ready[1], "!", 1) == 1);
         n2t_log_msg(N2T_LOG_INFO, "retried");
+        close(ready[1]);
+        char byte;
+        assert(read(resume[0], &byte, 1) == 1);
+        assert(write(crash_fd, "busy\n", 5) == 5);
         _exit(0);
     }
     close(ready[1]);
+    close(resume[0]);
     char line[256];
     assert(read(ready[0], line, 1) == 1);
+    /* The append must stay pending past the old retry window, then rotate. */
+    assert(poll(&(struct pollfd){ready[0], POLLIN, 0}, 1, 600) == 0);
+    assert(check_mode(LOG, 0600).st_size == 0);
+    assert(truncate(LOG, LIMIT) == 0);
     close(ready[0]);
-    nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
-    close(fd);
+    assert(close(fd) == 0);
+    /* The child must protect crash.log even though its startup append lock timed out. */
+    assert(n2t_log_init("test") == 0);
+    assert(check_mode(CRASH, 0600).st_size == LIMIT + 1);
+    assert(write(resume[1], "!", 1) == 1);
+    close(resume[1]);
     assert(wait_child(pid) == 0);
+    assert(check_mode(CRASH, 0600).st_size == LIMIT + 1 + 5);
+    assert(check_mode(LOG ".1", 0600).st_size == LIMIT);
     FILE *f = fopen(LOG, "r");
     assert(f && fgets(line, sizeof line, f) && strstr(line, " busy INFO retried\n"));
+    assert(fgetc(f) == EOF && feof(f));
     fclose(f);
 }
 
@@ -267,16 +285,27 @@ static void test_rotation(void)
 {
     enum { WRITERS = 4, COUNT = 100 };
     pid_t children[WRITERS];
+    int start[2];
+    assert(pipe(start) == 0);
     assert(truncate(LOG, 0) == 0);
     for (int i = 0; i < WRITERS; i++) {
         children[i] = fork();
         assert(children[i] >= 0);
         if (!children[i]) {
+            /* Mix inherited and independently opened lock and log descriptors. */
+            if (i % 2)
+                assert(n2t_log_init("test") == 0);
+            close(start[1]);
+            char byte;
+            assert(read(start[0], &byte, 1) == 0);
+            close(start[0]);
             for (int j = 0; j < COUNT; j++)
                 n2t_log_msg(N2T_LOG_INFO, "%d %d %03000d", i, j, 0);
             _exit(0);
         }
     }
+    close(start[0]);
+    close(start[1]);
     for (int i = 0; i < WRITERS; i++)
         assert(wait_child(children[i]) == 0);
 
@@ -310,15 +339,65 @@ static void test_rotation(void)
     assert(check_mode(CRASH, 0600).st_size == LIMIT);
 }
 
+static void test_rotation_failure(void)
+{
+    static const char previous[] = "previous log\n";
+    int fd = open(LOG ".1", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0 && write(fd, previous, sizeof previous - 1) == sizeof previous - 1);
+    assert(close(fd) == 0);
+    assert(truncate(LOG, 0) == 0);
+    n2t_log_msg(N2T_LOG_INFO, "before rotation");
+    assert(truncate(LOG, LIMIT) == 0);
+
+    /* Fail the copy before it can replace the previous log. */
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        struct rlimit limit;
+        assert(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+        limit.rlim_cur = LIMIT / 2;
+        assert(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+        n2t_log_msg(N2T_LOG_INFO, "failed rotation");
+        _exit(0);
+    }
+    assert(wait_child(pid) == 0);
+    assert(check_mode(LOG, 0600).st_size == LIMIT);
+    assert(check_mode(LOG ".1", 0600).st_size == sizeof previous - 1);
+    char line[256];
+    FILE *f = fopen(LOG ".1", "r");
+    assert(f && fgets(line, sizeof line, f) && !strcmp(line, previous));
+    fclose(f);
+
+    char stale[64];
+    snprintf(stale, sizeof stale, "state/n2t/.n2t.log.1.%ld.0", (long)getpid());
+    fd = open(stale, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    n2t_log_msg(N2T_LOG_INFO, "retry rotation");
+    assert(check_mode(stale, 0600).st_size == 0 && unlink(stale) == 0);
+    n2t_log_msg(N2T_LOG_INFO, "after rotation");
+    assert(check_mode(LOG ".1", 0600).st_size == LIMIT);
+    assert(check_mode(LOG, 0600).st_size <= LIMIT);
+    f = fopen(LOG ".1", "r");
+    assert(f && fgets(line, sizeof line, f) && strstr(line, " test INFO before rotation\n"));
+    fclose(f);
+    f = fopen(LOG, "r");
+    assert(f && fgets(line, sizeof line, f) && strstr(line, " test INFO retry rotation\n"));
+    assert(fgets(line, sizeof line, f) && strstr(line, " test INFO after rotation\n"));
+    assert(fgetc(f) == EOF && feof(f));
+    fclose(f);
+}
+
 static void test_crash(int sig, const char *name)
 {
+    /* Reinitializing the parent must not release the child's inherited lock. */
+    assert(n2t_log_init("crash-test") == 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
         struct rlimit limit = {0, 0};
         assert(setrlimit(RLIMIT_CORE, &limit) == 0);
         assert(signal(sig, SIG_DFL) != SIG_ERR);
-        assert(n2t_log_init("crash-test") == 0);
         assert(n2t_log_crash_init() == 0);
         stack_t alt;
         assert(sigaltstack(NULL, &alt) == 0 && !(alt.ss_flags & SS_DISABLE));
@@ -335,13 +414,12 @@ static void test_crash(int sig, const char *name)
             assert(fd >= 0 && pwrite(fd, &i, sizeof i, LIMIT) == sizeof i);
             close(fd);
             assert(n2t_log_init("test") == 0);
-            assert(check_mode(CRASH ".1", 0600).st_size == LIMIT + (off_t)sizeof i);
+            assert(check_mode(CRASH, 0600).st_size == LIMIT + (off_t)sizeof i);
             int marker;
-            fd = open(CRASH ".1", O_RDONLY);
+            fd = open(CRASH, O_RDONLY);
             assert(fd >= 0 && pread(fd, &marker, sizeof marker, LIMIT) == sizeof marker);
             assert(marker == i);
             close(fd);
-            assert(check_mode(CRASH, 0600).st_size == 0);
         }
         assert(kill(pid, SIGCONT) == 0);
     }
@@ -350,8 +428,18 @@ static void test_crash(int sig, const char *name)
     char expected[128], line[256];
     snprintf(expected, sizeof expected, "pid=%ld crash-test FATAL signal=%d %s\n",
              (long)pid, sig, name);
-    FILE *f = fopen(CRASH, "r");
-    assert(f);
+    FILE *f;
+    if (sig == SIGABRT) {
+        off_t offset = LIMIT + sizeof(int);
+        assert(n2t_log_init("test") == 0);
+        assert(check_mode(CRASH, 0600).st_size == 0);
+        assert(check_mode(CRASH ".1", 0600).st_size == offset + (off_t)strlen(expected));
+        f = fopen(CRASH ".1", "r");
+        assert(f && fseeko(f, offset, SEEK_SET) == 0);
+    } else {
+        f = fopen(CRASH, "r");
+        assert(f);
+    }
     while (fgets(line, sizeof line, f) && strcmp(line, expected))
         continue;
     assert(!feof(f) && !ferror(f));
@@ -378,6 +466,7 @@ int main(void)
     test_sandbox();
     test_lock_contention();
     test_rotation();
+    test_rotation_failure();
     test_crash(SIGABRT, "SIGABRT");
     test_crash(SIGSEGV, "SIGSEGV");
     test_crash(SIGBUS, "SIGBUS");
