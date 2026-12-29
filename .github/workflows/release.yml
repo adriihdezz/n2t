@@ -259,21 +259,22 @@ jobs:
               exit 0
             fi
           }
-          publish() {
-            require_main
-            gh "$@"
-          }
-          uploaded() {
-            jq -e --arg name "${1##*/}" --arg hash "sha256:$2" \
-              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $hash)' <<< "$current" >/dev/null
-          }
-          archive_uploaded() {
-            digest=${1%.tar.gz}
-            uploaded "$1" "${digest##*-}"
-          }
           require_main
-          notes="Built from $GITHUB_SHA on main."
-          files=(n2t-source.zip n2t-source.zip.sha256 n2t.sha256 n2t)
+          orphans=$(gh api --paginate "$repo/releases?per_page=100" --jq \
+            '.[] | select(.draft == true and .tag_name == "nightly") | .id')
+          for id in $orphans; do
+            [[ $id =~ ^[1-9][0-9]*$ ]]
+            gh api --method DELETE "$repo/releases/$id"
+          done
+          old_id=
+          status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$repo/releases/tags/nightly")
+          if [[ $status != 404 ]]; then
+            test "$status" = 200
+            old_id=$(jq -er 'select(.tag_name == "nightly" and .draft == false) | .id' "$RUNNER_TEMP/nightly.json")
+            [[ $old_id =~ ^[1-9][0-9]*$ ]]
+          fi
+
           stage="$RUNNER_TEMP/nightly"
           mkdir "$stage"
           for file in "$N2T_BINARY_DIR"/n2t-{,runtime-}linux-{x86_64,aarch64}-{gnu,musl}.tar.gz; do
@@ -281,62 +282,71 @@ jobs:
             name=${file##*/}
             ln "$file" "$stage/${name%.tar.gz}-${digest%% *}.tar.gz"
           done
-          status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$repo/releases/tags/nightly")
-          if [[ $status == 404 ]]; then
-            refs=$(gh api "$repo/git/matching-refs/tags/nightly")
-            jq -e 'type == "array" and all(.[]; .ref != "refs/tags/nightly")' <<< "$refs"
-            publish release create nightly --target "$GITHUB_SHA" --title Nightly \
-              --notes "$notes" --latest "$stage"/*.tar.gz "${files[@]}"
-          else
-            test "$status" = 200
-            current=$(jq -ec 'select(.tag_name == "nightly" and (.assets | type == "array"))' "$RUNNER_TEMP/nightly.json")
-            # Keep the published launcher's pair per target and any staged retries.
-            previous="$RUNNER_TEMP/previous"
-            if jq -e 'any(.assets[]; .name == "n2t" and .state == "uploaded")' <<< "$current" >/dev/null; then
-              gh release download nightly --pattern n2t --output "$previous"
-              hash=$(jq -er '.assets[] | select(.name == "n2t") | .digest' <<< "$current")
-              [[ $hash =~ ^sha256:[0-9a-f]{64}$ ]]
-              echo "${hash#sha256:}  $previous" | sha256sum -c
+          files=("$stage"/*.tar.gz n2t-source.zip n2t-source.zip.sha256 n2t.sha256 n2t)
+          timestamp=$(date -u '+%Y-%m-%d %H:%M:%S')
+          notes="Built from $GITHUB_SHA on main ($timestamp UTC)."
+          metadata=(-f tag_name=nightly -f target_commitish="$GITHUB_SHA" -f name=Nightly -f body="$notes" -F prerelease=false)
+          draft=$(gh api --method POST "$repo/releases" "${metadata[@]}" -F draft=true)
+          draft_id=$(jq -er 'select(.tag_name == "nightly" and .draft == true) | .id' <<< "$draft")
+          [[ $draft_id =~ ^[1-9][0-9]*$ && $draft_id != "$old_id" ]]
+          cleanup_draft() {
+            # A lost PATCH response could mean the release is already live.
+            if [[ $publishing == false || $(gh api "$repo/releases/$draft_id" --jq .draft) == true ]]; then
+              gh api --method DELETE "$repo/releases/$draft_id"
             fi
-            while read -r name; do
-              [[ $name =~ ^n2t-(runtime-)?linux-(x86_64|aarch64)-(gnu|musl)-([0-9a-f]{64})\.tar\.gz$ ]] || continue
-              [[ -f $stage/$name ]] && continue
-              [[ -f $previous ]] || continue
-              LC_ALL=C grep -aFq "${BASH_REMATCH[4]}" "$previous" && continue
-              test "$?" = 1
-              publish release delete-asset nightly "$name" --yes
-            done < <(jq -r '.assets[].name' <<< "$current")
-            for file in "$stage"/*.tar.gz; do
-              archive_uploaded "$file" && continue
-              test "$?" = 1
-              publish release upload nightly --clobber "$file"
+          }
+          publishing=false
+          trap cleanup_draft EXIT
+          upload_url=$(jq -er '.upload_url | strings | rtrimstr("{?name,label}")' <<< "$draft")
+
+          asset_state() {
+            digest=$(sha256sum < "$1") || return 1
+            jq -er --arg name "${1##*/}" --arg hash "sha256:${digest%% *}" '
+              [.assets[] | select(.name == $name)] |
+              if length == 0 then "missing"
+              elif length == 1 and .[0].state == "uploaded" and .[0].digest == $hash then "verified"
+              elif length == 1 and .[0].state == "starter" and .[0].size == 0 and
+                   (.[0].id | type == "number" and (tostring | test("^[1-9][0-9]*$")))
+              then .[0].id
+              else error("conflicting release asset: " + $name) end
+            ' <<< "$draft"
+          }
+          for file in "${files[@]}"; do
+            for attempt in 1 2 3; do
+              if curl --fail-with-body --silent --show-error --output /dev/null \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+                --request POST --upload-file "$file" "${upload_url}?name=${file##*/}"; then
+                break
+              fi
+              draft=$(gh api "$repo/releases/$draft_id")
+              state=$(asset_state "$file")
+              if [[ $state == verified ]]; then break; fi
+              if (( attempt == 3 )); then exit 1; fi
+              if [[ $state != missing ]]; then
+                gh api --method DELETE "$repo/releases/assets/$state"
+              fi
+              sleep "$attempt"
             done
-          fi
-          current=$(gh api "$repo/releases/tags/nightly")
-          for file in "$stage"/*.tar.gz; do
-            archive_uploaded "$file"
           done
-          # Once promotion starts, finish both pairs even if another push arrives.
+          draft=$(gh api "$repo/releases/$draft_id")
+          jq -e --argjson count "${#files[@]}" '.draft == true and (.assets | length) == $count' <<< "$draft" >/dev/null
+          for file in "${files[@]}"; do
+            state=$(asset_state "$file")
+            test "$state" = verified
+          done
+
           require_main
-          for attempt in 1 2 3; do
-            missing=()
-            for file in "${files[@]}"; do
-              digest=$(sha256sum < "$file")
-              uploaded "$file" "${digest%% *}" && continue
-              test "$?" = 1
-              missing+=("$file")
-            done
-            if (( ${#missing[@]} == 0 )); then break; fi
-            if (( attempt == 3 )); then
-              echo "Nightly verification failed for ${missing[*]}" >&2
-              exit 1
-            fi
-            gh release upload nightly --clobber "${missing[@]}" || echo "Rechecking nightly after upload failure"
-            current=$(gh api "$repo/releases/tags/nightly")
-          done
-          gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true
-          gh release edit nightly --notes "$notes" --prerelease=false --latest
+          if [[ -n $old_id ]]; then
+            gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true
+            gh api --method DELETE "$repo/releases/$old_id"
+          else
+            refs=$(gh api "$repo/git/matching-refs/tags/nightly")
+            jq -e 'type == "array" and all(.[]; .ref != "refs/tags/nightly")' <<< "$refs" >/dev/null
+          fi
+          publishing=true
+          release=$(gh api --method PATCH "$repo/releases/$draft_id" "${metadata[@]}" -F draft=false -f make_latest=true)
+          jq -er --argjson id "$draft_id" 'select(.id == $id and .draft == false) | .published_at' <<< "$release"
+          trap - EXIT
           require_main
           echo "current=true" >> "$GITHUB_OUTPUT"
 

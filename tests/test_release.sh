@@ -29,7 +29,6 @@ for file in "${archives[@]}"; do
 done
 [[ ${#expected[@]} == 8 ]]
 for file in "${published[@]}"; do echo "$file" > "$file"; done
-mkdir remote
 listing() {
     local f hash
     for f in "$@"; do
@@ -37,52 +36,126 @@ listing() {
         printf '%s\tsha256:%s\n' "${f##*/}" "${hash%% *}"
     done | jq -Rn '[inputs | split("\t") | {name:.[0], state:"uploaded", digest:.[1]}]'
 }
-nightly() {
-    listing remote/* | jq '{tag_name:"nightly", assets:.}'
-}
+api=repos/$GITHUB_REPOSITORY
+live='{"id":15,"tag_name":"nightly","draft":false,"published_at":"2026-01-01T00:00:00Z"}'
 curl() {
-    if [[ -f stable ]]; then
-        nightly > "$RUNNER_TEMP/nightly.json"
-        echo 200
-    else
-        echo 404
+    local file=${@: -2:1} url=${!#}
+    if [[ $url == "$GITHUB_API_URL/$api/releases/tags/nightly" ]]; then
+        echo lookup >> "$log"
+        if [[ $scenario == fresh || $scenario == stray ]]; then
+            echo 404
+        else
+            echo "$live" > "$RUNNER_TEMP/nightly.json"
+            echo 200
+        fi
+        return
     fi
+    [[ $* == *"Content-Type: application/octet-stream"*"--request POST --upload-file $file $url" &&
+       $url == "https://uploads.github.com/$api/releases/20/assets?name=${file##*/}" &&
+       -d $remote && ! -e $remote/${file##*/} ]] || exit 1
+    if [[ $scenario == swap && $file == n2t ]] && ! grep -Fxq retry "$log"; then
+        echo retry >> "$log"
+        return 22
+    fi
+    cp "$file" "$remote/"
 }
 gh() {
     case "$*" in
-        *git/ref/heads/main*) if [[ -f created && ! -f stable ]]; then echo "$prior"; else echo "$GITHUB_SHA"; fi ;;
-        *git/matching-refs*) echo '[]' ;;
-        "release create nightly "*)
-            printf '%s\n' "$@" > created
-            for f in "${expected[@]}"; do
-                grep -Fxq "$work/nightly/$f" created
-                cp "nightly/$f" remote/
-            done ;;
-        "release download nightly --pattern n2t --output "*) cp remote/n2t "${!#}" ;;
-        "release delete-asset nightly "*)
-            [[ $4 == "$stale" ]] || exit 1
-            rm "remote/$4" ;;
-        "release upload nightly --clobber "*)
-            shift 4
-            for f in "$@"; do
-                if [[ $f != *.tar.gz ]]; then
-                    [[ -f verified ]] || exit 1
-                    echo "$f" >> promoted
-                fi
-                cp "$f" remote/
-            done ;;
-        *releases/tags/nightly)
-            if [[ -f stable ]]; then
-                for i in "${!archives[@]}"; do cmp "${archives[i]}" "remote/${expected[i]}" || exit 1; done
-                touch verified
-            fi
-            if [[ -f corrupt ]]; then
-                nightly | jq --arg name "${expected[0]}" '(.assets[] | select(.name == $name)).digest = "wrong"'
+        "api $api/git/ref/heads/main --jq .object.sha")
+            echo main >> "$log"
+            if { [[ $scenario == stale ]] && grep -Fxq verify "$log"; } ||
+               { [[ $scenario == advanced ]] && grep -Fxq publish "$log"; }; then
+                echo "$prior"
             else
-                nightly
+                echo "$GITHUB_SHA"
             fi ;;
-        "api --method PATCH "*git/refs/tags/nightly*) touch patched ;;
-        "release edit nightly "*) test -f patched ;;
+        "api --paginate $api/releases?per_page=100 --jq "*)
+            echo list >> "$log"
+            if [[ $scenario == swap ]]; then
+                jq -r "${!#}" <<< "[$live,{\"id\":16,\"tag_name\":\"nightly\",\"draft\":true},
+                    {\"id\":17,\"tag_name\":\"v2\",\"draft\":true}]"
+            else
+                echo '[]' | jq -r "${!#}"
+            fi ;;
+        "api --method DELETE $api/releases/16") echo orphan >> "$log" ;;
+        "api $api/git/matching-refs/tags/nightly")
+            echo refs >> "$log"
+            if [[ $scenario == stray ]]; then echo '[{"ref":"refs/tags/nightly"}]'; else echo '[]'; fi ;;
+        "api --method POST $api/releases $fields -F draft=true")
+            echo draft >> "$log"
+            mkdir "$remote"
+            echo '{"id":20,"tag_name":"nightly","draft":true,
+                "upload_url":"https://uploads.github.com/repos/fixture/repo/releases/20/assets{?name,label}"}' ;;
+        "api $api/releases/20")
+            if [[ $scenario == swap ]] && ! grep -Fxq cleared "$log"; then
+                echo '{"draft":true,"assets":[{"name":"n2t","id":73,"state":"starter","size":0}]}'
+                return
+            fi
+            echo verify >> "$log"
+            listing "$remote"/* | jq --arg scenario "$scenario" --arg archive "${expected[0]}" '
+                if $scenario == "corrupt" then (.[] | select(.name == $archive)).digest = "wrong"
+                elif $scenario == "bad-launcher" then (.[] | select(.name == "n2t")).digest = "wrong"
+                elif $scenario == "unfinished" then (.[] | select(.name == "n2t.sha256")).state = "starter"
+                else . end | {id:20, draft:true, assets:.}' ;;
+        "api --method DELETE $api/releases/assets/73") echo cleared >> "$log" ;;
+        "api --method PATCH $api/git/refs/tags/nightly -f sha=$GITHUB_SHA -F force=true") echo tag >> "$log" ;;
+        "api --method DELETE $api/releases/15") echo delete-old >> "$log" ;;
+        "api --method PATCH $api/releases/20 $fields -F draft=false -f make_latest=true")
+            echo publish >> "$log"
+            if [[ $scenario == lost ]]; then return 1; fi
+            echo '{"id":20,"tag_name":"nightly","draft":false,"published_at":"2026-01-02T12:00:15Z"}' ;;
+        "api $api/releases/20 --jq .draft") echo check-live >> "$log"; echo false ;;
+        "api --method DELETE $api/releases/20") echo cleanup >> "$log" ;;
+        *) echo "Unexpected gh $*" >&2; exit 1 ;;
+    esac
+}
+check_nightly() (
+    scenario=$1 result=$2
+    shift 2
+    RUNNER_TEMP=$work/$scenario
+    mkdir "$RUNNER_TEMP"
+    remote=$RUNNER_TEMP/assets log=$RUNNER_TEMP/events
+    GITHUB_OUTPUT=$RUNNER_TEMP/output
+    date() { [[ $1 == -u ]] && echo '2026-01-02 12:00:00'; }
+    fields="-f tag_name=nightly -f target_commitish=$GITHUB_SHA -f name=Nightly"
+    fields+=" -f body=Built from $GITHUB_SHA on main (2026-01-02 12:00:00 UTC). -F prerelease=false"
+    set +e
+    (set -e; source nightly.sh) > "$RUNNER_TEMP/stdout"
+    status=$?
+    set -e
+    diff -u <(printf '%s\n' "$@") "$log"
+    if [[ $result == failure ]]; then
+        [[ $status != 0 ]]
+    else
+        [[ $status == 0 ]]
+    fi
+    if [[ $result == current ]]; then
+        [[ $(<"$GITHUB_OUTPUT") == current=true ]]
+        grep -Fxq '2026-01-02T12:00:15Z' "$RUNNER_TEMP/stdout"
+    else
+        [[ ! -s $GITHUB_OUTPUT ]]
+    fi
+    if [[ -d $remote ]]; then
+        assets=("$remote"/*)
+        [[ ${#assets[@]} == 12 ]]
+        for i in "${!archives[@]}"; do cmp "${archives[i]}" "$remote/${expected[i]}"; done
+        for file in "${published[@]}"; do cmp "$file" "$remote/$file"; done
+    fi
+)
+check_nightly fresh current main list lookup draft verify main refs publish main
+check_nightly swap current main list orphan lookup draft retry cleared verify main tag delete-old publish main
+for scenario in corrupt bad-launcher unfinished; do
+    check_nightly "$scenario" failure main list lookup draft verify cleanup 2> rejected
+    grep -q 'conflicting release asset:' rejected
+done
+check_nightly stale skipped main list lookup draft verify main cleanup
+check_nightly advanced skipped main list lookup draft verify main tag delete-old publish main
+check_nightly stray failure main list lookup draft verify main refs cleanup
+check_nightly lost failure main list lookup draft verify main tag delete-old publish check-live
+
+echo '{".":"1.0.0"}' > .release-please-manifest.json
+gh() {
+    case "$*" in
         *releases/tags/v1.0.0)
             jq -n --arg date "$publication" '{id:42, tag_name:"v1.0.0", draft:false, published_at:$date, assets:[]}' ;;
         *actions/runs/7/jobs*)
@@ -91,39 +164,6 @@ gh() {
         *) exit 1 ;;
     esac
 }
-(source nightly.sh)
-for file in "${published[@]}"; do grep -Fxq "$file" created; done
-[[ ! -s $GITHUB_OUTPUT ]]
-
-# Keep the previous launcher usable until the staged archives verify.
-touch stable
-mv nightly initial
-old_hash=$(printf 'b%.0s' {1..64})
-referenced=n2t-linux-x86_64-gnu-$old_hash.tar.gz
-stale=n2t-runtime-linux-aarch64-musl-$(printf 'c%.0s' {1..64}).tar.gz
-echo "$old_hash" > remote/n2t
-touch "remote/$referenced" "remote/$stale"
-for f in "${expected[@]:1}"; do rm "remote/$f"; done
-touch corrupt
-set +e
-(set -e; source nightly.sh)
-status=$?
-set -e
-[[ $status != 0 && -f verified && ! -e promoted && ! -e patched ]]
-mv nightly interrupted
-rm verified corrupt
-touch "remote/$stale"
-rm "remote/${expected[1]}"
-(source nightly.sh)
-[[ -f remote/$referenced && ! -e remote/$stale && -f patched ]]
-for file in "${published[@]}"; do
-    grep -Fxq "$file" promoted
-    cmp "$file" "remote/$file"
-done
-grep -Fxq 'current=true' "$GITHUB_OUTPUT"
-: > "$GITHUB_OUTPUT"
-
-echo '{".":"1.0.0"}' > .release-please-manifest.json
 git() {
     case "$*" in
         *ls-remote*) printf '%s\trefs/tags/v1.0.0\n' "$prior" ;;
