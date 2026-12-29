@@ -2,6 +2,7 @@
 #include "n2t_commands.h"
 #include "n2t_keys.h"
 #include "n2t_draw.h"
+#include "n2t_tmp_internal.h"
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -13,16 +14,25 @@
 
 static n2t_commands *registry;
 static n2t_command_focus focus;
+static char root[PATH_MAX];
 static FILE *logfile;
 static uint64_t serial, now;
 static n2t_command_help rows[256];
 
+static void join_path(char path[PATH_MAX], const char *dir, const char *name)
+{
+    int n = snprintf(path, PATH_MAX, "%s/%s", dir, name);
+    assert(n > 0 && n < PATH_MAX);
+}
+
 static void setup(void)
 {
     n2t_commands_free(registry);
-    if (logfile) fclose(logfile);
-    logfile = tmpfile();
-    assert(logfile);
+    if (logfile) assert(!fclose(logfile));
+    char path[PATH_MAX];
+    join_path(path, root, "diagnostics");
+    logfile = fopen(path, "w+");
+    assert(logfile && !unlink(path));
     registry = n2t_commands_new("studio", logfile);
     assert(registry);
     focus = (n2t_command_focus){.app = "term", .session_id = 12, .launch_id = 71, .epoch = 1};
@@ -919,28 +929,29 @@ static void write_lua(const char *path, const char *source)
 
 static void config_modules(void)
 {
-    char dir[] = "/tmp/n2t-commands-XXXXXX", path[128], keys[128], nested[128], init[128], other[128];
-    assert(mkdtemp(dir));
-    snprintf(path, sizeof path, "%s/cli.lua", dir);
-    snprintf(keys, sizeof keys, "%s/keys.lua", dir);
-    snprintf(nested, sizeof nested, "%s/bindings", dir);
-    snprintf(init, sizeof init, "%s/bindings/init.lua", dir);
-    snprintf(other, sizeof other, "%s/bindings/keys.lua", dir);
+    char path[PATH_MAX], keys[PATH_MAX], nested[PATH_MAX], init[PATH_MAX], other[PATH_MAX];
+    join_path(path, root, "cli.lua");
+    join_path(keys, root, "keys.lua");
+    join_path(nested, root, "bindings");
+    join_path(init, nested, "init.lua");
+    join_path(other, nested, "keys.lua");
     assert(!mkdir(nested, 0700));
     write_lua(path, "return require('keys')");
     write_lua(keys, "return {leader='C-b', mappings=require('bindings')}");
     write_lua(init, "return {['desktop.help']='F1'}");
     write_lua(other, "error('loaded keys from LUA_PATH')");
 
-    char command[1024], output[128] = {0};
-    snprintf(command, sizeof command,
-             "LUA_PATH='%s/bindings/?.lua' \"" COMMANDS_BIN "\" --config '%s' --route <<'EOF'\n"
-             "key b 1 1 0\nkey b 1 0 0\nkey F1 0 1 0\nEOF", dir, path);
-    FILE *child = popen(command, "r");
+    char output[128] = {0};
+    assert(!setenv("N2T_TEST_ROOT", root, 1));
+    FILE *child = popen(
+        "LUA_PATH=\"$N2T_TEST_ROOT/bindings/?.lua\" \"" COMMANDS_BIN "\" "
+        "--config \"$N2T_TEST_ROOT/cli.lua\" --route <<'EOF'\n"
+        "key b 1 1 0\nkey b 1 0 0\nkey F1 0 1 0\nEOF", "r");
     assert(child && fread(output, 1, sizeof output, child) < sizeof output && !pclose(child));
+    assert(!unsetenv("N2T_TEST_ROOT"));
     assert(!strcmp(output, "consume\nconsume\ninvoke desktop.help\n"));
     assert(!unlink(other) && !unlink(init) && !rmdir(nested));
-    assert(!unlink(keys) && !unlink(path) && !rmdir(dir));
+    assert(!unlink(keys) && !unlink(path));
 }
 
 static void routing(void)
@@ -994,6 +1005,9 @@ static void malformed_routes(void)
 
 int main(void)
 {
+    char prefix_tmp[PATH_MAX];
+    join_path(root, n2t_tmp_dir(prefix_tmp), "n2t-commands-XXXXXX");
+    assert(mkdtemp(root));
     chords();
     inventory();
     config();
@@ -1008,6 +1022,7 @@ int main(void)
     routing();
     malformed_routes();
     n2t_commands_free(registry);
-    fclose(logfile);
+    assert(!fclose(logfile));
+    assert(!rmdir(root));
     puts("command tests passed");
 }

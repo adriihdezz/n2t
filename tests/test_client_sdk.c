@@ -5,6 +5,7 @@
 #include "n2t_server.h"
 #include "n2t_ws.h"
 #include "n2t_fd_internal.h"
+#include "n2t_tmp_internal.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1719,17 +1720,19 @@ static void test_shm_replay(void)
 static const char *test_tmpdir(void)
 {
 #ifdef __ANDROID__
-    const char *tmp = getenv("TMPDIR");
-    if (tmp && *tmp) return tmp;
-#endif
+    static char prefix_tmp[PATH_MAX];
+    return n2t_tmp_dir(prefix_tmp);
+#else
     return "/tmp";
+#endif
 }
 
 static void test_unix(void)
 {
-    char dir[128], path[160], uri[192];
+    char dir[128], path[N2T_SOCKET_PATH_CAP], uri[192];
     int n = snprintf(dir, sizeof dir, "%s/n2t-sdk-XXXXXX", test_tmpdir());
     CHECK(n > 0 && (size_t)n < sizeof dir);
+    CHECK((size_t)n + sizeof "/socket" <= sizeof path);
     CHECK(mkdtemp(dir));
     n = snprintf(path, sizeof path, "%s/socket", dir);
     CHECK(n > 0 && (size_t)n < sizeof path);

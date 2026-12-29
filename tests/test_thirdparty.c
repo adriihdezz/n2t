@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "n2t_tmp_internal.h"
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,8 +52,8 @@ test_flags(void)
 static void
 test_config(void)
 {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !*tmp) tmp = "/tmp";
+        char prefix_tmp[PATH_MAX];
+        const char *tmp = n2t_tmp_dir(prefix_tmp);
         char *path;
         CHECK(asprintf(&path, "%s/n2t-conf-XXXXXX", tmp) >= 0);
         int fd = mkstemp(path);
