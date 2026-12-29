@@ -45,7 +45,7 @@ export HYPRLAND_INSTANCE_SIGNATURE
 ready() { hyprctl -j monitors | jq -e '.[0].focused and .[0].scale == 1' >/dev/null; }
 wait_for ready
 WAYLAND_DEBUG=client /app/n2t term --name work >trace 2>&1 &
-focused() { hyprctl -j activewindow | jq -e --arg title "$1" '.class=="n2t-gui" and .title==$title' >/dev/null; }
+focused() { hyprctl -j activewindow | jq -e --arg title "$1" '.class=="n2t" and .initialClass=="n2t" and .title==$title' >/dev/null; }
 wait_for focused 'n2t  1 work ◆'
 read -r x y < <(hyprctl -j activewindow | jq -r '.at | @tsv')
 magick -size 15x37 xc:"#ea6962" xc:"#a9b665" +append expected.png

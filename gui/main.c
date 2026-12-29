@@ -1653,6 +1653,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas");
 #else
     a->close_fd = -1;
+    SDL_SetHintWithPriority(SDL_HINT_APP_ID, "n2t", SDL_HINT_OVERRIDE);
     if (argc == 2 && !strcmp(argv[1], "--probe-dmabuf")) {
 #ifdef N2T_GUI_GPU_LINK
         if (SDL_Init(SDL_INIT_VIDEO)) {

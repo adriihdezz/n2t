@@ -389,6 +389,7 @@ int main(int argc, char **argv)
 #else
     if (setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0})) return fatal("cannot disable core dumps");
 #endif
+    SDL_SetHintWithPriority(SDL_HINT_APP_ID, "n2t", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_EVENT_LOGGING, "0", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_IME_IMPLEMENTED_UI, "composition,candidates", SDL_HINT_OVERRIDE);
     const char *path = NULL;

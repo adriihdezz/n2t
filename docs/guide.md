@@ -24,6 +24,14 @@ After `n2t: OK`, the launcher prepares the app and opens the desktop picker.
 
 Examples below use `n2t` for a CLI on your PATH. Use `./n2t` in the download directory or `build/n2t` from a checkout.
 
+### Install a desktop entry
+
+To add n2t to your Linux application menu, run `./n2t install desktop` from the directory containing the downloaded launcher. The entry keeps the absolute path you used, including any symlink. Run the command again if that path changes. You can point the same symlink at a new version without reinstalling the entry.
+
+For a source build, run `build/n2t install desktop` from the checkout. The CLI records the build directory at compile time and uses it to find standard plugins. Keep the build in place. If you move the checkout, rebuild there before reinstalling the entry. To install a copy elsewhere, see [Private installations](#private-installations).
+
+The command creates or replaces `applications/n2t.desktop` and `icons/hicolor/scalable/apps/n2t.svg` under your user data directory and prints both paths. It uses `$XDG_DATA_HOME` if it is absolute and `$HOME/.local/share` otherwise.
+
 ### Linux builds
 
 When the release includes a compatible pair of archives, the launcher needs ordinary shell tools, `sha256sum`, `tar`, `gzip` and `curl` for HTTPS downloads. Downloaded archives need no compiler, `unzip` or sudo. The launcher needs `unzip` to extract embedded app and runtime archives. Check the [release workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/release.yml) for the current app targets. The launcher checks both CPU and libc. A bundled Ghostty library alone does not imply a precompiled app.

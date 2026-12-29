@@ -14,6 +14,7 @@ inputs=(
     plugins/keymap.h plugins/picker/picker_ui.inc
     protocol/tests/*.{c,lua,zig,sh} docs/rfc/{LICENSE,*.typ}
     contrib/{foot,nvim-yank,tmux}.lua
+    site/assets/favicon.svg
     video/{main.c,README.md}
     {gui,gui/wasm,libn2t,server}/*.{c,h}
     plugins/{board,commands,files,image,imgui,nvim,pdf,picker,tabs,term,tui,web,wl}/*.[ch]
@@ -283,6 +284,7 @@ if [ "$target" = term ]; then
 fi
 install_help() {
     echo 'usage: n2t install NAME
+Use n2t install desktop to add n2t to your application menu.
 Install, reinstall or update a local plugin.
 List available names with n2t plugins --installable.
 To run an app named install, use n2t -- install [ARGS...].'
@@ -294,7 +296,10 @@ install_error() {
     exit 2
 }
 
-if [ "${1:-}" = install ]; then
+if [ "$#" = 2 ] && [ "$1" = install ] && [ "$2" = desktop ]; then
+    # Keep the desktop entry pointing at the launcher across cache changes.
+    set -- _install_desktop "$0"
+elif [ "${1:-}" = install ]; then
     [ "$#" -gt 1 ] || install_error "missing install name"
     [ "$#" = 2 ] || install_error "expected exactly one install name"
     requested=$2

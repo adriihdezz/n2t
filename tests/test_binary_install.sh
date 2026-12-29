@@ -235,10 +235,10 @@ for tag in "" v2 v3; do
     N2T_BINARY_DIR="$assets" N2T_BINARY_TAG="$tag" tools/dist.sh package "$root/pkg"
     app_sha=$(sha256sum < "$assets/$app" | cut -d' ' -f1)
     if [[ $version == nightly ]]; then
-        for file in LICENSE LICENSE.LGPL LICENSING.md; do
+        for file in LICENSE LICENSE.LGPL LICENSING.md site/assets/favicon.svg; do
             unzip -p "$root/pkg/n2t-source.zip" "n2t-source/$file" | cmp - "$file"
         done
-        echo 'PASS source package license texts and scope'
+        echo 'PASS source package license texts, scope and desktop icon'
         # A partial next upload must leave the published launcher usable on a cold cache.
         cp "$assets/$app" "$assets/${app%.tar.gz}-$app_sha.tar.gz"
         cp "$assets/$runtime" "$assets/${runtime%.tar.gz}-$runtime_sha.tar.gz"
@@ -249,6 +249,7 @@ for tag in "" v2 v3; do
         echo "$url/$version/$app" >> "$root/expected"
     fi
     [[ $("${host[@]}" "$launcher" "two words") == "$version n2t 1 two words" ]]
+    [[ $("${host[@]}" "$launcher" install desktop) == "$version n2t 2 _install_desktop $launcher" ]]
     [[ "$cache/$app_sha-$runtime_sha/runtime" -ef "$cache/$runtime_sha" ]]
     [[ $("${host[@]}" OFFLINE=1 "$launcher" --headless --connect demo) == "$version n2t 3 --connect demo term" ]]
     [[ $("${host[@]}" "$launcher" --headless --connect=ssh://dev --session phone) == "$version n2t 5 --connect ssh://dev term --session phone" ]]

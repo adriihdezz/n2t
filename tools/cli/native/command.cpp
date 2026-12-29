@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "n2t_desktop_icon.h"
 #include "n2t_management.h"
 #include <climits>
 #include "../../../gui/n2t_gui_defaults.h"
@@ -662,6 +663,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   plugins [--viewers]             Show plugin selection and diagnostics
   plugins --installable           List optional installs (release launcher)
   plugins --installed             List installed extras (release launcher)
+  install desktop                 Add n2t to your application menu
   install NAME                    Install, reinstall or update locally (release launcher)
   list [--json]                   List sessions
   capture ID_OR_NAME [--lines N] [--scrollback] [--json]  Read terminal text
@@ -848,7 +850,7 @@ struct StagedConfig {
     Fd fd;
 
     explicit StagedConfig(const string &path)
-        : tmp((fs::path(path).parent_path() / ".cli.lua.XXXXXX").string()),
+        : tmp((fs::path(path).parent_path() / ".n2t.XXXXXX").string()),
           fd(check(mkstemp(tmp.data()), "cannot write " + path)) {}
 
     ~StagedConfig()
@@ -899,6 +901,42 @@ struct StagedConfig {
         throw std::system_error(error, std::generic_category(), "cannot exchange " + path);
     }
 };
+
+static void install_desktop(const string &launcher)
+{
+    fs::path data = env("XDG_DATA_HOME");
+    if (!data.is_absolute())
+        data = fs::path(env("HOME")) / ".local/share";
+    if (!data.is_absolute())
+        throw runtime_error("HOME or XDG_DATA_HOME must be absolute");
+    if (!printable(launcher) || launcher.find('=') != string::npos)
+        throw runtime_error("unsupported desktop executable path");
+
+    // GLib checks the executable before expanding %% field codes.
+    string exec = launcher.find('%') == string::npos ? "\"" : "env \"";
+    // Exec is unescaped twice, first as a desktop string, then as a quoted argument.
+    for (char c : launcher) {
+        if (c == '%')
+            exec += '%';
+        else if (c == '\\')
+            exec += R"(\\\)";
+        else if (c == '"' || c == '$' || c == '`')
+            exec += R"(\\)";
+        exec += c;
+    }
+    auto install = [&](const fs::path &path, const string &contents) {
+        fs::create_directories(path.parent_path());
+        StagedConfig file(path);
+        file.store(contents, 0644);
+        fs::rename(file.tmp, path);
+        file.tmp.clear();
+        std::cout << path.string() << '\n';
+    };
+    install(data / "icons/hicolor/scalable/apps/n2t.svg", desktop_icon);
+    install(data / "applications/n2t.desktop",
+            "[Desktop Entry]\nType=Application\nName=n2t\nExec=" + exec +
+            "\"\nIcon=n2t\nTerminal=false\nStartupWMClass=n2t\nCategories=System;TerminalEmulator;\n");
+}
 
 static Fd lock_config_directory(const string &path)
 {
@@ -1003,6 +1041,10 @@ void update_config(const string &path, void (*before_exchange)(const string &) =
 
 int command(Args argv)
 try {
+    if (argv == Args{"install", "desktop"} || (argv.size() == 2 && argv[0] == "_install_desktop")) {
+        install_desktop(argv[0] == "install" ? binary : fs::absolute(argv[1]));
+        return 0;
+    }
     if (argv.size() == 2 && argv[0] == "_picker_list") {
         const auto &host = argv[1];
         if (!valid_host(host))

@@ -14,7 +14,12 @@ $(CLI_OBJ)/%.o: $(CLI_SRC)/%.cpp $(CLI_SRC)/cli.mk $(CONFIG) | check-jsoncpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(INCLUDES) $(CLI_CFLAGS) $(N2T_LIB_CFLAGS) $(WARNINGS) $(CFLAGS) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
-$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -I$(CLI_OBJ)
+$(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o $(CLI_OBJ)/command.o: private CLI_CFLAGS += -I$(CLI_OBJ)
+$(CLI_OBJ)/command.o: $(CLI_OBJ)/n2t_desktop_icon.h
+$(CLI_OBJ)/n2t_desktop_icon.h: site/assets/favicon.svg $(CLI_SRC)/cli.mk
+	@mkdir -p $(@D)
+	@(printf 'constexpr char desktop_icon[] = R"svg(' && cat $< && printf ')svg";\n') > $@.tmp && mv $@.tmp $@
+
 $(CLI_OBJ)/catalog.o: private CLI_CFLAGS += -I$(CLI_OBJ) -I$(GHOSTTY)/include -Ithirdparty/ghostty/include
 $(CLI_OBJ)/main.o $(CLI_OBJ)/test_cli.o $(CLI_OBJ)/catalog.o: $(CLI_OBJ)/version.h
 $(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
