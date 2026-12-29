@@ -8,10 +8,12 @@ n2t keeps terminals, browsers and Linux GUI apps together in one native workspac
 
 ## Quick start
 
-On a Linux desktop, run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker.
+Run this in an empty directory to open the [nightly](https://github.com/hugoocoto/n2t/releases/tag/nightly) app and session picker. Linux downloads prebuilt binaries; macOS and BSD build from the embedded source.
 
 ```sh
-curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t && chmod +x n2t && ./n2t
+curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t
+chmod +x n2t
+./n2t
 ```
 
 To verify the launcher before running it, follow the [checksum instructions](docs/guide.md#quick-start). The launcher checks the app and runtime automatically and falls back to a [source build](docs/guide.md#building-from-source) if needed.

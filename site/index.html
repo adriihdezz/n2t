@@ -165,19 +165,17 @@
     <section class="block" id="install" data-bg="3">
       <div class="wrap">
         <div class="eyebrow">Get started</div>
-        <h2 class="sec-title">Try n2t in one command</h2>
-        <p class="sec-sub">Run this in an empty directory on your Linux desktop to open the nightly app and session picker.</p>
+        <h2 class="sec-title">Try n2t</h2>
+        <p class="sec-sub">Run this in an empty directory to open the nightly app and session picker. Linux downloads prebuilt binaries; macOS and BSD build from the embedded source.</p>
         <p class="install-links"><a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#quick-start">Verify &amp; Install Guide</a> · <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#building-from-source">Building from source</a></p>
         <div class="code-wrap">
           <div class="code-head">
-            <span>Linux · Pre-alpha</span>
+            <span>Linux, macOS &amp; BSD · Pre-alpha</span>
             <button type="button" id="copy-btn" aria-live="polite">Copy</button>
           </div>
-<pre class="code-block" id="clone-cmd">nightly=https://github.com/hugoocoto/n2t/releases/download/nightly
-curl -fLO "$nightly/n2t" &amp;&amp;
-  curl -fLO "$nightly/n2t.sha256" &amp;&amp;
-  sha256sum -c n2t.sha256 &amp;&amp;
-  chmod +x n2t &amp;&amp; ./n2t</pre>
+<pre class="code-block" id="clone-cmd">curl -fLO https://github.com/hugoocoto/n2t/releases/download/nightly/n2t
+chmod +x n2t
+./n2t</pre>
         </div>
         <p class="connect-intro">Replace <code>user@host</code> with your <a href="https://github.com/hugoocoto/n2t/blob/main/docs/guide.md#ssh-connections-and-recovery">SSH login</a>. Make sure SSH can find <code>n2t</code> on the host’s PATH and sign in without a prompt. In the download directory, use <code>./n2t</code> locally.</p>
         <div class="cards connect-grid">
