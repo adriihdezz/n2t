@@ -1,8 +1,5 @@
 # <img src="site/assets/logo.svg" alt="n2t" width="150">
 
-[![Production LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-prod.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
-[![Total LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-total.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
-
 **Pick up where you left off.**
 
 n2t keeps terminals, browsers and Linux GUI apps together in one native workspace. Start a build on your desktop, detach, then reconnect over SSH from your laptop or check the same shell from your phone with `n2t-tui`.
@@ -86,3 +83,8 @@ To look up other session names, run `n2t --host user@host list`.
 ---
 
 Copyright (C) 2026 Hugo Coto Flórez. The core and official apps use [GPLv3](LICENSE). The plugin SDK uses [LGPL-3.0-only](LICENSE.LGPL). See [scope and static linking](LICENSING.md).
+
+[![Production LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-prod.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+[![Docs LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-docs.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+[![Tests LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-tests.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+[![Total LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-total.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)

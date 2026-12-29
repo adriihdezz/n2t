@@ -9,8 +9,8 @@ from subprocess import check_output
 from tempfile import TemporaryDirectory
 
 
-CATEGORIES = ("Production", "Tests", "Benchmarks", "Examples", "Generated", "Dependencies", "Support")
-EXTENSIONS = ".c .h .cpp .hpp .inc .lua .zig .in .sh .py .qml .html .css .mk .yml".split()
+CATEGORIES = ("Production", "Docs", "Tests", "Benchmarks", "Examples", "Generated", "Dependencies", "Support")
+EXTENSIONS = ".c .h .cpp .hpp .inc .lua .zig .in .sh .py .qml .html .css .mk .yml .md .typ".split()
 SCRIPTS = {
     "tools/n2t-gen",
     "examples/external-app/n2t-counter",
@@ -22,6 +22,10 @@ SCRIPTS = {
 def classify(p):
     if p.startswith("thirdparty/"):
         return "Dependencies", p.rsplit("/", 1)[0]
+    if p.endswith((".md", ".typ")) and not p.startswith(".github/"):
+        if p.startswith(("docs/paper/", "docs/rfc/")):
+            return "Docs", "/".join(p.split("/")[:2])
+        return "Docs", p.split("/")[0] if "/" in p else "root"
     if p.startswith("protocol/n2t_proto."):
         return "Generated", "protocol"
     if (p.startswith(("tests/", "protocol/tests/", "tools/bench/smoke-", "tools/cli/native/test_"))
@@ -97,6 +101,10 @@ def badge(path, label, loc, color):
 
 
 def main():
+    assert classify("tools/bench/README.md") == ("Docs", "tools")
+    assert classify("docs/paper/n2t-paper.typ") == ("Docs", "docs/paper")
+    assert classify(".github/PULL_REQUEST_TEMPLATE/bugfix.md")[0] == "Support"
+    assert classify("thirdparty/README.md")[0] == "Dependencies"
     for path in ("tools/record-demo.sh", "tools/package-binaries.sh", "tools/ghostty-notices.py"):
         assert classify(path)[0] == "Support"
     parser = argparse.ArgumentParser(description=__doc__)
@@ -139,6 +147,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     (output / "loc.md").write_text("\n".join(report) + "\n", encoding="utf-8")
     badge(output / "loc-prod.json", "production LOC", sum(categories["Production"]), "blue")
+    badge(output / "loc-docs.json", "docs LOC", sum(categories["Docs"]), "blueviolet")
+    badge(output / "loc-tests.json", "tests LOC", sum(categories["Tests"]), "green")
     badge(output / "loc-total.json", "total LOC", total, "informational")
 
 
