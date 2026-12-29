@@ -60,7 +60,7 @@ static inline bool tabs_save(int fd, uint64_t desktop, const tabs_state *tabs)
     return pwrite(fd, &data, sizeof data, 0) == sizeof data;
 }
 
-static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
+static inline bool tabs_load_checkpoint(int fd, uint64_t desktop, tabs_state *tabs, bool *reattach)
 {
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
@@ -72,6 +72,8 @@ static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
         return true;
     if (n != sizeof data || data.count > TABS_MAX)
         return false;
+    if (reattach)
+        *reattach = data.desktop && data.desktop != desktop;
     tabs->count = 0;
     tabs->active = tabs->selected = data.active;
     for (size_t i = 0; i < data.count; i++) {
@@ -80,11 +82,19 @@ static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
             (m.group ? m.mode != 0
                      : m.mode != N2T_VIEW_MODE_WRITER && m.mode != N2T_VIEW_MODE_SPECTATOR))
             return false;
-        if (!m.group && data.desktop != desktop)
-            continue;
+        if (!m.group && data.desktop != desktop) {
+            if (!reattach || !*reattach || (tabs->readonly && m.mode != N2T_VIEW_MODE_SPECTATOR))
+                continue;
+            m = (tabs_member){.id = m.id, .mode = m.mode};
+        }
         tabs->rows[tabs->count++] = (tabs_row){.member = m};
     }
     return true;
+}
+
+static inline bool tabs_load(int fd, uint64_t desktop, tabs_state *tabs)
+{
+    return tabs_load_checkpoint(fd, desktop, tabs, NULL);
 }
 
 bool tabs_same(tabs_id a, tabs_id b);

@@ -1170,6 +1170,8 @@ struct Host {
             return;
         }
         disconnect(s, w, false);
+        // Replay the initial open only while the bootstrap lease is still pending.
+        w.restoring = w.picker_mode.empty() && w.checkpoint >= 0 && !w.bootstrap;
         n2t_grant g{};
         g.role = w.readonly ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
         g.raw = true;

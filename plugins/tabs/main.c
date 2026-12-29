@@ -24,7 +24,7 @@ static uint64_t frame;
 static n2t_draw_builder draw;
 static n2t_desktop_event desktop;
 static uint8_t event_data[65536];
-static bool refresh, repaint;
+static bool refresh, repaint, reattach;
 static n2t_management_reply reply;
 
 static void check(bool ok, const char *what)
@@ -123,14 +123,23 @@ static int wait_for(int sent, uint16_t expected)
     return 0;
 }
 
+/* Reconciliation normally focuses a neighbor. On reconnect wait for an explicit selection. */
+static void preserve_focus(tabs_id before)
+{
+    if (tabs.active.session && (!before.session || (reattach && !tabs_same(before, tabs.active))))
+        tabs.active = tabs.selected = (tabs_id){0};
+}
+
 static void snapshot(bool watch)
 {
+    tabs_id active = tabs.active;
     int rc = watch
                  ? n2t_client_session_watch(manager, &(n2t_session_watch){++request, 1})
                  : n2t_client_session_list_managed(manager, &(n2t_session_list_managed){++request});
     check(!wait_for(rc, N2T_OP_SESSION_SNAPSHOT) &&
               tabs_snapshot(&tabs, reply.session_snapshot.sessions),
           "cannot rebuild tabs");
+    preserve_focus(active);
     refresh = false;
     repaint = true;
 }
@@ -202,19 +211,22 @@ static int view(tabs_row *row, bool renew, uint16_t mode)
 
 static void renew_all(bool startup)
 {
+    tabs_id active = tabs.active;
     for (size_t i = tabs_window(&tabs); i-- > 0;) {
         tabs_row *row = &tabs.rows[i];
         if (!startup && !row->timed)
             continue;
-        int rc = view(row, true, row->member.mode);
+        int rc = view(row, !reattach, row->member.mode);
         if (rc) {
-            check(rc == N2T_MGMT_CODE_LEASE_GONE || rc == N2T_MGMT_CODE_STALE_LAUNCH ||
+            check((reattach && rc == N2T_MGMT_CODE_DENIED) ||
+                      rc == N2T_MGMT_CODE_LEASE_GONE || rc == N2T_MGMT_CODE_STALE_LAUNCH ||
                       rc == N2T_MGMT_CODE_NOT_FOUND,
                   "cannot renew tab");
             tabs_transfer(&tabs, i, TABS_LOOSE, 0);
             refresh = true;
         }
     }
+    preserve_focus(active);
 }
 
 static bool pin(tabs_row *r, uint16_t action)
@@ -645,19 +657,22 @@ int main(int argc, char **argv)
                            N2T_CAP_SESSION_MANAGE | N2T_CAP_SESSION_HISTORY | N2T_CAP_CATALOG |
                                N2T_CAP_SESSION_LAUNCH | N2T_CAP_PUBSUB);
     wait_for(0, N2T_OP_DESKTOP_EVENT);
-    check(tabs_load(STATE, desktop.desktop_id, &tabs), "invalid or non-private checkpoint");
+    const char *restore_env = getenv("N2T_TABS_RESTORING");
+    bool restoring = restore_env && !strcmp(restore_env, "1");
+    check(tabs_load_checkpoint(STATE, desktop.desktop_id, &tabs, restoring ? &reattach : NULL),
+          "invalid or non-private checkpoint");
     snapshot(true);
+    // A replacement output needs fresh views for the exact surviving launches.
     renew_all(true);
     ui = connect_peer(UI, N2T_CAP_DRAW_LIST, 0);
     check(!n2t_sandbox_no_fs(), "cannot sandbox tabs");
     create_strip();
     setvbuf(stdout, NULL, _IOLBF, 0);
     sync_desktop();
+    reattach = false;
     puts("ready");
     const char *exit_empty_env = getenv("N2T_TABS_EXIT_ON_EMPTY");
     bool exit_on_empty = exit_empty_env && !strcmp(exit_empty_env, "1");
-    const char *restore_env = getenv("N2T_TABS_RESTORING");
-    bool restoring = restore_env && !strcmp(restore_env, "1");
     bool had_tabs = tabs_window(&tabs) > 0 || restoring;
     if (exit_on_empty && had_tabs && !tabs_window(&tabs)) {
         puts("empty");

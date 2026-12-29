@@ -1092,6 +1092,8 @@ int gui(Args args)
             send_data(fd, "C");
             REQUIRE(packet_data(fd, 1).empty());
         };
+        uint64_t terminal_generation = 0;
+        string terminal_id;
         for (bool reconnected = false;; reconnected = true) {
             std::unique_ptr<n2t_client, decltype(&n2t_client_destroy)> client(
                 n2t_client_connect_uri(args[1].c_str(), nullptr), n2t_client_destroy);
@@ -1241,14 +1243,14 @@ int gui(Args args)
                 close_window();
                 return 0;
             }
+            auto active = [&] {
+                n2t_desktop_node app{};
+                REQUIRE(n2t_decode_desktop_node(&app, scene.nodes.data, scene.nodes.len) > 0);
+                REQUIRE(app.stream_id == app_stream);
+                return app.generation;
+            };
             if (env("TEST_FOLDERS") == "1") {
                 auto observer = desktop_observer();
-                auto active = [&] {
-                    n2t_desktop_node app{};
-                    REQUIRE(n2t_decode_desktop_node(&app, scene.nodes.data, scene.nodes.len) > 0);
-                    REQUIRE(app.stream_id == app_stream);
-                    return app.generation;
-                };
                 auto board = active();
                 REQUIRE(env("N2T_LIVE_CONFIG") == directory("manager") + "/live.env");
                 auto strip = [&] {
@@ -1426,7 +1428,17 @@ int gui(Args args)
                 REQUIRE(readable(fd, 4000));
                 REQUIRE(packet_data(fd, 4096) == name + "\n");
             };
-            if (env("TEST_TITLES") == "1") {
+            if (env("TEST_TITLES") == "1" && spectator) {
+                auto rows = desktop_observer().list();
+                REQUIRE(rows.size() == 2);
+                for (auto &row : rows)
+                    REQUIRE(row["viewers"].asUInt() == (row["program"] == "term" ? 1 : 2));
+                if (!reconnected)
+                    continue;
+                close_window();
+                return 0;
+            }
+            if (env("TEST_TITLES") == "1" && !reconnected) {
                 expect_title("first");
                 request("", "rename", obj({{"target", "first"}, {"name", "dev/a.b"}}));
                 expect_title("dev/a.b");
@@ -1440,6 +1452,21 @@ int gui(Args args)
                 auto &term = rows[0]["program"] == "term" ? rows[0] : rows[1];
                 REQUIRE(term["program"] == "term");
                 expect_title(str(term["name"]));
+                terminal_generation = active();
+                terminal_id = term["id"].asString();
+                continue;
+            }
+            if (terminal_generation) {
+                REQUIRE(active() == terminal_generation);
+                for (char ch : string("echo rejoined"))
+                    tap(ch == ' ' ? 44 : 4 + ch - 'a', 0, ch);
+                tap(40);
+                Process wait({env("TEST_BINARY"), "wait", terminal_id, "--contains", "\nrejoined",
+                              "--timeout", "4000"});
+                REQUIRE(wait.capture("", 6).empty());
+                Process reader({env("TEST_BINARY"), "attach", "dev/a.b", "--read-only"});
+                reader.vars["TEST_SPECTATOR"] = "1";
+                REQUIRE(wait_child(reader.spawn()) == 0);
                 tap(44, N2T_MODIFIER_CTRL);
                 tap(30);
                 expect_title("dev/a.b");

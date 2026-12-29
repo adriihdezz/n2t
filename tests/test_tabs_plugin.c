@@ -1052,15 +1052,15 @@ static void live(char *path, char *picker)
     uint64_t writer_caps = N2T_CAP_SESSION_VIEW | N2T_CAP_DRAW_LIST;
     int writerfd = -1;
     if (picker)
-        writerfd = admit(s, (n2t_grant){.view_id = 40, .caps = writer_caps,
+        writerfd = admit(s, (n2t_grant){.view_id = 50, .caps = writer_caps,
                                        .role = N2T_CLIENT_ROLE_VIEWER, .writer = true});
     int alt = admit(s, (n2t_grant){.view_id = 14,
                                    .desktop_view_id = 2,
                                    .role = N2T_CLIENT_ROLE_PLUGIN,
                                    .writer = true,
                                    .caps = N2T_CAP_DESKTOP_LAYOUT});
-    int manager[17], ui[17];
-    for (int i = 0; i < (picker ? 17 : 5); i++) {
+    int manager[20], ui[20];
+    for (int i = 0; i < (picker ? 20 : 5); i++) {
         g.history_id = i == 4 ? 1 : 0;
         g.role = N2T_CLIENT_ROLE_PLUGIN;
         g.view_id = 4 + i * 2 + (i >= 5);
@@ -1480,6 +1480,52 @@ static void live(char *path, char *picker)
                !original.members[0].group);
         cmd("close", true);
         finish(false);
+
+        /* A revoked token on the same desktop must not turn into a fresh attach. */
+        assert(!setenv("N2T_TABS_RESTORING", "1", 1));
+        assert(pwrite(state, &original, sizeof original, 0) == sizeof original);
+        start(path, manager[17], ui[17], state);
+        cmd("desktop.tab.1", false);
+        verify(a, "work", true, 0, 0);
+        finish(false);
+        assert(!unsetenv("N2T_TABS_RESTORING"));
+
+        /* A new window cannot inherit the other desktop's tabs. */
+        original.desktop++;
+        assert(pwrite(state, &original, sizeof original, 0) == sizeof original);
+        start(path, manager[18], ui[18], state);
+        cmd("desktop.tab.1", false);
+        verify(a, "work", true, 0, 0);
+        finish(false);
+
+        /* Reuse of the active session number leaves the surviving writer unfocused. */
+        tabs_id reader = launch("reader", 30);
+        stale = target;
+        stale.launch[0]++;
+        original.active = stale;
+        original.count = 3;
+        original.members[1] = (tabs_member){.id = stale, .mode = N2T_VIEW_MODE_WRITER};
+        original.members[2] = (tabs_member){.id = reader, .mode = N2T_VIEW_MODE_SPECTATOR};
+        assert(pwrite(state, &original, sizeof original, 0) == sizeof original);
+        assert(!setenv("N2T_TABS_RESTORING", "1", 1));
+        start(path, manager[19], ui[19], state);
+        cmd("desktop.persist", false);
+        verify(a, "work", true, 1, 1);
+        verify(target, "target", true, 0, 0);
+        verify(reader, "reader", true, 1, 0);
+        tabs_checkpoint saved;
+        assert(pread(state, &saved, sizeof saved, 0) == sizeof saved);
+        assert(!saved.active.session && !saved.members[0].group &&
+               tabs_same(saved.members[0].id, a) && tabs_same(saved.members[1].id, reader) &&
+               !saved.members[1].group && saved.members[2].group == TABS_LOOSE);
+        assert(memcmp(saved.members[0].lease, original.members[0].lease, 24));
+        cmd("desktop.tab.1", true);
+        assert(pread(state, &saved, sizeof saved, 0) == sizeof saved && tabs_same(saved.active, a));
+        cmd("close", true);
+        finish(false);
+        verify(a, "work", true, 0, 0);
+        verify(reader, "reader", true, 0, 0);
+        assert(!unsetenv("N2T_TABS_RESTORING"));
     }
     close(state);
     state = n2t_tmpfd("spectator");
