@@ -120,15 +120,29 @@ def main():
         categories[category].append(row["code"])
         components[category][component].append(row["code"])
         languages[row["language"]].append(row)
-    assert sum(map(sum, categories.values())) == total
+    handwritten = {k: v for k, v in categories.items() if k not in ("Generated", "Dependencies")}
+    handwritten_files = sum(map(len, handwritten.values()))
+    handwritten_total = sum(map(sum, handwritten.values()))
+    prod = sum(categories["Production"])
+    docs = sum(categories["Docs"])
+    tests = sum(categories["Tests"])
+    other = sum(sum(categories[k]) for k in ("Benchmarks", "Examples", "Support"))
+    generated = sum(categories["Generated"])
+    dependencies = sum(categories["Dependencies"])
+    assert prod + docs + tests + other == handwritten_total
+    assert handwritten_total + generated + dependencies == total
 
     date = datetime.now(timezone.utc).date()
     report = [
         "# Code size", "", f"Commit `{rev}` · Generated {date} UTC", "",
         "LOC counts physical lines of code excluding blanks and comments, following `docs/code-size.md`.",
+        "Badges count handwritten LOC in Production, Docs, Tests, Benchmarks, Examples, and Support.",
         "", "## By category", "",
-        *table("Source category", categories.items()),
-        f"| **Total** | **{len(rows):,}** | **{total:,}** |",
+        *table("Source category", handwritten.items()),
+        f"| **Handwritten total** | **{handwritten_files:,}** | **{handwritten_total:,}** |",
+        f"| Generated | {len(categories['Generated']):,} | {generated:,} |",
+        f"| Dependencies | {len(categories['Dependencies']):,} | {dependencies:,} |",
+        f"| **All tracked** | **{len(rows):,}** | **{total:,}** |",
         "", "## By component",
     ]
     for category, parts in components.items():
@@ -146,10 +160,11 @@ def main():
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "loc.md").write_text("\n".join(report) + "\n", encoding="utf-8")
-    badge(output / "loc-prod.json", "production LOC", sum(categories["Production"]), "blue")
-    badge(output / "loc-docs.json", "docs LOC", sum(categories["Docs"]), "blueviolet")
-    badge(output / "loc-tests.json", "tests LOC", sum(categories["Tests"]), "green")
-    badge(output / "loc-total.json", "total LOC", total, "informational")
+    badge(output / "loc-prod.json", "production LOC", prod, "blue")
+    badge(output / "loc-docs.json", "docs LOC", docs, "blueviolet")
+    badge(output / "loc-tests.json", "tests LOC", tests, "green")
+    badge(output / "loc-other.json", "other LOC", other, "orange")
+    badge(output / "loc-total.json", "total LOC", handwritten_total, "informational")
 
 
 if __name__ == "__main__":

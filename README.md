@@ -87,4 +87,5 @@ Copyright (C) 2026 Hugo Coto Flórez. The core and official apps use [GPLv3](LIC
 [![Production LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-prod.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
 [![Docs LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-docs.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
 [![Tests LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-tests.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
+[![Other LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-other.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)
 [![Total LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hugoocoto/n2t/loc-stats/loc-total.json)](https://github.com/hugoocoto/n2t/blob/loc-stats/loc.md)

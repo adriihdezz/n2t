@@ -36,8 +36,8 @@ jobs:
           git init -b loc-stats
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          cp "$RUNNER_TEMP/loc-report/"{loc.md,loc-prod.json,loc-docs.json,loc-tests.json,loc-total.json} .
-          git add loc.md loc-prod.json loc-docs.json loc-tests.json loc-total.json
+          cp "$RUNNER_TEMP/loc-report/"{loc.md,loc-prod.json,loc-docs.json,loc-tests.json,loc-other.json,loc-total.json} .
+          git add loc.md loc-prod.json loc-docs.json loc-tests.json loc-other.json loc-total.json
           git commit -m "docs: update LOC report for $GITHUB_SHA"
           git -c 'credential.https://github.com.helper=!gh auth git-credential' push --force \
             "https://github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/loc-stats
