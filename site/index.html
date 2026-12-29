@@ -17,19 +17,23 @@
     <img class="bg-frame" src="assets/bg-05.webp" alt="" decoding="async">
   </div>
   <a class="skip-link" href="#top">Skip to content</a>
-  <nav class="nav" aria-label="Main">
-    <div class="wrap nav-inner nav-home">
+  <header class="nav nav-home">
+    <div class="wrap nav-inner">
       <a class="brand" href="#top" aria-label="n2t home"><img src="assets/logo.svg" alt="n2t"></a>
-      <div class="nav-links">
+      <a class="nav-cta nav-cta-mobile" href="#install">Install</a>
+      <button type="button" class="nav-menu-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="home-navigation">
+        <span aria-hidden="true">☰</span>
+      </button>
+      <nav class="nav-links" id="home-navigation" aria-label="Main">
         <a href="#why">Why n2t</a>
         <a href="#features">Features</a>
         <a href="#architecture">Performance</a>
         <a href="#docs">Docs</a>
         <a class="github" href="https://github.com/hugoocoto/n2t">GitHub</a>
-        <a class="nav-cta" href="#install">Install</a>
-      </div>
+        <a class="nav-cta nav-cta-desktop" href="#install">Install</a>
+      </nav>
     </div>
-  </nav>
+  </header>
 
   <main id="top" tabindex="-1">
     <section class="hero" data-bg="0">
@@ -50,7 +54,7 @@
       </div>
     </section>
 
-    <section class="block alt" id="why" data-bg="1">
+    <section class="block alt" id="why" tabindex="-1" data-bg="1">
       <div class="wrap">
         <div class="eyebrow">Why n2t</div>
         <h2 class="sec-title">Switch devices. Keep your workspace.</h2>
@@ -71,7 +75,7 @@
       </div>
     </section>
 
-    <section class="block" id="features" data-bg="2">
+    <section class="block" id="features" tabindex="-1" data-bg="2">
       <div class="wrap">
         <div class="eyebrow">What's inside</div>
         <h2 class="sec-title">Everything that fits in a workspace</h2>
@@ -105,7 +109,7 @@
       </div>
     </section>
 
-    <section class="block alt" id="architecture" data-bg="4">
+    <section class="block alt" id="architecture" tabindex="-1" data-bg="4">
       <div class="wrap">
         <div class="eyebrow">Performance &amp; architecture</div>
         <h2 class="sec-title">Why it feels local over SSH</h2>
@@ -162,7 +166,7 @@
       </div>
     </section>
 
-    <section class="block" id="install" data-bg="3">
+    <section class="block" id="install" tabindex="-1" data-bg="3">
       <div class="wrap">
         <div class="eyebrow">Get started</div>
         <h2 class="sec-title">Try n2t</h2>
@@ -199,7 +203,7 @@ chmod +x n2t
       </div>
     </section>
 
-    <section class="block alt" id="docs" data-bg="4">
+    <section class="block alt" id="docs" tabindex="-1" data-bg="4">
       <div class="wrap">
         <div class="eyebrow">Explore</div>
         <h2 class="sec-title">Docs, plugins &amp; specifications</h2>
@@ -238,6 +242,53 @@ chmod +x n2t
   </footer>
 
   <script>
+    {
+      const header = document.querySelector('.nav-home');
+      const toggle = header.querySelector('.nav-menu-toggle');
+      const links = document.getElementById('home-navigation');
+      const mobileInstall = header.querySelector('.nav-cta-mobile');
+      const desktopInstall = header.querySelector('.nav-cta-desktop');
+      const isOpen = () => toggle.getAttribute('aria-expanded') === 'true';
+      const setOpen = open => toggle.setAttribute('aria-expanded', String(open));
+
+      toggle.addEventListener('click', () => setOpen(!isOpen()));
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && isOpen()) {
+          setOpen(false);
+          toggle.focus();
+        }
+      });
+      document.addEventListener('focusin', event => {
+        if (isOpen() && !header.contains(event.target)) setOpen(false);
+      });
+      document.addEventListener('click', event => {
+        if (!isOpen() || toggle.contains(event.target)) return;
+        const control = event.target.closest('a, button, [tabindex]');
+        if (links.contains(event.target) && !control) return;
+        const active = document.activeElement;
+        setOpen(false);
+        if (!control && (active === document.body || links.contains(active))) {
+          toggle.focus({ preventScroll: true });
+        }
+      });
+      const desktop = matchMedia('(min-width: 801px)');
+      function syncNav() {
+        // Capture focus before changing which controls are visible.
+        const active = document.activeElement;
+        header.classList.toggle('nav-mobile', !desktop.matches);
+        setOpen(false);
+        if (desktop.matches) {
+          if (active === mobileInstall) desktopInstall.focus();
+          if (active === toggle) links.querySelector('a').focus();
+        } else if (links.contains(active)) {
+          (active === desktopInstall ? mobileInstall : toggle).focus();
+        }
+      }
+      desktop.addEventListener('change', syncNav);
+      syncNav();
+      header.classList.add('nav-ready');
+    }
+
     const video = document.getElementById('promo-video');
     const sound = document.getElementById('promo-sound');
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
