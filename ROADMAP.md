@@ -2,7 +2,7 @@
 
 ## Immediate priorities
 
-Keep the stabilization gates below in place. Start with diagnosis and tests during the freeze.
+The maintainer lifted the temporary feature freeze at `46ce240`. See the [stabilization status](docs/stabilization.md) for validation results and remaining limitations.
 
 ### 1. Improve automatic remote H.264 selection
 
@@ -17,20 +17,18 @@ Keep the stabilization gates below in place. Start with diagnosis and tests duri
 - [x] Add [native CLI tests](tests/native/cli_video.sh) for bundled and user video helper discovery before and after successful and failed installs.
 - [x] Run the full native CLI suite on an unrestricted host. Passed on `debian`.
 
-## Temporary feature freeze
+## Linux desktop recovery
 
 Managed Linux desktops now try GPU delivery for the standard Wayland bridge and a compatible local writer. Keep raster fallback, the `N2T_GPU_LINK=0` override and explicit opt-in for standalone peers. Prioritize recovery over further performance tuning.
 
-The [stabilization checklist](docs/stabilization.md) governs release readiness.
-Limit each run to **30 minutes including recovery and cleanup**. Repeat strict
-resource and focus checks, then integrated NVIDIA fault tests. Review the
+Limit each run to **30 minutes including recovery and cleanup**. Review the
 [recovery audit](docs/recovery-audit.md), [endurance history](docs/endurance.md)
-and [hardware gaps](docs/gpu-coverage.md) before lifting the freeze.
+and [hardware gaps](docs/gpu-coverage.md) when assessing release readiness.
 
 Use the [desktop checklist](docs/expected-behavior.md) for regressions.
 Include results in a [GitHub pull request against `main`](CONTRIBUTING.md#submit-a-change).
 
-### Outstanding validation
+### Completed validation
 
 - [x] Verify multi-character UTF-8 commits and AltGr symbols in a live GTK 4 X11 application. All 48 full-buffer comparisons matched exactly across Arch and Debian as the keyboard layout switched from Spanish to German and back to Spanish.
 - [x] Exhaust the finite pool of spare X11 keycodes. On `debian` with Xvfb, exhausting all 19 spares logged a warning and dropped U+4E13 and U+4E14. Reusing a spare and typing a mapped key both worked.
@@ -128,7 +126,9 @@ against the existing GUI with paired frame time and CPU/GPU measurements.
 
 - [x] **Simpler README install.** Shorten the [README quick start](README.md#quick-start) to a one-line `curl`, `chmod` and `./n2t` command without the `sha256sum` step; keep the checksummed verification instructions in the [guide](docs/guide.md#quick-start).
 - [ ] Build and run the headless suites on native macOS and BSD. Verify [Unix peer credentials](server/n2t_server.c). Document gaps or add equivalents for Linux terminal cwd, pidfd and subreaper support.
-- [ ] Extend [macOS CI](.github/workflows/ci.yml) to the terminal and desktop. Add FreeBSD and native arm64 coverage, run Termux tests and check x86_64 to arm64 SSH interoperability. Audit atomic memory ordering and plain `char` signedness on arm64.
+- [x] Add [CI coverage](.github/workflows/ci.yml) for Linux arm64, FreeBSD 15.1, Termux and macOS portable, terminal, GUI and picker tests.
+- [ ] Extend macOS CI to the desktop.
+- [ ] Check x86_64 to arm64 SSH interoperability. Audit atomic memory ordering and plain `char` signedness on arm64.
 - [ ] Verify both [source packages](docs/guide.md#packaging) and repeat [clean installation tests](tests/test_m7_3_install.sh) before publication. Check library relocation and add signed, notarized macOS app bundles.
 - [ ] Automatically select matching prebuilt Ghostty libraries for Linux, Android and macOS. Verify checksums before use and keep source builds available. Compare optional plugins and vendoring for build time and archive size.
 - [ ] **Optional Android viewer research (low priority).** Compare a thin native touch UI with the existing WASM viewer and Termux. Reuse the command registry and protocol where practical; assess Android IME, touch scaling, SSH transport, app lifecycle and packaging before committing to a native app.
