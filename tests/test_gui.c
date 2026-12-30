@@ -4202,6 +4202,158 @@ static void test_video(SDL_Renderer *gpu)
 }
 #endif
 
+static void test_terminal_shift_replay(n2t_gui_renderer *r[2], SDL_Renderer *out)
+{
+    enum { W = 92, H = 88, X = 3, Y = 4, CW = 12, CH = 10, ROWS = 8 };
+    const int top[] = {20, 21, 20, 19, 21, 19, 20, 21, 22, 22, 23};
+    const uint32_t bg = 0x223344ff, fg = 0xaaffeeff;
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    for (int ref = 0; ref < 2; ref++) {
+        n2t_gui_renderer_reset(r[ref]);
+        CHECK(!n2t_gui_renderer_configure(r[ref], ROOT, W, H));
+    }
+    for (unsigned frame = 0; frame < SDL_arraysize(top); frame++) {
+        n2t_draw_builder_reset(&b);
+        CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){bg}));
+        uint8_t bytes[ROWS * 3 * 24];
+        unsigned len = 0;
+        for (int row = 0; row < ROWS; row++) {
+            char marker = 'A' + (top[frame] + row) % 26;
+            n2t_cell cells[] = {
+                {.row = row, .col = 0, .bg = bg, .fg = fg, .grapheme = {&marker, 1}},
+                {.row = row, .col = 2, .bg = bg, .fg = fg, .grapheme = {"中", 3}},
+                {.row = row, .col = 4, .bg = 0x776655ff, .fg = fg, .grapheme = {"e\xcc\x81", 3},
+                 .style = N2T_CELL_STYLE_BOLD | N2T_CELL_STYLE_UNDERLINE},
+            };
+            for (unsigned i = 0; i < SDL_arraysize(cells); i++) {
+                int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cells[i]);
+                CHECK(n > 0);
+                len += n;
+            }
+        }
+        CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){X, Y, CW, CH, {bytes, len}}));
+        CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){X + CW, Y + (frame + 2) % ROWS * CH, 2, CH, fg}));
+        if (frame == 9)
+            CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){X, Y, 60, CH, 0x55667766}));
+        for (int ref = 0; ref < 2; ref++) {
+            if (ref) CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 1, 1, 0}));
+            n2t_bytes list;
+            CHECK(!n2t_draw_builder_finish(&b, &list));
+            CHECK(!n2t_gui_renderer_stage_draw_list(r[ref], ROOT, list.data, list.len));
+            CHECK(!n2t_gui_renderer_commit_frame(r[ref], ROOT));
+        }
+        if (frame == 6) continue;
+        SDL_Surface *images[2];
+        for (int ref = 0; ref < 2; ref++) {
+#ifdef __linux__
+            if (!ref && frame == 1) fail_scaled = true;
+#endif
+            if (frame >= 3 && frame % 2)
+                CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, W, H));
+            else
+                CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, W, H));
+#ifdef __linux__
+            CHECK(!fail_scaled);
+#endif
+            images[ref] = SDL_RenderReadPixels(out, NULL);
+            CHECK(images[ref]);
+        }
+        for (int y = 0; y < HEIGHT; y++)
+            for (int x = 0; x < WIDTH; x++)
+                expect_pixel(images[0], x, y, pixel(images[1], x, y));
+        SDL_DestroySurface(images[0]);
+        SDL_DestroySurface(images[1]);
+    }
+    n2t_draw_builder_free(&b);
+}
+
+static void test_terminal_damage_replay(SDL_Renderer *out)
+{
+    n2t_gui_renderer *r[2] = {n2t_gui_renderer_create(out, NULL, 16, NULL),
+                             n2t_gui_renderer_create(out, NULL, 16, NULL)};
+    CHECK(r[0] && r[1]);
+    n2t_draw_builder b;
+    CHECK(!n2t_draw_builder_init(&b));
+    const uint32_t bg = 0x223344ff, fg = 0xaaffeeff;
+    for (unsigned frame = 0; frame < 10; frame++) {
+        unsigned w = frame >= 5 ? 80 : 96, h = 60;
+        uint8_t layer_bytes[40], node_bytes[44];
+        n2t_desktop_layer layer = {1, ROOT, 6, 2, 120, 90, 8, 3, 118, 89};
+        n2t_desktop_node node = {ROOT, 1, 0, 0, 0, w, h, w, h, 1};
+        CHECK(n2t_encode_desktop_layer(layer_bytes, sizeof layer_bytes, &layer) == sizeof layer_bytes);
+        CHECK(n2t_encode_desktop_node(node_bytes, sizeof node_bytes, &node) == sizeof node_bytes);
+        for (int ref = 0; ref < 2; ref++) {
+            if (frame == 7 || frame == 9) n2t_gui_renderer_reset(r[ref]);
+            CHECK(!n2t_gui_renderer_scene(r[ref], (n2t_desktop_scene){
+                      1, 1, WIDTH, HEIGHT, 1, {layer_bytes, sizeof layer_bytes},
+                      {node_bytes, sizeof node_bytes}}));
+            if (frame == 6) {
+                n2t_theme theme = n2t_theme_gogh();
+                theme.bg = 0x112233ff;
+                CHECK(!n2t_gui_renderer_reload_look(r[ref], NULL, 14, &theme));
+            }
+            if (frame == 8) {
+                uint8_t rgba[] = {255, 0, 0, 255};
+                n2t_raster_tile tile = {.w = 1, .h = 1, .stride = 4, .format = N2T_PIXEL_FORMAT_RGBA8,
+                                        .pixels = {rgba, sizeof rgba}};
+                CHECK(!n2t_gui_renderer_apply_raster_tile(r[ref], ROOT, 0, &tile));
+            }
+            n2t_draw_builder_reset(&b);
+            CHECK(!n2t_draw_builder_clear(&b, &(n2t_draw_clear){frame == 8 ? 0 : bg}));
+            n2t_cell cells[] = {
+                {.row = 0, .col = 0, .bg = fg, .fg = bg, .grapheme = {"M", 1}},
+                {.row = 1, .col = 1, .bg = bg, .fg = fg, .grapheme = {"中", 3}},
+                {.row = 2, .col = 2, .bg = frame >= 3 ? fg : bg, .fg = frame >= 3 ? bg : fg,
+                 .grapheme = {"e\xcc\x81", 3}},
+            };
+            uint8_t bytes[128];
+            unsigned len = 0;
+            for (unsigned i = frame ? 1 : 0; i < SDL_arraysize(cells); i++) {
+                int n = n2t_encode_cell(bytes + len, sizeof bytes - len, &cells[i]);
+                CHECK(n > 0);
+                len += n;
+            }
+            CHECK(!n2t_draw_builder_cell_grid_delta(&b, &(n2t_draw_cell_grid_delta){
+                      0, 0, 10, 20, {bytes, len}}));
+            CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){10, frame % 3 * 20, 2, 20, fg}));
+            if (frame == 4)
+                CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 20, 40, 20, 0xfedcba55}));
+            if (ref)
+                CHECK(!n2t_draw_builder_fill_rect(&b, &(n2t_draw_fill_rect){0, 0, 1, 1, 0}));
+            n2t_bytes list;
+            CHECK(!n2t_draw_builder_finish(&b, &list));
+            CHECK(!n2t_gui_renderer_stage_draw_list(r[ref], ROOT, list.data, list.len));
+            CHECK(!n2t_gui_renderer_commit_frame(r[ref], ROOT));
+        }
+        for (int mode = 0; mode < 3; mode++) {
+            SDL_Surface *images[2];
+            for (int ref = 0; ref < 2; ref++) {
+#ifdef __linux__
+                if (!ref && !mode && frame == 9) fail_scaled = true;
+#endif
+                if (mode == 0) CHECK(!n2t_gui_renderer_render_only(r[ref], ROOT, w, h));
+                if (mode == 1) CHECK(!n2t_gui_renderer_fixed(r[ref], ROOT, (SDL_Rect){4, 2, 120, 90}, w, h));
+                if (mode == 2) CHECK(!n2t_gui_renderer_desktop(r[ref]));
+#ifdef __linux__
+                CHECK(!fail_scaled);
+#endif
+                images[ref] = SDL_RenderReadPixels(out, NULL);
+                CHECK(images[ref]);
+            }
+            for (int y = 0; y < HEIGHT; y++)
+                for (int x = 0; x < WIDTH; x++)
+                    expect_pixel(images[0], x, y, pixel(images[1], x, y));
+            SDL_DestroySurface(images[0]);
+            SDL_DestroySurface(images[1]);
+        }
+    }
+    test_terminal_shift_replay(r, out);
+    n2t_draw_builder_free(&b);
+    n2t_gui_renderer_destroy(r[0]);
+    n2t_gui_renderer_destroy(r[1]);
+}
+
 static void test_render(void)
 {
     if (!getenv("SDL_VIDEODRIVER")) CHECK(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy"));
@@ -4211,6 +4363,7 @@ static void test_render(void)
     CHECK(target);
     SDL_Renderer *out = SDL_CreateSoftwareRenderer(target);
     CHECK(out);
+    test_terminal_damage_replay(out);
     test_terminal_styles(out);
     test_shared_grid(out);
     test_font_replacement(out);

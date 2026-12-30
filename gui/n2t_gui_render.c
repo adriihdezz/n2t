@@ -68,11 +68,27 @@ typedef struct cursor {
 
 enum { FROM_TILE = 1, FROM_SHM = 2, FROM_GPU = 4 };
 
+typedef struct {
+    n2t_bytes cells; /* Borrowed from the committed list. */
+    bool dirty;
+} terminal_row;
+
+typedef struct {
+    SDL_Texture *target, *spare;
+    uint32_t clear;
+    n2t_draw_cell_grid_delta grid;
+    n2t_draw_fill_rect cursor;
+    bool dirty;
+    int count, shift; /* Source row = destination row + shift until painted. */
+    terminal_row rows[];
+} terminal;
+
 typedef struct n2t_gui_surface {
     uint32_t id, tree;
     uint64_t generation;
     uint32_t width, height;
     n2t_buf list, pending_list, retry_list;
+    terminal *term;
     SDL_Texture *texture, *scaled;
     SDL_Colorspace texture_colorspace;
     SDL_Surface *pixels; /* Retained raster with staged writes. The texture holds the visible frame. */
@@ -274,8 +290,25 @@ static void clear_raster(surface *s)
     s->raster_dirty = (SDL_Rect){0};
 }
 
+static void clear_terminal_targets(terminal *t)
+{
+    if (t->target) SDL_DestroyTexture(t->target);
+    if (t->spare) SDL_DestroyTexture(t->spare);
+    t->target = t->spare = NULL;
+    t->shift = 0;
+}
+
+static void drop_terminal(surface *s)
+{
+    if (!s->term) return;
+    clear_terminal_targets(s->term);
+    free(s->term);
+    s->term = NULL;
+}
+
 static void clear_staging(surface *s)
 {
+    drop_terminal(s);
     clear_raster(s);
     s->video_visible = false;
     SDL_DestroyTexture(s->scaled);
@@ -480,6 +513,8 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float si
         "/usr/share/fonts/TTF/IBMPlexMono-Regular.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"};
     if (!r || !theme) return -EINVAL;
+    for (surface *s = r->surfaces; s; s = s->next)
+        if (s->term) clear_terminal_targets(s->term);
     r->theme = *theme;
     if (!r->ttf || !n2t_gui_valid_font_size(size)) return -EINVAL;
     if (!path) path = "";
@@ -729,9 +764,140 @@ static void replace_list(n2t_buf *dst, n2t_buf *src)
     n2t_buf_clear(src);
 }
 
+static bool fits(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t width, uint32_t height);
+static bool oversized(uint32_t w, uint32_t h);
+
+static bool shifted_row_equal(n2t_bytes a, n2t_bytes b)
+{
+    if (a.len != b.len) return false;
+    while (a.len) {
+        n2t_cell cell;
+        int n = n2t_decode_cell(&cell, a.data, a.len);
+        /* Wire cells start with u16 column, u16 row. Comparing the encoded
+         * grapheme length too guarantees the same cell boundary in b. */
+        if (n <= 0 || memcmp(a.data, b.data, 2) || memcmp(a.data + 4, b.data + 4, n - 4))
+            return false;
+        a.data += n;
+        b.data += n;
+        a.len -= n;
+    }
+    return true;
+}
+
+/* Require a unique improvement over staying put. Empty rows carry no evidence. */
+static int terminal_shift(const terminal *old, const terminal *t, int aligned)
+{
+    /* shortcut: search up to eight rows, index row matches if larger shifts need reuse. */
+    int limit = SDL_min(8, t->count - 1);
+    int best = SDL_max(1, aligned), shift = 0;
+    for (int delta = -limit; delta <= limit; delta++) {
+        if (!delta) continue;
+        int end = SDL_min(t->count, t->count - delta), matches = 0;
+        for (int i = SDL_max(0, -delta); i < end && matches + end - i >= best; i++) {
+            n2t_bytes row = t->rows[i].cells;
+            if (row.len && shifted_row_equal(row, old->rows[i + delta].cells)) matches++;
+        }
+        if (matches > best) {
+            best = matches;
+            shift = delta;
+        } else if (matches == best) {
+            shift = 0;
+        }
+    }
+    return shift;
+}
+
+/* Staging already validated the commands. Only retain an opaque clear, a
+ * row-ordered grid and an optional opaque cursor confined to one row. */
+static terminal *terminal_frame(surface *s)
+{
+    if (s->texture || !s->width || oversized(s->width, s->height)) return NULL;
+    n2t_buf *list = &s->pending_list;
+    n2t_draw_clear clear;
+    int n = n2t_decode_draw_clear(&clear, list->data, list->len);
+    if (n <= 0 || n2t_rgba_a(clear.color) != 255) return NULL;
+    n2t_draw_cell_grid_delta d;
+    int m = n2t_decode_draw_cell_grid_delta(&d, list->data + n, list->len - n);
+    if (m <= 0 || !fits(d.x, d.y, d.cell_w, d.cell_h, s->width, s->height)) return NULL;
+    n += m;
+    int rows = (s->height - d.y) / d.cell_h;
+    n2t_draw_fill_rect cursor = {0};
+    if ((size_t)n < list->len) {
+        m = n2t_decode_draw_fill_rect(&cursor, list->data + n, list->len - n);
+        if (m <= 0 || n + (size_t)m != list->len || n2t_rgba_a(cursor.color) != 255 ||
+            !fits(cursor.x, cursor.y, cursor.w, cursor.h, s->width, s->height) ||
+            cursor.y < d.y || (cursor.y - d.y) / d.cell_h >= rows ||
+            (cursor.y - d.y) % d.cell_h + cursor.h > d.cell_h)
+            return NULL;
+    }
+    terminal *t = calloc(1, sizeof *t + rows * sizeof *t->rows);
+    if (!t) return NULL;
+    t->count = rows;
+    t->grid = d;
+    t->clear = clear.color;
+    t->cursor = cursor;
+    int cols = (s->width - d.x) / d.cell_w;
+    int last = -1;
+    while (d.cells.len) {
+        n2t_cell c;
+        int len = n2t_decode_cell(&c, d.cells.data, d.cells.len);
+        if (len <= 0 || c.row >= rows || c.col >= cols || n2t_rgba_a(c.bg) != 255 ||
+            c.row * cols + c.col <= last) {
+            free(t);
+            return NULL;
+        }
+        last = c.row * cols + c.col;
+        n2t_bytes *row = &t->rows[c.row].cells;
+        if (!row->len) row->data = d.cells.data;
+        row->len += len;
+        d.cells.data += len;
+        d.cells.len -= len;
+    }
+
+    terminal *old = s->term;
+    if (!old || !old->target || old->clear != t->clear || old->grid.x != d.x ||
+        old->grid.y != d.y || old->grid.cell_w != d.cell_w || old->grid.cell_h != d.cell_h)
+        return t;
+
+    t->target = old->target;
+    t->spare = old->spare;
+    old->target = old->spare = NULL;
+    /* A pending shift hasn't touched the target yet. If superseded, repaint
+     * all rows. Ordinary coalesced commits just accumulate damage. */
+    int aligned = 0, changed = 0;
+    for (int i = 0; i < rows; ++i) {
+        n2t_bytes a = old->rows[i].cells, b = t->rows[i].cells;
+        if (old->shift || old->rows[i].dirty || a.len != b.len || (a.len && memcmp(a.data, b.data, a.len))) {
+            t->rows[i].dirty = true;
+            changed++;
+        } else if (b.len) aligned++;
+    }
+    if (!old->dirty && changed >= 2) t->shift = terminal_shift(old, t, aligned);
+    if (t->shift) {
+        for (int i = 0; i < rows; ++i) {
+            int src = i + t->shift;
+            t->rows[i].dirty = src < 0 || src >= rows ||
+                !shifted_row_equal(t->rows[i].cells, old->rows[src].cells);
+        }
+    }
+    t->dirty = changed != 0;
+    if (t->shift || memcmp(&old->cursor, &cursor, sizeof cursor)) {
+        if (old->cursor.w) {
+            int row = (old->cursor.y - d.y) / d.cell_h - t->shift;
+            if (row >= 0 && row < rows) t->rows[row].dirty = true;
+        }
+        if (cursor.w) t->rows[(cursor.y - d.y) / d.cell_h].dirty = true;
+        t->dirty = true;
+    }
+    return t;
+}
+
 static void commit_draw_lists(surface *s)
 {
     if (!s->has_pending_list) return;
+    terminal *next = terminal_frame(s);
+    drop_terminal(s);
+    s->term = next;
     replace_list(&s->list, &s->pending_list);
     s->has_list = true;
     s->has_pending_list = false;
@@ -1050,6 +1216,7 @@ static bool upload_texture(SDL_Renderer *sdl, surface *s, int w, int h, const vo
         if (!SDL_SetTextureBlendMode(texture, blend) ||
             !SDL_UpdateTexture(texture, &rect, src, pitch)) goto failed;
     }
+    drop_terminal(s);
     return true;
 
 failed:
@@ -1461,7 +1628,7 @@ static bool blank(n2t_string str)
 }
 
 static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, float size,
-                       uint16_t style, uint32_t fg, int cw, int ch)
+                       uint16_t style, uint32_t fg, int cw, int ch, bool clip_cell)
 {
     if (blank(str)) return true;
     Uint32 cp = 0;
@@ -1479,15 +1646,15 @@ static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, fl
         if (!color(r->sdl, fg)) return false;
         if (!cw) return SDL_RenderDebugText(r->sdl, x, y, fallback);
         SDL_Rect saved;
-        bool small = cw < side || ch < side;
-        if (small) {
+        clip_cell |= cw < side || ch < side;
+        if (clip_cell) {
             if (!SDL_GetRenderClipRect(r->sdl, &saved)) return false;
             SDL_Rect cell = intersect(saved, (int64_t)x, (int64_t)y, cw, ch);
             if (!SDL_SetRenderClipRect(r->sdl, &cell)) return false;
         }
         bool ok = SDL_RenderDebugText(r->sdl, x + (float)(cw - side) / 2,
                                       y + (float)(ch - side) / 2, fallback);
-        if (small && !SDL_SetRenderClipRect(r->sdl, &saved)) return false;
+        if (clip_cell && !SDL_SetRenderClipRect(r->sdl, &saved)) return false;
         return ok;
     }
     SDL_FRect dst = {x, y, (float)t->w, (float)t->h};
@@ -1515,7 +1682,7 @@ static bool draw_glyph(n2t_gui_renderer *r, n2t_string str, float x, float y, fl
 }
 
 static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, int64_t oy,
-                 SDL_Rect clip)
+                 SDL_Rect clip, const uint32_t *cleared)
 {
     int cw = d.cell_w ? d.cell_w : r->grid.cw, ch = d.cell_h ? d.cell_h : r->grid.ch;
     /* Rasterize at the producer's cell size before fitting the entire surface. */
@@ -1531,8 +1698,11 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
         d.cells.len -= (uint32_t)n;
         int64_t x = ox + d.x + (int64_t)c.col * cw, y = oy + d.y + (int64_t)c.row * ch;
         SDL_Rect rect = intersect(clip, x, y, cw, ch);
+        /* Only the retained terminal guarantees cleared, disjoint cells. */
+        bool skip_bg = cleared && c.bg == *cleared;
         bool merge = rect.w && n2t_rgba_a(c.bg) == 255 && blank(c.grapheme) &&
                      !(c.style & (N2T_CELL_STYLE_UNDERLINE | N2T_CELL_STYLE_STRIKETHROUGH));
+        if (merge && skip_bg) continue;
         if (run.w) {
             if (merge && c.bg == bg && rect.y == run.y && rect.x == run.x + run.w) {
                 run.w += rect.w;
@@ -1550,8 +1720,8 @@ static bool grid(n2t_gui_renderer *r, n2t_draw_cell_grid_delta d, int64_t ox, in
         uint16_t style = 0;
         if (c.style & N2T_CELL_STYLE_BOLD) style |= TTF_STYLE_BOLD;
         if (c.style & N2T_CELL_STYLE_ITALIC) style |= TTF_STYLE_ITALIC;
-        if (!fill(r->sdl, rect, c.bg) ||
-            !draw_glyph(r, c.grapheme, (float)x, (float)y, size, style, c.fg, cw, ch))
+        if ((!skip_bg && !fill(r->sdl, rect, c.bg)) ||
+            !draw_glyph(r, c.grapheme, (float)x, (float)y, size, style, c.fg, cw, ch, cleared != NULL))
             return false;
         if ((c.style & N2T_CELL_STYLE_UNDERLINE) &&
             !fill(r->sdl, intersect(clip, x, y + SDL_max(ch - 2, 0), cw, 1), c.fg))
@@ -1586,7 +1756,7 @@ static bool text_run(n2t_gui_renderer *r, n2t_draw_text_run t, int64_t ox, int64
         int width = advance * cells;
         if (x + (float)width > (float)clip.x &&
             !draw_glyph(r, str, x, y, size, 0, t.color,
-                        fixed ? width : 0, fixed ? height : 0))
+                        fixed ? width : 0, fixed ? height : 0, false))
             return false;
         x += (float)width;
     }
@@ -1682,7 +1852,7 @@ static bool commands(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect boun
             ok = line(out, cmd.body.line, ox, oy);
             break;
         case N2T_DRAW_CELL_GRID_DELTA:
-            ok = grid(r, cmd.body.cell_grid_delta, ox, oy, clip);
+            ok = grid(r, cmd.body.cell_grid_delta, ox, oy, clip, NULL);
             break;
         case N2T_DRAW_TEXT_RUN:
             ok = text_run(r, cmd.body.text_run, ox, oy, clip);
@@ -1707,6 +1877,77 @@ static bool commands(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect boun
         if (!ok) return false;
     }
     return rc == 0;
+}
+
+static bool paint_terminal(n2t_gui_renderer *r, terminal *t, bool full)
+{
+    SDL_Renderer *out = r->sdl;
+    SDL_Rect native = {0, 0, t->target->w, t->target->h};
+    n2t_draw_cell_grid_delta d = t->grid;
+    if (!SDL_SetRenderClipRect(out, &native)) return false;
+    if ((full || t->shift) && (!color(out, t->clear) || !SDL_RenderClear(out))) return false;
+    if (full) {
+        if (!grid(r, d, 0, 0, native, &t->clear)) return false;
+        for (int i = 0; i < t->count; ++i) t->rows[i].dirty = false;
+    } else {
+        if (t->shift) {
+            int dy = t->shift * d.cell_h;
+            SDL_FRect src = {0, d.y + SDL_max(0, dy), native.w, t->count * d.cell_h - abs(dy)};
+            SDL_FRect dst = src;
+            dst.y -= dy;
+            if (!SDL_RenderTexture(out, t->spare, &src, &dst)) return false;
+        }
+        for (int i = 0; i < t->count; ++i) {
+            if (!t->rows[i].dirty) continue;
+            SDL_Rect row = {0, d.y + i * d.cell_h, native.w, d.cell_h};
+            d.cells = t->rows[i].cells;
+            if (!fill(out, row, t->clear) || !grid(r, d, 0, 0, row, &t->clear)) return false;
+            t->rows[i].dirty = false;
+        }
+    }
+    t->shift = 0;
+    t->dirty = false;
+    n2t_draw_fill_rect c = t->cursor;
+    return !c.w || fill(out, (SDL_Rect){c.x, c.y, c.w, c.h}, c.color);
+}
+
+static bool render_list(frame *f, surface *s, int64_t ox, int64_t oy, SDL_Rect bounds, unsigned depth)
+{
+    terminal *t = s->term;
+    SDL_Renderer *out = f->r->sdl;
+    /* CLEAR covers the caller's entire clip, even for an out-of-range BLIT. */
+    if (!t || s->texture || bounds.x < ox || bounds.y < oy ||
+        bounds.x + bounds.w > ox + s->width || bounds.y + bounds.h > oy + s->height)
+        return commands(f, s, ox, oy, bounds, depth);
+
+    bool full = !t->target;
+    if (t->shift) {
+        SDL_Texture *previous = t->target;
+        t->target = t->spare;
+        t->spare = previous;
+    }
+    if (!t->target) {
+        if (exceeds_texture_limit(out, s->width, s->height)) goto fallback;
+        t->target = SDL_CreateTexture(out, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
+                                      s->width, s->height);
+        if (!t->target || !SDL_SetTextureScaleMode(t->target, SDL_SCALEMODE_NEAREST) ||
+            !SDL_SetTextureBlendMode(t->target, SDL_BLENDMODE_NONE)) goto fallback;
+    }
+    if (full || t->dirty) {
+        SDL_Texture *saved = SDL_GetRenderTarget(out);
+        bool ok = SDL_SetRenderTarget(out, t->target) && paint_terminal(f->r, t, full);
+        if (!SDL_SetRenderTarget(out, saved) || !SDL_SetRenderClipRect(out, &bounds)) return false;
+        if (!ok) goto fallback;
+    }
+    SDL_FRect dst = {ox, oy, s->width, s->height};
+    if (SDL_RenderTexture(out, t->target, NULL, &dst)) {
+        f->r->has_content = true;
+        return true;
+    }
+
+fallback:
+    drop_terminal(s);
+    return commands(f, s, ox, oy, bounds, depth);
 }
 
 static bool pointers(SDL_Renderer *out, cursor *c, int64_t ox, int64_t oy, SDL_Rect clip)
@@ -1796,7 +2037,7 @@ static bool render_surface(frame *f, uint32_t id, int64_t ox, int64_t oy, SDL_Re
         }
         /* An explicit empty DRAW_LIST publishes a cleared layer. */
         if (s->has_list && !s->list.len) f->r->has_content = true;
-        if (ok && s->list.len) ok = commands(f, s, ox, oy, bounds, depth);
+        if (ok && s->list.len) ok = render_list(f, s, ox, oy, bounds, depth);
     }
     for (child *c = s->children; ok && c; c = c->next) {
         n2t_compose_embed e = c->embed;
