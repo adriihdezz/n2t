@@ -1,0 +1,25 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="N2tTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/n2t_bg</item>
+        <item name="android:colorBackground">@color/n2t_bg</item>
+        <item name="android:colorAccent">@color/n2t_rose</item>
+        <item name="android:textColorPrimary">@color/n2t_strong</item>
+        <item name="android:textColorSecondary">@color/n2t_muted</item>
+        <item name="android:alertDialogTheme">@style/N2tAlertDialogTheme</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@color/n2t_bg</item>
+        <item name="android:navigationBarColor">@color/n2t_bg</item>
+        <item name="android:navigationBarDividerColor">@color/n2t_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:enforceStatusBarContrast" tools:targetApi="29">false</item>
+        <item name="android:enforceNavigationBarContrast" tools:targetApi="29">false</item>
+    </style>
+
+    <style name="N2tAlertDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorBackgroundFloating">@color/n2t_surface</item>
+        <item name="android:colorAccent">@color/n2t_rose</item>
+        <item name="android:textColorPrimary">@color/n2t_strong</item>
+        <item name="android:textColorSecondary">@color/n2t_text</item>
+    </style>
+</resources>

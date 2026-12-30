@@ -1,0 +1,65 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="198"
+    android:viewportHeight="198">
+    <!-- Center the 128-unit SVG so the mark and reflection fit the 66dp safe circle. -->
+    <group android:translateX="35" android:translateY="35">
+        <group android:pivotY="75.5" android:scaleY="0.351852">
+            <path android:pathData="M10 21.5H118V129.5H10Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:type="radial" android:centerX="64" android:centerY="75.5"
+                        android:gradientRadius="54"
+                        android:startColor="#24DF91AC" android:endColor="#00DF91AC" />
+                </aapt:attr>
+            </path>
+        </group>
+
+        <group android:translateX="11.1" android:translateY="37"
+            android:scaleX="0.46" android:scaleY="0.46">
+            <path android:fillColor="@color/n2t_sand"
+                android:pathData="M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z" />
+            <path android:fillColor="@color/n2t_rose"
+                android:pathData="M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z" />
+            <path android:fillColor="@color/n2t_sand"
+                android:pathData="M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z" />
+        </group>
+
+        <path android:pathData="M10 75H118V76H10Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="10" android:endX="118">
+                    <item android:offset="0" android:color="#00C9BD99" />
+                    <item android:offset="0.32" android:color="#4DC9BD99" />
+                    <item android:offset="0.5" android:color="#CCDF91AC" />
+                    <item android:offset="0.68" android:color="#4DC9BD99" />
+                    <item android:offset="1" android:color="#00C9BD99" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Mirror about y=75.5 and map the SVG mask at y=79..101 into mark coordinates. -->
+        <group android:translateX="11.1" android:translateY="114"
+            android:scaleX="0.46" android:scaleY="-0.46">
+            <path android:pathData="M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z
+                M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startY="76.087" android:endY="28.261">
+                        <item android:offset="0" android:color="#52C9BD99" />
+                        <item android:offset="0.4" android:color="#1CC9BD99" />
+                        <item android:offset="1" android:color="#00C9BD99" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <path android:pathData="M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startY="76.087" android:endY="28.261">
+                        <item android:offset="0" android:color="#52DF91AC" />
+                        <item android:offset="0.4" android:color="#1CDF91AC" />
+                        <item android:offset="1" android:color="#00DF91AC" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+    </group>
+</vector>

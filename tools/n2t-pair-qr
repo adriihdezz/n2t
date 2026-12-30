@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Render an offline n2t pairing QR in the terminal."""
+
+import getpass
+import ipaddress
+import re
+import subprocess
+import sys
+import warnings
+from urllib.parse import quote, urlencode
+
+
+USAGE = """Usage: n2t-pair-qr tcp HOST PORT PIN
+       n2t-pair-qr ssh HOST PORT USER SHA256:FINGERPRINT
+
+TCP reads the PSK from stdin (hidden on a terminal). PIN and PSK must each
+be 64 hex digits. Keep the TCP QR private, as it contains the PSK."""
+
+
+def read_psk():
+    if not sys.stdin.isatty():
+        line = sys.stdin.buffer.readline(67).decode("ascii", "replace")
+        return line.removesuffix("\n").removesuffix("\r")
+    # Refuse getpass's fallback to visible input.
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    try:
+        return getpass.getpass("TCP PSK: ")
+    except (getpass.GetPassWarning, EOFError, KeyboardInterrupt, OSError):
+        sys.exit("Could not read the PSK privately")
+
+
+def parse_host(host):
+    if not re.fullmatch(r"[!-~]{1,255}", host):
+        sys.exit("Invalid host")
+    if ":" in host:
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        address, sep, zone = host.partition("%")
+        if sep and not re.fullmatch(r"[A-Za-z0-9_.-]+", zone):
+            sys.exit("Invalid IPv6 zone")
+        ipaddress.IPv6Address(address)
+    elif re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", host):
+        ipaddress.IPv4Address(host)
+    elif not all(re.fullmatch(r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)", label)
+                 for label in host.removesuffix(".").split(".")):
+        sys.exit("Invalid host name or IP address")
+    return host
+
+
+args = sys.argv[1:]
+if args in (["-h"], ["--help"]):
+    print(USAGE)
+    sys.exit(0)
+if not args or len(args) != {"tcp": 4, "ssh": 5}.get(args[0]):
+    sys.exit(USAGE)
+
+transport, host, port, *keys = args
+try:
+    host = parse_host(host)
+except ipaddress.AddressValueError:
+    sys.exit("Invalid IP address")
+if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+    sys.exit("Port must be between 1 and 65535")
+
+params = dict(v=1, transport=transport, host=host, port=int(port))
+if transport == "tcp":
+    (pin,) = keys
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", pin):
+        sys.exit("PIN must be 64 hex digits")
+    psk = read_psk()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", psk):
+        sys.exit("PSK must be 64 hex digits")
+    params.update(pin=pin, psk=psk)
+else:
+    user, hostkey = keys
+    if not re.fullmatch(r"[!-~]{1,255}", user) or user.startswith("-"):
+        sys.exit("Invalid SSH user")
+    if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", hostkey):
+        sys.exit("Expected an OpenSSH SHA256 fingerprint")
+    params.update(user=user, hostkey=hostkey)
+
+uri = "n2t://pair?" + urlencode(params, quote_via=quote)
+try:
+    result = subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=uri.encode("ascii"))
+except OSError as error:
+    sys.exit(f"Cannot run qrencode: {error}")
+sys.exit(result.returncode)

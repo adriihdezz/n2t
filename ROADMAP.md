@@ -131,5 +131,14 @@ against the existing GUI with paired frame time and CPU/GPU measurements.
 - [ ] Check x86_64 to arm64 SSH interoperability. Audit atomic memory ordering and plain `char` signedness on arm64.
 - [ ] Verify both [source packages](docs/guide.md#packaging) and repeat [clean installation tests](tests/test_m7_3_install.sh) before publication. Check library relocation and add signed, notarized macOS app bundles.
 - [ ] Automatically select matching prebuilt Ghostty libraries for Linux, Android and macOS. Verify checksums before use and keep source builds available. Compare optional plugins and vendoring for build time and archive size.
-- [ ] **Optional Android viewer research (low priority).** Compare a thin native touch UI with the existing WASM viewer and Termux. Reuse the command registry and protocol where practical; assess Android IME, touch scaling, SSH transport, app lifecycle and packaging before committing to a native app.
 - [ ] Defer Windows client work. Before a port, settle host path encoding, shell arguments and OpenSSH behavior. Support Windows builds without GNU Make or pkg-config. Keep the server on POSIX.
+
+## Android viewer (alpha)
+
+- [x] **Alpha native Android viewer (`android/`).** Kotlin + NDK `libn2t` (`arm64-v8a`), Dark Mirror theme and icon, Keystore-encrypted host profiles, standalone session picker, built-in `n2t pair` TUI/GUI with 1-scan SSH key enrollment, embedded SSH (`n2t bridge` and `n2t desktop-stdio`), logical DPI scaling, pinch-to-zoom/pan, Trackpad mode, auto-reconnect, and mobile gesture engine.
+- [ ] **Gesture-first navigation instead of buttons.** Replace navigation buttons with fluid mobile gestures for opening tabs, switching tabs, opening the Overview, and navigating a gesture-based session tree, keeping the UI simple and pleasant on mobile.
+- [ ] **Replace all Leader commands with direct gestures or easy-to-click buttons.** Eliminate needing `Leader` (`Ctrl+Space`) key chords on mobile so every workspace action is reachable through a direct gesture or an easy-to-tap button.
+- [ ] **Allow screenshots in viewer sessions.** Restrict `FLAG_SECURE` to credential/pairing screens instead of blocking screenshots across the entire app (`MainActivity.kt`).
+- [ ] **Preserve system keyboard layout, suggestions and autocorrection.** Remove `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD` / `TYPE_TEXT_FLAG_NO_SUGGESTIONS` from `ViewerSurface.onCreateInputConnection` and support IME composing/replacement cleanly so the user's normal keyboard layout, suggestions, and autocorrection work when enabled on the device.
+- [ ] **Measure and reduce key-to-screen typing latency.** Profile end-to-end keystroke-to-presentation delay on Android (IME -> JNI -> JSch socket / `TCP_NODELAY` -> `socketpair` -> SSH -> `n2t desktop-stdio` -> `FRAME_COMMIT` -> `SurfaceView`) to separate SSH network RTT from viewer/pump overhead and eliminate unnecessary buffering or polling delay.
+- [ ] **Trackpad pointer arrow cursor and in-app bug report.** Replace the placeholder circle cursor in Trackpad mode with a classic pointer arrow (hotspot at tip) and add a privacy-safe in-app bug report mirroring `n2t --report`.
