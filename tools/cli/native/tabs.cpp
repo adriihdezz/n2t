@@ -1584,6 +1584,8 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
                 request["desktop"] = true;
                 request["_prefix"] = tabs.prefix;
                 request["readonly"] = has(args, "--read-only");
+                if (tabs.host.empty() && request["readonly"] == false)
+                    request["_local_sdl"] = true;
             }
             auto start = tabs.call("start", request);
             tabs.desktop = start["_desktop"] == true;

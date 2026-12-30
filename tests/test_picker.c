@@ -2,6 +2,8 @@
 #ifndef N2T_PICKER_INTEGRATION
 #include "../plugins/picker/catalog.c"
 #include "../plugins/picker/remote.c"
+#include "../plugins/picker/desktop.c"
+#include "../plugins/tabs/tabs_core.c"
 #include "n2t_sandbox.h"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -928,6 +930,103 @@ static void hosted_overview(void)
 }
 
 #ifndef N2T_PICKER_INTEGRATION
+static void hosted_clicks(n2t_picker_mode mode)
+{
+    desktop d = {0};
+    picker_ui *p = &d.ui;
+    p->grid = (n2t_grid){10, 20};
+    p->running = mode == PICKER_RUNNING;
+    p->tree = mode == PICKER_TREE;
+    assert(picker_append(p, (const char *[]){"1", "Notes", "", "Running", "term", "", ""}));
+    assert(picker_append(p, (const char *[]){"2", "Shell", "", "Running", "term", "", ""}));
+    assert(!setenv("N2T_DESKTOP_ORIGIN", "unix://", 1));
+    assert(!unsetenv("N2T_PICKER_PAIR") && !setenv("N2T_PICKER_TOUCH", "1", 1));
+    managed_picker(&d, mode);
+    assert(d.tap_to_open && !p->can_pair);
+    assert(!picker_init(p, NULL) && !picker_layout(p, 80, 24));
+    box_rect list = picker_pixels(p, p->list);
+    int x = list.x, first = list.y + (p->tree ? p->grid.ch : 0), y = first + p->grid.ch;
+    assert(p->current == p->matches[0]);
+    desktop_click(&d, x, y, 1000);
+    assert(!p->done && p->current == p->matches[1]);
+    desktop_click(&d, x + 120, y + 12, 6000);
+    assert(p->done && !strcmp(p->action, "accept") && p->current == p->matches[1]);
+
+    p->done = false;
+    p->action = NULL;
+    desktop_click(&d, x, y, 7000);
+    p->current->uuid[0]++;
+    desktop_click(&d, x, y, 8000);
+    assert(!p->done && !p->action);
+    p->clicked_key = "stale";
+    desktop_click(&d, x, y, 8500);
+    assert(!p->done && !p->action);
+    desktop_click(&d, x, first, 9000);
+    assert(!p->done && p->current == p->matches[0]);
+    p->guard_frame = 1;
+    desktop_click(&d, x, first, 9500);
+    assert(!p->done && !p->action);
+    p->guard_frame = 0;
+    p->read_only = true;
+    desktop_click(&d, x, y, 10000);
+    desktop_click(&d, x + 120, y + 12, 15000);
+    assert(!p->done && p->current == p->matches[1]);
+    p->read_only = false;
+
+    /* Same local origin and no pairing flag, but ordinary mouse input. */
+    assert(!unsetenv("N2T_PICKER_TOUCH"));
+    managed_picker(&d, mode);
+    assert(!d.tap_to_open && !p->can_pair);
+    desktop_click(&d, x, y, 16000);
+    desktop_click(&d, x + 120, y + 12, 21000);
+    assert(!p->done && p->current == p->matches[1]);
+    desktop_click(&d, x, y, 22000);
+    desktop_click(&d, x, y, 22401);
+    assert(!p->done);
+    desktop_click(&d, x + 9, y, 22500);
+    assert(!p->done);
+    desktop_click(&d, x + 17, y + 8, 22900);
+    assert(p->done && !strcmp(p->action, "accept"));
+
+    assert(!setenv("N2T_PICKER_TOUCH", "0", 1) && !setenv("N2T_PICKER_PAIR", "1", 1));
+    managed_picker(&d, mode);
+    assert(!d.tap_to_open && p->can_pair == p->running);
+    assert(!setenv("N2T_DESKTOP_ORIGIN", "ssh://dev", 1));
+    managed_picker(&d, mode);
+    assert(!p->can_pair);
+    assert(!unsetenv("N2T_DESKTOP_ORIGIN") && !unsetenv("N2T_PICKER_PAIR"));
+    assert(!unsetenv("N2T_PICKER_TOUCH"));
+    picker_free(p);
+}
+
+static void hosted_card_clicks(bool touch)
+{
+    desktop d = {0};
+    picker_ui *p = &d.ui;
+    p->grid = (n2t_grid){10, 20};
+    p->overview = true;
+    assert(!setenv("N2T_PICKER_TOUCH", touch ? "1" : "0", 1));
+    managed_picker(&d, PICKER_OVERVIEW);
+    assert(!unsetenv("N2T_PICKER_TOUCH"));
+    assert(picker_append(p, (const char *[]){"1", "Notes", "", "Running", "term", "", ""}));
+    assert(picker_append(p, (const char *[]){"2", "Shell", "", "Running", "term", "", ""}));
+    assert(picker_append(p, (const char *[]){"3", "Files", "", "Running", "term", "", ""}));
+    assert(!picker_init(p, NULL) && !picker_layout(p, 80, 24) && p->card_count == 2);
+    box_rect right = picker_pixels(p, p->cards[1].box);
+    desktop_click(&d, right.x, right.y, 1000);
+    assert(!p->done && p->current == p->rows + 1);
+    assert(!picker_layout(p, 80, 24) && p->card_count == 3);
+    desktop_click(&d, right.x, right.y, 1100);
+    if (touch) {
+        assert(!p->done && p->current == p->rows + 2);
+        assert(!picker_layout(p, 80, 24) && p->card_count == 2);
+        box_rect selected = picker_pixels(p, p->cards[1].box);
+        desktop_click(&d, selected.x, selected.y, 6100);
+    }
+    assert(p->done && !strcmp(p->action, "accept") && p->current == p->rows + (touch ? 2 : 1));
+    picker_free(p);
+}
+
 static int fake_list(const char *host)
 {
     if (access(getenv("PICKER_OFFLINE"), F_OK)) {
@@ -1607,6 +1706,10 @@ int main(int argc, char **argv)
     integration(argv[1]);
 #else
     if (argc == 3 && !strcmp(argv[1], "_picker_list")) return fake_list(argv[2]);
+    hosted_clicks(PICKER_RUNNING);
+    hosted_clicks(PICKER_TREE);
+    hosted_card_clicks(false);
+    hosted_card_clicks(true);
     overview_attention();
     pid_t pid = fork();
     assert(pid >= 0);

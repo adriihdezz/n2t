@@ -589,6 +589,8 @@ void picker_confirm_pointer(picker_ui *p, n2t_ui *ui, const n2t_pointer_event *e
 
 int picker_layout(picker_ui *p, int cols, int rows)
 {
+    if (cols != p->width || rows != p->height) p->pair_pressed = false;
+    p->pair_button = (box_rect){0};
     p->width = cols;
     p->height = rows;
     int pad = cols >= 16;
@@ -659,6 +661,13 @@ int picker_layout(picker_ui *p, int cols, int rows)
                 hint = "Enter Open   Esc Close";
         } else {
             list_rows(p);
+            const char pair[] = " F6 Pair phone ";
+            int len = sizeof pair - 1;
+            if (p->can_pair && !p->read_only && width >= len + 4) {
+                p->pair_button = (box_rect){pad + width - len, top, len, 1};
+                draw_badge(p, p->pair_button, p->pair_pressed ? SELECT : ACCENT, pair);
+                search_width -= len + 1;
+            }
             if (p->current && p->current->app)
                 hint = "Enter Launch   Backspace Configure   ↑/↓ or Ctrl+P/N Move   Esc Close";
             else if (p->folders || p->read_only || (p->current && *p->current->value[CHOOSER]))
@@ -741,6 +750,7 @@ static void edit(picker_ui *p, unsigned key, bool ctrl, const char *insert)
 void picker_key(picker_ui *p, n2t_key_event k)
 {
     if (k.action == N2T_KEY_ACTION_RELEASE || p->done) return;
+    p->pair_pressed = false;
     unsigned key = k.hid_usage;
     bool repeat = k.action == N2T_KEY_ACTION_REPEAT;
     bool escape = key == 41, enter = key == 40 || key == 88;
@@ -786,6 +796,9 @@ void picker_key(picker_ui *p, n2t_key_event k)
         if (key == 9) p->searching = true;
     } else if (key == 62 && !repeat) {
         if (!p->folders) finish(p, "refresh");
+    } else if (key == 63 && !k.modifiers && k.action == N2T_KEY_ACTION_PRESS && !p->form &&
+               p->can_pair) {
+        finish(p, "pair");
     } else if (ctrl && (key == 76 || (key == 19 && shift))) {
         if (!p->guard_frame && !p->folders && !p->form && p->current && !p->current->app &&
             !repeat && !p->read_only && !*p->current->value[CHOOSER]) {
@@ -830,6 +843,23 @@ void picker_key(picker_ui *p, n2t_key_event k)
     } else {
         edit(p, key, ctrl, "");
     }
+}
+
+bool picker_pair_pointer(picker_ui *p, const n2t_pointer_event *event)
+{
+    box_rect b = picker_pixels(p, p->pair_button);
+    bool hit = p->can_pair && !p->read_only && !event->modifiers &&
+               event->x >= b.x && event->x < b.x + b.w && event->y >= b.y && event->y < b.y + b.h;
+    if (hit && event->action == N2T_POINTER_ACTION_PRESS && event->button == 1) {
+        p->clicked_key = NULL;
+        p->pair_pressed = true;
+        return true;
+    }
+    if (!p->pair_pressed || (hit && event->action == N2T_POINTER_ACTION_MOVE)) return false;
+    p->pair_pressed = false;
+    if (hit && event->action == N2T_POINTER_ACTION_RELEASE && event->button == 1)
+        finish(p, "pair");
+    return true;
 }
 
 static void click_row(picker_ui *p, row *r)

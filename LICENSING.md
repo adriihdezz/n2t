@@ -13,6 +13,10 @@ Public binary archives include the SDL and terminal viewers (`sdl`, `tui`), `ter
 `nvim`, `pdf`, `files` and, with CEF available, `web`. These four plugins stay
 out of release archives.
 
+The CLI uses Project Nayuki's qrcodegen under the MIT license. Its notice
+is in `thirdparty/qrcodegen/LICENSE` in the source tree and
+`licenses/qrcodegen.LICENSE` in binary archives.
+
 Public archives omit the prebuilt `n2t-video` helper. Run `n2t install video`
 to build it locally. See video/README.md for prerequisites and private builds.
 

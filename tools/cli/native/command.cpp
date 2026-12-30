@@ -667,6 +667,7 @@ Open the picker, launch an app or manage sessions by name or ID.
   gui [--viewer ID] [ARGS...]     Open the local viewer
   picker [--viewer ID] [--overview | --running | --folders]  Open picker (default)
   connect                         Sign in with SSH and open the remote picker
+  pair [--tcp] [--gui]            Show a phone pairing QR code (see n2t pair --help)
   --connect HOST|URI term [--session NAME]  Display a local shell on the server
   --connect HOST|URI wl -- COMMAND          Display a local Wayland app there
   capabilities [check HOST] [--json]  Inspect wire and runtime support locally or over SSH

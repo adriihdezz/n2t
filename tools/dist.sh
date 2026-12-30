@@ -30,6 +30,7 @@ inputs=(
     tools/bench/{playback.html,endurance-monitor.py,test-endurance-monitor.py}
     tools/bench/{calibrate-video,test-calibrate-video,game-codecs,game-transport,remote-game,video-pairs,test-game-video,test-production,test-video-pairs}.py
     tools/{bench,cli}/native/*.{c,cpp,hpp,mk} tools/cli/native/*.h
+    thirdparty/qrcodegen/{qrcodegen.c,qrcodegen.h,LICENSE}
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}
     thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE}
 )

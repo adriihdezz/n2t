@@ -180,6 +180,7 @@ struct Host {
         Fd listener, io, checkpoint, router, event_listener, events;
         std::unique_ptr<PendingViewer> remote;
         bool desktop_mode = false, readonly = false, restoring = false, switching = false;
+        bool local_sdl = false, can_pair = false, touch_workspace = false;
         uint64_t output_view_id = 0, manager = 0, ui = 0, commands_ui = 0;
         uint32_t session_id = 0, bootstrap = 0;
         unsigned new_windows = 0;
@@ -202,12 +203,15 @@ struct Host {
         } overview;
         Groups initial_groups;
         std::set<TabId> restored;
-        pid_t pid = 0, commands = 0;
+        pid_t pid = 0, commands = 0, pairing = 0;
 
         bool overview_mode() const { return picker_mode == "overview" || picker_mode == "tree"; }
 
         string slot() const { return picker_mode.empty() ? "tabs" : overview_mode() ? "overview" : "picker"; }
-        bool needs_commands() const { return picker_mode.empty() || (overview_mode() && !readonly); }
+        bool needs_commands() const
+        {
+            return picker_mode.empty() || (!readonly && (overview_mode() || touch_workspace));
+        }
 
         string last_title, pending_title;
         size_t title_sent = 0;
@@ -598,7 +602,8 @@ struct Host {
             if (!w.next_picker.empty() || w.new_tab)
                 return op != N2T_OP_FOCUS_EVENT;
             try {
-                bool overview = w.overview_mode();
+                // Routed pickers share Overview's commands while the picker owns selection.
+                bool overview = !w.picker_mode.empty();
                 auto context = overview ? "context - overview 0"
                                         : "context " + unpack(program) + " app " + (readonly ? "1" : "0");
                 if (context != w.command_context) {
@@ -689,7 +694,8 @@ struct Host {
                             w.command_context.clear();
                     } else {
                         // Only the picker owns the confirmation and sees its dismissal.
-                        if (overview && cmd == "overview.stop")
+                        if (overview && (cmd == "overview.stop" ||
+                                         (w.touch_workspace && cmd == "picker.stop")))
                             route(w.router, context);
                         if (op == N2T_OP_KEY_EVENT && k.action == N2T_KEY_ACTION_PRESS)
                             w.app_keys.insert(k.hid_usage);
@@ -749,6 +755,7 @@ struct Host {
     }
     void disconnect(n2t_server *s, Window &w, bool normal)
     {
+        reap(w.pairing);
         if (normal && !w.picker_mode.empty() && w.checkpoint >= 0 && w.pid) {
             stop_plugin(s, w, false);
             w.picker_mode.clear();
@@ -814,6 +821,15 @@ struct Host {
         p.executable = exe;
         plugin_env(p);
         p.unset.push_back("N2T_PICKER_HOSTS");
+        p.unset.push_back("N2T_PICKER_PAIR");
+        bool standard_picker = !tabs && selected["id"] == "default-picker" &&
+                               selected["tier"] == "standard";
+        if (w.touch_workspace && standard_picker)
+            p.vars["N2T_PICKER_TOUCH"] = "1";
+        w.can_pair = w.local_sdl && !w.readonly && w.context.empty() &&
+                     has({"all", "running"}, w.picker_mode) && standard_picker;
+        if (w.can_pair)
+            p.vars["N2T_PICKER_PAIR"] = "1";
         p.vars["N2T_DESKTOP_ORIGIN"] = w.context.find("://") == string::npos ? uri(w.context) : w.context;
         p.vars.merge(launch_env(cfg, w));
         if (w.picker_mode == "folders") {
@@ -1044,6 +1060,12 @@ struct Host {
     }
     bool desktop_step(n2t_server *s, Window &w)
     {
+        int status;
+        if (w.pairing && waitpid(w.pairing, &status, WNOHANG) == w.pairing) {
+            w.pairing = 0;
+            if (status)
+                warn("phone pairing failed");
+        }
         if (!n2t_server_desktop_ready(s, w.output_view_id)) {
             if (w.pid)
                 disconnect(s, w, false);
@@ -1077,6 +1099,20 @@ struct Host {
             auto line = w.status.substr(0, end);
             w.status.erase(0, end + 1);
             if (!w.picker_mode.empty()) {
+                if (line == "pair") {
+                    if (!w.can_pair || w.remote || w.pairing)
+                        continue;
+                    try {
+                        Process pair({binary, "pair", "--gui"});
+                        pair.supervised = true;
+                        Fd sink(check(open("/dev/null", O_RDWR | O_CLOEXEC)));
+                        pair.dup_fds.emplace_back(sink, STDERR_FILENO);
+                        w.pairing = pair.spawn(sink);
+                    } catch (const exception &) {
+                        warn("cannot open phone pairing");
+                    }
+                    continue;
+                }
                 if (line == "remote-cancel") {
                     w.remote.reset();
                     continue;
@@ -1326,6 +1362,8 @@ struct Host {
                         w.desktop_mode = q["desktop"] == true;
                         if (w.desktop_mode) {
                             w.readonly = q["readonly"] == true;
+                            w.local_sdl = q["local_sdl"] == true;
+                            w.touch_workspace = q["touch_workspace"] == true;
                             w.prefix = q["prefix"].asString();
                             w.context = q["context"].asString();
                             if (!w.context.empty() && !q["_lifetime"].isNull()) {
@@ -1394,6 +1432,7 @@ struct Host {
 } // namespace
 int destination(int fd)
 {
+    unsetenv("N2T_PICKER_TOUCH");
     auto control = channel(fd);
     Host h;
     n2t_server_config cfg{};

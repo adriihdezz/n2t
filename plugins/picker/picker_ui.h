@@ -43,6 +43,7 @@ typedef struct {
 
 typedef struct {
     bool read_only;
+    bool can_pair, pair_pressed;
     n2t_origin origin;
     card cards[OVERVIEW_CARDS];
     size_t card_count, *groups, group_count;
@@ -65,7 +66,7 @@ typedef struct {
     uint64_t frame, guard_frame;
     bool changed, confirm_clipped;
     int focus, first, width, height;
-    box_rect list;
+    box_rect list, pair_button;
 } picker_ui;
 
 row *picker_append(picker_ui *p, const char *values[COLUMNS]);
@@ -84,6 +85,7 @@ void picker_text(picker_ui *p, n2t_string s);
 struct n2t_ui;
 void picker_confirm_pointer(picker_ui *p, struct n2t_ui *ui, const n2t_pointer_event *event,
                             uint64_t prompt_frame, uint64_t presented);
+bool picker_pair_pointer(picker_ui *p, const n2t_pointer_event *event);
 void picker_click(picker_ui *p, float x, float y, bool twice);
 void picker_scroll(picker_ui *p, float dy);
 #endif

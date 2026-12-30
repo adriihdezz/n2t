@@ -2,6 +2,7 @@
 #define N2T_SERVER_H
 
 #include "n2t_config.h"
+#include "n2t_crypto.h"
 #include "n2t_transport.h"
 #include <sys/types.h>
 
@@ -11,6 +12,9 @@ typedef enum n2t_client_transport_kind {
     N2T_CONN_WS,
     N2T_CONN_CRYPTO
 } n2t_client_transport_kind;
+
+/* Read and verify a raw secret or keypair. Wipe the key after use. */
+int n2t_server_load_key(const char *path, n2t_keypair *key);
 
 /* The server copies its configuration. Integer results are zero or negative
  * errno. A failed constructor returns NULL and sets errno. Crypto requires

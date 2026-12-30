@@ -13,7 +13,7 @@ bool reserved(const string &id)
 {
     return has({"server", "gui", "list", "attach", "detach", "stop", "pin", "unpin", "toggle",
                 "rename", "connect", "picker", "help", "version", "plugins", "shutdown", "continue",
-                "bridge", "raw", "config", "capabilities", "capture", "wait", "run", "events"},
+                "bridge", "pair", "raw", "config", "capabilities", "capture", "wait", "run", "events"},
                id);
 }
 

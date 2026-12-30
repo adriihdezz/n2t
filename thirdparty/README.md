@@ -18,3 +18,11 @@ verbatim copy of the separate `find/license` file.
 [utf8proc 2.12.0](https://github.com/JuliaStrings/utf8proc/tree/v2.12.0) is
 vendored unmodified in `utf8proc/` with its [license](utf8proc/LICENSE.md).
 Compile only `utf8proc.c`. It includes the Unicode data tables directly.
+
+## QR codes
+
+The CLI uses Project Nayuki's [QR Code generator v1.8.0](https://github.com/nayuki/QR-Code-generator/tree/v1.8.0/c)
+(commit `720f62bddb7226106071d4728c292cb1df519ceb`). The files `qrcodegen.c`
+and `qrcodegen.h` in `qrcodegen/` are unmodified copies from upstream's `c/`
+directory. [qrcodegen/LICENSE](qrcodegen/LICENSE) reproduces the opening MIT
+license comment from both files verbatim.

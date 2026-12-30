@@ -1,5 +1,6 @@
 CLI_SRC := tools/cli/native
 CLI_OBJ := $(OBJ_DIR)/$(CLI_SRC)
+QRCODEGEN_OBJ := $(call objects,thirdparty/qrcodegen/qrcodegen.c)
 CLI_COMMON := $(addprefix $(CLI_OBJ)/,support.o catalog.o descriptor.o manager.o connect.o command.o capabilities.o tabs.o picker.o)
 CLI_CFLAGS := $(shell $(PKG_CONFIG) --cflags jsoncpp)
 CLI_CFLAGS += -DN2T_BUILD_DIR='"$(subst ','"'"',$(abspath $(BUILD_DIR)))"'
@@ -30,12 +31,20 @@ $(CLI_OBJ)/version.h: .release-please-manifest.json FORCE
 	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
 
 -include $(CLI_COMMON:.o=.d) $(CLI_OBJ)/destination.d $(CLI_OBJ)/main.d $(CLI_OBJ)/test_cli.d $(CLI_OBJ)/test_popout.d
+-include $(CLI_OBJ)/pair.d $(CLI_OBJ)/pair_gui.d $(CLI_OBJ)/test_pair.d $(QRCODEGEN_OBJ:.o=.d)
 
 $(BUILD_DIR)/n2t_config.lua: tools/cli/n2t_config.lua
 	@mkdir -p $(@D)
 	install -m 644 $< $@
 
 $(BUILD_DIR)/n2t: $(CLI_OBJ)/main.o $(CLI_OBJ)/destination.o $(OBJ_DIR)/tools/n2t_bridge.o $(SERVER_CORE) | $(BUILD_DIR)/n2t_config.lua
+$(BUILD_DIR)/n2t: $(CLI_OBJ)/pair.o $(CLI_OBJ)/pair_gui.o $(QRCODEGEN_OBJ)
+$(CLI_OBJ)/pair.o: thirdparty/qrcodegen/qrcodegen.h
+$(CLI_OBJ)/test_pair.o: private CLI_CFLAGS += -Ithirdparty/qrcodegen
+$(TEST_DIR)/test_pair: $(CLI_OBJ)/test_pair.o $(QRCODEGEN_OBJ)
+	@mkdir -p $(@D)
+	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+
 $(CLI_OBJ)/test_cli.o: private CLI_CFLAGS += -DN2T_SOURCE_DIR=\"$(CURDIR)\"
 $(TEST_DIR)/test_cli_native: $(CLI_OBJ)/test_cli.o
 $(TEST_DIR)/test_popout: $(CLI_OBJ)/test_popout.o $(SERVER_CORE)
@@ -45,10 +54,17 @@ $(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout: $(filter-o
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CORE_LIB) -o $@ $(LDLIBS) $(CLI_LIBS) $(LUA_LIBS) $(N2T_LIB_LIBS) -lm
 
 .PHONY: test-cli-native
+test-cli-native: $(TEST_DIR)/test_pair
 test-cli-native: $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board term)
 	$(TEST_DIR)/test_popout
 	@$(test_setup); \
+	$(TEST_DIR)/test_pair "$(abspath $(BUILD_DIR)/n2t)"; \
 	$(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)"
+
+.PHONY: clean-test-pair
+clean: clean-test-pair
+clean-test-pair:
+	$(RM) $(TEST_DIR)/test_pair
 
 # Keep native CLI title handling outside the shared SDL and browser callbacks.
 $(OBJ_DIR)/gui/main.o: private DEP_CFLAGS += -DSDL_MAIN_HANDLED -DSDL_AppIterate=n2t_gui_iterate

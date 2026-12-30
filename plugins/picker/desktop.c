@@ -38,6 +38,7 @@ typedef struct {
     uint8_t *snapshot, *saved;
     n2t_management_reply reply;
     binding previews[OVERVIEW_CARDS], chosen;
+    bool tap_to_open;
     int64_t last_click_ms;
     float last_click_x, last_click_y;
     picker_ui ui;
@@ -118,6 +119,7 @@ static int reply(desktop *d, int rc, unsigned opcode)
             d->state = state;
             if (state.read_only && !d->ui.read_only) {
                 d->ui.read_only = true;
+                d->ui.pair_pressed = false;
                 d->ui.changed = true;
             }
             if (!opcode || opcode == h.opcode) return 0;
@@ -302,6 +304,7 @@ static int load(desktop *d)
     picker_ui p = {.grid = n2t_grid_env(),
                    .offline = d->search.count ? d->search.offline : NULL,
                    .origin = old->origin,
+                   .can_pair = old->can_pair,
                    .overview = old->overview,
                    .attention_only = old->attention_only,
                    .tree = old->tree,
@@ -689,6 +692,11 @@ static int action(desktop *d)
         picker_search_refresh(&d->search);
         return refresh(d);
     }
+    if (!strcmp(a, "pair")) {
+        if (!p->can_pair || p->read_only) return -EACCES;
+        if (puts("pair") < 0 || fflush(stdout)) return -EIO;
+        return 0;
+    }
     if (!r) return -EINVAL;
     int rc;
     if (!strcmp(r->value[CHOOSER], "remote")) {
@@ -761,6 +769,30 @@ static int action(desktop *d)
     return rc ? rc : refresh(d);
 }
 
+static bool selected_card_hit(picker_ui *p, float x, float y)
+{
+    for (size_t i = 0; i < p->card_count; i++) {
+        if (p->cards[i].member != p->current) continue;
+        box_rect b = picker_pixels(p, p->cards[i].box);
+        return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+    }
+    return false;
+}
+
+static void desktop_click(desktop *d, float x, float y, int64_t now)
+{
+    picker_ui *p = &d->ui;
+    bool twice = d->last_click_ms && now - d->last_click_ms <= 400 &&
+                 fabsf(x - d->last_click_x) <= 8 && fabsf(y - d->last_click_y) <= 8;
+    bool repeat = twice || (d->tap_to_open && !p->read_only);
+    /* A desktop double-click follows the selection even when the cards move. */
+    if (d->tap_to_open && p->overview) repeat = repeat && selected_card_hit(p, x, y);
+    picker_click(p, x, y, repeat);
+    d->last_click_ms = twice ? 0 : now;
+    d->last_click_x = x;
+    d->last_click_y = y;
+}
+
 static int input(desktop *d)
 {
     n2t_header h;
@@ -786,7 +818,9 @@ static int input(desktop *d)
     }
     case N2T_OP_FOCUS_EVENT: {
         READ(focus_event, e);
-        if (e.focused || !p->confirm) return 0;
+        if (!e.focused && d->tap_to_open) p->clicked_key = NULL;
+        if (e.focused || (!p->confirm && !p->pair_pressed)) return 0;
+        p->pair_pressed = false;
         p->confirm = CONFIRM_NONE;
         p->focus = SEARCH;
         break;
@@ -815,14 +849,12 @@ static int input(desktop *d)
             picker_confirm_pointer(p, &d->prompt, &m, d->prompt_frame, d->presented);
             break;
         }
+        if (picker_pair_pointer(p, &m)) {
+            d->last_click_ms = 0;
+            break;
+        }
         if (m.action != N2T_POINTER_ACTION_PRESS || m.button != 1) return 0;
-        int64_t now = now_ms();
-        bool twice = d->last_click_ms && now - d->last_click_ms <= 400 &&
-                     fabsf(m.x - d->last_click_x) <= 8 && fabsf(m.y - d->last_click_y) <= 8;
-        picker_click(p, m.x, m.y, twice);
-        d->last_click_ms = twice ? 0 : now;
-        d->last_click_x = m.x;
-        d->last_click_y = m.y;
+        desktop_click(d, m.x, m.y, now_ms());
         break;
     }
     case N2T_OP_SCROLL_EVENT: {
@@ -978,6 +1010,15 @@ static n2t_client *channel(const char *endpoint, int fd)
     return c;
 }
 
+static void managed_picker(desktop *d, n2t_picker_mode mode)
+{
+    const char *touch = getenv("N2T_PICKER_TOUCH");
+    const char *pair = getenv("N2T_PICKER_PAIR"), *origin = getenv("N2T_DESKTOP_ORIGIN");
+    d->tap_to_open = touch && !strcmp(touch, "1");
+    d->ui.can_pair = (mode == PICKER_ALL || mode == PICKER_RUNNING) && pair && !strcmp(pair, "1") &&
+                     n2t_origin_parse(origin, false).kind == N2T_ORIGIN_LOCAL;
+}
+
 int picker_desktop(n2t_picker_mode mode, const char *endpoint)
 {
     desktop d = {.leases = -1};
@@ -998,7 +1039,10 @@ int picker_desktop(n2t_picker_mode mode, const char *endpoint)
         }
         if (manager == producer || d.leases == manager || d.leases == producer) return 1;
     }
-    if (manager < 0) d.ui.origin = n2t_origin_parse(endpoint, false);
+    if (manager < 0)
+        d.ui.origin = n2t_origin_parse(endpoint, false);
+    else
+        managed_picker(&d, mode);
     d.ui.overview = mode == PICKER_OVERVIEW;
     d.ui.tree = mode == PICKER_TREE;
     d.ui.running = mode == PICKER_RUNNING;

@@ -1049,6 +1049,36 @@ string draw_text(const uint8_t *data, size_t len)
     return text;
 }
 
+void desktop_hello(n2t_client *c, n2t_client_role role)
+{
+    auto caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
+    REQUIRE(c && !n2t_client_handshake(c, role, caps, "desktop-test"));
+    auto info = n2t_client_get_info(c);
+    REQUIRE(info->minor >= 2 && (info->caps & N2T_CAP_DESKTOP_OUTPUT));
+}
+
+void desktop_tap(n2t_client *c, const n2t_desktop_scene &scene, uint32_t usage, uint16_t mods = 0,
+                 char text = 0)
+{
+    uint8_t body[32];
+    for (uint8_t action : {N2T_KEY_ACTION_PRESS, N2T_KEY_ACTION_RELEASE}) {
+        n2t_key_event k{usage, mods, action};
+        int n = n2t_encode_key_event(body, sizeof body, &k);
+        REQUIRE(n > 0);
+        n2t_desktop_input key{scene.revision, scene.input_epoch, N2T_OP_KEY_EVENT,
+                              {body, uint32_t(n)}};
+        REQUIRE(!n2t_client_desktop_input(c, &key));
+        if (text && action == N2T_KEY_ACTION_PRESS) {
+            n2t_text_input t{{&text, 1}};
+            n = n2t_encode_text_input(body, sizeof body, &t);
+            key.kind = N2T_OP_TEXT_INPUT;
+            key.body.len = n;
+            REQUIRE(n > 0 && !n2t_client_desktop_input(c, &key));
+        }
+    }
+    REQUIRE(!n2t_client_flush(c, 4000));
+}
+
 int gui(Args args)
 {
     if (args == Args{"--probe-dmabuf"}) {
@@ -1104,12 +1134,7 @@ int gui(Args args)
             std::unique_ptr<n2t_client, decltype(&n2t_client_destroy)> client(
                 n2t_client_connect_uri(args[1].c_str(), nullptr), n2t_client_destroy);
             auto c = client.get();
-            auto caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
-                        N2T_CAP_COMPOSE;
-            auto role = spectator ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-            REQUIRE(c && !n2t_client_handshake(c, role, caps, "desktop-test"));
-            auto info = n2t_client_get_info(c);
-            REQUIRE(info->minor >= 2 && (info->caps & N2T_CAP_DESKTOP_OUTPUT));
+            desktop_hello(c, spectator ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER);
             n2t_desktop_output_size size{1280, 900, 1};
             REQUIRE(!n2t_client_desktop_output_size(c, &size) && !n2t_client_flush(c, 4000));
             uint8_t body[32] = {1};
@@ -1118,22 +1143,7 @@ int gui(Args args)
             bool select = !reconnected && env("TEST_PICKER") == "1";
             n2t_desktop_scene scene{};
             auto tap = [&](uint32_t usage, uint16_t mods = 0, char text = 0) {
-                for (uint8_t action : {N2T_KEY_ACTION_PRESS, N2T_KEY_ACTION_RELEASE}) {
-                    n2t_key_event k{usage, mods, action};
-                    int n = n2t_encode_key_event(body, sizeof body, &k);
-                    REQUIRE(n > 0);
-                    n2t_desktop_input key{scene.revision, scene.input_epoch, N2T_OP_KEY_EVENT,
-                                          {body, uint32_t(n)}};
-                    REQUIRE(!n2t_client_desktop_input(c, &key));
-                    if (text && action == N2T_KEY_ACTION_PRESS) {
-                        n2t_text_input t{{&text, 1}};
-                        n = n2t_encode_text_input(body, sizeof body, &t);
-                        key.kind = N2T_OP_TEXT_INPUT;
-                        key.body.len = n;
-                        REQUIRE(n > 0 && !n2t_client_desktop_input(c, &key));
-                    }
-                }
-                REQUIRE(!n2t_client_flush(c, 4000));
+                desktop_tap(c, scene, usage, mods, text);
             };
             uint32_t app_stream = 0, label_stream = 0;
             auto wait_scene = [&](bool picker, bool app_frame = false, const char *label = nullptr,
@@ -1209,7 +1219,14 @@ int gui(Args args)
                 return 0;
             }
             if (select) {
-                wait_scene(true);
+                auto pairing = env("TEST_PICKER_PAIR");
+                if (pairing == "allowed")
+                    wait_scene(true, false, "Pair phone");
+                else if (pairing == "denied") {
+                    wait_scene(true, false, "Esc Close", 0, "Pair phone");
+                    tap(63); // F6 must leave the read-only picker usable.
+                } else
+                    wait_scene(true);
                 tap(40);
             }
             wait_scene(false);
@@ -2047,6 +2064,81 @@ void startup_tests()
     request("", "shutdown", obj());
 }
 
+void desktop_stdio_test()
+{
+    Sandbox box;
+    string errors;
+    fails([&] { Process({binary, "desktop-stdio", "--socket", "other"}).capture("", 5, &errors); });
+    REQUIRE(errors.find("usage: n2t desktop-stdio") != string::npos);
+
+    auto resize = [](n2t_client *c, n2t_desktop_output_size size) {
+        REQUIRE(!n2t_client_desktop_output_size(c, &size) && !n2t_client_flush(c, 4000));
+        for (auto end = now() + 5;;) {
+            REQUIRE(now() < end && n2t_client_step(c, 4000) == 1);
+            n2t_header h{};
+            const uint8_t *data;
+            size_t len;
+            int fd;
+            REQUIRE(n2t_client_poll_frame(c, &h, &data, &len, &fd) == 1 && fd < 0);
+            REQUIRE(h.opcode != N2T_OP_ERROR);
+            if (h.opcode != N2T_OP_DESKTOP_SCENE)
+                continue;
+            n2t_desktop_scene scene{};
+            REQUIRE(n2t_decode_desktop_scene(&scene, data, len) == int(len));
+            if (scene.width == size.width && scene.height == size.height && scene.layers.len)
+                return scene;
+        }
+    };
+    auto sockets = [] {
+        std::set<fs::path> paths;
+        for (auto &entry : fs::directory_iterator(directory("manager")))
+            if (entry.is_directory() && fs::is_socket(entry.path() / "n2t.sock"))
+                paths.insert(entry.path());
+        return paths;
+    };
+    auto window = request("", "start", obj({{"_picker", "running"}, {"desktop", true}}));
+    auto key = str(window["window"]);
+    Peer laptop, phone;
+    auto path = directory("manager") + "/" + key + "/n2t.sock";
+    laptop.client.reset(n2t_client_connect_unix(path.c_str()));
+    desktop_hello(laptop.get(), N2T_CLIENT_ROLE_VIEWER);
+    resize(laptop.get(), {1280, 900, 1});
+    auto original = sockets();
+
+    int pair[2];
+    check(n2t_socketpair(SOCK_STREAM, pair, false));
+    auto pid = Process({binary, "desktop-stdio"}).spawn(Fd(pair[1]));
+    phone.client.reset(n2t_client_from_transport(n2t_transport_stdio_open(pair[0], pair[0])));
+    desktop_hello(phone.get(), N2T_CLIENT_ROLE_VIEWER);
+    uint8_t focused = 1;
+    n2t_desktop_input focus{1, 1, N2T_OP_FOCUS_EVENT, {&focused, 1}};
+    REQUIRE(!n2t_client_desktop_input(phone.get(), &focus));
+    auto scene = resize(phone.get(), {480, 800, 1});
+    REQUIRE(sockets().size() > original.size());
+    REQUIRE(request("", "list", obj())["sessions"].empty());
+    desktop_tap(phone.get(), scene, 44, N2T_MODIFIER_CTRL);
+    desktop_tap(phone.get(), scene, 6, 0, 'c');
+    for (auto end = now() + 5;;) {
+        auto rows = request("", "list", obj())["sessions"];
+        if (!rows.empty()) {
+            REQUIRE(rows.size() == 1 && rows[0]["program"] == "term" && rows[0]["viewers"] == 1);
+            break;
+        }
+        REQUIRE(now() < end);
+        usleep(10000);
+    }
+    resize(laptop.get(), {1200, 900, 1});
+    check(shutdown(pair[0], SHUT_WR));
+    for (auto end = now() + 5; !exited(pid) && now() < end;)
+        usleep(10000);
+    REQUIRE(exited(pid) && wait_child(pid) == 0);
+    for (auto end = now() + 2; sockets() != original && now() < end;)
+        usleep(10000);
+    REQUIRE(sockets() == original);
+    resize(laptop.get(), {1280, 900, 1});
+    leases.erase(key);
+}
+
 void desktop_test()
 {
     Sandbox box;
@@ -2058,10 +2150,10 @@ void desktop_test()
     set("TEST_BINARY", binary);
     set("TEST_TARGET", result["session"]["id"].asString());
     Process picker({binary, "picker", "--running"});
-    picker.vars = {{"TEST_PICKER", "1"}, {"TEST_TOP_TABS", "1"}};
+    picker.vars = {{"TEST_PICKER", "1"}, {"TEST_TOP_TABS", "1"}, {"TEST_PICKER_PAIR", "allowed"}};
     REQUIRE(wait_child(picker.spawn()) == 0);
     Process spectator({binary, "gui", "--read-only"});
-    spectator.vars = {{"TEST_PICKER", "1"}, {"TEST_SPECTATOR", "1"}};
+    spectator.vars = {{"TEST_PICKER", "1"}, {"TEST_SPECTATOR", "1"}, {"TEST_PICKER_PAIR", "denied"}};
     REQUIRE(wait_child(spectator.spawn()) == 0);
     REQUIRE(view([](string op, J q) { return request("", op, q); },
                  result, "", "", false, defaults(), local_viewer("sdl")) == 0);
@@ -3936,6 +4028,7 @@ void picker_tests()
              {reply("stop", "app:term"), "Invalid picker action"},
              {reply("stop", "99"), "Unknown picker selection"},
              {reply("shutdown", "1"), "Invalid picker action"},
+             {reply("pair", "1"), "Invalid picker action"},
              {reply("accept", "app:shutdown"), "Unknown picker selection"},
              {encode({{"accept", "app:nvim", "", "", "", "first"}}),
               "picker accept app:nvim: invalid picker form"},
@@ -4420,6 +4513,7 @@ int main(int argc, char **argv)
         manual_config_reload_test();
         rejected_ssh_replies();
         management_tests();
+        desktop_stdio_test();
         desktop_test();
         folder_tests();
         tab_tests();

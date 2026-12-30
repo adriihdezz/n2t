@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "pair.hpp"
 #include "version.h"
 #include "n2t_log.h"
 #include "n2t_proto.h"
@@ -14,6 +15,14 @@ extern "C" int n2t_bridge_main(int argc, char **argv);
 
 namespace cli
 {
+static int bridge_window(const string &key)
+{
+    if (!hex_id(key, 16))
+        throw runtime_error("invalid window");
+    auto path = directory("manager") + "/" + key + "/n2t.sock";
+    return n2t_bridge_run(path.c_str());
+}
+
 static string build_id()
 {
     std::ifstream file(binary, std::ios::binary);
@@ -147,13 +156,20 @@ int main(int argc, char **argv)
     try {
         if (ec)
             throw std::system_error(ec, "cannot locate n2t");
-        if (argc == 3 && string(argv[1]) == "_view") {
-            string key = argv[2];
-            if (key.size() != 16 || key.find_first_not_of("0123456789abcdef") != string::npos)
-                throw runtime_error("invalid window");
-            auto path = directory("manager") + "/" + key + "/n2t.sock";
-            return n2t_bridge_run(path.c_str());
+        if (argc >= 2 && string(argv[1]) == "pair")
+            return pair_command(Args(argv + 2, argv + argc));
+        if (argc >= 2 && string(argv[1]) == "desktop-stdio") {
+            if (argc != 2)
+                throw runtime_error("usage: n2t desktop-stdio");
+            // The local request holds the watched window lease until this process exits.
+            auto start = request("", "start", obj({{"_picker", "running"}, {"desktop", true},
+                                                   {"_touch_workspace", true}}));
+            if (start["_managed"] != true || start["_desktop"] != true || start["_window_lease"] != true)
+                throw runtime_error("managed desktop window unavailable");
+            return bridge_window(start["window"].asString());
         }
+        if (argc == 3 && string(argv[1]) == "_view")
+            return bridge_window(argv[2]);
         if (argc == 3 && string(argv[1]) == "_destination")
             return destination(std::stoi(argv[2]));
         if (argc == 3 && string(argv[1]) == "_manager")

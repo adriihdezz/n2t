@@ -7263,14 +7263,11 @@ int n2t_server_add_client(n2t_server *s, n2t_transport *t, n2t_client_transport_
     return 0;
 }
 
-static int load_crypto(n2t_server *s, const n2t_server_config *cfg)
+int n2t_server_load_key(const char *path, n2t_keypair *key)
 {
-    if (!cfg->crypto_key_path && !cfg->psk_hex)
-        return 0;
-    if (!cfg->crypto_key_path || !cfg->psk_hex || strlen(cfg->psk_hex) != 64 || sodium_init() < 0 ||
-        sodium_hex2bin(s->psk, sizeof s->psk, cfg->psk_hex, 64, NULL, NULL, NULL))
+    if (!path || !key || sodium_init() < 0)
         return -EINVAL;
-    FILE *file = fopen(cfg->crypto_key_path, "rb");
+    FILE *file = fopen(path, "rb");
     if (!file)
         return -errno;
     uint8_t data[sizeof(n2t_keypair) + 1];
@@ -7278,18 +7275,32 @@ static int load_crypto(n2t_server *s, const n2t_server_config *cfg)
     int rc = ferror(file) ? -EIO : 0;
     fclose(file);
     if (n == 32)
-        memcpy(s->key.sec, data, 32);
-    else if (n == sizeof s->key)
-        memcpy(&s->key, data, n);
+        memcpy(key->sec, data, 32);
+    else if (n == sizeof *key)
+        memcpy(key, data, n);
     else
         rc = -EINVAL;
     sodium_memzero(data, sizeof data);
     uint8_t pub[32];
+    if (!rc && (crypto_scalarmult_base(pub, key->sec) || (n != 32 && sodium_memcmp(pub, key->pub, 32))))
+        rc = -EINVAL;
+    if (rc)
+        sodium_memzero(key, sizeof *key);
+    else
+        memcpy(key->pub, pub, 32);
+    return rc;
+}
+
+static int load_crypto(n2t_server *s, const n2t_server_config *cfg)
+{
+    if (!cfg->crypto_key_path && !cfg->psk_hex)
+        return 0;
+    if (!cfg->crypto_key_path || !cfg->psk_hex || strlen(cfg->psk_hex) != 64 || sodium_init() < 0 ||
+        sodium_hex2bin(s->psk, sizeof s->psk, cfg->psk_hex, 64, NULL, NULL, NULL))
+        return -EINVAL;
+    int rc = n2t_server_load_key(cfg->crypto_key_path, &s->key);
     if (rc)
         return rc;
-    if (crypto_scalarmult_base(pub, s->key.sec) || (n != 32 && sodium_memcmp(pub, s->key.pub, 32)))
-        return -EINVAL;
-    memcpy(s->key.pub, pub, 32);
     s->encrypted = true;
     return 0;
 }

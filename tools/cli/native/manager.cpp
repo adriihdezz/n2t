@@ -1093,6 +1093,10 @@ struct Manager : Legacy {
                     q["picker_mode"] = kw["picker_mode"];
                     q["readonly"] = kw["readonly"] == true;
                 }
+                bool local_writer = q["context"].asString().empty() && q["readonly"] == false;
+                q["local_sdl"] = local_writer && kw["_local_sdl"] == true;
+                q["touch_workspace"] = local_writer && kw["_local_sdl"] != true &&
+                                       kw["_touch_workspace"] == true;
             }
             instruction(q);
             if (create)
@@ -1438,6 +1442,9 @@ int serve(int lock)
                 J presentation = obj();
                 if (kw["desktop"] == true) {
                     presentation["desktop"] = true;
+                    presentation["_local_sdl"] = watch && kw["_local_sdl"] == true;
+                    presentation["_touch_workspace"] = watch && op == "start" &&
+                                                       kw["_touch_workspace"] == true;
                     presentation["_lifetime"] = kw["_lifetime"];
                     presentation["prefix"] = kw.get("_prefix", result.get("prefix", ""));
                     presentation["context"] = kw["_context"];
@@ -1703,6 +1710,15 @@ J request(string host, string op, J kw, bool rpc)
     }
     if (!has(operations, op) || (op == "config_reload" && (rpc || !host.empty())))
         throw runtime_error("unknown manager operation: " + op);
+    // Native SDL and desktop-stdio both start locally with an empty context.
+    if (rpc || !host.empty() || op != "start") {
+        kw.removeMember("_local_sdl");
+        kw.removeMember("_touch_workspace");
+    }
+    // For acquisitions command() sets both flags only for the bundled desktop viewer.
+    if (!rpc && host.empty() && has(acquisitions, op) && kw.get("_window", false) == true &&
+        kw.get("desktop", false) == true)
+        kw["_local_sdl"] = true;
     bool closing = op == "present" && kw["close"] == true;
     // Keep the owner alive until a normal desktop close reaches the destination.
     Fd owner;
