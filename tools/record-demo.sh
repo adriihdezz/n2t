@@ -322,7 +322,7 @@ Dialogue: 1,0:00:19.20,0:00:22.60,Caption,,0,0,0,,{\fad(140,250)\an5\pos(960,430
 Dialogue: 1,0:00:19.35,0:00:22.60,Caption,,0,0,0,,{\fad(100,250)\an5\pos(960,550)\fnIBM Plex Mono\fs90\2a&HFF&\c&HC2E364&\k27}$ {\c&HF5EAE1&\k8}n{\k8}2{\k8}t {\k10}a{\k8}t{\k8}t{\k8}a{\k8}c{\k8}h {\k10}b{\k8}u{\k8}i{\k8}l{\k8}d{\c&HC2E364&\k8}▏
 Dialogue: 1,0:00:22.50,0:00:25.85,Caption,,0,0,0,,{\fad(180,200)}Both tabs return with the build in progress
 Dialogue: 0,0:00:25.90,0:00:28.60,Caption,,0,0,0,,{\fad(250,0)\an7\pos(0,0)\p1\c&H221710&}m 0 0 l 1920 0 1920 1080 0 1080
-Dialogue: 1,0:00:26.15,0:00:28.60,Caption,,0,0,0,,{\fad(250,0)\an5\pos(960,653)\fnIBM Plex Mono\fs60}hugoocoto.github.io/n2t
+Dialogue: 1,0:00:26.15,0:00:28.60,Caption,,0,0,0,,{\fad(250,0)\an5\pos(960,653)\fnIBM Plex Mono\fs60}n2t.hugocoto.com
 ASS
 )
 
