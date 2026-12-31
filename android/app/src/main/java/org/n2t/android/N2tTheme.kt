@@ -1,5 +1,6 @@
 package org.n2t.android
 
+import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
@@ -13,13 +14,18 @@ import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.StateListDrawable
 import android.graphics.drawable.shapes.PathShape
 import android.text.TextUtils
+import android.transition.ChangeBounds
+import android.transition.Fade
+import android.transition.TransitionManager
+import android.transition.TransitionSet
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -27,8 +33,48 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.ToggleButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.PathParser
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
 import kotlin.math.roundToInt
+
+@Composable
+internal fun DarkMirrorTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val colors = remember(context) {
+        with(N2tTheme(context)) {
+            darkColorScheme(
+                primary = ComposeColor(rose), onPrimary = ComposeColor(bg),
+                primaryContainer = ComposeColor(tonal), onPrimaryContainer = ComposeColor(rose),
+                secondary = ComposeColor(sand), onSecondary = ComposeColor(bg),
+                secondaryContainer = ComposeColor(tonal), onSecondaryContainer = ComposeColor(rose),
+                tertiary = ComposeColor(sand), onTertiary = ComposeColor(bg),
+                tertiaryContainer = ComposeColor(raised), onTertiaryContainer = ComposeColor(sand),
+                background = ComposeColor(bg), onBackground = ComposeColor(strong),
+                surface = ComposeColor(surface), onSurface = ComposeColor(strong),
+                surfaceVariant = ComposeColor(raised), onSurfaceVariant = ComposeColor(text),
+                surfaceDim = ComposeColor(canvas), surfaceBright = ComposeColor(raised),
+                surfaceContainerLowest = ComposeColor(bg), surfaceContainerLow = ComposeColor(canvas),
+                surfaceContainer = ComposeColor(surface), surfaceContainerHigh = ComposeColor(raised),
+                surfaceContainerHighest = ComposeColor(raised),
+                outline = ComposeColor(muted), outlineVariant = ComposeColor(borderStrong),
+                error = ComposeColor(destructive), onError = ComposeColor(bg),
+                errorContainer = ComposeColor(destructiveSurface), onErrorContainer = ComposeColor(destructive),
+                inverseSurface = ComposeColor(strong), inverseOnSurface = ComposeColor(bg),
+                inversePrimary = ComposeColor(tonal)
+            )
+        }
+    }
+    MaterialTheme(colorScheme = colors, content = content)
+}
 
 internal fun View.onTap(action: () -> Unit) {
     setOnClickListener {
@@ -37,10 +83,39 @@ internal fun View.onTap(action: () -> Unit) {
     }
 }
 
+internal fun fitsRow(available: Int, count: Int, target: Int, gap: Int) =
+    available >= count * target + (count - 1) * gap
+
+// Drop shortcuts in pairs so the handle stays centered.
+internal fun navigationSlots(width: Int, widest: Int, minimum: Int, gap: Int) = when {
+    fitsRow(width, 5, maxOf(widest, minimum), gap) -> 5
+    fitsRow(width, 3, minimum, gap) -> 3
+    else -> 1
+}
+
+internal fun LinearLayout.widestChild() = (0 until childCount).maxOf {
+    getChildAt(it).apply { measure(0, 0) }.measuredWidth
+}
+
 internal class N2tTheme(private val context: Context) {
+    companion object {
+        const val TITLE = 24f
+        const val HEADING = 20f
+        const val BODY = 16f
+        const val LABEL = 14f
+        const val CAPTION = 12f
+        private const val MOTION_MS = 200L
+    }
+
+    enum class Role { PRIMARY, TONAL, SECONDARY, DESTRUCTIVE }
+
     val bg = context.getColor(R.color.n2t_bg)
     val canvas = context.getColor(R.color.n2t_canvas)
     val surface = context.getColor(R.color.n2t_surface)
+    val raised = context.getColor(R.color.n2t_raised)
+    val tonal = context.getColor(R.color.n2t_tonal)
+    val destructive = context.getColor(R.color.n2t_destructive)
+    val destructiveSurface = context.getColor(R.color.n2t_destructive_surface)
     val border = context.getColor(R.color.n2t_border)
     val borderStrong = context.getColor(R.color.n2t_border_strong)
     val strong = context.getColor(R.color.n2t_strong)
@@ -50,6 +125,14 @@ internal class N2tTheme(private val context: Context) {
     val rose = context.getColor(R.color.n2t_rose)
 
     fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+
+    fun spaceChildren(row: LinearLayout) {
+        row.dividerDrawable = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            setSize(dp(8), dp(8))
+        }
+        row.showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+    }
 
     fun box(fill: Int = surface, line: Int = border, radius: Int = 16) = GradientDrawable().apply {
         setColor(fill)
@@ -62,15 +145,20 @@ internal class N2tTheme(private val context: Context) {
     private val normal = intArrayOf()
 
     fun interactive(fill: Int = surface, line: Int = border, radius: Int = 16) = StateListDrawable().apply {
-        addState(checked, box(rose, rose, radius))
-        addState(intArrayOf(android.R.attr.state_pressed), box(if (fill == rose) sand else canvas, rose, radius))
-        addState(intArrayOf(android.R.attr.state_focused), box(fill, if (fill == rose) strong else rose, radius))
-        addState(intArrayOf(android.R.attr.state_selected), box(fill, rose, radius))
+        val pressed = android.R.attr.state_pressed
+        val focused = android.R.attr.state_focused
+        val accent = if (fill == destructiveSurface) destructive else rose
         addState(disabled, box(canvas, border, radius))
+        addState(checked + pressed, box(sand, strong, radius))
+        addState(checked + focused, box(rose, strong, radius))
+        addState(checked, box(rose, rose, radius))
+        addState(intArrayOf(pressed), box(if (fill == rose) sand else bg, accent, radius))
+        addState(intArrayOf(focused), box(fill, if (fill == rose) strong else accent, radius))
+        addState(intArrayOf(android.R.attr.state_selected), box(fill, accent, radius))
         addState(normal, box(fill, line, radius))
     }
 
-    fun label(value: String, size: Float = 15f, color: Int = text, bold: Boolean = false) =
+    fun label(value: String, size: Float = BODY, color: Int = text, bold: Boolean = false) =
         TextView(context).apply {
             text = value
             textSize = size
@@ -79,16 +167,29 @@ internal class N2tTheme(private val context: Context) {
         }
 
     fun button(value: String, primary: Boolean = false, compact: Boolean = false,
-               color: Int = if (primary) bg else strong, button: Button = Button(context)): Button {
+               color: Int = if (primary) bg else strong, button: Button = Button(context)) =
+        button(value, if (primary) Role.PRIMARY else Role.SECONDARY, compact, color, button)
+
+    fun button(value: String, role: Role, compact: Boolean = false, color: Int = when (role) {
+        Role.PRIMARY -> bg
+        Role.TONAL -> rose
+        Role.SECONDARY -> strong
+        Role.DESTRUCTIVE -> destructive
+    }, button: Button = Button(context)): Button {
         val inset = if (compact) dp(6) else 0
-        val face = if (primary) interactive(rose, rose, 24)
-            else interactive(surface, borderStrong, if (compact) 24 else 12)
+        val radius = if (compact) 24 else 12
+        val face = when (role) {
+            Role.PRIMARY -> interactive(rose, rose, 24)
+            Role.TONAL -> interactive(tonal, tonal, radius)
+            Role.SECONDARY -> interactive(surface, borderStrong, radius)
+            Role.DESTRUCTIVE -> interactive(destructiveSurface, destructiveSurface, radius)
+        }
         return button.apply {
             text = value
             isAllCaps = false
-            textSize = if (compact) 13f else 15f
-            setSingleLine()
-            ellipsize = TextUtils.TruncateAt.END
+            textSize = if (compact) LABEL else BODY
+            setSingleLine(false)
+            ellipsize = null
             gravity = Gravity.CENTER
             stateListAnimator = null
             backgroundTintList = null
@@ -98,28 +199,51 @@ internal class N2tTheme(private val context: Context) {
             minimumWidth = dp(48)
             minHeight = dp(48)
             minimumHeight = dp(48)
-            val pad = dp(if (compact) 10 else 16)
-            setPadding(pad, inset, pad, inset)
+            val pad = dp(if (compact) 8 else 16)
+            setPadding(pad, dp(8), pad, dp(8))
         }
     }
+
+    fun actionRow(title: String, icon: Int, role: Role = Role.SECONDARY) =
+        button(title, role).apply {
+            minHeight = dp(56)
+            minimumHeight = dp(56)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+            compoundDrawableTintList = textColors
+            compoundDrawablePadding = dp(16)
+        }
 
     fun barButton(value: String, description: String = value, click: () -> Unit) =
         button(value, compact = true).apply {
             contentDescription = description
             isFocusable = false
-            if (value.length == 1) {
-                textSize = 21f
-                setPadding(dp(6), 0, dp(6), 0)
-            }
+            if (value.length == 1) textSize = HEADING
+            setPadding(dp(6), dp(6), dp(6), dp(6))
             onTap(click)
         }
 
+    fun barIcon(icon: Int, description: String, click: () -> Unit) = ImageButton(context).apply {
+        setImageResource(icon)
+        contentDescription = description
+        tooltipText = description
+        background = InsetDrawable(interactive(surface, borderStrong, 24), 0, dp(6), 0, dp(6))
+        setPadding(0, 0, 0, 0)
+        minimumWidth = dp(48)
+        minimumHeight = dp(48)
+        isFocusable = false
+        onTap(click)
+    }
+
     fun barToggle(value: String, change: (Boolean) -> Unit) = ToggleButton(context).apply {
-        textOn = value
+        textOn = "$value ✓"
         textOff = value
         isSaveEnabled = false
         isFocusable = false
         button(value, compact = true, button = this)
+        contentDescription = "Control modifier"
+        setPadding(dp(6), dp(8), dp(6), dp(8))
+        minWidth = maxOf(dp(48), paint.measureText(textOn.toString()).roundToInt() + dp(14))
         setOnCheckedChangeListener { _, checked -> change(checked) }
         onTap {}
     }
@@ -132,63 +256,160 @@ internal class N2tTheme(private val context: Context) {
     }
 
     inner class Sheet(title: String) : Dialog(context, android.R.style.Theme_Material_Dialog_NoActionBar) {
-        private val rows = LinearLayout(context).apply {
+        private fun column() = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(16))
+            spaceChildren(this)
+        }
+
+        private var rows = column()
+        private val panel = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = minOf(MeasureSpec.getSize(widthMeasureSpec), dp(640))
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec)
+            }
         }
 
         init {
             setCanceledOnTouchOutside(true)
-            setContentView(ScrollView(context).apply {
-                val r = dp(24).toFloat()
-                fun top(color: Int) = GradientDrawable().apply {
-                    setColor(color)
-                    cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-                }
-                background = LayerDrawable(arrayOf(top(borderStrong), top(surface))).apply {
-                    setLayerInsetTop(1, 1)
-                }
-                addView(rows, MATCH_PARENT, WRAP_CONTENT)
-            })
             window!!.apply {
-                addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                WindowCompat.setDecorFitsSystemWindows(this, false)
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
                 setGravity(Gravity.BOTTOM)
                 setLayout(MATCH_PARENT, WRAP_CONTENT)
+                setWindowAnimations(0)
             }
-            rows.addView(View(context).apply {
-                background = box(borderStrong, Color.TRANSPARENT, 2)
-            }, LinearLayout.LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-            rows.addView(label(title, 18f, strong, bold = true).apply {
-                isAccessibilityHeading = true
-                setSingleLine()
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(20), dp(16), dp(20), dp(10))
+            panel.apply {
+                orientation = LinearLayout.VERTICAL
+                background = box(raised, borderStrong, 24)
+                setPadding(dp(16), dp(8), dp(16), dp(16))
+                // Keep taps between rows from reaching the dismissible margin.
+                isClickable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                addView(LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    spaceChildren(this)
+                    setPadding(0, 0, 0, dp(8))
+                    addView(label(title, HEADING, strong, bold = true).apply {
+                        isAccessibilityHeading = true
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(barIcon(R.drawable.ic_close, "Close") { cancel() }.apply {
+                        isFocusable = true
+                    })
+                }, MATCH_PARENT, WRAP_CONTENT)
+                addView(ScrollView(context).apply {
+                    addView(rows, MATCH_PARENT, WRAP_CONTENT)
+                }, MATCH_PARENT, WRAP_CONTENT)
+            }
+            setContentView(FrameLayout(context).apply {
+                setOnClickListener { cancel() }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+                    val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                        WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+                    view.setPadding(safe.left + dp(8), safe.top + dp(24),
+                        safe.right + dp(8), safe.bottom + dp(8))
+                    insets
+                }
+                addView(panel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             })
         }
 
-        fun item(title: String, color: Int = text, click: () -> Unit) {
-            rows.addView(button(title, color = color).apply {
+        override fun onStart() {
+            super.onStart()
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                panel.translationY = dp(24).toFloat()
+                panel.alpha = 0f
+                panel.animate().translationY(0f).alpha(1f).setDuration(MOTION_MS).start()
+            }
+        }
+
+        fun section(title: String) {
+            content(label(title, LABEL, rose, bold = true).apply {
+                isAccessibilityHeading = true
+                setPadding(0, dp(16), 0, 0)
+            })
+        }
+
+        fun content(view: View) {
+            rows.addView(view, MATCH_PARENT, WRAP_CONTENT)
+        }
+
+        fun item(title: String, color: Int = text, close: Boolean = true, click: () -> Unit) {
+            addAction(button(title, color = color).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                background = interactive(Color.TRANSPARENT, Color.TRANSPARENT, 0)
-                setPadding(dp(20), 0, dp(20), 0)
-                onTap {
-                    if (isShowing) {
-                        dismiss()
-                        click()
-                    }
+            }, close, click)
+        }
+
+        fun action(title: String, icon: Int, role: Role = Role.SECONDARY, close: Boolean = true,
+                   click: () -> Unit) {
+            addAction(actionRow(title, icon, role), close, click)
+        }
+
+        private fun addAction(row: Button, close: Boolean, click: () -> Unit) {
+            row.onTap {
+                if (isShowing) {
+                    if (close) dismiss()
+                    click()
                 }
-            }, MATCH_PARENT, WRAP_CONTENT)
+            }
+            content(row)
+        }
+
+        fun group(title: String, icon: Int = 0, expanded: Boolean = false, build: Sheet.() -> Unit) {
+            val header = actionRow(title, icon, Role.TONAL).apply { isAccessibilityHeading = true }
+            val body = column()
+            content(header)
+            content(body)
+            val parent = rows
+            rows = body
+            try {
+                build()
+            } finally {
+                rows = parent
+            }
+
+            fun showBody(open: Boolean) {
+                body.visibility = if (open) View.VISIBLE else View.GONE
+                header.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0,
+                    if (open) R.drawable.ic_up else R.drawable.ic_down, 0)
+                ViewCompat.setStateDescription(header, if (open) "Expanded" else "Collapsed")
+                val expand = AccessibilityActionCompat.ACTION_EXPAND
+                val collapse = AccessibilityActionCompat.ACTION_COLLAPSE
+                ViewCompat.removeAccessibilityAction(header, (if (open) expand else collapse).id)
+                ViewCompat.replaceAccessibilityAction(header, if (open) collapse else expand, null) { view, _ ->
+                    view.performClick()
+                }
+            }
+            header.onTap {
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    val transition = TransitionSet().addTransition(ChangeBounds()).addTransition(Fade())
+                    TransitionManager.beginDelayedTransition(parent, transition.setDuration(MOTION_MS))
+                }
+                showBody(body.visibility != View.VISIBLE)
+            }
+            showBody(expanded)
         }
 
         fun segments(title: String, options: List<String>, selected: Int, change: (Int) -> Unit) {
-            rows.addView(label(title, 13f, muted, bold = true).apply {
-                setPadding(dp(20), dp(10), dp(20), 0)
+            content(label(title, LABEL, muted, bold = true).apply {
+                setPadding(0, dp(8), 0, 0)
             })
-            val group = RadioGroup(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(14), 0, dp(14), 0)
+            val group = object : RadioGroup(context) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val width = MeasureSpec.getSize(widthMeasureSpec)
+                    val inline = fitsRow(width, childCount, widestChild(), dp(8))
+                    orientation = if (inline) HORIZONTAL else VERTICAL
+                    for (i in 0 until childCount) {
+                        val params = getChildAt(i).layoutParams as RadioGroup.LayoutParams
+                        params.width = if (inline) 0 else MATCH_PARENT
+                        params.weight = if (inline) 1f else 0f
+                    }
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
             }
+            spaceChildren(group)
             options.forEachIndexed { index, value ->
                 val choice = RadioButton(context).apply {
                     id = View.generateViewId()
@@ -196,16 +417,13 @@ internal class N2tTheme(private val context: Context) {
                     isChecked = index == selected
                 }
                 button(value, compact = true, button = choice).apply {
-                    setPadding(0, 0, 0, 0)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
                     contentDescription = "$title · $value"
                     onTap { if (isShowing) change(index) }
                 }
-                group.addView(choice, RadioGroup.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(2)
-                    marginEnd = dp(2)
-                })
+                group.addView(choice, RadioGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             }
-            rows.addView(group)
+            content(group)
         }
     }
 
@@ -217,7 +435,7 @@ internal class N2tTheme(private val context: Context) {
                 intrinsicWidth = 240
                 intrinsicHeight = 88
             }
-        val letters = shape("M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z" +
+        val letters = shape("M12 76V22L22 12H62L72 22V76H54V28H30V76H12Z " +
             "M174 12H192V24H218V38H192V60H218V76H184L174 66V38H164V24H174V12Z", sand)
         val two = shape("M86 22L96 12H144L154 22V42L144 52H104V60H154V76H86V46L96 36H136V28H86V22Z", rose)
         return ImageView(context).apply {

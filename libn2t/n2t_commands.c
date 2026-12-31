@@ -837,6 +837,24 @@ static n2t_command_result dismiss(n2t_commands *r, n2t_stop_choice choice)
     return (n2t_command_result){0};
 }
 
+static n2t_command_result invoke(n2t_commands *r, const command *match, press *p)
+{
+    if (is_stop(match->defaults.id)) {
+        reset_prompt(r);
+        memset(r->released, 0, sizeof r->released);
+        /* The app still needs key-ups, but not stale text or repeats. */
+        for (unsigned i = 0; i < 256; i++) {
+            press *held = &r->held[i];
+            bool release = held->pass || held->release_only;
+            *held = (press){.serial = held->serial, .release_only = release};
+        }
+        r->stop = match;
+        return result(N2T_CMD_PROMPT, match, r);
+    }
+    if (p && match->repeatable) p->repeat = match;
+    return result(N2T_CMD_INVOKE, match, r);
+}
+
 static n2t_command_result down(n2t_commands *r, n2t_command_event e, press *p)
 {
     n2t_chord key = e.chord;
@@ -883,22 +901,7 @@ static n2t_command_result down(n2t_commands *r, n2t_command_event e, press *p)
             r->started = e.ms;
             return result(N2T_CMD_CONSUME, NULL, r);
         }
-        if (match) {
-            if (is_stop(match->defaults.id)) {
-                reset_prompt(r);
-                memset(r->released, 0, sizeof r->released);
-                /* The app still needs key-ups, but not stale text or repeats. */
-                for (unsigned i = 0; i < 256; i++) {
-                    press *held = &r->held[i];
-                    bool release = held->pass || held->release_only;
-                    *held = (press){.serial = held->serial, .release_only = release};
-                }
-                r->stop = match;
-                return result(N2T_CMD_PROMPT, match, r);
-            }
-            if (match->repeatable) p->repeat = match;
-            return result(N2T_CMD_INVOKE, match, r);
-        }
+        if (match) return invoke(r, match, p);
     }
     p->pass = !r->modal && !blocked && !(suffix && r->picker) &&
               (!r->spectator || (r->private_editor && printable(key) && !suffix));
@@ -909,6 +912,18 @@ n2t_command_result n2t_commands_event(n2t_commands *r, n2t_command_event e)
 {
     const n2t_command_result consume = {0}, pass = {.route = N2T_CMD_PASS};
     if (!r->ready || e.epoch != r->focus.epoch) return consume;
+    if (e.type == N2T_CMD_ACTION) {
+        if (!e.id || strncmp(e.id, "desktop.", 8) || r->stop || r->modal)
+            return consume;
+        for (unsigned i = 0; i < r->length; i++) {
+            const binding *b = &r->bindings[i];
+            if (b->suffix && !b->denied && !strcmp(b->cmd->defaults.id, e.id)) {
+                r->armed = false;
+                return invoke(r, b->cmd, NULL);
+            }
+        }
+        return consume;
+    }
     e.chord.mods &= 15;
     if (r->armed && e.ms >= r->started && e.ms - r->started > 3000) r->armed = false;
     if (e.type == N2T_CMD_BLUR) {

@@ -176,6 +176,12 @@ const char *n2t_opcode_name(uint16_t opcode)
     case N2T_OP_DESKTOP_INPUT: return "DESKTOP_INPUT";
     case N2T_OP_INPUT_SOURCE: return "INPUT_SOURCE";
     case N2T_OP_TEXT_EDITING: return "TEXT_EDITING";
+    case N2T_OP_DESKTOP_ACTION: return "DESKTOP_ACTION";
+    case N2T_OP_DESKTOP_WINDOW: return "DESKTOP_WINDOW";
+    case N2T_OP_DESKTOP_WINDOW_ACK: return "DESKTOP_WINDOW_ACK";
+    case N2T_OP_MOBILE_COMMAND: return "MOBILE_COMMAND";
+    case N2T_OP_MOBILE_STATE: return "MOBILE_STATE";
+    case N2T_OP_MOBILE_RESULT: return "MOBILE_RESULT";
     default: return "UNKNOWN";
     }
 }
@@ -4201,6 +4207,290 @@ int n2t_decode_text_editing(n2t_text_editing *msg, const uint8_t *buf, size_t le
     pos += 4;
     tmp.length = get_u32(buf + pos);
     pos += 4;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_desktop_action(uint8_t *buf, size_t len, const n2t_desktop_action *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 20;
+    if (msg->id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->id.len && !msg->id.data) return -EINVAL;
+    total += msg->id.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u64(buf + pos, msg->revision);
+    pos += 8;
+    put_u64(buf + pos, msg->input_epoch);
+    pos += 8;
+    put_u32(buf + pos, msg->id.len);
+    pos += 4;
+    if (msg->id.len) memcpy(buf + pos, msg->id.data, msg->id.len);
+    pos += msg->id.len;
+    return (int)pos;
+}
+
+int n2t_decode_desktop_action(n2t_desktop_action *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 20) return -ENOBUFS;
+    n2t_desktop_action tmp = {0};
+    size_t total = 20;
+    size_t pos = 0;
+    tmp.revision = get_u64(buf + pos);
+    pos += 8;
+    tmp.input_epoch = get_u64(buf + pos);
+    pos += 8;
+    tmp.id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.id.data = (const char *)(buf + pos);
+    pos += tmp.id.len;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_desktop_window(uint8_t *buf, size_t len, const n2t_desktop_window *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 13;
+    if (msg->launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->launch_id.len && !msg->launch_id.data) return -EINVAL;
+    total += msg->launch_id.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->sequence);
+    pos += 4;
+    put_u32(buf + pos, msg->session_id);
+    pos += 4;
+    put_u32(buf + pos, msg->launch_id.len);
+    pos += 4;
+    if (msg->launch_id.len) memcpy(buf + pos, msg->launch_id.data, msg->launch_id.len);
+    pos += msg->launch_id.len;
+    put_u8(buf + pos, msg->read_only);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_desktop_window(n2t_desktop_window *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 13) return -ENOBUFS;
+    n2t_desktop_window tmp = {0};
+    size_t total = 13;
+    size_t pos = 0;
+    tmp.sequence = get_u32(buf + pos);
+    pos += 4;
+    tmp.session_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.launch_id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.launch_id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.launch_id.data = (const char *)(buf + pos);
+    pos += tmp.launch_id.len;
+    tmp.read_only = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_desktop_window_ack(uint8_t *buf, size_t len, const n2t_desktop_window_ack *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 5) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->sequence);
+    pos += 4;
+    put_u8(buf + pos, msg->attached);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_desktop_window_ack(n2t_desktop_window_ack *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 5) return -ENOBUFS;
+    n2t_desktop_window_ack tmp = {0};
+    size_t pos = 0;
+    tmp.sequence = get_u32(buf + pos);
+    pos += 4;
+    tmp.attached = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_mobile_command(uint8_t *buf, size_t len, const n2t_mobile_command *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 19;
+    if (msg->launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->launch_id.len && !msg->launch_id.data) return -EINVAL;
+    total += msg->launch_id.len;
+    if (msg->argument.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->argument.len && !msg->argument.data) return -EINVAL;
+    total += msg->argument.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u16(buf + pos, msg->action);
+    pos += 2;
+    put_u32(buf + pos, msg->session_id);
+    pos += 4;
+    put_u32(buf + pos, msg->launch_id.len);
+    pos += 4;
+    if (msg->launch_id.len) memcpy(buf + pos, msg->launch_id.data, msg->launch_id.len);
+    pos += msg->launch_id.len;
+    put_u32(buf + pos, msg->argument.len);
+    pos += 4;
+    if (msg->argument.len) memcpy(buf + pos, msg->argument.data, msg->argument.len);
+    pos += msg->argument.len;
+    put_u8(buf + pos, msg->mode);
+    pos += 1;
+    return (int)pos;
+}
+
+int n2t_decode_mobile_command(n2t_mobile_command *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 19) return -ENOBUFS;
+    n2t_mobile_command tmp = {0};
+    size_t total = 19;
+    size_t pos = 0;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.action = get_u16(buf + pos);
+    pos += 2;
+    tmp.session_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.launch_id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.launch_id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.launch_id.data = (const char *)(buf + pos);
+    pos += tmp.launch_id.len;
+    tmp.argument.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.argument.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.argument.len;
+    if (total > len) return -ENOBUFS;
+    tmp.argument.data = (const char *)(buf + pos);
+    pos += tmp.argument.len;
+    tmp.mode = get_u8(buf + pos);
+    pos += 1;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_mobile_state(uint8_t *buf, size_t len, const n2t_mobile_state *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 28;
+    if (msg->launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->launch_id.len && !msg->launch_id.data) return -EINVAL;
+    total += msg->launch_id.len;
+    if (msg->body.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->body.len && !msg->body.data) return -EINVAL;
+    total += msg->body.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u64(buf + pos, msg->sequence);
+    pos += 8;
+    put_u32(buf + pos, msg->session_id);
+    pos += 4;
+    put_u32(buf + pos, msg->launch_id.len);
+    pos += 4;
+    if (msg->launch_id.len) memcpy(buf + pos, msg->launch_id.data, msg->launch_id.len);
+    pos += msg->launch_id.len;
+    put_u64(buf + pos, msg->input_epoch);
+    pos += 8;
+    put_u32(buf + pos, msg->body.len);
+    pos += 4;
+    if (msg->body.len) memcpy(buf + pos, msg->body.data, msg->body.len);
+    pos += msg->body.len;
+    return (int)pos;
+}
+
+int n2t_decode_mobile_state(n2t_mobile_state *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 28) return -ENOBUFS;
+    n2t_mobile_state tmp = {0};
+    size_t total = 28;
+    size_t pos = 0;
+    tmp.sequence = get_u64(buf + pos);
+    pos += 8;
+    tmp.session_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.launch_id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.launch_id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.launch_id.data = (const char *)(buf + pos);
+    pos += tmp.launch_id.len;
+    tmp.input_epoch = get_u64(buf + pos);
+    pos += 8;
+    tmp.body.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.body.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.body.len;
+    if (total > len) return -ENOBUFS;
+    tmp.body.data = (const char *)(buf + pos);
+    pos += tmp.body.len;
+    *msg = tmp;
+    return (int)pos;
+}
+
+int n2t_encode_mobile_result(uint8_t *buf, size_t len, const n2t_mobile_result *msg)
+{
+    if (!msg || !buf) return -EINVAL;
+    size_t total = 14;
+    if (msg->launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    if (msg->launch_id.len && !msg->launch_id.data) return -EINVAL;
+    total += msg->launch_id.len;
+    if (len < total) return -ENOBUFS;
+    size_t pos = 0;
+    put_u32(buf + pos, msg->request_id);
+    pos += 4;
+    put_u16(buf + pos, msg->code);
+    pos += 2;
+    put_u32(buf + pos, msg->session_id);
+    pos += 4;
+    put_u32(buf + pos, msg->launch_id.len);
+    pos += 4;
+    if (msg->launch_id.len) memcpy(buf + pos, msg->launch_id.data, msg->launch_id.len);
+    pos += msg->launch_id.len;
+    return (int)pos;
+}
+
+int n2t_decode_mobile_result(n2t_mobile_result *msg, const uint8_t *buf, size_t len)
+{
+    if (!msg || !buf) return -EINVAL;
+    if (len < 14) return -ENOBUFS;
+    n2t_mobile_result tmp = {0};
+    size_t total = 14;
+    size_t pos = 0;
+    tmp.request_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.code = get_u16(buf + pos);
+    pos += 2;
+    tmp.session_id = get_u32(buf + pos);
+    pos += 4;
+    tmp.launch_id.len = get_u32(buf + pos);
+    pos += 4;
+    if (tmp.launch_id.len > N2T_MAX_PAYLOAD_LEN - total) return -EMSGSIZE;
+    total += tmp.launch_id.len;
+    if (total > len) return -ENOBUFS;
+    tmp.launch_id.data = (const char *)(buf + pos);
+    pos += tmp.launch_id.len;
     *msg = tmp;
     return (int)pos;
 }

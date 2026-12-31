@@ -5,12 +5,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.os.SystemClock
 import android.text.InputType
 import android.view.HapticFeedbackConstants
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -24,6 +25,8 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private const val USE_HARDWARE_CANVAS = true
 
 internal enum class ScalePreset(val factor: Float) {
     SMALL(1.4f), NORMAL(2f), LARGE(2.5f), NATIVE(1f);
@@ -44,9 +47,59 @@ internal data class Zoom(val factor: Float = 1f, val panX: Float = 0f, val panY:
 
 internal fun normalizePaste(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
 
-internal class TabSwipe(private val start: Cursor, density: Float) {
+internal inline fun handleBeforeIme(deviceId: Int, flags: Int, action: Int, code: Int,
+                                    printing: Boolean, onDown: () -> Unit): Boolean {
+    if (deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD || flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 ||
+        (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) ||
+        (!printing && code != KeyEvent.KEYCODE_SPACE && code != KeyEvent.KEYCODE_ENTER &&
+            code != KeyEvent.KEYCODE_NUMPAD_ENTER)) return false
+    // Own both halves of the pair even if the viewer rejects the down.
+    if (action == KeyEvent.ACTION_DOWN) onDown()
+    return true
+}
+
+internal class ControlTarget(private val frame: Fit, private val writer: Any, private val focus: Any) {
+    private fun matches(current: Fit?, generation: Any?, currentFocus: Any?) =
+        focus === currentFocus && writer === generation && frame.matches(current)
+
+    fun canReadClipboard(current: Fit?, generation: Any?, currentFocus: Any?, focused: Boolean, readOnly: Boolean) =
+        focused && !readOnly && frame.inputEpoch != 0L && matches(current, generation, currentFocus)
+
+    inline fun send(current: Fit?, generation: Any?, currentFocus: Any?, finish: () -> Boolean,
+                    enqueue: (DesktopStamp?) -> Unit) {
+        if (matches(current, generation, currentFocus) && finish()) enqueue(frame.stamp)
+    }
+}
+
+// A redraw or a layout revision alone doesn't move the remote insertion point.
+internal class ImeTarget {
+    private var generation: Any? = null
+    private var epoch = 0L
+    private var root = 0
+    private var token: Any? = null
+
+    fun reset() { token = null }
+
+    fun current(fit: Fit?, writer: Any?): Any? {
+        if (writer == null || fit == null || fit.inputEpoch == 0L) {
+            reset()
+            return null
+        }
+        val next = fit.inputEpoch
+        if (token == null || generation !== writer || epoch != next || root != fit.root) {
+            generation = writer
+            epoch = next
+            root = fit.root
+            token = Any()
+        }
+        return token
+    }
+}
+
+internal class TabSwipe(private val start: Cursor, density: Float, private val up: (() -> Unit)? = null) {
     private val threshold = 48f * density
-    private var finished = false
+    var finished = false
+        private set
 
     fun update(point: Cursor): Char? {
         if (finished) return null
@@ -54,6 +107,7 @@ internal class TabSwipe(private val start: Cursor, density: Float) {
         val dy = abs(point.y - start.y)
         if (abs(dx) < threshold && dy < threshold) return null
         finished = true
+        if (start.y - point.y >= abs(dx) * 1.5f) up?.invoke()
         if (abs(dx) < dy * 1.5f) return null
         return if (dx < 0) 'n' else 'p'
     }
@@ -232,25 +286,70 @@ internal abstract class ViewerGesture(val target: Fit, cursor: Cursor?, private 
 
 private fun Cursor.distance(other: Cursor) = hypot(x - other.x, y - other.y)
 
-internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit) :
+internal class ViewerSurface(context: Context, private val status: (String, Boolean) -> Unit) :
     SurfaceView(context), SurfaceHolder.Callback {
 
-    val client = NativeClient(this, status)
-    private val canvasColor = context.getColor(R.color.n2t_bg)
-    private val cursorOuter = context.getColor(R.color.n2t_rose)
-    private val cursorInner = context.getColor(R.color.n2t_sand)
+    var client = NativeClient(this, status)
+        private set
+
+    // Only after the old worker has reported its final status. Never reuse its writer or painted fit.
+    fun resetConnection() {
+        check(client.viewerPhase == NativeClient.ViewerPhase.ERROR)
+        inputConnection?.closeConnection()
+        inputConnection = null
+        cancelLocalInput()
+        painted = null
+        client = NativeClient(this, status)
+        viewport = Viewport(viewport.output, cursor = if (trackpadMode) viewport.output?.center else null)
+    }
+
+    var onSwitchTab: ((Int, DesktopStamp) -> Boolean)? = null
+    @Volatile var onDesktopStampChanged: (() -> Unit)? = null
+    @Volatile var surfaceObserver: ((String, Long) -> Unit)? = null
+    @Volatile var probeMarker: String? = null
+    @Volatile var markerVisible = false
+        private set
+    val canvasColor = context.getColor(R.color.n2t_canvas)
+    private val cursorInner = context.getColor(R.color.n2t_strong)
+    private val inputTarget = ImeTarget()
+    private var inputConnection: ViewerInputConnection? = null
     var ctrl = false
     private val mods get() = if (ctrl) 2 else 0
-    private var leaderEpoch = 0L
-    private var leaderUntil = 0L
-    data class Viewport(val output: Output? = null, val focused: Boolean = false,
+    data class Viewport(val output: Output? = null, val focus: Any? = null,
                         val zoom: Zoom = Zoom(), val cursor: Cursor? = null) {
         val ready get() = output != null
+        val focused get() = ready && focus != null
+
+        fun acceptsInput(desktop: Boolean, stamp: DesktopStamp?, painted: DesktopStamp?,
+                         pointerRelease: Boolean = false): Boolean {
+            if (!focused) return false
+            if (!desktop) return true
+            if (stamp == null || painted == null || stamp.epoch != painted.epoch) return false
+            return stamp == painted || pointerRelease && stamp.revision.toULong() < painted.revision.toULong()
+        }
+
+        fun acceptsAction(originalFocus: Any, requested: DesktopStamp, painted: DesktopStamp?) =
+            focused && focus === originalFocus && requested == painted
+
+        // An owned sheet borrows Android focus without ending the host's input epoch.
+        fun withFocus(resumed: Boolean, gained: Boolean, openingSheet: Boolean = false): Viewport {
+            val next = when {
+                !resumed -> null
+                gained -> focus ?: Any()
+                openingSheet -> focus
+                else -> null
+            }
+            return if (next === focus) this else copy(focus = next)
+        }
     }
 
     @Volatile var viewport = Viewport()
-        private set
+        private set(value) {
+            field = value
+            client.wake()
+        }
     @Volatile private var painted: Fit? = null
+    private var windowGeneration = Any()
     private val fit get() = painted?.takeIf { it.output === viewport.output }
     val presentedDesktop: DesktopStamp? get() = fit?.stamp
     private val density = resources.displayMetrics.density
@@ -279,7 +378,10 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
         holder.addCallback(this)
     }
 
+    private var hardwareCanvas = false
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        hardwareCanvas = USE_HARDWARE_CANVAS && isHardwareAccelerated
         present(null, viewport)
     }
 
@@ -289,50 +391,129 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
 
     private fun resize(width: Int, height: Int) {
         cancelGesture()
-        leaderEpoch = 0L
+        if (width <= 0 || height <= 0) inputTarget.reset()
         val output = if (width > 0 && height > 0) Output(width, height, scalePreset.factor) else null
-        viewport = Viewport(output, output != null && hasWindowFocus(),
-            cursor = if (trackpadMode) output?.center else null)
+        val cleared = synchronized(client) {
+            val hadStamp = painted?.stamp != null
+            painted = null
+            viewport = Viewport(output, viewport.focus,
+                cursor = if (trackpadMode) output?.center else null)
+            hadStamp
+        }
+        if (cleared) onDesktopStampChanged?.invoke()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) = resize(0, 0)
 
-    override fun onWindowFocusChanged(focused: Boolean) {
-        super.onWindowFocusChanged(focused)
-        if (!focused) {
-            leaderEpoch = 0L
-            cancelGesture()
+    fun updateFocus(resumed: Boolean, gained: Boolean, openingSheet: Boolean = false) = synchronized(client) {
+        if (!resumed) client.thumbnails.clear()
+        if (!gained || !resumed) {
+            windowGeneration = Any()
+            ctrl = false
+            // Queue gesture endings while the old viewport still has focus.
+            cancelLocalInput()
         }
-        viewport = viewport.copy(focused = focused)
+        val next = viewport.withFocus(resumed, gained, openingSheet)
+        if (next !== viewport) viewport = next
+    }
+
+    private fun cancelLocalInput() {
+        inputTarget.reset()
+        cancelGesture()
     }
 
     override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(focused, direction, previouslyFocusedRect)
-        if (!focused) {
-            leaderEpoch = 0L
-            cancelGesture()
-        }
+        if (!focused) cancelLocalInput()
     }
 
-    private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 2f
+    }
+    private val arrow = Path().apply {
+        moveTo(0f, 0f)
+        lineTo(0f, 19f)
+        lineTo(5f, 14f)
+        lineTo(9f, 23f)
+        lineTo(13f, 21f)
+        lineTo(9f, 12f)
+        lineTo(16f, 12f)
+        close()
+    }
+
+    private fun lockCanvas(initial: Boolean): Canvas? {
+        if (!holder.surface.isValid) return null
+        if (hardwareCanvas) {
+            val canvas = try {
+                debugTrace("SurfaceHolder.lockHardwareCanvas") { holder.lockHardwareCanvas() }
+            } catch (_: IllegalStateException) {
+                null
+            }
+            // Once a hardware frame has been recorded, retry on the same backend until teardown.
+            if (canvas != null || !initial) return canvas
+            hardwareCanvas = false
+        }
+        return debugTrace("SurfaceHolder.lockCanvas") { holder.lockCanvas() }
+    }
 
     fun present(scene: Scene?, frame: Viewport): Boolean {
-        val canvas = holder.lockCanvas() ?: return false
-        painted = try {
+        if (frame.output !== viewport.output) return false
+        val observe = if (BuildConfig.DEBUG && scene != null) surfaceObserver else null
+        val lock = if (observe != null) System.nanoTime() else 0L
+        val canvas = lockCanvas(scene == null) ?: return false
+        val locked = if (observe != null) System.nanoTime() else 0L
+        val render: Long
+        val renderedAt: Long
+        val unlock: Long
+        val rendered = try {
             canvas.drawColor(canvasColor)
-            scene?.render(canvas, frame)?.also { bounds ->
+            if (frame.output !== viewport.output) return false
+            render = if (observe != null) System.nanoTime() else 0L
+            val fit = scene?.let { debugTrace("Scene.render") { it.render(canvas, frame) } }
+            renderedAt = if (observe != null) System.nanoTime() else 0L
+            fit?.also { bounds ->
                 frame.cursor?.let {
                     val cursor = bounds.clamp(it)
-                    cursorPaint.strokeWidth = 4 * density
-                    cursorPaint.color = cursorOuter
-                    canvas.drawCircle(cursor.x, cursor.y, 7 * density, cursorPaint)
-                    cursorPaint.strokeWidth = 2 * density
+                    val save = canvas.save()
+                    canvas.translate(cursor.x, cursor.y)
+                    // Keep the tip on the hit point even at the bottom and right edges.
+                    canvas.scale(if (cursor.x + 17 * density > canvas.width) -density else density,
+                        if (cursor.y + 24 * density > canvas.height) -density else density)
+                    cursorPaint.style = Paint.Style.STROKE
+                    cursorPaint.color = canvasColor
+                    canvas.drawPath(arrow, cursorPaint)
+                    cursorPaint.style = Paint.Style.FILL
                     cursorPaint.color = cursorInner
-                    canvas.drawCircle(cursor.x, cursor.y, 7 * density, cursorPaint)
+                    canvas.drawPath(arrow, cursorPaint)
+                    canvas.restoreToCount(save)
                 }
             }
         } finally {
-            holder.unlockCanvasAndPost(canvas)
+            unlock = if (observe != null) System.nanoTime() else 0L
+            debugTrace("SurfaceHolder.unlockCanvasAndPost") { holder.unlockCanvasAndPost(canvas) }
+        }
+        val unlocked = if (observe != null) System.nanoTime() else 0L
+        val stamp = rendered?.stamp
+        val changed = synchronized(client) {
+            if (frame.output !== viewport.output) return false
+            val previous = painted?.stamp
+            painted = rendered
+            if (previous != stamp) onDesktopStampChanged else null
+        }
+        debugTrace("ViewerSurface.posted") {}
+        if (BuildConfig.DEBUG) probeMarker?.let { markerVisible = scene?.renderedMarker(it) == true }
+        if (observe != null && rendered != null) {
+            observe("lock", lock)
+            observe("locked", locked)
+            observe("render", render)
+            observe("rendered", renderedAt)
+            observe("unlock", unlock)
+            observe("unlocked", unlocked)
+        }
+        if (changed != null) post {
+            if (onDesktopStampChanged === changed && frame.output === viewport.output && presentedDesktop == stamp)
+                changed()
         }
         val active = gesture
         if (active != null && !active.target.matches(fit)) {
@@ -344,42 +525,37 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
     override fun onCheckIsTextEditor() = true
 
     override fun onCreateInputConnection(info: EditorInfo): ViewerInputConnection {
-        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
         info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
             EditorInfo.IME_ACTION_DONE
         info.initialSelStart = 0
         info.initialSelEnd = 0
-        return ViewerInputConnection(this)
+        return ViewerInputConnection(this).also { inputConnection = it }
     }
 
-    fun leader() {
-        key(44, 2, presentedDesktop ?: return)
+    private fun controlTarget(expected: DesktopStamp? = presentedDesktop): ControlTarget? = synchronized(client) {
+        val frame = fit ?: return null
+        if (!hasWindowFocus() || client.isReadOnly || frame.stamp != expected) return null
+        ControlTarget(frame, client.inputGeneration ?: return null, viewport.focus ?: return null)
     }
 
-    fun newTab() = tabCommand('c')
-    fun openTabs() = tabCommand('w')
-    fun prevTab() = tabCommand('p')
-    fun nextTab() = tabCommand('n')
-    fun closeTab() = tabCommand('x')
-
-    fun swipeTab(suffix: Char, stamp: DesktopStamp? = presentedDesktop) {
-        if (stamp == null) return
-        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        tabCommand(suffix, stamp)
+    private inline fun ControlTarget.sendControl(enqueue: (DesktopStamp?) -> Unit) {
+        synchronized(client) {
+            if (hasWindowFocus()) send(fit, client.inputGeneration, viewport.focus,
+                { inputConnection?.finishForControl() != false }, enqueue)
+        }
     }
 
-    private fun tabCommand(suffix: Char, stamp: DesktopStamp? = presentedDesktop) {
-        leaderEpoch = 0L
-        client.tabCommand(stamp ?: return, suffix)
-    }
-
-    fun pasteClipboard() {
-        leaderEpoch = 0L
-        val target = fit ?: return
-        if (!hasWindowFocus()) return
+    fun pasteClipboard(stamp: DesktopStamp? = presentedDesktop) {
+        val target = controlTarget(stamp) ?: return
+        fun allowed() = target.canReadClipboard(fit, client.inputGeneration, viewport.focus,
+            hasWindowFocus(), client.isReadOnly)
         val clip = try {
-            context.getSystemService(ClipboardManager::class.java)?.primaryClip
+            val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+            synchronized(client) {
+                if (!allowed()) return
+                clipboard.primaryClip
+            }
         } catch (_: SecurityException) {
             return
         } ?: return
@@ -387,57 +563,77 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
         val text = clip.getItemAt(0).text ?: return
         // Bound conversion by the protocol ceiling. JNI checks the negotiated UTF-8 byte limit.
         if (text.length > 16 * 1024 * 1024) return
-        commit(normalizePaste(text.toString()), pasteTarget = target)
+        synchronized(client) { if (!allowed()) return }
+        val value = normalizePaste(text.toString())
+        if (value.isEmpty() || '\u0000' in value) return
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        if (!client.isReadOnly) target.sendControl { stamp ->
+            val window = windowGeneration
+            val queued = client.paste(bytes, stamp) { readOnly ->
+                target.canReadClipboard(fit, client.inputGeneration, viewport.focus,
+                    window === windowGeneration, readOnly)
+            }
+            if (queued) inputTarget.reset()
+        }
     }
 
-    fun key(hid: Int, modifiers: Int = mods, stamp: DesktopStamp? = presentedDesktop) {
-        leaderEpoch = 0L
-        if (client.key(hid, modifiers, stamp) && stamp != null && hid == 44 && modifiers == 2) {
-            leaderEpoch = stamp.epoch
-            leaderUntil = SystemClock.elapsedRealtime() + 3000
+    fun toolbarKey(hid: Int, expected: DesktopStamp?) {
+        controlTarget(expected)?.sendControl { stamp ->
+            if (key(hid, mods, stamp) && hid in 79..82) inputConnection?.resetAfterToolbarArrow()
         }
     }
 
-    fun commit(text: String, pasteTarget: Fit? = null) {
-        if (text.isEmpty()) return
-        val epoch = leaderEpoch
-        leaderEpoch = 0L
-        if ('\u0000' in text) return
-        if (pasteTarget != null) {
-            if (pasteTarget.matches(fit)) client.text(text.toByteArray(Charsets.UTF_8), pasteTarget.stamp)
-            return
+    fun toolbarSymbol(text: String, expected: DesktopStamp?) {
+        controlTarget(expected)?.sendControl { stamp ->
+            // Keep the IME's editable suffix in sync for the next Backspace.
+            inputConnection?.commitText(text, 1) ?: commit(text, stamp)
         }
-        val c = text.singleOrNull()
-        val stamp = presentedDesktop
-        if (c != null && stamp != null && stamp.epoch == epoch && SystemClock.elapsedRealtime() <= leaderUntil) {
-            val hid = when (c) {
-                in 'a'..'z' -> 4 + (c - 'a')
-                in 'A'..'Z' -> 4 + (c - 'A')
-                in '1'..'9' -> 30 + (c - '1')
-                '0' -> 39
-                ' ' -> 44
-                '?' -> 56
-                else -> 0
-            }
-            if (hid != 0) {
-                val shift = if (c in 'A'..'Z' || c == '?') 1 else 0
-                client.key(hid, shift, stamp, text.toByteArray(Charsets.UTF_8))
-                return
-            }
+    }
+
+    private fun key(hid: Int, modifiers: Int = mods, stamp: DesktopStamp? = presentedDesktop): Boolean {
+        if (!client.key(hid, modifiers, stamp)) return false
+        inputTarget.reset()
+        return true
+    }
+
+    fun imeTarget(): Any? = synchronized(client) {
+        val active = viewport.focused && isShown && hasFocus() && hasWindowFocus()
+        inputTarget.current(fit, if (active) client.inputGeneration else null)
+    }
+
+    fun imeEdit(target: Any, before: Int, after: Int, text: String): Boolean {
+        val frame = fit ?: return false
+        if (target !== imeTarget() || !frame.matches(fit) || before < 0 || after < 0 ||
+            '\u0000' in text) return false
+        if (before == 0 && after == 0) return commit(text, frame.stamp)
+        return client.editText(before, after, text.toByteArray(Charsets.UTF_8), frame.stamp)
+    }
+
+    private fun commit(text: String, stamp: DesktopStamp? = presentedDesktop): Boolean {
+        if (text.isEmpty()) return true
+        if ('\u0000' in text) return false
+        val letter = text.singleOrNull()?.lowercaseChar()
+        return when {
+            text == "\n" || text == "\r" || text == "\r\n" -> key(40, mods, stamp)
+            // The IME already discarded its suffix. Keep the target valid for key repeats.
+            text == "\b" -> client.key(42, mods, stamp)
+            text == "\t" -> key(43, mods, stamp)
+            ctrl && text == " " -> key(44, mods, stamp)
+            ctrl && letter != null && letter in 'a'..'z' -> key(4 + (letter - 'a'), mods, stamp)
+            else -> client.editText(0, 0, text.toByteArray(Charsets.UTF_8), stamp)
         }
-        val letter = c?.lowercaseChar()
-        when {
-            text == "\n" || text == "\r" || text == "\r\n" -> key(40)
-            text == "\b" -> key(42)
-            text == "\t" -> key(43)
-            ctrl && text == " " -> key(44)
-            ctrl && letter != null && letter in 'a'..'z' -> key(4 + (letter - 'a'))
-            else -> client.text(text.toByteArray(Charsets.UTF_8), stamp)
-        }
+    }
+
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+        // Gboard can swallow virtual keyboard downs and return only the ups.
+        return handleBeforeIme(event.deviceId, event.flags, event.action, event.keyCode, event.isPrintingKey) {
+            controlTarget()?.sendControl { onKeyDown(event.keyCode, event) }
+        } || super.dispatchKeyEventPreIme(event)
     }
 
     override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
-        when (code) {
+        if (!hasWindowFocus()) return false
+        return when (code) {
             KeyEvent.KEYCODE_DEL -> key(42)
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> key(40)
             KeyEvent.KEYCODE_ESCAPE -> key(41)
@@ -448,18 +644,19 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
             KeyEvent.KEYCODE_DPAD_UP -> key(82)
             else -> {
                 if (!event.isPrintingKey && code != KeyEvent.KEYCODE_SPACE) {
-                    if (!KeyEvent.isModifierKey(code)) leaderEpoch = 0L
                     return super.onKeyDown(code, event)
                 }
                 if (event.isCtrlPressed && code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z)
                     key(4 + code - KeyEvent.KEYCODE_A, 2)
                 else if (code == KeyEvent.KEYCODE_SPACE && (event.isCtrlPressed || ctrl))
                     key(44, 2)
-                else if (event.unicodeChar > 0) commit(String(Character.toChars(event.unicodeChar)))
-                else leaderEpoch = 0L
+                else if (event.unicodeChar > 0) {
+                    commit(String(Character.toChars(event.unicodeChar))).also { if (it) inputTarget.reset() }
+                } else {
+                    return super.onKeyDown(code, event)
+                }
             }
         }
-        return true
     }
 
     private val config = ViewConfiguration.get(context)
@@ -472,7 +669,9 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
         ViewerGesture(target, viewport.cursor, density, config.scaledTouchSlop), Runnable {
         override fun pointer(point: Cursor, action: Int, button: Int): Boolean {
             if (trackpadMode && viewport.cursor != point) viewport = viewport.copy(cursor = point)
-            return client.pointer(target.x(point.x), target.y(point.y), button, action, mods, target.stamp)
+            val sent = client.pointer(target.x(point.x), target.y(point.y), button, action, mods, target.stamp)
+            if (sent && action == 1) inputTarget.reset()
+            return sent
         }
 
         override fun scroll(point: Cursor, dx: Float, dy: Float, stops: Int) {
@@ -483,7 +682,13 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
             if (viewport.zoom != zoom) viewport = viewport.copy(zoom = zoom)
         }
 
-        override fun switchTab(suffix: Char) = swipeTab(suffix, target.stamp)
+        override fun switchTab(suffix: Char) {
+            val stamp = target.stamp ?: return
+            if (onSwitchTab?.invoke(if (suffix == 'n') 1 else -1, stamp) == true) {
+                inputTarget.reset()
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            }
+        }
 
         fun fling(vx: Int, vy: Int) {
             if (!trackpadMode && target.zoom.factor > 1f) {
@@ -531,7 +736,6 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
             cancelGesture()
-            leaderEpoch = 0L
             val target = fit ?: return false
             if (!trackpadMode && !target.contains(event.x, event.y)) return false
             requestFocus()
@@ -595,7 +799,8 @@ internal class ViewerSurface(context: Context, status: (String, Boolean) -> Unit
 }
 
 internal class Fit(val output: Output, private val w: Int, private val h: Int,
-                   val zoom: Zoom = Zoom(), val stamp: DesktopStamp? = null, val root: Int = 0) {
+                   val zoom: Zoom = Zoom(), val stamp: DesktopStamp? = null, val root: Int = 0,
+                   val inputEpoch: Long = stamp?.epoch ?: root.toLong()) {
     private val width = output.pixelWidth.toFloat()
     private val height = output.pixelHeight.toFloat()
     val scale = min(width / w, height / h) * zoom.factor
@@ -611,7 +816,7 @@ internal class Fit(val output: Output, private val w: Int, private val h: Int,
     val top = offsetY + clampPan(zoom.panY, offsetY)
 
     fun matches(other: Fit?) = other != null && output === other.output && stamp == other.stamp &&
-        root == other.root && w == other.w && h == other.h
+        root == other.root && inputEpoch == other.inputEpoch && w == other.w && h == other.h
 
     fun contains(x: Float, y: Float) = x >= left && y >= top && x < left + w * scale && y < top + h * scale
     fun x(value: Float) = ((value - left) / scale).coerceIn(0f, w - 1f)
@@ -626,7 +831,7 @@ internal class Fit(val output: Output, private val w: Int, private val h: Int,
             axis(cursor.y, top, top + h * scale, height))
     }
 
-    fun withZoom(value: Zoom) = if (zoom == value) this else Fit(output, w, h, value, stamp, root)
+    fun withZoom(value: Zoom) = if (zoom == value) this else Fit(output, w, h, value, stamp, root, inputEpoch)
 
     fun pan(current: Zoom, dx: Float, dy: Float) = Zoom(current.factor,
         clampPan(current.panX + dx, offsetX), clampPan(current.panY + dy, offsetY))
@@ -650,6 +855,7 @@ internal class Scene {
     private class Layer(val width: Int, val height: Int) {
         var tree = 0
         var raster: Bitmap? = null
+        var recorded = false
         var pending: Bitmap? = null
         var commands = listOf<ByteArray>()
         var staged = mutableListOf<ByteArray>()
@@ -657,14 +863,27 @@ internal class Scene {
         var stagedBytes = 0
         val children = mutableListOf<Embed>()
         var drawing = false
+        var lastRender = 0L
+
+        fun recycleRaster() {
+            // RenderThread can still reference a posted bitmap after unlockCanvasAndPost.
+            if (!recorded) raster?.recycle()
+            recorded = false
+        }
 
         fun recycle() {
-            raster?.recycle()
+            recycleRaster()
             pending?.recycle()
         }
     }
 
     private val layers = mutableMapOf<Int, Layer>()
+    private var renderNumber = 0L
+    fun committedCommands(id: Int) = layers[id]?.commands.orEmpty()
+    fun wasRendered(id: Int) = BuildConfig.DEBUG && renderNumber != 0L && layers[id]?.lastRender == renderNumber
+    fun renderedMarker(expected: String) = layers.any { (id, layer) ->
+        wasRendered(id) && layer.commands.containsTypingMarker(expected)
+    }
     private var desktop: DesktopScene? = null
     val desktopStamp: DesktopStamp? get() = desktop?.stamp
     val desktopHasLayers get() = desktop?.placements?.isNotEmpty() == true
@@ -672,6 +891,7 @@ internal class Scene {
 
     var root = 0
         private set
+    private var rootEpoch = 0L
     var dirty = true
         private set
 
@@ -712,7 +932,10 @@ internal class Scene {
             }
             layers[id] = layer
         }
-        if (root) this.root = id
+        if (root && this.root != id) {
+            this.root = id
+            rootEpoch++ // Standalone root IDs can be reused after destruction.
+        }
         dirty = true
     }
 
@@ -773,7 +996,7 @@ internal class Scene {
             layer.stagedBytes = 0
         }
         layer.pending?.let {
-            layer.raster?.recycle()
+            layer.recycleRaster()
             layer.raster = it
             layer.pending = null
         }
@@ -801,15 +1024,41 @@ internal class Scene {
     }
     private var visits = 0
     private var budget = 0
+    private var previewing = false
+
+    fun thumbnail(background: Int): Bitmap? {
+        if (!desktopHasLayers) return null
+        previewing = true
+        try {
+            val bitmap = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(background)
+            drawScene(canvas, Output(bitmap.width, bitmap.height, 1f), Zoom())
+            return bitmap
+        } catch (_: RuntimeException) {
+            // A software preview can visit layers clipped out of the zoomed presentation.
+        } catch (_: OutOfMemoryError) {
+            // An optional preview must not disconnect the viewer.
+        } finally {
+            previewing = false
+        }
+        layers.values.forEach { it.drawing = false }
+        return null
+    }
 
     fun render(canvas: Canvas, frame: ViewerSurface.Viewport): Fit? {
+        if (BuildConfig.DEBUG) renderNumber++
         dirty = false
-        val output = frame.output ?: return null
+        return drawScene(canvas, frame.output ?: return null, frame.zoom)
+    }
+
+    private fun drawScene(canvas: Canvas, output: Output, zoom: Zoom): Fit? {
         val scene = desktop
         val base = layers[root]
         val fit = when {
-            scene != null -> Fit(output, scene.width, scene.height, frame.zoom, scene.stamp)
-            base != null -> Fit(output, base.width, base.height, frame.zoom, root = root)
+            scene != null -> Fit(output, scene.width, scene.height, zoom, scene.stamp,
+                inputEpoch = if (desktopHasLayers) scene.stamp.epoch else 0)
+            base != null -> Fit(output, base.width, base.height, zoom, root = root, inputEpoch = rootEpoch)
             else -> return null
         }
         val save = canvas.save()
@@ -838,15 +1087,18 @@ internal class Scene {
         if (layer.drawing) return
         require(depth < DesktopScene.MAX_DEPTH && ++visits <= 4096)
         if (!c.clipRect(0, 0, layer.width, layer.height)) return
+        if (BuildConfig.DEBUG && !previewing) layer.lastRender = renderNumber
         layer.drawing = true
         layer.raster?.let {
             paint.alpha = 255
+            if (c.isHardwareAccelerated) layer.recorded = true
             c.drawBitmap(it, 0f, 0f, paint)
         }
         budget -= layer.commandBytes
         require(budget >= 0)
-        for (payload in layer.commands)
-            if (payload.size > 4) commands(c, payload.wire(), depth, layer.tree)
+        for (payload in layer.commands) if (payload.size > 4) {
+            commands(c, payload.wire(), depth, layer.tree)
+        }
         for (e in layer.children) {
             val child = layers[e.child] ?: continue
             val save = c.save()
@@ -938,10 +1190,14 @@ internal class Scene {
             val style = b.u16()
             val text = b.utf8()
             c.drawRect(x, y, x + w, y + h, paint)
+            val glyph = text.isNotEmpty() && text != " "
+            if (!glyph && style and 12 == 0) continue
             paint.color = fg
-            paint.isFakeBoldText = style and 1 != 0
-            paint.textSkewX = if (style and 2 != 0) -0.25f else 0f
-            if (text.isNotEmpty() && text != " ") c.drawText(text, x, y + baseline, paint)
+            if (glyph) {
+                paint.isFakeBoldText = style and 1 != 0
+                paint.textSkewX = if (style and 2 != 0) -0.25f else 0f
+                c.drawText(text, x, y + baseline, paint)
+            }
             if (style and 4 != 0) c.drawRect(x, y + h - 2, x + w, y + h - 1, paint)
             if (style and 8 != 0) c.drawRect(x, y + h / 2, x + w, y + h / 2 + 1, paint)
         }
@@ -958,8 +1214,12 @@ private fun ByteBuffer.rect(): RectF {
     val y = int.toFloat()
     return RectF(x, y, x + uint(), y + uint())
 }
-private fun ByteBuffer.utf8(): String {
+private val ascii = Array(128) { it.toChar().toString() }
+
+internal fun ByteBuffer.utf8(): String {
     val length = int
+    if (length == 0) return ""
+    if (length == 1) return ascii[get().toInt()] // JNI validated UTF-8.
     val text = String(array(), position(), length, Charsets.UTF_8)
     position(position() + length)
     return text

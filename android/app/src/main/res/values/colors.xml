@@ -2,6 +2,10 @@
     <color name="n2t_bg">#090B10</color>
     <color name="n2t_canvas">#0D1017</color>
     <color name="n2t_surface">#11151E</color>
+    <color name="n2t_raised">#181D28</color>
+    <color name="n2t_tonal">#2D2330</color>
+    <color name="n2t_destructive">#FFB4AB</color>
+    <color name="n2t_destructive_surface">#3B1C1C</color>
     <color name="n2t_border">#14FFFFFF</color>
     <color name="n2t_border_strong">#2EFFFFFF</color>
     <color name="n2t_strong">#F8FAFC</color>

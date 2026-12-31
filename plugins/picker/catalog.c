@@ -22,6 +22,7 @@ int picker_load_json(void)
 #ifdef __APPLE__
     void *lib = dlopen("libjson-c.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("/opt/homebrew/lib/libjson-c.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/usr/local/lib/libjson-c.dylib", RTLD_NOW | RTLD_LOCAL);
 #else
     void *lib = dlopen("libjson-c.so.5", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libjson-c.so", RTLD_NOW | RTLD_LOCAL);

@@ -5,19 +5,25 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <math.h>
+#include <poll.h>
 #include <sodium.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 enum { MAX_SESSIONS = 1024, MAX_SESSION_NAME = 1024 };
-enum { MAX_SIDE = 16384, MAX_PIXELS = 4096 * 4096, STEP_FRAMES = 32 };
+enum { MAX_SIDE = 16384, MAX_PIXELS = 4096 * 4096, STEP_FRAMES = 8 };
 
 typedef struct {
     n2t_client *client;
+    int wake;
     uint32_t session, root;
     bool read_only, desktop;
     jmethodID configure, draw, raster, embed, remove, destroy, commit, title, policy, caps;
-    jmethodID scene, stream, desktop_error;
+    jmethodID scene, stream, desktop_error, state, result, pong, flushed;
+#ifndef NDEBUG
+    jmethodID probe_receive;
+#endif
 } viewer;
 
 static bool callbacks(JNIEnv *env, jobject self, viewer *v)
@@ -35,11 +41,18 @@ static bool callbacks(JNIEnv *env, jobject self, viewer *v)
     LOOKUP(commit, "onCommit", "(I)V");
     LOOKUP(title, "onTitle", "(I[B)V");
     LOOKUP(policy, "onReadOnly", "(Z)V");
-    LOOKUP(caps, "onCapabilities", "(Z)V");
+    LOOKUP(caps, "onCapabilities", "(ZI)V");
+    LOOKUP(pong, "onPong", "(J)V");
+    LOOKUP(flushed, "onFlushed", "()V");
+#ifndef NDEBUG
+    LOOKUP(probe_receive, "onProbeReceive", "()V");
+#endif
     if (v->desktop) {
         LOOKUP(scene, "onDesktopScene", "(I[B)V");
         LOOKUP(stream, "hasDesktopStream", "(I)Z");
         LOOKUP(desktop_error, "onDesktopError", "(I)V");
+        LOOKUP(state, "onMobileState", "(JJLjava/lang/String;J[B)V");
+        LOOKUP(result, "onMobileResult", "(IIJLjava/lang/String;)V");
     }
 #undef LOOKUP
     return true;
@@ -60,6 +73,7 @@ static bool decode_key(JNIEnv *env, jstring input, uint8_t out[32])
 static void release(viewer *v)
 {
     if (!v) return;
+    if (v->wake >= 0) close(v->wake);
     n2t_client_destroy(v->client);
     free(v);
 }
@@ -77,6 +91,7 @@ JNIEXPORT jlong JNICALL Java_org_n2t_android_NativeClient_nativeConnect(
     JNIEnv *env, jclass cls, jstring host, jint port, jstring pin, jstring psk)
 {
     viewer *v = calloc(1, sizeof *v);
+    if (v) v->wake = -1;
     n2t_keypair local;
     uint8_t public_key[32], secret[32];
     bool secure_setup = false;
@@ -122,7 +137,10 @@ JNIEXPORT jlong JNICALL Java_org_n2t_android_NativeClient_nativeFromFd(
         return 0;
     }
     viewer *v = calloc(1, sizeof *v);
-    if (v) v->client = n2t_client_from_transport(transport);
+    if (v) {
+        v->wake = -1;
+        v->client = n2t_client_from_transport(transport);
+    }
     if (!v || !v->client) {
         n2t_transport_destroy(transport);
         free(v);
@@ -132,21 +150,22 @@ JNIEXPORT jlong JNICALL Java_org_n2t_android_NativeClient_nativeFromFd(
 }
 
 JNIEXPORT void JNICALL Java_org_n2t_android_NativeClient_nativeStart(
-    JNIEnv *env, jclass cls, jlong handle, jboolean ssh, jobject desktop)
+    JNIEnv *env, jclass cls, jlong handle, jboolean ssh, jobject desktop, jboolean read_only)
 {
     viewer *v = (viewer *)(intptr_t)handle;
     uint64_t render = N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE | N2T_CAP_REMOTE_REPLAY;
     uint64_t caps = render | N2T_CAP_SHARING | N2T_CAP_RGB8_REPLAY | N2T_CAP_LZ4 | N2T_CAP_ZSTD |
                     N2T_CAP_DRAW_ZSTD | N2T_CAP_SCROLL_GESTURES;
-    if (desktop) caps |= N2T_CAP_DESKTOP_OUTPUT;
-    if (!v || n2t_client_handshake(v->client, N2T_CLIENT_ROLE_VIEWER, caps, "n2t-android")) {
-        connection_error(env, !ssh, desktop ? "Unable to open the workspace over SSH" :
+    if (desktop) caps |= N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_MOBILE_WORKSPACE;
+    enum n2t_client_role role = desktop && read_only ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
+    if (!v || n2t_client_handshake(v->client, role, caps, "n2t-android")) {
+        connection_error(env, !ssh, desktop ? "Unable to open the headless workspace. Check the host version." :
                                     ssh ? "Unable to reach the n2t bridge over SSH" :
                                           "Unable to establish a secure connection");
     } else if (desktop) {
-        uint64_t required = N2T_CAP_DESKTOP_OUTPUT | render;
+        uint64_t required = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_MOBILE_WORKSPACE | render;
         if ((n2t_client_get_info(v->client)->caps & required) != required) {
-            connection_error(env, false, "The server did not negotiate workspace output");
+            connection_error(env, false, "This host does not support mobile workspaces. Update n2t on the host.");
             return;
         }
         v->desktop = true;
@@ -288,11 +307,60 @@ static int raster(JNIEnv *env, jobject self, viewer *v, n2t_header h, const n2t_
     return (*env)->ExceptionCheck(env) ? -ECANCELED : 0;
 }
 
+static int mobile_frame(JNIEnv *env, jobject self, viewer *v, n2t_header h,
+                        const uint8_t *data, size_t len)
+{
+    if (!v->desktop || h.target_id || h.flags ||
+        !(n2t_client_get_info(v->client)->caps & N2T_CAP_MOBILE_WORKSPACE)) return -EPROTO;
+    n2t_mobile_state state;
+    n2t_mobile_result result;
+    bool snapshot = h.opcode == N2T_OP_MOBILE_STATE;
+    if (snapshot) {
+        if (n2t_decode_mobile_state(&state, data, len) != (int)len || !state.sequence ||
+            state.body.len > N2T_MOBILE_STATE_BYTES ||
+            (!state.session_id && state.input_epoch)) return -EPROTO;
+    } else if (n2t_decode_mobile_result(&result, data, len) != (int)len || !result.request_id)
+        return -EPROTO;
+    uint32_t session = snapshot ? state.session_id : result.session_id;
+    n2t_string launch = snapshot ? state.launch_id : result.launch_id;
+    if (launch.len != (session ? 32 : 0)) return -EPROTO;
+    char token[33] = {0};
+    for (unsigned i = 0; i < launch.len; ++i) {
+        char ch = launch.data[i];
+        if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return -EPROTO;
+        token[i] = ch;
+    }
+    jstring value = (*env)->NewStringUTF(env, token);
+    if (!value) return -ENOMEM;
+    if (snapshot) {
+        jbyteArray body = (*env)->NewByteArray(env, state.body.len);
+        if (!body) return -ENOMEM;
+        (*env)->SetByteArrayRegion(env, body, 0, state.body.len, (const jbyte *)state.body.data);
+        if (!(*env)->ExceptionCheck(env))
+            (*env)->CallVoidMethod(env, self, v->state, (jlong)state.sequence, (jlong)session,
+                                   value, (jlong)state.input_epoch, body);
+        (*env)->DeleteLocalRef(env, body);
+    } else {
+        (*env)->CallVoidMethod(env, self, v->result, (jint)result.request_id, (jint)result.code,
+                               (jlong)session, value);
+    }
+    (*env)->DeleteLocalRef(env, value);
+    return (*env)->ExceptionCheck(env) ? -ECANCELED : 0;
+}
+
 static int dispatch(JNIEnv *env, jobject self, viewer *v, n2t_header h,
                     const uint8_t *data, size_t len)
 {
     jint id = (jint)h.target_id;
     uint64_t caps = n2t_client_get_info(v->client)->caps;
+    if (h.opcode == N2T_OP_MOBILE_STATE || h.opcode == N2T_OP_MOBILE_RESULT)
+        return mobile_frame(env, self, v, h, data, len);
+    if (h.opcode == N2T_OP_PONG) {
+        n2t_pong pong;
+        if (id || h.flags || n2t_decode_pong(&pong, data, len) != (int)len) return -EPROTO;
+        (*env)->CallVoidMethod(env, self, v->pong, (jlong)pong.nonce);
+        return (*env)->ExceptionCheck(env) ? -ECANCELED : 0;
+    }
     if (h.opcode == N2T_OP_ERROR) {
         n2t_error error;
         if (id || h.flags || n2t_decode_error(&error, data, len) != (int)len || !n2t_valid_text(error.message))
@@ -405,30 +473,107 @@ static int dispatch(JNIEnv *env, jobject self, viewer *v, n2t_header h,
     return (*env)->ExceptionCheck(env) ? -ECANCELED : 0;
 }
 
-JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeStep(
-    JNIEnv *env, jobject self, jlong handle, jint timeout_ms)
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeOpenWake(
+    JNIEnv *env, jobject self, jlong handle)
 {
     viewer *v = (viewer *)(intptr_t)handle;
-    if (!v || (!v->session && !v->desktop) || timeout_ms < 0) return -EINVAL;
+    if (!v || v->wake >= 0) return -EINVAL;
+    v->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    return v->wake;
+}
+
+JNIEXPORT void JNICALL Java_org_n2t_android_NativeClient_nativeWake(
+    JNIEnv *env, jobject self, jint fd)
+{
+    // The UI holds only the wake fd. A full counter already guarantees a wake.
+    while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+}
+
+static int step(viewer *v, int timeout_ms)
+{
+    n2t_client *c = v->client;
+    // Buffered frames need no new fd edge. Return drained writes to the input queue too.
+    bool pending = n2t_client_want_write(c);
+    int rc = n2t_client_step(c, 0);
+    if (rc || !timeout_ms || (pending && !n2t_client_want_write(c))) return rc;
+    struct pollfd fds[] = {
+        {v->wake, POLLIN, 0},
+        {n2t_client_fd(c), POLLIN, 0},
+        {n2t_client_want_write(c) ? n2t_client_write_fd(c) : -1, POLLOUT, 0}
+    };
+    rc = poll(fds, 3, timeout_ms);
+    if (rc < 0) return errno == EINTR ? 0 : -errno;
+    if (fds[0].revents) {
+        eventfd_t count;
+        if (eventfd_read(v->wake, &count) < 0 && errno != EINTR) return -errno;
+        return 0;
+    }
+    return rc ? n2t_client_step(c, 0) : 0;
+}
+
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativePing(
+    JNIEnv *env, jobject self, jlong handle, jlong nonce)
+{
+    viewer *v = (viewer *)(intptr_t)handle;
+    return n2t_client_ping(v->client, nonce);
+}
+
+static int text_limit(const viewer *v)
+{
+    // Length-prefixed text, optionally nested inside DESKTOP_INPUT.
+    return (int)n2t_client_get_info(v->client)->max_payload_len - (v->desktop ? 26 : 4);
+}
+
+static jint step_frames(JNIEnv *env, jobject self, jlong handle, jint timeout_ms, bool probe)
+{
+    viewer *v = (viewer *)(intptr_t)handle;
+    if (!v || (!v->session && !v->desktop) || v->wake < 0 || timeout_ms < -1) return -EINVAL;
     if (v->caps) {
-        bool gestures = n2t_client_get_info(v->client)->caps & N2T_CAP_SCROLL_GESTURES;
-        (*env)->CallVoidMethod(env, self, v->caps, gestures);
+        const n2t_client_info *info = n2t_client_get_info(v->client);
+        bool gestures = info->caps & N2T_CAP_SCROLL_GESTURES;
+        (*env)->CallVoidMethod(env, self, v->caps, gestures, text_limit(v));
         if ((*env)->ExceptionCheck(env)) return -ECANCELED;
         v->caps = NULL;
     }
-    int rc = n2t_client_step(v->client, timeout_ms);
+    bool pending = n2t_client_want_write(v->client);
+    int rc = step(v, timeout_ms);
     if (rc <= 0) return rc;
+    // A readable turn can also finish a blocked write, before dispatch queues frame ACKs.
+    if (pending && !n2t_client_want_write(v->client)) {
+        (*env)->CallVoidMethod(env, self, v->flushed);
+        if ((*env)->ExceptionCheck(env)) return -ECANCELED;
+    }
     for (int count = 0; count < STEP_FRAMES; ++count) {
         n2t_header h;
         const uint8_t *data;
         size_t len;
         rc = poll_frame(v, &h, &data, &len);
         if (rc <= 0) return rc < 0 ? rc : count;
+#ifndef NDEBUG
+        if (probe && h.opcode == N2T_OP_DRAW_LIST) {
+            (*env)->CallVoidMethod(env, self, v->probe_receive);
+            if ((*env)->ExceptionCheck(env)) return -ECANCELED;
+        }
+#endif
         rc = dispatch(env, self, v, h, data, len);
         if (rc < 0) return rc;
     }
     return STEP_FRAMES;
 }
+
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeStep(
+    JNIEnv *env, jobject self, jlong handle, jint timeout_ms)
+{
+    return step_frames(env, self, handle, timeout_ms, false);
+}
+
+#ifndef NDEBUG
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeProbeStep(
+    JNIEnv *env, jobject self, jlong handle, jint timeout_ms)
+{
+    return step_frames(env, self, handle, timeout_ms, true);
+}
+#endif
 
 JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeFlush(
     JNIEnv *env, jobject self, jlong handle, jint timeout_ms)
@@ -443,10 +588,34 @@ static bool writable(const viewer *v)
     return v && (v->desktop || (v->root && !v->read_only));
 }
 
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeMobileCommand(
+    JNIEnv *env, jobject self, jlong handle, jint request, jint action, jlong session,
+    jstring launch, jbyteArray argument, jint mode)
+{
+    viewer *v = (viewer *)(intptr_t)handle;
+    if (!v || !v->desktop || !(n2t_client_get_info(v->client)->caps & N2T_CAP_MOBILE_WORKSPACE) ||
+        !request || action < 1 || action > 8 || session < 0 || session > UINT32_MAX ||
+        !launch || !argument || (unsigned)mode > 1) return -EINVAL;
+    jsize n = (*env)->GetStringLength(env, launch);
+    if (n != (session ? 32 : 0) || (*env)->GetStringUTFLength(env, launch) != n) return -EINVAL;
+    char token[33] = {0};
+    (*env)->GetStringUTFRegion(env, launch, 0, n, token);
+    if ((*env)->ExceptionCheck(env)) return -EINVAL;
+    jsize size = (*env)->GetArrayLength(env, argument);
+    if (size > N2T_MOBILE_ARGUMENT_BYTES) return -EMSGSIZE;
+    jbyte *bytes = size ? (*env)->GetByteArrayElements(env, argument, NULL) : NULL;
+    if (size && !bytes) return -ENOMEM;
+    n2t_mobile_command command = {request, action, session, {token, n},
+                                  {size ? (const char *)bytes : "", size}, mode};
+    int rc = n2t_client_mobile_command(v->client, &command);
+    if (bytes) (*env)->ReleaseByteArrayElements(env, argument, bytes, JNI_ABORT);
+    return rc;
+}
+
 static int desktop_input(viewer *v, jlong revision, jlong epoch, uint16_t kind,
                          const uint8_t *body, int len)
 {
-    if (!revision || !epoch) return -EINVAL;
+    if (kind != N2T_OP_FOCUS_EVENT && (!revision || !epoch)) return -EINVAL;
     if (len < 0) return len;
     n2t_desktop_input input = {revision, epoch, kind, {body, len}};
     return n2t_client_desktop_input(v->client, &input);
@@ -501,10 +670,8 @@ JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeScroll(
     return n2t_client_send_scroll(v->client, v->root, &scroll);
 }
 
-JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeKey(
-    JNIEnv *env, jobject self, jlong handle, jint hid, jint action, jint mods, jlong revision, jlong epoch)
+static int send_key(viewer *v, jint hid, jint action, jint mods, jlong revision, jlong epoch)
 {
-    viewer *v = (viewer *)(intptr_t)handle;
     if (!writable(v)) return -EACCES;
     if (hid <= 0 || (unsigned)action > N2T_KEY_ACTION_REPEAT || (unsigned)mods > 15)
         return -EINVAL;
@@ -517,29 +684,54 @@ JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeKey(
     return n2t_client_send_key(v->client, v->root, &key);
 }
 
+JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeKey(
+    JNIEnv *env, jobject self, jlong handle, jint hid, jint action, jint mods, jlong revision, jlong epoch)
+{
+    return send_key((viewer *)(intptr_t)handle, hid, action, mods, revision, epoch);
+}
+
+static int edit_text(viewer *v, int before, int after, const char *text, int n,
+                     jlong revision, jlong epoch)
+{
+    if (n > text_limit(v)) return -EMSGSIZE;
+    n2t_text_input input = {{text, n}};
+    if (!n2t_valid_text(input.text)) return -EINVAL;
+    uint8_t *body = NULL;
+    int len = 0;
+    if (v->desktop && n) {
+        body = malloc(n + 4);
+        if (!body) return -ENOMEM;
+        len = n2t_encode_text_input(body, n + 4, &input);
+    }
+    // Validate and encode the entire replacement before queuing any deletion.
+    int rc = len < 0 ? len : 0;
+    for (int i = 0; !rc && i < before + after; ++i) {
+        int hid = i < before ? 42 : 76;
+        rc = send_key(v, hid, N2T_KEY_ACTION_PRESS, 0, revision, epoch);
+        if (!rc) rc = send_key(v, hid, N2T_KEY_ACTION_RELEASE, 0, revision, epoch);
+    }
+    if (!rc && n)
+        rc = v->desktop ? desktop_input(v, revision, epoch, N2T_OP_TEXT_INPUT, body, len)
+                        : n2t_client_send_text(v->client, v->root, text);
+    free(body);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_org_n2t_android_NativeClient_nativeText(
-    JNIEnv *env, jobject self, jlong handle, jbyteArray utf8, jlong revision, jlong epoch)
+    JNIEnv *env, jobject self, jlong handle, jbyteArray utf8, jlong revision, jlong epoch,
+    jint before, jint after)
 {
     viewer *v = (viewer *)(intptr_t)handle;
     if (!writable(v)) return -EACCES;
-    if (!utf8) return -EINVAL;
+    if (!utf8 || (unsigned)before > 64 || (unsigned)after > 64) return -EINVAL;
     jsize n = (*env)->GetArrayLength(env, utf8);
-    if ((uint32_t)n + (v->desktop ? 26 : 4) > n2t_client_get_info(v->client)->max_payload_len)
-        return -EMSGSIZE;
+    if (n > text_limit(v)) return -EMSGSIZE;
     char *text = malloc(n + 1);
     if (!text) return -ENOMEM;
     (*env)->GetByteArrayRegion(env, utf8, 0, n, (jbyte *)text);
     text[n] = 0;
-    int rc = -EINVAL;
-    n2t_text_input input = {{text, n}};
-    if (!(*env)->ExceptionCheck(env) && n2t_valid_text(input.text)) {
-        if (v->desktop) {
-            uint8_t *body = malloc(n + 4);
-            rc = body ? desktop_input(v, revision, epoch, N2T_OP_TEXT_INPUT, body,
-                                      n2t_encode_text_input(body, n + 4, &input)) : -ENOMEM;
-            free(body);
-        } else rc = n2t_client_send_text(v->client, v->root, text);
-    }
+    int rc = (*env)->ExceptionCheck(env) ? -EINVAL :
+             edit_text(v, before, after, text, n, revision, epoch);
     free(text);
     return rc;
 }

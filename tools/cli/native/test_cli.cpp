@@ -6,6 +6,7 @@ extern "C" {
 #include "n2t_video.h"
 }
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <memory>
 #include <sys/file.h>
@@ -175,7 +176,7 @@ void discovery(const fs::path &root)
     REQUIRE(config_text(box.root / "loads") == "x");
     fs::remove(config_path());
     REQUIRE(caps["runtime"]["egl_dmabuf_import"] == true);
-    for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT", "TERM_AUTOMATION"})
+    for (auto key : {"DRAW_ZSTD", "SHM", "COMPOSE", "DESKTOP_OUTPUT", "DESKTOP_ACTIONS", "TERM_AUTOMATION"})
         REQUIRE(caps["wire"][key] == true);
     for (auto key : {"wl_dmabuf", "wl_dmabuf_export", "gpu_link", "h264_encode", "h264_decode"})
         REQUIRE(caps["runtime"][key].isBool());
@@ -380,10 +381,11 @@ echo ')" + dump(d) + "'");
     fails([] { local_viewer("static"); }, "Cannot select local viewer");
     J viewer;
     std::ifstream(fs::path(old) / "sdl.n2t.json") >> viewer;
+    fs::create_symlink(self, box.root / "check-viewer");
     for (string id : {"first", "second"}) {
         viewer["id"] = id;
         script(user / ("n2t-" + id), R"(test -z "$N2T_TAB_FD" || exit 1
-readlink "$0" || exit 1
+"$HOME/check-viewer" "$XDG_DATA_HOME/n2t/plugins/n2t-)" + id + R"(" < "$0" || exit 1
 printf '%s\n' "$@")");
         std::ofstream(user / (id + ".n2t.json")) << dump(viewer);
         if (id == "first")
@@ -419,6 +421,7 @@ void automation_arguments()
                      obj({{"id", 1}, {"name", "work"}, {"managed", true}})});
     REQUIRE(resolve_session(rows, "1")["id"] == 1);
     REQUIRE(resolve_session(rows, "work")["id"] == 1);
+    fails([&] { resolve_session(arr({rows[0]}), "1", true); }, "session not found");
     fails([&] { resolve_session(rows, "unknown"); });
     rows[0]["name"] = "work";
     for (auto list : {rows, arr({rows[1], rows[0]})}) {
@@ -1049,10 +1052,10 @@ string draw_text(const uint8_t *data, size_t len)
     return text;
 }
 
-void desktop_hello(n2t_client *c, n2t_client_role role)
+void desktop_hello(n2t_client *c, n2t_client_role role, uint64_t extra = 0)
 {
     auto caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
-    REQUIRE(c && !n2t_client_handshake(c, role, caps, "desktop-test"));
+    REQUIRE(c && !n2t_client_handshake(c, role, caps | extra, "desktop-test"));
     auto info = n2t_client_get_info(c);
     REQUIRE(info->minor >= 2 && (info->caps & N2T_CAP_DESKTOP_OUTPUT));
 }
@@ -2067,12 +2070,16 @@ void startup_tests()
 void desktop_stdio_test()
 {
     Sandbox box;
+    auto shell = box.root / "raw-shell", receipt = box.root / "input";
+    script(shell, "stty raw -echo || exit 1\nexec cat > \"$HOME/input\"");
+    fs::create_directories(fs::path(config_path()).parent_path());
+    std::ofstream(config_path()) << "return {term={shell=" << std::quoted(shell.string()) << "}}\n";
     string errors;
     fails([&] { Process({binary, "desktop-stdio", "--socket", "other"}).capture("", 5, &errors); });
     REQUIRE(errors.find("usage: n2t desktop-stdio") != string::npos);
 
-    auto resize = [](n2t_client *c, n2t_desktop_output_size size) {
-        REQUIRE(!n2t_client_desktop_output_size(c, &size) && !n2t_client_flush(c, 4000));
+    auto receive = [](n2t_client *c, uint16_t op, n2t_desktop_scene *latest = nullptr,
+                      uint32_t stream = 0) {
         for (auto end = now() + 5;;) {
             REQUIRE(now() < end && n2t_client_step(c, 4000) == 1);
             n2t_header h{};
@@ -2081,13 +2088,72 @@ void desktop_stdio_test()
             int fd;
             REQUIRE(n2t_client_poll_frame(c, &h, &data, &len, &fd) == 1 && fd < 0);
             REQUIRE(h.opcode != N2T_OP_ERROR);
-            if (h.opcode != N2T_OP_DESKTOP_SCENE)
-                continue;
-            n2t_desktop_scene scene{};
-            REQUIRE(n2t_decode_desktop_scene(&scene, data, len) == int(len));
-            if (scene.width == size.width && scene.height == size.height && scene.layers.len)
-                return scene;
+            if (latest && h.opcode == N2T_OP_DESKTOP_SCENE)
+                REQUIRE(n2t_decode_desktop_scene(latest, data, len) == int(len));
+            if (h.opcode == N2T_OP_FRAME_COMMIT) {
+                n2t_frame_commit frame{};
+                REQUIRE(n2t_decode_frame_commit(&frame, data, len) == int(len));
+                REQUIRE(!n2t_client_frame_ack(c, h.target_id, frame.sequence, 4));
+            }
+            if (h.opcode == op && (!stream || h.target_id == stream))
+                return n2t_bytes{data, uint32_t(len)};
+            REQUIRE(h.opcode != N2T_OP_DESKTOP_WINDOW);
         }
+    };
+    auto resize = [&](n2t_client *c, n2t_desktop_output_size size, unsigned layers = 1) {
+        REQUIRE(!n2t_client_desktop_output_size(c, &size) && !n2t_client_flush(c, 4000));
+        for (;;) {
+            auto b = receive(c, N2T_OP_DESKTOP_SCENE);
+            n2t_desktop_scene scene{};
+            REQUIRE(n2t_decode_desktop_scene(&scene, b.data, b.len) == int(b.len));
+            if (scene.width != size.width || scene.height != size.height ||
+                scene.layers.len < layers * 40u)
+                continue;
+            // The output resizes before Tabs replaces the previous layout.
+            if (layers == 2) {
+                n2t_desktop_layer strip{};
+                REQUIRE(n2t_decode_desktop_layer(&strip, scene.layers.data + 40, 40) == 40);
+                if (strip.content_w != size.width)
+                    continue;
+                // Drain any newer revisions queued before the focus barrier.
+                REQUIRE(!n2t_client_ping(c, scene.revision) && !n2t_client_flush(c, 4000));
+                receive(c, N2T_OP_PONG, &scene);
+            }
+            return scene;
+        }
+    };
+    auto open = [](Peer &peer, Args args, bool ro = false, uint64_t cap = N2T_CAP_DESKTOP_ACTIONS) {
+        int pair[2];
+        check(n2t_socketpair(SOCK_STREAM, pair, false));
+        auto pid = Process(args).spawn(Fd(pair[1]));
+        peer.client.reset(n2t_client_from_transport(n2t_transport_stdio_open(pair[0], pair[0])));
+        desktop_hello(peer.get(), ro ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER, cap);
+        REQUIRE(n2t_client_get_info(peer.get())->caps & cap);
+        uint8_t focused = 1;
+        n2t_desktop_input focus{1, 1, N2T_OP_FOCUS_EVENT, {&focused, 1}};
+        REQUIRE(!n2t_client_desktop_input(peer.get(), &focus));
+        return pid;
+    };
+    auto finish = [](Peer &peer, pid_t pid, bool closed = false) {
+        if (!closed)
+            check(shutdown(n2t_client_fd(peer.get()), SHUT_WR));
+        for (auto end = now() + 5; !exited(pid) && now() < end;)
+            usleep(10000);
+        REQUIRE(exited(pid) && wait_child(pid) == 0);
+    };
+    auto action = [](Peer &peer, n2t_desktop_scene scene, string id) {
+        n2t_desktop_action msg{scene.revision, scene.input_epoch, wire_text(id)};
+        REQUIRE(!n2t_client_desktop_action(peer.get(), &msg) && !n2t_client_flush(peer.get(), 4000));
+    };
+    auto event = [&](Peer &peer) {
+        auto b = receive(peer.get(), N2T_OP_DESKTOP_WINDOW);
+        n2t_desktop_window msg{};
+        REQUIRE(n2t_decode_desktop_window(&msg, b.data, b.len) == int(b.len) && msg.sequence);
+        return msg;
+    };
+    auto ack = [](Peer &peer, uint32_t sequence, bool attached) {
+        n2t_desktop_window_ack msg{sequence, attached};
+        REQUIRE(!n2t_client_desktop_window_ack(peer.get(), &msg) && !n2t_client_flush(peer.get(), 4000));
     };
     auto sockets = [] {
         std::set<fs::path> paths;
@@ -2101,23 +2167,27 @@ void desktop_stdio_test()
     Peer laptop, phone;
     auto path = directory("manager") + "/" + key + "/n2t.sock";
     laptop.client.reset(n2t_client_connect_unix(path.c_str()));
-    desktop_hello(laptop.get(), N2T_CLIENT_ROLE_VIEWER);
+    desktop_hello(laptop.get(), N2T_CLIENT_ROLE_VIEWER, N2T_CAP_DESKTOP_ACTIONS);
+    REQUIRE(!(n2t_client_get_info(laptop.get())->caps & N2T_CAP_DESKTOP_ACTIONS));
     resize(laptop.get(), {1280, 900, 1});
     auto original = sockets();
 
-    int pair[2];
-    check(n2t_socketpair(SOCK_STREAM, pair, false));
-    auto pid = Process({binary, "desktop-stdio"}).spawn(Fd(pair[1]));
-    phone.client.reset(n2t_client_from_transport(n2t_transport_stdio_open(pair[0], pair[0])));
-    desktop_hello(phone.get(), N2T_CLIENT_ROLE_VIEWER);
-    uint8_t focused = 1;
-    n2t_desktop_input focus{1, 1, N2T_OP_FOCUS_EVENT, {&focused, 1}};
-    REQUIRE(!n2t_client_desktop_input(phone.get(), &focus));
-    auto scene = resize(phone.get(), {480, 800, 1});
+    // Keep the picker from placing its own layer until New tab replaces it.
+    auto picker = fs::path(env("N2T_PLUGIN_PATH")) / "n2t-default-picker";
+    auto saved = picker.parent_path() / "saved-picker";
+    fs::rename(picker, saved);
+    script(picker, ": > \"$HOME/picker-ready\"\nread command");
+    auto pid = open(phone, {binary, "desktop-stdio"});
+    for (auto end = now() + 5; !fs::exists(box.root / "picker-ready");) {
+        REQUIRE(now() < end);
+        usleep(10000);
+    }
+    fs::rename(saved, picker);
     REQUIRE(sockets().size() > original.size());
     REQUIRE(request("", "list", obj())["sessions"].empty());
-    desktop_tap(phone.get(), scene, 44, N2T_MODIFIER_CTRL);
-    desktop_tap(phone.get(), scene, 6, 0, 'c');
+    auto scene = resize(phone.get(), {480, 800, 1}, 0);
+    REQUIRE(!scene.layers.len);
+    action(phone, scene, "desktop.tab.new");
     for (auto end = now() + 5;;) {
         auto rows = request("", "list", obj())["sessions"];
         if (!rows.empty()) {
@@ -2127,11 +2197,108 @@ void desktop_stdio_test()
         REQUIRE(now() < end);
         usleep(10000);
     }
-    resize(laptop.get(), {1200, 900, 1});
-    check(shutdown(pair[0], SHUT_WR));
-    for (auto end = now() + 5; !exited(pid) && now() < end;)
+    scene = resize(phone.get(), {481, 800, 1}, 2);
+    for (auto end = now() + 5; !fs::exists(receipt);) {
+        REQUIRE(now() < end);
         usleep(10000);
-    REQUIRE(exited(pid) && wait_child(pid) == 0);
+    }
+    const string first = "first 猫\t\r", second = "\nsecond é!";
+    for (const auto &part : {first, second}) {
+        uint8_t body[64];
+        n2t_text_input text{wire_text(part)};
+        int n = n2t_encode_text_input(body, sizeof body, &text);
+        REQUIRE(n > 0);
+        n2t_desktop_input input{scene.revision, scene.input_epoch, N2T_OP_TEXT_INPUT, {body, uint32_t(n)}};
+        REQUIRE(!n2t_client_desktop_input(phone.get(), &input));
+    }
+    REQUIRE(!n2t_client_flush(phone.get(), 4000));
+    for (auto end = now() + 5; fs::file_size(receipt) < first.size() + second.size();) {
+        REQUIRE(now() < end);
+        usleep(10000);
+    }
+    REQUIRE(config_text(receipt) == first + second);
+
+    action(phone, scene, "desktop.window.new");
+    auto fresh = event(phone);
+    REQUIRE(!fresh.session_id && !fresh.launch_id.len && !fresh.read_only);
+    Peer source, target, spectator;
+    auto source_pid = open(source, {binary, "desktop-stdio", "--new"});
+    auto app = resize(source.get(), {480, 800, 1}, 2);
+    ack(phone, fresh.sequence, true);
+    REQUIRE(request("", "list", obj())["sessions"].size() == 2);
+
+    auto old = app;
+    old.revision--;
+    action(source, old, "desktop.window.new");
+    action(source, app, "desktop.tab.popout");
+    auto move = event(source);
+    auto id = to_string(move.session_id), launch = unpack(move.launch_id);
+    REQUIRE(move.session_id && hex_id(launch, 32) && !move.read_only);
+    ack(source, move.sequence + 1, true);
+    ack(source, move.sequence, true); // No destination has acquired this launch.
+    action(source, app, "desktop.tab.popout");
+    auto rejected = event(source);
+    REQUIRE(rejected.sequence != move.sequence && rejected.session_id == move.session_id);
+    ack(source, rejected.sequence, false);
+    action(source, app, "desktop.tab.popout");
+    auto retry = event(source);
+    REQUIRE(retry.sequence != rejected.sequence && retry.session_id == move.session_id &&
+            unpack(retry.launch_id) == launch);
+    ack(source, move.sequence, true);
+    auto stale = launch;
+    stale.front() = stale.front() == '0' ? '1' : '0';
+    fails([&] { Process({binary, "desktop-stdio", "--attach", id, stale}).capture("", 5, &errors); });
+    REQUIRE(errors.find("session was replaced") != string::npos);
+    auto target_pid = open(target, {binary, "desktop-stdio", "--attach", id, launch});
+    resize(target.get(), {480, 800, 1}, 2);
+    auto rows = request("", "list", obj())["sessions"];
+    REQUIRE(resolve_session(rows, id)["viewers"] == 2);
+    ack(source, retry.sequence, true);
+    finish(source, source_pid, true);
+    rows = request("", "list", obj())["sessions"];
+    REQUIRE(resolve_session(rows, id)["viewers"] == 1);
+
+    auto spectator_pid = open(spectator, {binary, "desktop-stdio", "--attach", id, launch, "--read-only"}, true);
+    auto ro = resize(spectator.get(), {480, 800, 1}, 2);
+    action(spectator, ro, "desktop.window.new");
+    action(spectator, ro, "desktop.tab.new");
+    action(spectator, ro, "desktop.tab.popout");
+    auto copy = event(spectator);
+    REQUIRE(copy.session_id == move.session_id && unpack(copy.launch_id) == launch && copy.read_only);
+    ack(spectator, copy.sequence, false);
+    REQUIRE(request("", "list", obj())["sessions"].size() == 2);
+    finish(spectator, spectator_pid);
+    finish(target, target_pid);
+    resize(laptop.get(), {1200, 900, 1});
+    finish(phone, pid);
+
+    Peer mobile;
+    auto mobile_pid = open(mobile, {binary, "desktop-stdio", "--headless"}, false, N2T_CAP_MOBILE_WORKSPACE);
+    auto command = [&](n2t_mobile_command msg) {
+        REQUIRE(!n2t_client_mobile_command(mobile.get(), &msg) && !n2t_client_flush(mobile.get(), 4000));
+        auto b = receive(mobile.get(), N2T_OP_MOBILE_RESULT);
+        n2t_mobile_result result{};
+        REQUIRE(n2t_decode_mobile_result(&result, b.data, b.len) == int(b.len));
+        REQUIRE(result.request_id == msg.request_id && !result.code);
+        return result;
+    };
+    auto empty = resize(mobile.get(), {480, 800, 1}, 0);
+    REQUIRE(!empty.layers.len && !empty.nodes.len);
+    auto created = command({1, N2T_MOBILE_ACTION_NEW_TERMINAL, 0, {}, {}, 0});
+    auto terminal = unpack(created.launch_id);
+    REQUIRE(created.session_id && hex_id(terminal, 32));
+    auto b = receive(mobile.get(), N2T_OP_DESKTOP_SCENE);
+    n2t_desktop_scene app_only{};
+    REQUIRE(n2t_decode_desktop_scene(&app_only, b.data, b.len) == int(b.len));
+    n2t_desktop_layer layer{};
+    REQUIRE(app_only.layers.len == 40 && n2t_decode_desktop_layer(&layer, app_only.layers.data, 40) == 40);
+    REQUIRE(layer.root_stream_id && layer.visible_w == 480 && layer.visible_h == 800);
+    receive(mobile.get(), N2T_OP_FRAME_COMMIT, nullptr, layer.root_stream_id);
+    command({2, N2T_MOBILE_ACTION_STOP, created.session_id, wire_text(terminal), {}, 0});
+    empty = resize(mobile.get(), {481, 800, 1}, 0);
+    REQUIRE(!empty.layers.len && !empty.nodes.len);
+    finish(mobile, mobile_pid);
+
     for (auto end = now() + 2; sockets() != original && now() < end;)
         usleep(10000);
     REQUIRE(sockets() == original);
@@ -2516,6 +2683,10 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
             usleep(10000);
         }
         REQUIRE(call("start", obj())["_managed"] != true);
+        string errors;
+        fails([&] { Process({binary, "desktop-stdio", "--new"}).capture("", 5, &errors); });
+        REQUIRE(errors.find("managed desktop window unavailable") != string::npos);
+        REQUIRE(call("list", obj())["sessions"].empty());
         auto favorite = obj({{"program", "changed"}, {"args", arr()}, {"persistent", false}});
         auto original = call("launch", favorite);
         call("release", obj({{"token", original["token"]}, {"reason", "close"},
@@ -4033,7 +4204,7 @@ void picker_tests()
              {encode({{"accept", "app:nvim", "", "", "", "first"}}),
               "picker accept app:nvim: invalid picker form"},
              {string("accept\0", 7), "Invalid picker response"}}) {
-        fails([&] { run({response}); }, diagnostic);
+        fails([&run, &response = response] { run({response}); }, diagnostic);
         REQUIRE(calls == Args({"list"}));
     }
     auto invalid = rows;
@@ -4445,13 +4616,22 @@ int main(int argc, char **argv)
             REQUIRE(waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD);
             return 0;
         }
+        if (name == "check-viewer") {
+            // FreeBSD fdescfs can give /dev/fd/N its own inode. Compare the opened script.
+            struct stat actual{}, expected{};
+            REQUIRE(argc == 2 && !fstat(STDIN_FILENO, &actual) && !stat(argv[1], &expected));
+            REQUIRE(actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino);
+            std::cout << argv[1] << '\n';
+            return 0;
+        }
         if (name == "ssh")
             return ssh(args);
         if (name == "n2t-sdl")
             return gui(args);
         if (name == "n2t-term")
             return failed_term(args);
-        REQUIRE(argc == 3);
+        bool desktop_stdio_only = argc == 4 && args.back() == "--desktop-stdio-only";
+        REQUIRE(argc == 3 || desktop_stdio_only);
         binary = fs::canonical(args.front()) / "n2t";
         if (args.back() == "--config-only") {
             config_subcommand_test();
@@ -4460,7 +4640,7 @@ int main(int argc, char **argv)
             std::cout << "Native CLI config update tests passed\n";
             return 0;
         }
-        {
+        if (!desktop_stdio_only) {
             Process child({self, "--capture-duplex"});
             child.capture_limit = limit;
             string input(512 * 1024, 'i'), errors;
@@ -4478,8 +4658,10 @@ int main(int argc, char **argv)
                 fs::remove_all(path, ec);
             }
         } fixtures{pattern};
-        automation_arguments();
-        report(fixtures.path / "report");
+        if (!desktop_stdio_only) {
+            automation_arguments();
+            report(fixtures.path / "report");
+        }
         auto plugins = fixtures.path / "plugins", remote_plugins = fixtures.path / "remote";
         fs::copy(binary.parent_path() / "plugins", plugins, fs::copy_options::recursive);
         fs::copy_file(binary.parent_path() / "n2t-commands", plugins / "n2t-commands",
@@ -4491,15 +4673,20 @@ int main(int argc, char **argv)
         auto vt = fs::path("ghostty-vt/lib/libghostty-vt.so.1");
 #endif
         fs::create_directories(fixtures.path / vt.parent_path());
-        fs::copy_file(args.back(), fixtures.path / vt);
+        fs::copy_file(args[1], fixtures.path / vt);
+        set("N2T_PLUGIN_PATH", plugins);
+        unsetenv("XDG_DATA_HOME");
+        if (desktop_stdio_only) {
+            desktop_stdio_test();
+            std::cout << "Native CLI desktop stdio tests passed\n";
+            return 0;
+        }
         fs::create_directory(remote_plugins);
         for (auto name : {"board.n2t.json", "n2t-board", "term.n2t.json", "tabs.n2t.json", "n2t-tabs",
                           "commands.n2t.json", "n2t-commands", "n2t-term",
                           "default-picker.n2t.json", "n2t-default-picker"})
             fs::copy_file(plugins / name, remote_plugins / name);
-        set("N2T_PLUGIN_PATH", plugins);
         set("REMOTE_PLUGINS", remote_plugins);
-        unsetenv("XDG_DATA_HOME");
         discovery(fixtures.path);
         arguments();
         automation_test();

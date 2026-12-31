@@ -129,11 +129,20 @@ extern "C" {
     end
     h("")
     for _,e in ipairs(s.enums) do
-        h("enum n2t_"..e.name.." {")
+        local members = {}
         for _,item in ipairs(e.entries) do
-            h("    N2T_"..e.prefix.."_"..item.name.." = "..item.opcode..",")
+            local name = "N2T_"..e.prefix.."_"..item.name
+            if tonumber(item.opcode) > 0x7fffffff then
+                h("#define "..name.." "..item.opcode.."u")
+            else
+                table.insert(members,"    "..name.." = "..item.opcode..",")
+            end
         end
-        h("};\n")
+        if #members > 0 then
+            h("enum n2t_"..e.name.." {")
+            h(table.concat(members,"\n"))
+            h("};\n")
+        end
         if e.name=="cap" then
             h("#define N2T_FOR_EACH_CAP(X) \\")
             for i,item in ipairs(e.entries) do

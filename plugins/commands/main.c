@@ -527,6 +527,7 @@ static int route(desktop *d, uint32_t session)
             fields[n++] = p;
 
         quit = n == 1 && !strcmp(fields[0], "quit");
+        bool key_event = n == 5 && !strcmp(fields[0], "key") && bit(fields[3]) && bit(fields[4]);
         n2t_command_event e = {.epoch = d->focus.epoch};
         if (n == 4 && !strcmp(fields[0], "context") && strlen(fields[1]) < sizeof app &&
             strlen(fields[2]) < sizeof context && bit(fields[3])) {
@@ -559,7 +560,18 @@ static int route(desktop *d, uint32_t session)
             paired = 0;
             if (n2t_commands_event(d->commands, e).route == N2T_CMD_PASS && !d->help)
                 reply = "pass";
-        } else if (n == 5 && !strcmp(fields[0], "key") && bit(fields[3]) && bit(fields[4])) {
+        } else if (n == 2 && !strcmp(fields[0], "action")) {
+            if (d->help) {
+                if (!strcmp(fields[1], "desktop.help")) {
+                    d->help = false;
+                    redraw = true;
+                    reply = "help 0";
+                }
+                goto respond;
+            }
+            e.type = N2T_CMD_ACTION;
+            e.id = fields[1];
+        } else if (key_event) {
             unsigned key = number(fields[1]), mods = number(fields[2]);
             if ((!key && !n2t_chord_parse(fields[1], &e.chord)) || key >= 256 ||
                 (e.chord.mods & N2T_CHORD_LEADER) || mods > 15 || (!mods && strcmp(fields[2], "0")))
@@ -582,6 +594,8 @@ static int route(desktop *d, uint32_t session)
                 if (!d->help) reply = "help 0";
                 goto respond;
             }
+        }
+        if (e.type == N2T_CMD_ACTION || key_event) {
             n2t_command_result r = dispatch(d, e);
             if (d->help) {
                 reply = "help 1";

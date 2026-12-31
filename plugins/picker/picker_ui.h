@@ -44,6 +44,12 @@ typedef struct {
 typedef struct {
     bool read_only;
     bool can_pair, pair_pressed;
+    bool touch;
+    struct {
+        box_rect box;
+        char key;
+    } buttons[6 + 4 + 4]; /* Navigation, session actions and moves. */
+    size_t button_count;
     n2t_origin origin;
     card cards[OVERVIEW_CARDS];
     size_t card_count, *groups, group_count;

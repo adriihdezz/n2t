@@ -44,6 +44,7 @@ struct n2t_client {
     unsigned count;
     uint32_t last_request, watch;
     uint64_t sequence;
+    uint64_t mobile_sequence, mobile_epoch, scene_epoch;
     n2t_transport *transport;
     n2t_client_info info;
     n2t_frame_reader rx;
@@ -761,6 +762,127 @@ int n2t_client_decode_management(n2t_management_reply *out, const n2t_header *h,
     return decode_management(out, h, p, len, N2T_MANAGEMENT_CAPS);
 }
 
+static bool mobile_identity(uint32_t session, n2t_string launch)
+{
+    if (!session) return !launch.len;
+    if (launch.len != 32 || !launch.data) return false;
+    for (unsigned i = 0; i < launch.len; ++i) {
+        char ch = launch.data[i];
+        if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return false;
+    }
+    return true;
+}
+
+/* Validate the two fixed arrays in place, without allocating a JSON tree. */
+static bool json_take(n2t_string *s, const char *token)
+{
+    while (s->len && strchr(" \r\n\t", *s->data)) {
+        ++s->data;
+        --s->len;
+    }
+    size_t n = strlen(token);
+    if (s->len < n || memcmp(s->data, token, n)) return false;
+    s->data += n;
+    s->len -= n;
+    return true;
+}
+
+static bool json_text(n2t_string *s, n2t_string *text)
+{
+    if (!json_take(s, "\"")) return false;
+    for (uint32_t i = 0; i < s->len; ++i) {
+        unsigned char ch = s->data[i];
+        if (ch < 32) return false;
+        if (ch == '"') {
+            *text = (n2t_string){s->data, i};
+            s->data += i + 1;
+            s->len -= i + 1;
+            return true;
+        }
+        if (ch != '\\') continue;
+        if (++i == s->len) return false;
+        if (strchr("\"\\/bfnrt", s->data[i])) continue;
+        if (s->data[i] != 'u' || s->len - i < 5) return false;
+        for (unsigned j = 0; j < 4; ++j)
+            if (!strchr("0123456789abcdefABCDEF", s->data[++i])) return false;
+    }
+    return false;
+}
+
+static bool json_uint(n2t_string *s, uint32_t *value)
+{
+    if (json_take(s, "0")) {
+        *value = 0;
+        return true;
+    }
+    if (!s->len || *s->data < '1' || *s->data > '9') return false;
+    uint64_t n = 0;
+    while (s->len && *s->data >= '0' && *s->data <= '9') {
+        n = n * 10 + (*s->data++ - '0');
+        if (n > UINT32_MAX) return false;
+        --s->len;
+    }
+    *value = n;
+    return true;
+}
+
+static bool mobile_rows(n2t_string *s, bool folders)
+{
+    enum { ID, LAUNCH, NAME, PROGRAM, PERSISTENT, VIEWERS, WRITERS, ACTIVITY };
+    static const char *const session[] = {
+        "\"id\"", "\"launch\"", "\"name\"", "\"program\"",
+        "\"persistent\"", "\"viewers\"", "\"writers\"", "\"activity\""
+    };
+    static const char *const folder[] = {"\"id\"", "\"label\""};
+    const char *const *keys = folders ? folder : session;
+    unsigned count = folders ? sizeof folder / sizeof *folder : sizeof session / sizeof *session;
+    if (!json_take(s, "[")) return false;
+    if (json_take(s, "]")) return true;
+    do {
+        if (!json_take(s, "{")) return false;
+        unsigned seen = 0;
+        uint32_t id = 0, viewers = 0, writers = 0, activity;
+        n2t_string launch = {0}, text;
+        do {
+            unsigned i = 0;
+            while (i < count && !json_take(s, keys[i])) ++i;
+            if (i == count || (seen & (1u << i)) || !json_take(s, ":")) return false;
+            seen |= 1u << i;
+            if (folders) {
+                if (!json_text(s, &text)) return false;
+                continue;
+            }
+            switch (i) {
+            case ID: if (!json_uint(s, &id) || !id) return false; break;
+            case LAUNCH: if (!json_text(s, &launch)) return false; break;
+            case NAME:
+            case PROGRAM: if (!json_text(s, &text)) return false; break;
+            case PERSISTENT:
+                if (!json_take(s, "true") && !json_take(s, "false")) return false;
+                break;
+            case VIEWERS: if (!json_uint(s, &viewers)) return false; break;
+            case WRITERS: if (!json_uint(s, &writers)) return false; break;
+            case ACTIVITY: if (!json_uint(s, &activity)) return false; break;
+            }
+        } while (json_take(s, ","));
+        if (seen != (1u << count) - 1 || !json_take(s, "}") ||
+            (!folders && (!mobile_identity(id, launch) || writers > viewers)))
+            return false;
+    } while (json_take(s, ","));
+    return json_take(s, "]");
+}
+
+static bool valid_mobile_snapshot(n2t_string s)
+{
+    if (!s.len || s.len > N2T_MOBILE_STATE_BYTES || !n2t_valid_text(s) || !json_take(&s, "{"))
+        return false;
+    bool folders = json_take(&s, "\"folders\"");
+    if (!folders && !json_take(&s, "\"sessions\"")) return false;
+    return json_take(&s, ":") && mobile_rows(&s, folders) && json_take(&s, ",") &&
+           json_take(&s, folders ? "\"sessions\"" : "\"folders\"") && json_take(&s, ":") &&
+           mobile_rows(&s, !folders) && json_take(&s, "}") && json_take(&s, "") && !s.len;
+}
+
 static int match_reply(n2t_client *c, n2t_header *h, const uint8_t *p, size_t len)
 {
     n2t_management_reply msg;
@@ -769,6 +891,14 @@ static int match_reply(n2t_client *c, n2t_header *h, const uint8_t *p, size_t le
         n2t_desktop_result result;
         if (h->flags || h->target_id || n2t_decode_desktop_result(&result, p, len) != (int)len ||
             !result.revision)
+            return -EPROTO;
+        id = result.request_id;
+    } else if (h->opcode == N2T_OP_MOBILE_RESULT) {
+        n2t_mobile_result result;
+        if (!(c->info.caps & N2T_CAP_MOBILE_WORKSPACE) || h->flags || h->target_id ||
+            n2t_decode_mobile_result(&result, p, len) != (int)len ||
+            result.code > N2T_MGMT_CODE_INTERNAL ||
+            !mobile_identity(result.session_id, result.launch_id))
             return -EPROTO;
         id = result.request_id;
     } else {
@@ -783,7 +913,8 @@ static int match_reply(n2t_client *c, n2t_header *h, const uint8_t *p, size_t le
         struct pending_request r = c->pending[i];
         if (r.id != id) continue;
         if (h->opcode == N2T_OP_MGMT_ERROR) {
-            if (r.op != msg.mgmt_error.failed_opcode) return -EPROTO;
+            if (r.op == N2T_OP_MOBILE_COMMAND || r.op != msg.mgmt_error.failed_opcode)
+                return -EPROTO;
         } else if (r.reply != h->opcode) {
             return -EPROTO;
         } else if (r.reply == N2T_OP_SESSION_VIEW_REPLY || r.reply == N2T_OP_SESSION_RESULT) {
@@ -921,17 +1052,34 @@ int n2t_client_poll_frame(n2t_client *c, n2t_header *h, const uint8_t **payload,
             }
         }
     }
-    if (h->opcode >= N2T_OP_DESKTOP_OUTPUT_SIZE && h->opcode != N2T_OP_DESKTOP_RESULT) {
+    if (h->opcode >= N2T_OP_DESKTOP_OUTPUT_SIZE && h->opcode != N2T_OP_DESKTOP_RESULT &&
+        h->opcode != N2T_OP_MOBILE_RESULT) {
         uint64_t cap;
         switch (h->opcode) {
         case N2T_OP_DESKTOP_EVENT: cap = N2T_CAP_DESKTOP_LAYOUT; break;
         case N2T_OP_DESKTOP_SCENE: cap = N2T_CAP_DESKTOP_OUTPUT; break;
+        case N2T_OP_DESKTOP_WINDOW: cap = N2T_CAP_DESKTOP_ACTIONS; break;
+        case N2T_OP_MOBILE_STATE: cap = N2T_CAP_MOBILE_WORKSPACE; break;
         case N2T_OP_INPUT_SOURCE:
         case N2T_OP_TEXT_EDITING: cap = N2T_CAP_INPUT_CONTEXT; break;
         default: return -EPROTO;
         }
         if (h->flags || !(c->info.caps & cap) || !!h->target_id != (cap == N2T_CAP_INPUT_CONTEXT))
             return -EPROTO;
+        if (h->opcode == N2T_OP_MOBILE_STATE) {
+            n2t_mobile_state state;
+            if (n2t_decode_mobile_state(&state, *payload, *len) != (int)*len ||
+                state.sequence <= c->mobile_sequence ||
+                !mobile_identity(state.session_id, state.launch_id) ||
+                (!state.session_id && state.input_epoch) || !valid_mobile_snapshot(state.body))
+                return -EPROTO;
+            c->mobile_sequence = state.sequence;
+            c->mobile_epoch = state.input_epoch;
+        } else if (h->opcode == N2T_OP_DESKTOP_SCENE && (c->info.caps & N2T_CAP_MOBILE_WORKSPACE)) {
+            n2t_desktop_scene scene;
+            if (n2t_decode_desktop_scene(&scene, *payload, *len) != (int)*len) return -EPROTO;
+            c->scene_epoch = scene.input_epoch;
+        }
     } else if (h->opcode >= N2T_OP_MGMT_ERROR && match_reply(c, h, *payload, *len))
         return -EPROTO;
     *fd = c->received;
@@ -946,9 +1094,12 @@ static int queue_request(n2t_client *c, uint16_t op, const uint8_t *buf, int len
     n2t_request r = {0};
     if (op == N2T_OP_DESKTOP_OUTPUT_SIZE || op == N2T_OP_DESKTOP_INPUT)
         return c->info.caps & N2T_CAP_DESKTOP_OUTPUT ? queue(c, op, 0, 0, buf, len) : -ENOTSUP;
-    if (op >= N2T_OP_DESKTOP_SET_LAYOUT && op <= N2T_OP_DESKTOP_CLEAR_OVERLAY) {
-        r.caps = N2T_CAP_DESKTOP_LAYOUT;
-        r.reply = N2T_OP_DESKTOP_RESULT;
+    if (op == N2T_OP_DESKTOP_ACTION || op == N2T_OP_DESKTOP_WINDOW_ACK)
+        return c->info.caps & N2T_CAP_DESKTOP_ACTIONS ? queue(c, op, 0, 0, buf, len) : -ENOTSUP;
+    if (op == N2T_OP_MOBILE_COMMAND ||
+        (op >= N2T_OP_DESKTOP_SET_LAYOUT && op <= N2T_OP_DESKTOP_CLEAR_OVERLAY)) {
+        r.caps = op == N2T_OP_MOBILE_COMMAND ? N2T_CAP_MOBILE_WORKSPACE : N2T_CAP_DESKTOP_LAYOUT;
+        r.reply = op == N2T_OP_MOBILE_COMMAND ? N2T_OP_MOBILE_RESULT : N2T_OP_DESKTOP_RESULT;
         r.id = buf[0] | (uint32_t)buf[1] << 8 | (uint32_t)buf[2] << 16 | (uint32_t)buf[3] << 24;
     } else if (decode_request(&r, op, buf, len))
         return -EINVAL;
@@ -1115,6 +1266,9 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
                             N2T_CAP_TERM_AUTOMATION);
     if (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_PLUGIN)
         caps &= ~(uint64_t)N2T_CAP_KEYMAP;
+    if (!(caps & N2T_CAP_DESKTOP_OUTPUT) ||
+        (role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR))
+        caps &= ~N2T_CAP_MOBILE_WORKSPACE;
     int64_t end = deadline(SETUP_MS);
     int rc = hello(c, role, caps, name);
     const uint8_t *data;
@@ -1132,6 +1286,8 @@ int n2t_client_handshake(n2t_client *c, enum n2t_client_role role, uint64_t caps
         ((ack.caps & N2T_CAP_SHM_REPLAY) && !(ack.caps & N2T_CAP_SHM)) ||
         ((ack.caps & (N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD_PREFIX)) &&
          (ack.caps & draw_zstd) != draw_zstd) ||
+        ((ack.caps & (N2T_CAP_DESKTOP_ACTIONS | N2T_CAP_MOBILE_WORKSPACE)) &&
+         !(ack.caps & N2T_CAP_DESKTOP_OUTPUT)) ||
         ((ack.caps & N2T_CAP_DESKTOP_OUTPUT) &&
          ((role != N2T_CLIENT_ROLE_VIEWER && role != N2T_CLIENT_ROLE_SPECTATOR) ||
           (ack.caps & render) != render)) ||
@@ -1539,7 +1695,47 @@ int n2t_client_desktop_clear_overlay(n2t_client *c, const n2t_desktop_clear_over
     SEND(desktop_clear_overlay, DESKTOP_CLEAR_OVERLAY, 0, 0, msg);
 }
 
+static bool stale_mobile_epoch(const n2t_client *c, uint64_t epoch)
+{
+    return c && (c->info.caps & N2T_CAP_MOBILE_WORKSPACE) &&
+           (!epoch || epoch != c->mobile_epoch || epoch != c->scene_epoch);
+}
+
 int n2t_client_desktop_input(n2t_client *c, const n2t_desktop_input *msg)
 {
+    if (msg && msg->kind != N2T_OP_FOCUS_EVENT && stale_mobile_epoch(c, msg->input_epoch))
+        return -ESTALE;
     SEND(desktop_input, DESKTOP_INPUT, 0, 0, msg);
+}
+
+int n2t_client_desktop_action(n2t_client *c, const n2t_desktop_action *msg)
+{
+    if (c && (c->info.caps & N2T_CAP_DESKTOP_ACTIONS) && msg && stale_mobile_epoch(c, msg->input_epoch))
+        return -ESTALE;
+    SEND(desktop_action, DESKTOP_ACTION, 0, 0, msg);
+}
+
+int n2t_client_desktop_window_ack(n2t_client *c, const n2t_desktop_window_ack *msg)
+{
+    SEND(desktop_window_ack, DESKTOP_WINDOW_ACK, 0, 0, msg);
+}
+
+int n2t_client_mobile_command(n2t_client *c, const n2t_mobile_command *msg)
+{
+    if (!c || !msg) return -EINVAL;
+    if (!(c->info.caps & N2T_CAP_MOBILE_WORKSPACE)) return -ENOTSUP;
+    if (msg->argument.len > N2T_MOBILE_ARGUMENT_BYTES) return -EMSGSIZE;
+    bool new_terminal = msg->action == N2T_MOBILE_ACTION_NEW_TERMINAL;
+    bool targeted = !new_terminal && msg->action != N2T_MOBILE_ACTION_REFRESH;
+    if (msg->action < N2T_MOBILE_ACTION_REFRESH || msg->action > N2T_MOBILE_ACTION_STOP ||
+        msg->mode > 1 || targeted != !!msg->session_id ||
+        !mobile_identity(msg->session_id, msg->launch_id))
+        return -EINVAL;
+    if (msg->argument.len) {
+        if ((!new_terminal && msg->action != N2T_MOBILE_ACTION_RENAME) ||
+            !msg->argument.data || !n2t_valid_text(msg->argument))
+            return -EINVAL;
+    } else if (msg->action == N2T_MOBILE_ACTION_RENAME)
+        return -EINVAL;
+    SEND(mobile_command, MOBILE_COMMAND, 0, 0, msg);
 }

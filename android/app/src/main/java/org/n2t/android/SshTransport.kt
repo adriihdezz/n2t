@@ -58,12 +58,18 @@ internal class SshTransport private constructor(
 
         // ChannelExec finishes each synchronous SSH write before reading again for EOF.
         override fun read(bytes: ByteArray, off: Int, len: Int): Int =
-            super.read(bytes, off, len).also { if (it < 0) done.countDown() }
+            debugTrace("SshTransport.upload") { super.read(bytes, off, len) }
+                .also { if (it < 0) done.countDown() }
 
         override fun close() {
             done.countDown() // Channel failure can close the stream before EOF.
             super.close()
         }
+    }
+
+    private class Download(bridge: ParcelFileDescriptor) : ParcelFileDescriptor.AutoCloseOutputStream(bridge) {
+        override fun write(bytes: ByteArray, off: Int, len: Int) =
+            debugTrace("SshTransport.download") { super.write(bytes, off, len) }
     }
 
     fun drainUpload() {
@@ -149,7 +155,8 @@ internal class SshTransport private constructor(
             override fun write(b: ByteArray, off: Int, len: Int) {}
         }
 
-        internal fun command(managed: Boolean) = if (managed) "n2t desktop-stdio" else "n2t bridge"
+        internal fun command(managed: Boolean) =
+            if (managed) "n2t desktop-stdio --headless" else "n2t bridge"
 
         fun open(profile: HostProfile, keyDirectory: File, managed: Boolean, setup: Setup): SshTransport {
             setup.checkActive()
@@ -158,8 +165,7 @@ internal class SshTransport private constructor(
                 // ChannelExec pumps directly on its worker threads with socket backpressure.
                 val upload = Upload(bridge)
                 val connection = withKey(keyDirectory, ::wrappingKey) { key ->
-                    connect(profile, key, managed, upload,
-                        ParcelFileDescriptor.AutoCloseOutputStream(bridge), setup)
+                    connect(profile, key, managed, upload, Download(bridge), setup)
                 }
                 return SshTransport(local, upload, connection)
             } catch (failure: Throwable) {

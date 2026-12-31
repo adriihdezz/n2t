@@ -53,6 +53,9 @@ typedef struct {
 
 int n2t_server_admit(n2t_server *, n2t_transport *, const n2t_grant *);
 bool n2t_server_desktop_ready(const n2t_server *srv, uint64_t desktop_view_id);
+/* Borrowed until the next server step. Excludes private UI and previews. */
+const n2t_desktop_placement *n2t_server_desktop_target(const n2t_server *, uint64_t output_view_id);
+bool n2t_server_desktop_window(n2t_server *, uint64_t output_view_id, const n2t_desktop_window *);
 void n2t_server_desktop_overlay(n2t_server *, uint64_t ui_view_id, bool visible);
 void n2t_server_desktop_clear_previews(n2t_server *s, uint64_t output_view_id);
 /* Allow the successor layout manager to claim the picker's output lease once. */
@@ -73,6 +76,11 @@ int n2t_server_add_viewer(n2t_server *, n2t_transport *, uint64_t window);
 int n2t_server_present(n2t_server *, uint32_t control_client, uint64_t window);
 void n2t_server_revoke(n2t_server *, uint64_t view_id);
 
+typedef struct {
+    n2t_managed_info session;
+    uint8_t activity;
+} n2t_workspace_row;
+
 /* Trusted destination supervisor. Return zero or a portable mgmt_code.
  * catalog supplies a borrowed, sorted snapshot after selection, probing
  * and descriptor validation. spawn must recheck generation, selected app,
@@ -84,6 +92,7 @@ void n2t_server_revoke(n2t_server *, uint64_t view_id);
  * Install before admission and keep context alive. */
 typedef struct {
     void *context;
+    /* On input, generation is zero or a workspace snapshot the host may reuse. */
     int (*catalog)(void *, bool refresh, n2t_string priority, uint64_t *generation,
                    const n2t_catalog_item **items, uint32_t *count);
     int (*spawn)(void *, const n2t_session_launch *, uint32_t session_id, int producer_fd,
@@ -96,8 +105,14 @@ typedef struct {
                           size_t len, n2t_string program, bool readonly);
     /* Optional reuse policy for a selected index in the borrowed catalog snapshot. */
     bool (*reuse)(void *, uint32_t index);
+    /* Only for admitted MOBILE_WORKSPACE outputs. Return borrowed storage.
+     * The host resolves opaque folder IDs and chooses all launch settings. */
+    n2t_string (*workspace_json)(void *, const n2t_workspace_row *, size_t count, size_t limit);
+    int (*workspace_term)(void *, n2t_string folder, n2t_session_launch *);
 } n2t_supervisor;
 void n2t_server_set_supervisor(n2t_server *, const n2t_supervisor *);
+/* Refresh connected mobile workspaces when the host's folder offers change. */
+void n2t_server_workspace_changed(n2t_server *);
 
 int n2t_server_step(n2t_server *srv, int timeout_ms);
 int n2t_server_run(n2t_server *srv);

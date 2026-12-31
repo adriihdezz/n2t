@@ -10,6 +10,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DesktopSceneTest {
+    @Test fun gridTextConsumesExactlyOneLengthPrefixedGrapheme() {
+        val cells = listOf("", " ", "A", "~", "é", "e\u0301", "界", "👩‍💻", "Z")
+        val b = ByteArray(128).wire()
+        for (cell in cells) {
+            val bytes = cell.toByteArray()
+            b.putInt(bytes.size).put(bytes)
+        }
+        b.flip()
+        assertEquals(cells, cells.map { b.utf8() })
+        assertFalse(b.hasRemaining())
+    }
+
     private fun scene(revision: Long = 7, epoch: Long = 3, empty: Boolean = false,
                       edit: ByteBuffer.() -> Unit = {}): ByteArray {
         val b = ByteBuffer.allocate(if (empty) 36 else 36 + 2 * 40 + 4 * 44).order(ByteOrder.LITTLE_ENDIAN)

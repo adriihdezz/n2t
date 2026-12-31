@@ -302,6 +302,7 @@ static int load(desktop *d)
 {
     picker_ui *old = &d->ui;
     picker_ui p = {.grid = n2t_grid_env(),
+                   .touch = d->tap_to_open,
                    .offline = d->search.count ? d->search.offline : NULL,
                    .origin = old->origin,
                    .can_pair = old->can_pair,
@@ -782,6 +783,18 @@ static bool selected_card_hit(picker_ui *p, float x, float y)
 static void desktop_click(desktop *d, float x, float y, int64_t now)
 {
     picker_ui *p = &d->ui;
+    for (size_t i = 0; i < p->button_count; i++) {
+        box_rect b = p->buttons[i].box;
+        if (!(x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)) continue;
+        char key = p->buttons[i].key;
+        d->last_click_ms = 0;
+        p->clicked_key = NULL;
+        if (key == '\r' || key == '\033')
+            picker_key(p, (n2t_key_event){key == '\r' ? 40 : 41, 0, N2T_KEY_ACTION_PRESS});
+        else
+            picker_text(p, (n2t_string){&key, 1});
+        return;
+    }
     bool twice = d->last_click_ms && now - d->last_click_ms <= 400 &&
                  fabsf(x - d->last_click_x) <= 8 && fabsf(y - d->last_click_y) <= 8;
     bool repeat = twice || (d->tap_to_open && !p->read_only);

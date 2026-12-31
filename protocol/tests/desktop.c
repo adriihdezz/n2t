@@ -390,8 +390,9 @@ static void output(desktop *d)
             d->seq[h.target_id] = m.sequence;
             d->frames++;
             d->prompt = d->drawing_prompt;
+            /* Leave room for press, release, Y and Esc while withholding prompt ACKs. */
             if (!d->slow && !d->prompt)
-                OK(n2t_client_frame_ack(d->out, h.target_id, m.sequence, d->testing_stop ? 3 : 1));
+                OK(n2t_client_frame_ack(d->out, h.target_id, m.sequence, d->testing_stop ? 4 : 1));
             break;
         }
         case N2T_OP_DRAW_LIST: {
@@ -440,7 +441,7 @@ static n2t_client *bind_manager(uint64_t id, uint64_t output_id, bool ro, uint32
                     .writer = !ro});
 }
 
-static desktop scoped_output(uint64_t id, bool ro, uint32_t scope)
+static desktop scoped_output(uint64_t id, bool ro, uint32_t scope, uint64_t extra)
 {
     desktop d = {0};
     d.out = connect_peer((n2t_grant){
@@ -448,7 +449,7 @@ static desktop scoped_output(uint64_t id, bool ro, uint32_t scope)
         .session_id = scope,
         .role = ro ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER,
         .caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
-                N2T_CAP_COMPOSE | N2T_CAP_SCROLL_GESTURES,
+                N2T_CAP_COMPOSE | N2T_CAP_SCROLL_GESTURES | extra,
         .writer = !ro,
         .raw = true});
     step(d.out);
@@ -467,7 +468,7 @@ static desktop scoped_output(uint64_t id, bool ro, uint32_t scope)
 
 static desktop bind_output(uint64_t id, bool ro)
 {
-    return scoped_output(id, ro, 0);
+    return scoped_output(id, ro, 0, 0);
 }
 
 static void attach(desktop *d, app a, int mode)
@@ -755,7 +756,7 @@ static void scoped_previews(void)
     desktop d[2], observer[2] = {0};
     for (unsigned i = 0; i < 2; ++i) {
         unsigned other = 1 - i;
-        d[i] = scoped_output(i + 1, false, a[i].session);
+        d[i] = scoped_output(i + 1, false, a[i].session, 0);
         assert(!sodium_is_zero(d[i].uuid[a[i].session], 16));
         assert(sodium_is_zero(d[i].uuid[a[other].session], 16));
         n2t_grant grant = {
@@ -865,6 +866,244 @@ static bool consume_key(void *ctx, uint64_t id, uint16_t op, const uint8_t *data
     unsigned *count = ctx;
     ++*count;
     return !readonly && op == N2T_OP_KEY_EVENT;
+}
+
+static bool consume_action(void *ctx, uint64_t id, uint16_t op, const uint8_t *p, size_t len,
+                           n2t_string program, bool readonly)
+{
+    unsigned *count = ctx;
+    if (op == N2T_OP_FOCUS_EVENT)
+        return false;
+    assert(id == 1 && readonly);
+    if (op == N2T_OP_DESKTOP_ACTION) {
+        DECODE(desktop_action);
+        assert(program.len == 3 && !memcmp(program.data, "raw", 3));
+        assert(m.id.len == 12 && !memcmp(m.id.data, "desktop.tree", 12));
+        count[0]++;
+    } else {
+        assert(op == N2T_OP_DESKTOP_WINDOW_ACK);
+        DECODE(desktop_window_ack);
+        assert(m.sequence == 42 && !m.attached);
+        count[1]++;
+    }
+    return false;
+}
+
+static void desktop_actions(void)
+{
+    _Static_assert(N2T_CAP_DESKTOP_ACTIONS == 0x80000000u, "desktop action capability");
+    start_server();
+    app a = create("shared", 0);
+    unsigned count[2] = {0};
+    n2t_server_set_supervisor(server, &(n2t_supervisor){.context = count, .desktop_input = consume_action});
+    desktop d = scoped_output(1, true, 0, N2T_CAP_DESKTOP_ACTIONS);
+    attach(&d, a, SPECTATOR);
+    n2t_desktop_placement stack = place(&d, a, SPECTATOR, 0, 1000);
+    layout(&d, &stack, 1, 0, false, 0);
+    n2t_desktop_action action = {d.rev - 1, d.epoch, {"desktop.tree", 12}};
+    OK(n2t_client_desktop_action(d.out, &action));
+    action.revision++;
+    action.input_epoch--;
+    OK(n2t_client_desktop_action(d.out, &action));
+    output(&d);
+    assert(!count[0] && !d.errors);
+    action.input_epoch++;
+    OK(n2t_client_desktop_action(d.out, &action));
+    INPUT((&d), FOCUS_EVENT, focus_event, 0);
+    OK(n2t_client_desktop_action(d.out, &action));
+    output(&d);
+    assert(count[0] == 1 && !d.errors);
+
+    n2t_desktop_window event = {42, a.session, {"0123456789abcdef0123456789abcdef", 32}, 0};
+    assert(!n2t_server_desktop_window(server, 1, &event));
+    event.read_only = 1;
+    assert(n2t_server_desktop_window(server, 1, &event));
+    step(d.out);
+    n2t_header h;
+    const uint8_t *p;
+    size_t len;
+    assert(read_frame(d.out, &h, &p, &len) && h.opcode == N2T_OP_DESKTOP_WINDOW);
+    DECODE(desktop_window);
+    assert(m.sequence == 42 && m.session_id == a.session && m.read_only &&
+           m.launch_id.len == 32 && !memcmp(m.launch_id.data, event.launch_id.data, 32));
+    n2t_desktop_window_ack ack = {42, 0};
+    OK(n2t_client_desktop_window_ack(d.out, &ack));
+    output(&d);
+    assert(count[1] == 1 && !d.errors);
+    desktop legacy = bind_output(2, false);
+    assert(!n2t_server_desktop_window(server, 2, &event));
+    assert(n2t_client_desktop_window_ack(legacy.out, &ack) == -ENOTSUP);
+    assert(n2t_client_desktop_action(legacy.out, &action) == -ENOTSUP);
+    shutdown_server();
+}
+
+static int mobile_read(n2t_transport *peer, uint16_t op, uint8_t *buf, size_t cap)
+{
+    size_t pos = 0, end = N2T_HEADER_SIZE;
+    while (pos < end) {
+        ssize_t n = n2t_transport_read(peer, buf + pos, end - pos);
+        assert(n > 0);
+        pos += n;
+        if (pos == N2T_HEADER_SIZE) {
+            n2t_header h;
+            assert(n2t_decode_header(&h, buf, pos) == (int)pos);
+            assert(h.opcode == op && !h.flags && !h.target_id);
+            end += h.payload_len;
+            assert(end <= cap);
+        }
+    }
+    return pos - N2T_HEADER_SIZE;
+}
+
+static n2t_client *mobile_handshake(n2t_transport **peer, uint64_t granted, int expected)
+{
+    const uint64_t offer = N2T_CAP_MOBILE_WORKSPACE | N2T_CAP_DESKTOP_OUTPUT |
+                           N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
+    n2t_transport *t;
+    OK(n2t_transport_socketpair(peer, &t));
+    n2t_client *c = n2t_client_from_transport(t);
+    uint8_t buf[128];
+    n2t_hello_ack ack = {N2T_MAGIC_U32, 1, 2, granted, N2T_CLIENT_ROLE_VIEWER, 1};
+    int n = n2t_encode_hello_ack(buf + 12, sizeof buf - 12, &ack);
+    assert(n > 0 && n2t_encode_header(buf, 12, &(n2t_header){n, N2T_OP_HELLO_ACK, 0, 0}) == 12);
+    assert(n2t_transport_write(*peer, buf, n + 12) == n + 12);
+    n = n2t_encode_capabilities(buf + 12, sizeof buf - 12,
+                                &(n2t_capabilities){granted, N2T_MAX_PAYLOAD_LEN});
+    assert(n > 0 && n2t_encode_header(buf, 12, &(n2t_header){n, N2T_OP_CAPABILITIES, 0, 0}) == 12);
+    assert(n2t_transport_write(*peer, buf, n + 12) == n + 12);
+    assert(n2t_client_handshake(c, N2T_CLIENT_ROLE_VIEWER, offer, "mobile") == expected);
+    if (!expected) {
+        assert(n2t_client_get_info(c)->caps == granted);
+        n = mobile_read(*peer, N2T_OP_HELLO, buf, sizeof buf);
+        n2t_hello hello;
+        assert(n2t_decode_hello(&hello, buf + 12, n) == n);
+        assert(hello.minor == 2 && hello.caps == offer);
+        assert(mobile_read(*peer, N2T_OP_CAPABILITIES, buf, sizeof buf) == 12);
+    }
+    return c;
+}
+
+static int mobile_receive(n2t_client *c, n2t_transport *peer, uint16_t op, uint32_t target,
+                          uint8_t *buf, int n)
+{
+    n2t_header h = {n, op, 0, target};
+    assert(n > 0 && n2t_encode_header(buf, 12, &h) == 12);
+    for (int pos = 0; pos < n + 12;) {
+        int sent = n2t_transport_write(peer, buf + pos, n + 12 - pos);
+        assert(sent > 0);
+        pos += sent;
+        if (pos < n + 12) assert(n2t_client_step(c, 0) == 0);
+    }
+    assert(n2t_client_step(c, 1000) == 1);
+    const uint8_t *p;
+    size_t len;
+    int fd;
+    int rc = n2t_client_poll_frame(c, &h, &p, &len, &fd);
+    if (rc == 1) assert(h.opcode == op && len == (size_t)n && fd == -1 && !memcmp(p, buf + 12, len));
+    return rc;
+}
+
+static void mobile_workspace(void)
+{
+    _Static_assert(N2T_CAP_MOBILE_WORKSPACE == (1ULL << 32), "mobile workspace capability");
+    const uint64_t desktop_caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST |
+                                  N2T_CAP_RASTER_TILE | N2T_CAP_COMPOSE;
+    static uint8_t buf[N2T_MOBILE_STATE_BYTES + 128];
+    static char padded[N2T_MOBILE_STATE_BYTES + 1];
+    const n2t_string launch = {"0123456789abcdef0123456789abcdef", 32};
+    const char empty[] = "{\"sessions\":[],\"folders\":[]}";
+    const char full[] = "{\"folders\":[{\"label\":\"a\\\"b\",\"id\":\"opaque\"}], \"sessions\":["
+                        "{\"id\":7,\"launch\":\"0123456789abcdef0123456789abcdef\",\"name\":\"λ\","
+                        "\"program\":\"term\",\"persistent\":true,\"viewers\":2,\"writers\":1,"
+                        "\"activity\":0}]}";
+    n2t_mobile_state state = {.sequence = 1, .body = {empty, sizeof empty - 1}};
+    n2t_mobile_command cmd = {.request_id = 1, .action = N2T_MOBILE_ACTION_REFRESH};
+    n2t_transport *peer;
+    n2t_client *c = mobile_handshake(&peer, N2T_CAP_MOBILE_WORKSPACE, -EPROTO);
+    n2t_client_destroy(c);
+    n2t_transport_destroy(peer);
+#define RECEIVE(op, type, msg) mobile_receive(c, peer, op, 0, buf, \
+        n2t_encode_##type(buf + 12, sizeof buf - 12, &(msg)))
+    c = mobile_handshake(&peer, desktop_caps, 0);
+    assert(n2t_client_mobile_command(c, &cmd) == -ENOTSUP);
+    assert(RECEIVE(0x0711, mobile_state, state) == -EPROTO);
+    n2t_client_destroy(c);
+    n2t_transport_destroy(peer);
+
+    c = mobile_handshake(&peer, desktop_caps | N2T_CAP_MOBILE_WORKSPACE, 0);
+    OK(n2t_client_mobile_command(c, &cmd));
+    assert(n2t_client_mobile_command(c, &cmd) == -EINVAL);
+    OK(n2t_client_flush(c, 1000));
+    assert(mobile_read(peer, 0x0710, buf, sizeof buf) == 19);
+    assert(!memcmp(buf + 12, "\1\0\0\0\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 19));
+    n2t_mobile_result result = {.request_id = 2};
+    assert(RECEIVE(0x0712, mobile_result, result) == -EPROTO);
+    result.request_id = 1;
+    result.code = N2T_MGMT_CODE_INTERNAL + 1;
+    assert(RECEIVE(0x0712, mobile_result, result) == -EPROTO);
+    result.code = 0;
+    assert(RECEIVE(0x0712, mobile_result, result) == 1);
+    assert(RECEIVE(0x0712, mobile_result, result) == -EPROTO);
+
+    cmd = (n2t_mobile_command){2, N2T_MOBILE_ACTION_RENAME, 7, launch, {"new", 3}, 2};
+    assert(n2t_client_mobile_command(c, &cmd) == -EINVAL);
+    cmd.mode = 0;
+    cmd.argument = (n2t_string){padded, N2T_MOBILE_ARGUMENT_BYTES + 1};
+    assert(n2t_client_mobile_command(c, &cmd) == -EMSGSIZE);
+    cmd.argument = (n2t_string){"\xff", 1};
+    assert(n2t_client_mobile_command(c, &cmd) == -EINVAL);
+    cmd.argument = (n2t_string){"new", 3};
+    cmd.launch_id.data = "0123456789abcdef0123456789abcdeF";
+    assert(n2t_client_mobile_command(c, &cmd) == -EINVAL);
+    cmd.launch_id = launch;
+    OK(n2t_client_mobile_command(c, &cmd));
+    OK(n2t_client_flush(c, 1000));
+    assert(mobile_read(peer, 0x0710, buf, sizeof buf) == 54);
+    result = (n2t_mobile_result){2, N2T_MGMT_CODE_DENIED, 7, launch};
+    assert(RECEIVE(0x0712, mobile_result, result) == 1);
+    cmd = (n2t_mobile_command){3, N2T_MOBILE_ACTION_PERSIST, 7, launch, {0}, 0};
+    for (unsigned mode = 0; mode <= 1; ++mode) {
+        cmd.mode = mode;
+        OK(n2t_client_mobile_command(c, &cmd));
+        OK(n2t_client_flush(c, 1000));
+        int size = mobile_read(peer, 0x0710, buf, sizeof buf);
+        n2t_mobile_command sent;
+        assert(n2t_decode_mobile_command(&sent, buf + 12, size) == size);
+        assert(sent.action == 7 && sent.mode == mode && sent.session_id == 7 &&
+               sent.launch_id.len == 32 && !memcmp(sent.launch_id.data, launch.data, 32));
+        result = (n2t_mobile_result){.request_id = cmd.request_id++};
+        assert(RECEIVE(0x0712, mobile_result, result) == 1);
+    }
+
+    assert(RECEIVE(0x0711, mobile_state, state) == 1);
+    assert(RECEIVE(0x0711, mobile_state, state) == -EPROTO);
+    n2t_desktop_scene scene = {.revision = 1, .input_epoch = 9, .width = 8, .height = 8, .scale = 1};
+    assert(RECEIVE(N2T_OP_DESKTOP_SCENE, desktop_scene, scene) == 1);
+    n2t_desktop_input input = {1, 9, N2T_OP_TEXT_INPUT, {(const uint8_t *)"\1\0\0\0x", 5}};
+    assert(n2t_client_desktop_input(c, &input) == -ESTALE);
+    state = (n2t_mobile_state){4, 7, launch, 9, {full, sizeof full - 1}};
+    int n = n2t_encode_mobile_state(buf + 12, sizeof buf - 12, &state);
+    assert(mobile_receive(c, peer, 0x0711, 1, buf, n) == -EPROTO);
+    assert(mobile_receive(c, peer, 0x0711, 0, buf, n - 1) == -EPROTO);
+    assert(RECEIVE(0x0711, mobile_state, state) == 1);
+    OK(n2t_client_desktop_input(c, &input));
+    scene.input_epoch++;
+    assert(RECEIVE(N2T_OP_DESKTOP_SCENE, desktop_scene, scene) == 1);
+    assert(n2t_client_desktop_input(c, &input) == -ESTALE);
+    state = (n2t_mobile_state){.sequence = 5, .body = {"{}", 2}};
+    assert(RECEIVE(0x0711, mobile_state, state) == -EPROTO);
+    const char bad[] = "{\"sessions\":[],\"folders\":[{\"id\":\"a\",\"id\":\"b\"}]}";
+    state.body = (n2t_string){bad, sizeof bad - 1};
+    assert(RECEIVE(0x0711, mobile_state, state) == -EPROTO);
+    memset(padded, ' ', sizeof padded);
+    memcpy(padded, empty, sizeof empty - 1);
+    state.body = (n2t_string){padded, sizeof padded};
+    assert(RECEIVE(0x0711, mobile_state, state) == -EPROTO);
+    state.body.len--;
+    assert(RECEIVE(0x0711, mobile_state, state) == 1);
+#undef RECEIVE
+    n2t_client_destroy(c);
+    n2t_transport_destroy(peer);
 }
 
 static void spectator_ui(void)
@@ -984,8 +1223,9 @@ static void wait_ui(desktop *d, bool prompt)
     assert(0);
 }
 
-static void stop_confirmation(const char *dir, bool picker)
+static void stop_confirmation(const char *dir, const char *picker)
 {
+    bool touch = picker && strcmp(picker, "running");
     start_server();
     desktop d = bind_output(1, false);
     launch_target(&d);
@@ -1008,8 +1248,13 @@ static void stop_confirmation(const char *dir, bool picker)
         int a = dup(n2t_transport_get_fd(mgr)), b = dup(n2t_transport_get_fd(ui));
         assert(a >= 0 && b >= 0);
         if (picker) {
+            if (touch) {
+                OK(setenv("N2T_PICKER_TOUCH", "1", 1));
+                OK(setenv("N2T_TERM_CELL_W", "10", 1));
+                OK(setenv("N2T_TERM_CELL_H", "20", 1));
+            }
             snprintf(endpoint, sizeof endpoint, "fd:%d,%d", a, b);
-            execl("./n2t-picker", "n2t-picker", "running", endpoint, (char *)NULL);
+            execl("./n2t-picker", "n2t-picker", picker, endpoint, (char *)NULL);
         } else {
             snprintf(manager, sizeof manager, "%d", a);
             snprintf(producer, sizeof producer, "%d", b);
@@ -1037,7 +1282,12 @@ static void stop_confirmation(const char *dir, bool picker)
         layout(&d, &overlay, 1, panel.root, false, 0);
     }
     wait_ui(&d, false);
-    tap(&d, 76, N2T_MODIFIER_CTRL);
+    if (touch) {
+        /* Stop is the last action in the row above navigation. */
+        INPUT((&d), POINTER_EVENT, pointer_event, 875, 570, 1, N2T_POINTER_ACTION_PRESS, 0);
+        INPUT((&d), POINTER_EVENT, pointer_event, 875, 570, 1, N2T_POINTER_ACTION_RELEASE, 0);
+    } else
+        tap(&d, 76, N2T_MODIFIER_CTRL);
     wait_ui(&d, true);
     /* Esc's redraw proves the plugin processed Y before the ACK. */
     tap(&d, 28, 0);
@@ -1065,12 +1315,16 @@ int main(int argc, char **argv)
 {
     assert(argc == 1);
     const char *dir = dirname(argv[0]);
+    mobile_workspace();
     admission_churn();
     scoped_previews();
     release_preview();
+    desktop_actions();
     spectator_ui();
-    stop_confirmation(dir, false);
-    stop_confirmation(dir, true);
+    stop_confirmation(dir, NULL);
+    stop_confirmation(dir, "running");
+    stop_confirmation(dir, "tree");
+    stop_confirmation(dir, "overview");
     uint8_t golden[24];
     assert(n2t_encode_header(golden, 12, &(n2t_header){12, N2T_OP_DESKTOP_OUTPUT_SIZE, 0, 0}) ==
            12);

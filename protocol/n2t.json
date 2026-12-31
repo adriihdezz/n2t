@@ -37,6 +37,12 @@
     "SESSION_LIST_REPLY.sessions and CELL_GRID_DELTA.cells concatenate records until the byte field ends. Cell coordinates are zero-based.",
     "TERM_AUTOMATION permits SESSION_CAPTURE with SESSION_VIEW for a visible managed terminal. lines is 0 for all or 1..10000 for the last lines. scrollback selects active-screen history plus live text instead of the viewport. Replies contain at most 65536 UTF-8 bytes. The server routes TERM_CAPTURE_REQUEST to the root owner, which echoes client_id and request_id.",
     "The owner sends TERM_EXIT after its final frame and waits for the server to echo it. A nonzero signal requires zero exit_code. For negotiated TERM_AUTOMATION watchers only, an EXITED or EXPIRED SESSION_EVENT row may append one TERM_EXIT after managed_info.",
+    "DESKTOP_ACTIONS requires DESKTOP_OUTPUT. DESKTOP_ACTION invokes a stable desktop.* Leader command ID on the focused output using the current DESKTOP_SCENE revision and input_epoch. Stale, unavailable and unauthorized commands have no effect. Stop still requires confirmation.",
+    "DESKTOP_WINDOW requests a new terminal (session_id 0, empty launch_id, read_only 0) or a single-tab attachment (nonzero session_id, 32 lowercase hex launch_id, same read_only mode). On the requesting output echo its nonzero sequence in DESKTOP_WINDOW_ACK with attached 1 only after the new workspace presents the app, otherwise 0. Only one request is outstanding. Duplicate or stale acknowledgements have no effect.",
+    "MOBILE_WORKSPACE requires DESKTOP_OUTPUT. Mobile frames are global with no flags. An identity is a nonzero session_id and 32 lowercase hexadecimal launch_id characters, or zero and an empty string when absent.",
+    "MOBILE_COMMAND uses increasing nonzero request IDs. SELECT opens a session. REFRESH and NEW_TERMINAL take no identity. Other actions target an identity. The UTF-8 argument is at most 1800 bytes, containing rename text, an optional opaque folder ID for NEW_TERMINAL, or empty otherwise. Mode is 0 for writer or 1 for spectator. PERSIST sets persistence explicitly to 0 or 1.",
+    "MOBILE_STATE replaces the entire previous snapshot when metadata changes. Sequence increases and may skip values. The identity selects the active session. Await input_epoch when zero and send input only when the nonzero epoch matches the presented DESKTOP_SCENE. Body is a UTF-8 JSON object of at most 262144 bytes with sessions and folders arrays. Each session has id (number), launch, name and program (strings), persistent (boolean), viewers, writers and activity (numbers). Each folder has id and label (strings).",
+    "MOBILE_RESULT echoes request_id with code 0 on success or a mgmt_code on failure and the resulting identity if available.",
     "Boolean fields use 0 or 1. Topics are case-sensitive UTF-8 names such as cwd.changed."
   ],
   "header": [["payload_len","u32"],["opcode","u16"],["flags","u16","flag"],["target_id","u32"]],
@@ -44,7 +50,7 @@
   "enums": {
     "client_role": {"PLUGIN":1,"VIEWER":2,"SPECTATOR":3,"ADMIN":4},
     "flag": {"COMPRESSED_LZ4":1,"COMPRESSED_ZSTD":2,"HAS_FD":4,"END_OF_FRAME":8,"ZSTD_PREFIX":16},
-    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456,"KEYMAP":536870912,"TERM_AUTOMATION":1073741824},
+    "cap": {"LZ4":1,"ZSTD":2,"SHM":4,"DRAW_LIST":8,"RASTER_TILE":16,"COMPOSE":32,"SHARING":64,"PUBSUB":128,"POINTER_SOURCE":256,"REMOTE_REPLAY":512,"DRAW_ZSTD":1024,"CATALOG":2048,"SESSION_LIST":4096,"SESSION_WATCH":8192,"SESSION_VIEW":16384,"SESSION_LAUNCH":32768,"SESSION_MANAGE":65536,"SESSION_HISTORY":131072,"DESKTOP_OUTPUT":262144,"DESKTOP_LAYOUT":524288,"INPUT_CONTEXT":1048576,"ZSTD_PREFIX":2097152,"SHM_REPLAY":4194304,"VISIBILITY":8388608,"GPU_LINK":16777216,"GPU_REPAIR":33554432,"SCROLL_GESTURES":67108864,"H264":134217728,"RGB8_REPLAY":268435456,"KEYMAP":536870912,"TERM_AUTOMATION":1073741824,"DESKTOP_ACTIONS":2147483648,"MOBILE_WORKSPACE":4294967296},
     "pixel_format": {"RGBA8":1,"BGRA8":2,"RGB8":3},
     "resize_policy": {"ACTIVE_CLIENT":0,"MIN":1,"FIXED_SCALED":2},
     "key_action": {"RELEASE":0,"PRESS":1,"REPEAT":2},
@@ -54,6 +60,7 @@
     "cell_style": {"BOLD":1,"ITALIC":2,"UNDERLINE":4,"STRIKETHROUGH":8},
     "mgmt_code": {"UNSUPPORTED":1,"DENIED":2,"NOT_FOUND":3,"STALE_LAUNCH":4,"CONFLICT":5,"INVALID_ARGUMENT":6,"CATALOG_CHANGED":7,"INCOMPATIBLE":8,"SPAWN_FAILED":9,"EARLY_EXIT":10,"START_TIMEOUT":11,"LEASE_GONE":12,"MODE_MISMATCH":13,"HISTORY_CHANGED":14,"NO_HISTORY":15,"NOT_RUNNING":16,"BUSY":17,"LIMIT":18,"INTERNAL":19},
     "catalog_state": {"SELECTED":0,"CONFLICT":1,"OVERRIDDEN":2,"BROKEN":3,"INCOMPATIBLE":4,"RESERVED":5,"DEFERRED":6},
+    "mobile_action": {"REFRESH":1,"SELECT":2,"NEW_TERMINAL":3,"CLOSE_TAB":4,"DETACH":5,"RENAME":6,"PERSIST":7,"STOP":8},
     "view_mode": {"NONE":0,"WRITER":1,"SPECTATOR":2,"PREVIEW":3},
     "persist_action": {"PIN":0,"UNPIN":1,"TOGGLE":2},
     "release_reason": {"CLOSE":0,"DETACH":1,"LOST":2},
@@ -175,7 +182,13 @@
       {"opcode":"0x0708","name":"DESKTOP_SCENE","target":"global","fields":[["revision","u64"],["input_epoch","u64"],["width","u32"],["height","u32"],["scale","f32"],["layers","bytes","desktop_layer"],["nodes","bytes","desktop_node"]]},
       {"opcode":"0x0709","name":"DESKTOP_INPUT","target":"global","fields":[["revision","u64"],["input_epoch","u64"],["kind","u16"],["body","bytes"]]},
       {"opcode":"0x070a","name":"INPUT_SOURCE","target":"surface","fields":[["viewer_id","u32"],["epoch","u64"],["kind","u16"]]},
-      {"opcode":"0x070b","name":"TEXT_EDITING","target":"surface","fields":[["text","string"],["start","u32"],["length","u32"]]}
+      {"opcode":"0x070b","name":"TEXT_EDITING","target":"surface","fields":[["text","string"],["start","u32"],["length","u32"]]},
+      {"opcode":"0x070c","name":"DESKTOP_ACTION","target":"global","fields":[["revision","u64"],["input_epoch","u64"],["id","string"]]},
+      {"opcode":"0x070d","name":"DESKTOP_WINDOW","target":"global","fields":[["sequence","u32"],["session_id","u32"],["launch_id","string"],["read_only","u8"]]},
+      {"opcode":"0x070e","name":"DESKTOP_WINDOW_ACK","target":"global","fields":[["sequence","u32"],["attached","u8"]]},
+      {"opcode":"0x0710","name":"MOBILE_COMMAND","target":"global","fields":[["request_id","u32"],["action","u16","mobile_action"],["session_id","u32"],["launch_id","string"],["argument","string"],["mode","u8"]]},
+      {"opcode":"0x0711","name":"MOBILE_STATE","target":"global","fields":[["sequence","u64"],["session_id","u32"],["launch_id","string"],["input_epoch","u64"],["body","string"]]},
+      {"opcode":"0x0712","name":"MOBILE_RESULT","target":"global","fields":[["request_id","u32"],["code","u16","mgmt_code"],["session_id","u32"],["launch_id","string"]]}
     ]
   },
   "draw_commands": [

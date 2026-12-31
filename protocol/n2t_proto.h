@@ -32,6 +32,8 @@ enum n2t_flag {
     N2T_FLAG_ZSTD_PREFIX = 16,
 };
 
+#define N2T_CAP_DESKTOP_ACTIONS 2147483648u
+#define N2T_CAP_MOBILE_WORKSPACE 4294967296u
 enum n2t_cap {
     N2T_CAP_LZ4 = 1,
     N2T_CAP_ZSTD = 2,
@@ -97,7 +99,9 @@ enum n2t_cap {
     X(H264) \
     X(RGB8_REPLAY) \
     X(KEYMAP) \
-    X(TERM_AUTOMATION)
+    X(TERM_AUTOMATION) \
+    X(DESKTOP_ACTIONS) \
+    X(MOBILE_WORKSPACE)
 
 enum n2t_pixel_format {
     N2T_PIXEL_FORMAT_RGBA8 = 1,
@@ -178,6 +182,17 @@ enum n2t_catalog_state {
     N2T_CATALOG_STATE_INCOMPATIBLE = 4,
     N2T_CATALOG_STATE_RESERVED = 5,
     N2T_CATALOG_STATE_DEFERRED = 6,
+};
+
+enum n2t_mobile_action {
+    N2T_MOBILE_ACTION_REFRESH = 1,
+    N2T_MOBILE_ACTION_SELECT = 2,
+    N2T_MOBILE_ACTION_NEW_TERMINAL = 3,
+    N2T_MOBILE_ACTION_CLOSE_TAB = 4,
+    N2T_MOBILE_ACTION_DETACH = 5,
+    N2T_MOBILE_ACTION_RENAME = 6,
+    N2T_MOBILE_ACTION_PERSIST = 7,
+    N2T_MOBILE_ACTION_STOP = 8,
 };
 
 enum n2t_view_mode {
@@ -313,6 +328,12 @@ enum n2t_opcode {
     N2T_OP_DESKTOP_INPUT = 0x0709,
     N2T_OP_INPUT_SOURCE = 0x070a,
     N2T_OP_TEXT_EDITING = 0x070b,
+    N2T_OP_DESKTOP_ACTION = 0x070c,
+    N2T_OP_DESKTOP_WINDOW = 0x070d,
+    N2T_OP_DESKTOP_WINDOW_ACK = 0x070e,
+    N2T_OP_MOBILE_COMMAND = 0x0710,
+    N2T_OP_MOBILE_STATE = 0x0711,
+    N2T_OP_MOBILE_RESULT = 0x0712,
 };
 
 enum n2t_draw_opcode {
@@ -1273,6 +1294,66 @@ typedef struct n2t_text_editing {
 } n2t_text_editing;
 int n2t_encode_text_editing(uint8_t *buf, size_t len, const n2t_text_editing *msg);
 int n2t_decode_text_editing(n2t_text_editing *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_desktop_action {
+    uint64_t revision;
+    uint64_t input_epoch;
+    n2t_string id;
+} n2t_desktop_action;
+int n2t_encode_desktop_action(uint8_t *buf, size_t len, const n2t_desktop_action *msg);
+int n2t_decode_desktop_action(n2t_desktop_action *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_desktop_window {
+    uint32_t sequence;
+    uint32_t session_id;
+    n2t_string launch_id;
+    uint8_t read_only;
+} n2t_desktop_window;
+int n2t_encode_desktop_window(uint8_t *buf, size_t len, const n2t_desktop_window *msg);
+int n2t_decode_desktop_window(n2t_desktop_window *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_desktop_window_ack {
+    uint32_t sequence;
+    uint8_t attached;
+} n2t_desktop_window_ack;
+int n2t_encode_desktop_window_ack(uint8_t *buf, size_t len, const n2t_desktop_window_ack *msg);
+int n2t_decode_desktop_window_ack(n2t_desktop_window_ack *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_mobile_command {
+    uint32_t request_id;
+    uint16_t action; /* mobile_action */
+    uint32_t session_id;
+    n2t_string launch_id;
+    n2t_string argument;
+    uint8_t mode;
+} n2t_mobile_command;
+int n2t_encode_mobile_command(uint8_t *buf, size_t len, const n2t_mobile_command *msg);
+int n2t_decode_mobile_command(n2t_mobile_command *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_mobile_state {
+    uint64_t sequence;
+    uint32_t session_id;
+    n2t_string launch_id;
+    uint64_t input_epoch;
+    n2t_string body;
+} n2t_mobile_state;
+int n2t_encode_mobile_state(uint8_t *buf, size_t len, const n2t_mobile_state *msg);
+int n2t_decode_mobile_state(n2t_mobile_state *msg, const uint8_t *buf, size_t len);
+
+/* Target: global */
+typedef struct n2t_mobile_result {
+    uint32_t request_id;
+    uint16_t code; /* mgmt_code */
+    uint32_t session_id;
+    n2t_string launch_id;
+} n2t_mobile_result;
+int n2t_encode_mobile_result(uint8_t *buf, size_t len, const n2t_mobile_result *msg);
+int n2t_decode_mobile_result(n2t_mobile_result *msg, const uint8_t *buf, size_t len);
 
 typedef struct n2t_draw_fill_rect {
     int32_t x;

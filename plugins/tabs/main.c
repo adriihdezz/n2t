@@ -24,7 +24,7 @@ static uint64_t frame;
 static n2t_draw_builder draw;
 static n2t_desktop_event desktop;
 static uint8_t event_data[65536];
-static bool refresh, repaint, reattach;
+static bool refresh, repaint, reattach, wait_for_app;
 static n2t_management_reply reply;
 
 static void check(bool ok, const char *what)
@@ -473,6 +473,18 @@ static void begin_popout(void)
 
 static bool update_layout(void);
 
+static bool parse_id(const char *arg, tabs_id *id)
+{
+    if (!arg)
+        return false;
+    char *end;
+    unsigned long session = strtoul(arg, &end, 10);
+    if (!session || session > UINT32_MAX || *end != ' ' || strlen(++end) != 32)
+        return false;
+    id->session = session;
+    return !sodium_hex2bin(id->launch, 16, end, 32, NULL, NULL, NULL);
+}
+
 static bool command(char *cmd)
 {
     if (!strcmp(cmd, "popout.ok") || !strcmp(cmd, "popout.failed"))
@@ -484,14 +496,8 @@ static bool command(char *cmd)
         return !strncmp(cmd, "modal.", 6) && modal_command(cmd + 6);
     bool switching = !strcmp(cmd, "switch");
     if (switching || !strcmp(cmd, "open") || !strcmp(cmd, "spectate") || !strcmp(cmd, "select")) {
-        if (!arg)
-            return false;
-        char *end;
-        unsigned long session = strtoul(arg, &end, 10);
-        if (!session || session > UINT32_MAX || *end != ' ' || strlen(++end) != 32)
-            return false;
-        tabs_id id = {.session = session};
-        if (sodium_hex2bin(id.launch, 16, end, 32, NULL, NULL, NULL))
+        tabs_id id;
+        if (!parse_id(arg, &id))
             return false;
         size_t index = tabs_find(&tabs, id);
         if (index == tabs.count)
@@ -579,6 +585,15 @@ static bool update_layout(void)
     uint8_t stack[154];
     n2t_desktop_set_layout layout;
     check(!tabs_layout(&tabs, &desktop, strip, stack, &layout), "invalid sources");
+    /* A strip-only first scene could acknowledge a pop-out before attachment. */
+    if (wait_for_app) {
+        n2t_desktop_placement first;
+        if (!layout.stack.len ||
+            n2t_decode_desktop_placement(&first, layout.stack.data, layout.stack.len) <= 0 ||
+            first.surface_id == strip)
+            return false;
+        wait_for_app = false;
+    }
     if (desktop.stack.len == layout.stack.len &&
         (!layout.stack.len || !memcmp(desktop.stack.data, stack, layout.stack.len)) &&
         desktop.placement_id == layout.placement_id && desktop.surface_id == layout.surface_id &&
@@ -658,6 +673,8 @@ int main(int argc, char **argv)
                                N2T_CAP_SESSION_LAUNCH | N2T_CAP_PUBSUB);
     wait_for(0, N2T_OP_DESKTOP_EVENT);
     const char *restore_env = getenv("N2T_TABS_RESTORING");
+    const char *wait_env = getenv("N2T_TABS_WAIT_FOR_APP");
+    wait_for_app = wait_env && !strcmp(wait_env, "1");
     bool restoring = restore_env && !strcmp(restore_env, "1");
     check(tabs_load_checkpoint(STATE, desktop.desktop_id, &tabs, restoring ? &reattach : NULL),
           "invalid or non-private checkpoint");
@@ -775,12 +792,26 @@ int main(int argc, char **argv)
                 }
                 line[used] = 0;
                 used = 0;
-                if (!strcmp(line, "desktop.tab.popout")) {
+                char *cmd = line;
+                if (!strncmp(cmd, "guard ", 6)) {
+                    cmd += 6;
+                    char *arg = strchr(cmd, ' ');
+                    if (arg)
+                        *arg++ = 0;
+                    tabs_id expected;
+                    if (!parse_id(arg, &expected) || !tabs_same(expected, tabs.active)) {
+                        puts(!strcmp(cmd, "desktop.tab.popout") ? "popout.denied" : "denied");
+                        continue;
+                    }
+                }
+                if (!strcmp(cmd, "desktop.tab.popout")) {
                     begin_popout();
                     continue;
                 }
                 bool closing = !strcmp(line, "close");
-                bool ok = closing ? close_window() : command(line);
+                bool ok = closing ? close_window() : command(cmd);
+                if (!ok && wait_for_app && (!strcmp(line, "open") || !strcmp(line, "spectate")))
+                    goto done;
                 if (closing && ok) {
                     puts("ok");
                     goto done;

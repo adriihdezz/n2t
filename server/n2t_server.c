@@ -10,6 +10,7 @@
 #include "n2t_frame.h"
 #include "n2t_fd_internal.h"
 #include "n2t_pixels.h"
+#include "n2t_platform.h"
 #include "n2t_pubsub.h"
 #include "n2t_session.h"
 #include "n2t_sharing.h"
@@ -89,6 +90,8 @@ typedef struct {
     uint32_t manager, last_stream, overlay_session;
     n2t_desktop_output_size size;
     bool focused, dirty;
+    bool workspace_dirty;
+    uint32_t selected, pending_launch;
     layout current;
     target capture, hover, pinch;
     unsigned pending_stops;
@@ -290,7 +293,7 @@ struct n2t_server {
     unsigned encoders;
     enum overlap_mode { OVERLAP_OFF, OVERLAP_HALF, OVERLAP_ADAPTIVE, OVERLAP_EARLY, OVERLAP_TIMED } video_overlap;
     int listener[3], wake[2];
-    bool stopped, encrypted;
+    bool stopped, encrypted, trace_input;
     int lock_fd;
     char *lock_path, *bound_path;
     struct stat bound;
@@ -310,6 +313,17 @@ static int64_t now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Match a queued commit to the first viewer write crossing its end offset. */
+static void input_stage(client *c, const char *stage, uint32_t surface, uint64_t value,
+                        uint64_t offset)
+{
+    struct timespec t;
+    if (!c->server->trace_input || clock_gettime(CLOCK_MONOTONIC, &t)) return;
+    fprintf(stderr, "n2t-input %s %u %u %llu %llu %llu\n", stage, c->id, surface,
+            (unsigned long long)value, (unsigned long long)offset,
+            t.tv_sec * 1000000000ULL + t.tv_nsec);
 }
 
 static client *client_by_id(n2t_server *s, uint32_t id)
@@ -482,6 +496,8 @@ static void send_payload_flags(client *c, uint16_t op, uint16_t flags, uint32_t 
 static void send_input(client *c, uint16_t op, uint32_t target, const void *data, int len)
 {
     send_payload_flags(c, op, 0, target, data, len, INPUT_RECORD_LIMIT);
+    if (c && !c->dead && !c->closing && (op == N2T_OP_KEY_EVENT || op == N2T_OP_TEXT_INPUT))
+        input_stage(c, "dispatch", target, op, 0);
 }
 
 static void send_payload(client *c, uint16_t op, uint32_t target, const void *data, int len)
@@ -510,6 +526,15 @@ static void send_payload(client *c, uint16_t op, uint32_t target, const void *da
             free(bytes_);                                                                          \
         }                                                                                          \
     } while (0)
+
+bool n2t_server_desktop_window(n2t_server *s, uint64_t id, const n2t_desktop_window *window)
+{
+    client *v = desktop_output(s, id);
+    if (!v || !(v->caps & N2T_CAP_DESKTOP_ACTIONS) || (v->auth->readonly && !window->read_only))
+        return false;
+    SEND(v, DESKTOP_WINDOW, 0, desktop_window, window);
+    return !v->dead;
+}
 
 static void report(client *c, uint16_t op, int rc, bool fatal)
 {
@@ -758,6 +783,10 @@ static void queue_commit(client *c, view *v, uint64_t seq)
     n2t_frame_commit m = {seq};
     SEND(c, FRAME_COMMIT, v->stream, frame_commit, &m);
     if (!c->dead && !c->closing) {
+        if (c->server->trace_input)
+            input_stage(c, "viewer-queue", v->surface->surface_id, seq, c->written + outbox(c)->len);
+        if (!v->count && !v->acked && (c->caps & N2T_CAP_MOBILE_WORKSPACE))
+            c->desktop->workspace_dirty = true;
         if (!c->in_flight)
             c->drain_since = now_ms();
         ++c->in_flight;
@@ -1200,7 +1229,8 @@ static void replay_draw(client *c, view *v, n2t_scene_frame *frame, replay_delta
         n2t_draw_iter end = it;
         do {
             n2t_draw_command cmd;
-            if (n2t_draw_iter_next(&it, &cmd) != 1 || it.next - start + 4 > c->limit)
+            if (n2t_draw_iter_next(&it, &cmd) != 1 || it.next < start ||
+                (size_t)(it.next - start) + 4 > c->limit)
                 break;
             if (!it.depth)
                 end = it;
@@ -2328,14 +2358,13 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             uint64_t base = N2T_CAP_REMOTE_REPLAY | N2T_CAP_RASTER_TILE;
             if (m.minor >= 2 && (m.caps & base) == base)
                 supported |= N2T_CAP_RGB8_REPLAY;
-#if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_SEAL_WRITE)
             const uint64_t shm = N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
-            if ((m.caps & (shm | N2T_CAP_REMOTE_REPLAY)) == shm &&
+            if (n2t_plat_can_seal_snapshot() &&
+                (m.caps & (shm | N2T_CAP_REMOTE_REPLAY)) == shm &&
                 c->kind == N2T_CONN_RAW && viewer(c) &&
                 (!c->auth || (c->auth->grant.caps & shm) == shm) &&
                 n2t_transport_same_user(c->transport))
                 supported |= N2T_CAP_SHM_REPLAY;
-#endif
             if ((m.caps & N2T_CAP_DRAW_LIST) && (m.caps & N2T_CAP_ZSTD)) {
                 supported |= N2T_CAP_DRAW_ZSTD;
                 if (m.caps & N2T_CAP_DRAW_ZSTD)
@@ -2370,8 +2399,14 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             if (!g->control_only && (m.caps & render) == render &&
                 (c->role == N2T_CLIENT_ROLE_VIEWER || c->role == N2T_CLIENT_ROLE_SPECTATOR))
                 supported |= g->caps & N2T_CAP_DESKTOP_OUTPUT;
+            if ((supported & m.caps & N2T_CAP_DESKTOP_OUTPUT) && s->supervisor.desktop_input)
+                supported |= g->caps & N2T_CAP_DESKTOP_ACTIONS;
+            if (supported & m.caps & N2T_CAP_DESKTOP_OUTPUT)
+                supported |= g->caps & N2T_CAP_MOBILE_WORKSPACE;
             client *v = desktop_output(s, g->desktop_view_id);
             if (v && !g->preview_only) {
+                if (v->caps & N2T_CAP_MOBILE_WORKSPACE)
+                    return -EACCES;
                 if (!g->desktop_ui &&
                     (g->session_id != v->auth->grant.session_id ||
                      g->raw != v->auth->grant.raw || c->auth->readonly != v->auth->readonly ||
@@ -2389,7 +2424,8 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             n2t_video_available())
             supported |= N2T_CAP_H264;
         if (m.minor >= 2 && (m.caps & N2T_CAP_GPU_LINK) && (m.caps & supported & N2T_CAP_SHM) &&
-            !(m.caps & N2T_CAP_REMOTE_REPLAY) && n2t_transport_same_user(c->transport) &&
+            !(m.caps & N2T_CAP_REMOTE_REPLAY) && !(supported & N2T_CAP_MOBILE_WORKSPACE) &&
+            n2t_transport_same_user(c->transport) &&
             (!c->auth || (c->auth->grant.caps & N2T_CAP_GPU_LINK)) &&
             (!c->producer || (c->producer->app && c->producer->app->allow_gpu)) &&
             ((c->role == N2T_CLIENT_ROLE_PLUGIN && (m.caps & N2T_CAP_VISIBILITY) &&
@@ -2400,6 +2436,9 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
         }
 #endif
         c->caps = m.caps & supported;
+        if (c->auth && (c->auth->grant.caps & N2T_CAP_MOBILE_WORKSPACE) &&
+            !(c->caps & N2T_CAP_MOBILE_WORKSPACE))
+            return -EPROTO;
         if (c->auth && c->auth->grant.desktop_view_id &&
             (!output(c) || (!c->auth->grant.preview_only && !c->auth->grant.desktop_ui &&
                             !(c->caps & N2T_CAP_DESKTOP_LAYOUT))))
@@ -2452,6 +2491,7 @@ static int control(client *c, uint16_t op, const uint8_t *p, size_t len)
             d->id = ++s->last_desktop;
             d->revision = d->epoch = 1;
             d->size.scale = 1;
+            d->workspace_dirty = !!(c->caps & N2T_CAP_MOBILE_WORKSPACE);
         }
         if (c->caps & N2T_CAP_DESKTOP_LAYOUT) {
             client *v = output(c);
@@ -2640,8 +2680,11 @@ static void set_activity(room *r, uint8_t state)
 {
     if (r->activity == state) return;
     r->activity = state;
-    for (client *v = r->server->clients; v; v = v->next)
+    for (client *v = r->server->clients; v; v = v->next) {
+        if (v->desktop && (v->caps & N2T_CAP_MOBILE_WORKSPACE) && visible(v, r))
+            v->desktop->workspace_dirty = true;
         send_activity(v, r);
+    }
 }
 
 static int session_request(room *r, client *c, uint16_t op, const uint8_t *p, size_t len)
@@ -2962,6 +3005,7 @@ static int produce(room *r, client *c, n2t_surface *f, n2t_header h, const uint8
             n2t_pixels_release(delta.base);
             return rc;
         }
+        input_stage(c, "server-commit", f->surface_id, m.sequence, 0);
         if (r->app && !r->app->committed && r->session->root_surface_id == f->surface_id) {
             r->app->committed = now_ms();
             update_visibility(r, f);
@@ -3209,6 +3253,8 @@ static int events(room *r, client *c, view *v, uint16_t op, const uint8_t *p, si
     n2t_surface *f = v->surface;
     n2t_sharing_state *sh = &r->sharing;
     uint32_t id = f->surface_id;
+    if (op == N2T_OP_KEY_EVENT || op == N2T_OP_TEXT_INPUT)
+        input_stage(c, "receive", id, op, 0);
     n2t_scroll_event scroll = {0};
     n2t_pointer_event position = {0};
     bool positioned = false;
@@ -3416,7 +3462,7 @@ static int open_history(history *h, const char *path)
     if (fd < 0)
         return errno == ENOENT ? 0 : -errno;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) ||
-        st.st_size < 28 || st.st_size > 2 * N2T_MAX_PAYLOAD_LEN) {
+        st.st_size < 28 || (uint64_t)st.st_size > 2 * N2T_MAX_PAYLOAD_LEN) {
         close(fd);
         return -EINVAL;
     }
@@ -3476,8 +3522,11 @@ static int store_history(history *h)
     char tmp[48];
     snprintf(tmp, sizeof tmp, ".%s-%08x", h->file, randombytes_random());
     int fd = openat(h->dir, tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    bool ok = fd >= 0 && n > 0 && write(fd, buf, size) == (ssize_t)size &&
-              (!h->recipe.len || write(fd, h->recipe.data, h->recipe.len) == h->recipe.len);
+    bool ok = fd >= 0 && n > 0 && write(fd, buf, size) == (ssize_t)size;
+    if (ok && h->recipe.len) {
+        ssize_t written = write(fd, h->recipe.data, h->recipe.len);
+        ok = written >= 0 && (size_t)written == h->recipe.len;
+    }
     free(buf);
     if (fd < 0)
         return -EIO;
@@ -3518,6 +3567,13 @@ void n2t_server_set_supervisor(n2t_server *s, const n2t_supervisor *supervisor)
     s->supervisor = *supervisor;
 }
 
+void n2t_server_workspace_changed(n2t_server *s)
+{
+    for (client *c = s->clients; c; c = c->next)
+        if (c->desktop && (c->caps & N2T_CAP_MOBILE_WORKSPACE))
+            c->desktop->workspace_dirty = true;
+}
+
 int n2t_server_admit(n2t_server *s, n2t_transport *t, const n2t_grant *g)
 {
     if (!s || !t || !g || !g->view_id || g->role < N2T_CLIENT_ROLE_PLUGIN ||
@@ -3527,11 +3583,18 @@ int n2t_server_admit(n2t_server *s, n2t_transport *t, const n2t_grant *g)
         (g->desktop_ui && (!g->desktop_view_id || g->preview_only)) ||
         (g->desktop_view_id && g->control_only))
         return -EINVAL;
+    if ((g->caps & N2T_CAP_MOBILE_WORKSPACE) &&
+        (!(g->caps & N2T_CAP_DESKTOP_OUTPUT) || (g->caps & N2T_CAP_DESKTOP_ACTIONS) ||
+         g->role != N2T_CLIENT_ROLE_VIEWER || !g->writer || g->timed || g->raw || g->session_id ||
+         g->preview_only || g->control_only || !s->supervisor.workspace_json ||
+         !s->supervisor.workspace_term || !s->supervisor.catalog || !s->supervisor.spawn))
+        return -EINVAL;
     /* Observers use management 1.1 and never negotiate desktop layout. */
     client *parent = NULL;
     if (g->desktop_view_id && g->preview_only) {
         parent = desktop_output(s, g->desktop_view_id);
-        if (!parent || g->session_id != parent->auth->grant.session_id ||
+        if (!parent || (parent->caps & N2T_CAP_MOBILE_WORKSPACE) ||
+            g->session_id != parent->auth->grant.session_id ||
             (g->raw && !parent->auth->grant.raw))
             return -EACCES;
     }
@@ -3637,6 +3700,21 @@ static uint64_t management_caps(client *c)
     return bits & g->caps;
 }
 
+static n2t_string launch_hex(char buf[33], n2t_bytes uuid)
+{
+    return uuid.len ? text(sodium_bin2hex(buf, 33, uuid.data, uuid.len)) : text(NULL);
+}
+
+static void mobile_result(client *c, uint32_t id, int code, n2t_managed_info row)
+{
+    char hex[33];
+    n2t_mobile_result reply = {id, code, row.session_id, launch_hex(hex, row.launch_id)};
+    SEND(c, MOBILE_RESULT, 0, mobile_result, &reply);
+    if (c->desktop->pending_launch == id)
+        c->desktop->pending_launch = 0;
+    c->desktop->workspace_dirty = true;
+}
+
 static void failure(client *c, uint32_t id, uint16_t op, int code)
 {
     static const char *const messages[] = {"",
@@ -3661,6 +3739,10 @@ static void failure(client *c, uint32_t id, uint16_t op, int code)
                                            "Service failure"};
     if (code < 1 || code > N2T_MGMT_CODE_INTERNAL)
         code = N2T_MGMT_CODE_INTERNAL;
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE) {
+        mobile_result(c, id, code, (n2t_managed_info){0});
+        return;
+    }
     n2t_mgmt_error m = {id, op, code, text(messages[code])};
     if (c->limit < 12) {
         report(c, op, -EMSGSIZE, true);
@@ -3751,6 +3833,8 @@ static void changed(room *r, uint16_t change, uint16_t reason)
                                       ? &r->app->status : NULL;
     n2t_bytes data = {0};
     for (client *c = r->server->clients; c; c = c->next) {
+        if (c->desktop && (c->caps & N2T_CAP_MOBILE_WORKSPACE) && visible(c, r))
+            c->desktop->workspace_dirty = true;
         if (!c->watch || c->dead || !visible(c, r))
             continue;
         if (!data.data)
@@ -3969,7 +4053,12 @@ static bool queued_clipboard_allowed(client *c, uint32_t surface)
 
 static bool partial_allowed(client *c, room *r)
 {
+    bool mobile = (c->caps & N2T_CAP_MOBILE_WORKSPACE) && !c->auth->revoked;
     switch (c->partial_opcode) {
+    case N2T_OP_MOBILE_RESULT:
+    case N2T_OP_MOBILE_STATE:
+    case N2T_OP_DESKTOP_SCENE:
+        return mobile;
     case N2T_OP_CLIPBOARD_SET:
         return c->desktop && queued_clipboard_allowed(c, c->partial_target);
     case N2T_OP_SURFACE_CONFIGURE:
@@ -3978,13 +4067,16 @@ static bool partial_allowed(client *c, room *r)
     case N2T_OP_COMPOSE_REMOVE:
         /* Only direct viewers use the surface (parent for composition) as the stream. */
         return !c->desktop && queued_stream_allowed(c, r, c->partial_target);
-    case N2T_OP_SHM_ATTACH:
     case N2T_OP_GPU_LINK:
+        return queued_stream_allowed(c, r, c->partial_target);
+    case N2T_OP_SHM_ATTACH:
     case N2T_OP_H264_FRAME:
     case N2T_OP_DRAW_LIST:
     case N2T_OP_RASTER_TILE:
     case N2T_OP_FRAME_COMMIT:
-        return queued_stream_allowed(c, r, c->partial_target);
+        /* Finish only the immutable publication already started for this workspace.
+         * prune_output still checks every subsequent message against live leases. */
+        return mobile || queued_stream_allowed(c, r, c->partial_target);
     default:
         return false;
     }
@@ -4109,6 +4201,11 @@ static void prune_output(client *c, room *r)
             group->end -= pos - kept;
         }
         size_t keep = len;
+        if (r && h.opcode == N2T_OP_MOBILE_STATE) {
+            c->desktop->workspace_dirty = true;
+            pos += len;
+            continue;
+        }
         if (r && c->desktop && h.opcode == N2T_OP_DESKTOP_SCENE) {
             if (!prune_scene(c, data + pos, &h)) {
                 c->dead = true;
@@ -4128,6 +4225,8 @@ static void prune_output(client *c, room *r)
         pos += len;
     }
     /* Advance replay watermarks past discarded bytes. */
+    if (b->len != kept)
+        input_stage(c, "viewer-prune", 0, b->len - kept, c->written);
     c->written += b->len - kept;
     b->len = kept;
 }
@@ -4153,9 +4252,12 @@ static client *detach_lease(room *r, lease *l)
     detach_presentation(r, owner);
     if (owner && !owner->auth->grant.control_only)
         prune_output(owner, r);
-    if (owner && owner->desktop)
+    if (owner && owner->desktop) {
         owner->desktop->dirty = true;
-    else if (owner)
+        if ((owner->caps & N2T_CAP_MOBILE_WORKSPACE) &&
+            owner->desktop->selected == r->session->session_id)
+            owner->desktop->selected = 0;
+    } else if (owner)
         detach(r, owner, NULL, false);
     return owner;
 }
@@ -4342,6 +4444,16 @@ static void track_deadline(n2t_server *s, const lease *l)
         s->next_lease = l->deadline;
 }
 
+static void cancel_mobile_writer(client *c, room *r)
+{
+    layout *l = &c->desktop->current;
+    if (l->count && l->stack[0].session_id == r->session->session_id &&
+        l->stack[0].mode == N2T_VIEW_MODE_WRITER) {
+        cancel_desktop(c, true);
+        l->focus = (target){0};
+    }
+}
+
 static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
                    n2t_string prefix, bool reuse)
 {
@@ -4350,7 +4462,7 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
          (a->readonly || a->grant.spectator_history || r->session->default_read_only)) ||
         (a->grant.preview_only && mode != N2T_VIEW_MODE_PREVIEW))
         return N2T_MGMT_CODE_DENIED;
-    if (renew && renew->mode != mode)
+    if (renew && renew->mode != mode && !(c->caps & N2T_CAP_MOBILE_WORKSPACE))
         return N2T_MGMT_CODE_MODE_MISMATCH;
     client *bound = (c->caps & N2T_CAP_DESKTOP_LAYOUT) ? output(c) : c;
     if (!bound || (bound != c && bound->desktop->manager != c->id))
@@ -4410,17 +4522,19 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
             row.expiring = row.expires_in = 0;
         }
     }
-    n2t_bytes data = encode_row(row, NULL);
-    if (!data.data) {
-        if (!renew)
-            free(l);
-        return N2T_MGMT_CODE_INTERNAL;
-    }
     size_t queued = outbox(c)->len;
-    n2t_session_view_reply reply = {
-        id, data, mode, {l ? l->token : NULL, mode ? 24 : 0}, timed ? 45 : 0, prefix};
-    SEND_VAR(c, SESSION_VIEW_REPLY, 0, session_view_reply, &reply, size);
-    free((void *)data.data);
+    if (!(c->caps & N2T_CAP_MOBILE_WORKSPACE)) {
+        n2t_bytes data = encode_row(row, NULL);
+        if (!data.data) {
+            if (!renew)
+                free(l);
+            return N2T_MGMT_CODE_INTERNAL;
+        }
+        n2t_session_view_reply reply = {
+            id, data, mode, {l ? l->token : NULL, mode ? 24 : 0}, timed ? 45 : 0, prefix};
+        SEND_VAR(c, SESSION_VIEW_REPLY, 0, session_view_reply, &reply, size);
+        free((void *)data.data);
+    }
     bool direct = !a->grant.control_only && !bound->desktop && bind;
     bool cancelled = r->cancelled;
     int rc = N2T_MGMT_CODE_INTERNAL;
@@ -4474,6 +4588,16 @@ static int acquire(client *c, room *r, uint32_t id, uint16_t mode, lease *renew,
         l->confirmed = !timed || renew;
     }
     if (bound->desktop && mode && (bind || confirm)) bound->desktop->dirty = true;
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE) {
+        if (renew && renew->mode != mode) {
+            cancel_mobile_writer(c, r);
+            renew->mode = mode;
+            changed(r, N2T_SESSION_CHANGE_UPDATED, 0);
+        }
+        c->desktop->selected = row.session_id;
+        c->desktop->dirty = true;
+        mobile_result(c, id, 0, row);
+    }
     if (direct)
         for (view *v = c->views; v; v = v->next)
             if (v->room == r)
@@ -4500,6 +4624,10 @@ failed:
 
 static int result(client *c, uint32_t id, n2t_managed_info row)
 {
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE) {
+        mobile_result(c, id, 0, row);
+        return c->dead || c->closing ? N2T_MGMT_CODE_INTERNAL : 0;
+    }
     if (row_size(row) + 8 > c->limit)
         return N2T_MGMT_CODE_LIMIT;
     n2t_session_result reply = {id, encode_row(row, NULL)};
@@ -4546,6 +4674,14 @@ static n2t_bytes save_recipe(n2t_session_launch m)
         return (n2t_bytes){0};
     }
     return (n2t_bytes){buf, size};
+}
+
+static void released(client *c, room *r, n2t_session_released reply)
+{
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE)
+        mobile_result(c, reply.request_id, 0, describe(r));
+    else
+        SEND(c, SESSION_RELEASED, 0, session_released, &reply);
 }
 
 static int release_view(client *c, room *r, lease **it, n2t_session_release q)
@@ -4595,6 +4731,8 @@ static int release_view(client *c, room *r, lease **it, n2t_session_release q)
     bool pin = detach_request && !r->pinned;
     if (pin)
         r->pinned = true;
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE)
+        cancel_mobile_writer(c, r);
     drop_lease(r, it);
     if (ends) {
         r->app->released = reply;
@@ -4603,7 +4741,7 @@ static int release_view(client *c, room *r, lease **it, n2t_session_release q)
     }
     if (!preview)
         grace(r, now_ms());
-    SEND(c, SESSION_RELEASED, 0, session_released, &reply);
+    released(c, r, reply);
     if (!preview)
         changed(r, pin ? N2T_SESSION_CHANGE_PINNED : N2T_SESSION_CHANGE_UPDATED, 0);
     return 0;
@@ -4806,24 +4944,8 @@ static bool focused_term_directory(client *c, char dir[PATH_MAX])
     process *app = leaf->room->app;
     if (!app || app->launch.plugin_id.len != 4 || memcmp(app->launch.plugin_id.data, "term", 4))
         return false;
-#ifdef __linux__
-    /* The supervisor execs n2t-term, whose direct child starts the PTY session. */
-    if (app->pid > 0) {
-        char path[80];
-        snprintf(path, sizeof path, "/proc/%ld/task/%ld/children", (long)app->pid, (long)app->pid);
-        FILE *children = fopen(path, "re");
-        if (children) {
-            int pid;
-            int count = fscanf(children, "%d", &pid);
-            fclose(children);
-            if (count == 1 && getsid(pid) == pid) {
-                snprintf(path, sizeof path, "/proc/%d/cwd", pid);
-                if (realpath(path, dir) && n2t_valid_text(text(dir)))
-                    return true;
-            }
-        }
-    }
-#endif
+    if (n2t_plat_child_session_cwd(app->pid, dir, PATH_MAX) == 0 && n2t_valid_text(text(dir)))
+        return true;
     return app->term_dir && realpath(app->term_dir, dir);
 }
 
@@ -4832,7 +4954,7 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     n2t_server *s = c->server;
     n2t_grant *g = &c->auth->grant;
     if ((g->spectator_history && m.mode != N2T_VIEW_MODE_SPECTATOR) ||
-        c->auth->readonly || !(c->caps & N2T_CAP_SESSION_LAUNCH) ||
+        c->auth->readonly || !(c->caps & (N2T_CAP_SESSION_LAUNCH | N2T_CAP_MOBILE_WORKSPACE)) ||
         (m.persistent && !g->pin_on_launch) || (!m.mode && !g->detach) ||
         (m.mode == N2T_VIEW_MODE_WRITER && s->cfg.default_read_only))
         return N2T_MGMT_CODE_DENIED;
@@ -4856,7 +4978,10 @@ static int launch(client *c, n2t_session_launch m, history *slot)
     n2t_bytes override = {0};
     bool resolved = (new_tab && focused_term_directory(c, wanted)) ||
                     (term && !command && term_directory(&m, wanted, &override));
-    uint64_t generation;
+    if ((c->caps & N2T_CAP_MOBILE_WORKSPACE) &&
+        (!resolved || strlen(wanted) != m.cwd.len || memcmp(wanted, m.cwd.data, m.cwd.len)))
+        return N2T_MGMT_CODE_DENIED;
+    uint64_t generation = (c->caps & N2T_CAP_MOBILE_WORKSPACE) ? m.generation : 0;
     uint32_t count;
     const n2t_catalog_item *items;
     int rc = s->supervisor.catalog(s->supervisor.context, false, m.plugin_id, &generation, &items,
@@ -5205,7 +5330,7 @@ static int service_management(n2t_server *s, int timeout, bool after_poll)
                 failure(c, app->request, app->op, app->startup_error);
             if (app->published) {
                 if (app->reason == N2T_END_REASON_CLOSED && c)
-                    SEND(c, SESSION_RELEASED, 0, session_released, &app->released);
+                    released(c, r, app->released);
                 if (app->reason == N2T_END_REASON_STOPPED && c) {
                     int rc = result(c, app->request, describe(r));
                     if (rc)
@@ -5320,6 +5445,18 @@ static int execute_request(client *c, uint16_t op, n2t_request *q)
         return N2T_MGMT_CODE_STALE_LAUNCH;
     if (r->app && (r->app->reason || (r->expires && r->expires <= now_ms())))
         return N2T_MGMT_CODE_BUSY;
+    if (c->caps & N2T_CAP_MOBILE_WORKSPACE) {
+        lease **it = find_lease(r, a->grant.view_id);
+        lease *l = *it;
+        if (l && l->client_id != c->id)
+            return N2T_MGMT_CODE_LEASE_GONE;
+        if (op == N2T_OP_SESSION_ATTACH_MANAGED)
+            return acquire(c, r, q->id, m->session_attach_managed.mode, l, text(NULL), false);
+        if (op == N2T_OP_SESSION_RELEASE)
+            return l ? release_view(c, r, it, m->session_release) : N2T_MGMT_CODE_LEASE_GONE;
+        if (l && l->mode != N2T_VIEW_MODE_WRITER)
+            return N2T_MGMT_CODE_DENIED;
+    }
     switch (op) {
     case N2T_OP_SESSION_CAPTURE: {
         client *owner = r->app ? r->app->producer : NULL;
@@ -5404,6 +5541,76 @@ static int management(client *c, uint16_t op, const uint8_t *p, size_t len)
     if (rc)
         failure(c, q.id, op, rc);
     return 0;
+}
+
+enum {
+    MOBILE_REFRESH = 1, MOBILE_OPEN, MOBILE_NEW, MOBILE_CLOSE, MOBILE_DETACH,
+    MOBILE_RENAME, MOBILE_PERSIST, MOBILE_STOP
+};
+
+static int mobile_command(client *c, n2t_mobile_command m)
+{
+    n2t_desktop *d = c->desktop;
+    bool targeted = m.action != MOBILE_REFRESH && m.action != MOBILE_NEW;
+    if (!m.action || m.action > MOBILE_STOP || m.mode > 1 ||
+        (m.mode && m.action != MOBILE_OPEN && m.action != MOBILE_PERSIST) ||
+        (m.argument.len && m.action != MOBILE_RENAME && m.action != MOBILE_NEW) ||
+        m.argument.len > 1800 || !n2t_valid_text(m.argument) ||
+        !!m.session_id != targeted || m.launch_id.len != (targeted ? 32u : 0u))
+        return N2T_MGMT_CODE_INVALID_ARGUMENT;
+    if (m.action == MOBILE_REFRESH) {
+        mobile_result(c, m.request_id, 0, (n2t_managed_info){0});
+        return 0;
+    }
+    if (d->pending_launch && (m.action == MOBILE_NEW || m.action == MOBILE_OPEN))
+        return N2T_MGMT_CODE_BUSY;
+    if (m.action == MOBILE_NEW) {
+        n2t_supervisor *host = &c->server->supervisor;
+        n2t_session_launch q = {.request_id = m.request_id, .plugin_id = text("term"),
+                                .mode = N2T_VIEW_MODE_WRITER};
+        int rc = host->workspace_term(host->context, m.argument, &q);
+        if (!rc)
+            rc = launch(c, q, NULL);
+        if (!rc)
+            d->pending_launch = m.request_id;
+        return rc;
+    }
+
+    uint8_t uuid[16];
+    char hex[33];
+    if (sodium_hex2bin(uuid, sizeof uuid, m.launch_id.data, m.launch_id.len, NULL, NULL, NULL) ||
+        memcmp(sodium_bin2hex(hex, sizeof hex, uuid, sizeof uuid), m.launch_id.data, m.launch_id.len))
+        return N2T_MGMT_CODE_INVALID_ARGUMENT;
+    n2t_request q = {.id = m.request_id, .session = m.session_id, .launch = {uuid, sizeof uuid}};
+    uint16_t op;
+    switch (m.action) {
+    case MOBILE_OPEN:
+        op = N2T_OP_SESSION_ATTACH_MANAGED;
+        q.body.session_attach_managed.mode = m.mode ? N2T_VIEW_MODE_SPECTATOR : N2T_VIEW_MODE_WRITER;
+        break;
+    case MOBILE_CLOSE:
+    case MOBILE_DETACH:
+        op = N2T_OP_SESSION_RELEASE;
+        q.body.session_release.request_id = q.id;
+        q.body.session_release.reason =
+            m.action == MOBILE_CLOSE ? N2T_RELEASE_REASON_CLOSE : N2T_RELEASE_REASON_DETACH;
+        break;
+    case MOBILE_RENAME:
+        op = N2T_OP_SESSION_RENAME;
+        q.body.session_rename.request_id = q.id;
+        q.body.session_rename.name = m.argument;
+        break;
+    case MOBILE_PERSIST:
+        op = N2T_OP_SESSION_SET_PERSIST;
+        q.body.session_set_persist.action = m.mode ? N2T_PERSIST_ACTION_PIN : N2T_PERSIST_ACTION_UNPIN;
+        break;
+    case MOBILE_STOP:
+        op = N2T_OP_SESSION_STOP;
+        break;
+    default:
+        return N2T_MGMT_CODE_INVALID_ARGUMENT;
+    }
+    return execute_request(c, op, &q);
 }
 
 /* Desktop leases belong to the output, independently of manager lifetime. */
@@ -5719,6 +5926,8 @@ static void send_desktop_scene(client *v)
     n2t_desktop_scene scene = {d->revision,   d->epoch,    d->size.width, d->size.height,
                                d->size.scale, {layers, a}, {nodes, b}};
     SEND_VAR(v, DESKTOP_SCENE, 0, desktop_scene, &scene, 36 + a + b);
+    if (v->caps & N2T_CAP_MOBILE_WORKSPACE)
+        d->workspace_dirty = true;
     for (view *s = v->views; s; s = s->next)
         if (s->fresh) {
             s->fresh = false;
@@ -5947,6 +6156,10 @@ static int install(client *v, layout *next, uint16_t op, uint32_t request)
         goto rollback;
     }
     bool focus_changed = !same(next->focus, d->current.focus);
+    /* Spectators have no focus, but the workspace pairs each selection with its scene by epoch. */
+    if ((v->caps & N2T_CAP_MOBILE_WORKSPACE) && next->count &&
+        (!d->current.count || next->stack[0].session_id != d->current.stack[0].session_id))
+        focus_changed = true;
     if (focus_changed || (d->capture.surface && !eligible(v, next, d->capture)))
         cancel_desktop(v, focus_changed);
     else if (d->capture.surface && d->capture.placement != next->focus.placement &&
@@ -6037,11 +6250,88 @@ rollback:
     return rc;
 }
 
+static void mobile_layout(client *v, layout *next)
+{
+    n2t_desktop *d = v->desktop;
+    room *r = room_by_id(v, d->selected);
+    next->count = 0;
+    next->focus = (target){0};
+    if (!r || !d->size.width || !source_room(v, r))
+        return;
+    n2t_surface *f = n2t_session_find_surface(r->session, r->session->root_surface_id);
+    lease *l = *find_lease(r, v->auth->grant.view_id);
+    if (!f || f->parent || !l || !granted(v, r, l->mode))
+        return;
+    next->stack[next->count++] = (n2t_desktop_placement){
+        .id = f->surface_id, .session_id = d->selected, .launch_id = {r->uuid, 16},
+        .surface_id = f->surface_id, .generation = f->generation,
+        .dst_w = d->size.width, .dst_h = d->size.height,
+        .clip_w = d->size.width, .clip_h = d->size.height,
+        .mode = l->mode, .fit = l->mode == N2T_VIEW_MODE_SPECTATOR};
+    next->on_press = true;
+    if (l->mode == N2T_VIEW_MODE_WRITER)
+        next->focus = eligible(v, next, d->current.focus) ? d->current.focus :
+                      (target){f->surface_id, f->surface_id, f->generation};
+}
+
+/* Coalesce watch, activity and layout changes once per turn, behind the scene. */
+static void mobile_state(client *v)
+{
+    n2t_desktop *d = v->desktop;
+    if (!d || !d->workspace_dirty || v->dead || v->closing || v->desktop_pending ||
+        v->auth->revoked || outbox(v)->len >= HIGH_WATER)
+        return;
+    n2t_server *s = v->server;
+    size_t limit = v->limit - 60;
+    if (limit > 256 * 1024)
+        limit = 256 * 1024;
+    /* Even an empty name and program take over 128 JSON bytes per launch. */
+    size_t capacity = s->num_sessions < limit / 128 ? s->num_sessions : limit / 128;
+    n2t_workspace_row *rows = calloc(capacity + 1, sizeof *rows);
+    if (!rows) {
+        v->dead = true;
+        return;
+    }
+    n2t_mobile_state m = {.sequence = ++v->sequence, .launch_id = text(NULL)};
+    char hex[33];
+    size_t count = 0;
+    for (room *r = s->rooms; r; r = r->next) {
+        if (!r->app || r->app->reason || !visible(v, r))
+            continue;
+        n2t_managed_info row = describe(r);
+        rows[count++] = (n2t_workspace_row){row, r->activity};
+        if (count > capacity)
+            break;
+        if (row.session_id != d->selected || d->current.layers != 1)
+            continue;
+        n2t_desktop_placement *p = d->current.stack;
+        n2t_surface *f = n2t_session_find_surface(r->session, p->surface_id);
+        view *root = f ? find_view(v, f) : NULL;
+        if (p->session_id == row.session_id && root && f->generation == p->generation &&
+            root->wanted && (root->count || root->acked) && granted(v, r, p->mode)) {
+            m.session_id = row.session_id;
+            m.launch_id = launch_hex(hex, row.launch_id);
+            m.input_epoch = d->epoch;
+        }
+    }
+    if (count <= capacity)
+        m.body = s->supervisor.workspace_json(s->supervisor.context, rows, count, limit);
+    free(rows);
+    d->workspace_dirty = false;
+    if (!m.sequence || !m.body.len || m.body.len > limit) {
+        report(v, N2T_OP_MOBILE_STATE, -EMSGSIZE, true);
+        return;
+    }
+    SEND_VAR(v, MOBILE_STATE, 0, mobile_state, &m, 28 + m.launch_id.len + m.body.len);
+}
+
 static void refresh_desktops(n2t_server *s)
 {
     for (client *v = s->clients; v; v = v->next)
         if (v->desktop && v->desktop->dirty && !v->dead && !v->closing) {
             layout next = v->desktop->current;
+            if (v->caps & N2T_CAP_MOBILE_WORKSPACE)
+                mobile_layout(v, &next);
             if (install(v, &next, 0, 0))
                 v->dead = true;
         }
@@ -6074,15 +6364,33 @@ static target hit(client *v, target held, float x, float y, float *local_x, floa
     return (target){0};
 }
 
+const n2t_desktop_placement *n2t_server_desktop_target(const n2t_server *s, uint64_t id)
+{
+    client *v = desktop_output(s, id);
+    if (!v)
+        return NULL;
+    layout *l = &v->desktop->current;
+    for (unsigned i = 0; i < l->count; i++) {
+        n2t_desktop_placement *p = &l->stack[i];
+        bool spectator = !l->focus.placement && !i && p->mode == N2T_VIEW_MODE_SPECTATOR;
+        if (!spectator && p->id != l->focus.placement)
+            continue;
+        room *r = room_by_id(v, p->session_id);
+        if (r && !r->private_id && p->mode != N2T_VIEW_MODE_PREVIEW && granted(v, r, p->mode))
+            return p;
+    }
+    return NULL;
+}
+
 static bool intercept(client *v, n2t_desktop_input input)
 {
     n2t_supervisor *host = &v->server->supervisor;
-    if (!host->desktop_input)
+    if (!host->desktop_input || (v->caps & N2T_CAP_MOBILE_WORKSPACE))
         return false;
     layout *l = &v->desktop->current;
     view *slot = by_target(v, l->focus);
     room *r = slot ? slot->room : NULL;
-    if (r && r->private_id)
+    if (r && r->private_id && input.kind != N2T_OP_DESKTOP_ACTION)
         return false;
     /* Spectators have a visible app but no writer focus. */
     if (!r && v->auth->readonly && l->count)
@@ -6099,6 +6407,8 @@ static int desktop_input(client *v, n2t_desktop_input input)
     const uint8_t *p = input.body.data;
     size_t len = input.body.len;
     uint16_t op = input.kind;
+    if (op == N2T_OP_KEY_EVENT || op == N2T_OP_TEXT_INPUT)
+        input_stage(v, "receive", d->current.focus.surface, op, 0);
     n2t_pointer_event pointer = {0};
     n2t_scroll_event scroll = {0};
     n2t_key_event key = {0};
@@ -6335,6 +6645,48 @@ static int desktop_input(client *v, n2t_desktop_input input)
 
 static int desktop_request(client *c, uint16_t op, const uint8_t *p, size_t len)
 {
+    if (op == N2T_OP_MOBILE_COMMAND) {
+        if (!c->desktop || !(c->caps & N2T_CAP_MOBILE_WORKSPACE) || c->auth->revoked)
+            return -EACCES;
+        DECODE(mobile_command);
+        if (m.request_id <= c->last_request)
+            return -EPROTO;
+        c->last_request = m.request_id;
+        int rc = mobile_command(c, m);
+        if (rc)
+            failure(c, m.request_id, op, rc);
+        return 0;
+    }
+    if (op == N2T_OP_DESKTOP_ACTION || op == N2T_OP_DESKTOP_WINDOW_ACK) {
+        n2t_desktop *d = c->desktop;
+        if (!d || !(c->caps & N2T_CAP_DESKTOP_ACTIONS))
+            return -EACCES;
+        if (op == N2T_OP_DESKTOP_WINDOW_ACK) {
+            DECODE(desktop_window_ack);
+            if (!m.sequence || m.attached > 1)
+                return -EPROTO;
+            /* The new window may already own focus when its acknowledgement arrives. */
+            n2t_supervisor *host = &c->server->supervisor;
+            if (host->desktop_input)
+                host->desktop_input(host->context, c->auth->grant.view_id, op, p, len,
+                                    text("-"), c->auth->readonly);
+            return 0;
+        }
+        DECODE(desktop_action);
+        if (!m.id.len || m.id.len >= 128)
+            return -EPROTO;
+        for (uint32_t i = 0; i < m.id.len; ++i)
+            if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789._-", m.id.data[i]) || !m.id.data[i])
+                return -EPROTO;
+        layout *l = &d->current;
+        n2t_string new_tab = text("desktop.tab.new");
+        if (d->focused && m.revision == d->revision && m.input_epoch == d->epoch &&
+            (l->count ? !l->stack[l->count - 1].modal
+                      : !c->auth->readonly && m.id.len == new_tab.len &&
+                            !memcmp(m.id.data, new_tab.data, new_tab.len)))
+            intercept(c, (n2t_desktop_input){m.revision, m.input_epoch, op, {p, len}});
+        return 0;
+    }
     if (op == N2T_OP_DESKTOP_OUTPUT_SIZE) {
         DECODE(desktop_output_size);
         if (!c->desktop)
@@ -6932,42 +7284,7 @@ static ssize_t read_stream(client *c, uint8_t *buf, size_t len)
 {
     if (!(n2t_transport_capabilities(c->transport) & N2T_TRANSPORT_CAP_FD_PASSING))
         return n2t_transport_read(c->transport, buf, len);
-    struct iovec iov = {buf, len};
-    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
-    int flags = 0;
-#ifdef __linux__
-    union {
-        struct cmsghdr align;
-        unsigned char bytes[CMSG_SPACE(sizeof(struct ucred))];
-    } control;
-    msg.msg_control = control.bytes;
-    msg.msg_controllen = sizeof control.bytes;
-    flags = MSG_CMSG_CLOEXEC;
-#endif
-    ssize_t n = recvmsg(n2t_transport_get_fd(c->transport), &msg, flags);
-    if (n < 0)
-        return -errno;
-#ifdef __linux__
-#ifndef SCM_PIDFD
-#define SCM_PIDFD 0x04
-#endif
-    /* Even truncated control data can install descriptors in the visible prefix. */
-    for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
-        if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS &&
-            h->cmsg_len == CMSG_LEN(sizeof(struct ucred)))
-            continue;
-        if (h->cmsg_level == SOL_SOCKET && (h->cmsg_type == SCM_RIGHTS || h->cmsg_type == SCM_PIDFD))
-            for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= h->cmsg_len; off += sizeof(int)) {
-                int fd;
-                memcpy(&fd, CMSG_DATA(h) + off, sizeof fd);
-                close(fd);
-            }
-        msg.msg_flags |= MSG_CTRUNC;
-    }
-#endif
-    if (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))
-        return -EPROTO;
-    return n;
+    return n2t_plat_read_unix_bytes(n2t_transport_get_fd(c->transport), buf, len);
 }
 
 static void read_client(client *c)
@@ -7064,6 +7381,8 @@ static bool flush(client *c, bool writable)
         }
         ssize_t n = n2t_transport_write(c->transport, n2t_buf_peek(b), limit);
         if (n > 0) {
+            if (c->server->trace_input && viewer(c))
+                input_stage(c, "viewer-write", 0, n, c->written + n);
             if (c->desktop || c->auth || c->window) {
                 size_t end = (size_t)n == b->len ? b->len : c->partial;
                 while (end < (size_t)n) {
@@ -7321,6 +7640,8 @@ n2t_server *n2t_server_create(const n2t_server_config *cfg)
     s->lock_fd = -1;
     s->list_bytes = 4; /* Length prefix of SESSION_LIST_REPLY. */
     s->cfg = *cfg;
+    const char *trace = getenv("N2T_INPUT_TRACE");
+    s->trace_input = trace && !strcmp(trace, "1");
 #ifdef __linux__
     const char *overlap = getenv("N2T_VIDEO_OVERLAP");
     if (overlap && !strcmp(overlap, "1")) s->video_overlap = OVERLAP_HALF;
@@ -7690,6 +8011,7 @@ int n2t_server_step(n2t_server *s, int timeout_ms)
                 if (v->encoder) service_video(c, v);
 #endif
         uint64_t written = c->written;
+        mobile_state(c);
         c->can_refill = flush(c, !c->write_slot || (fds[c->write_slot].revents & POLLOUT));
         if (written != c->written || !outbox(c)->len)
             c->write_blocked_since = 0;

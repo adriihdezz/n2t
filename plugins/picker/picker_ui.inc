@@ -587,6 +587,23 @@ void picker_confirm_pointer(picker_ui *p, n2t_ui *ui, const n2t_pointer_event *e
     p->error = confirm_modal(p, ui);
 }
 
+static int touch_row(picker_ui *p, int y, const char *keys, const char **labels)
+{
+    size_t count = strlen(keys);
+    uint32_t fg = n2t_badge_fg(FIELD_TEXT, FIELD);
+    for (size_t i = 0; i < count; i++) {
+        int x = i * p->width / count, end = (i + 1) * p->width / count;
+        const char *s = labels[i];
+        int pad = MAX(0, (end - x - n2t_utf8_width(s, strlen(s))) / 2);
+        box_rect b = picker_pixels(p, (box_rect){x, y - 1, end - x, 1});
+        p->buttons[p->button_count].box = b;
+        p->buttons[p->button_count++].key = keys[i];
+        if (!p->error) p->error = n2t_grid_fill(&p->draw, b.x, b.y, b.w - 1, b.h - 1, FIELD);
+        marker_text(p, x + pad, y - 1, end - x - pad, fg, s);
+    }
+    return y - 1;
+}
+
 int picker_layout(picker_ui *p, int cols, int rows)
 {
     if (cols != p->width || rows != p->height) p->pair_pressed = false;
@@ -598,6 +615,7 @@ int picker_layout(picker_ui *p, int cols, int rows)
     int width = cols - 2 * pad;
     int bottom = rows - (rows >= 4);
     p->list = (box_rect){0};
+    p->button_count = 0;
     p->card_count = 0;
     for (int i = 0; i <= p->extra; ++i) p->inputs[i].box = (box_rect){0};
     n2t_draw_builder_reset(&p->draw);
@@ -606,6 +624,23 @@ int picker_layout(picker_ui *p, int cols, int rows)
     int hint_offset = 0;
     p->confirm_clipped = !cols || !rows;
     if (p->confirm_clipped) return p->error;
+    if (p->touch && p->groups && !p->confirm && cols >= 24 && rows >= 7) {
+        int y = rows;
+        if (p->renaming || p->searching) {
+            y = touch_row(p, y, "\r\033", (const char *[]){p->renaming ? "Save" : "Open", "Cancel"});
+        } else {
+            y = touch_row(p, y, "hkjl\r\033", (const char *[]){"←", "↑", "↓", "→", "Open", "Back"});
+            row *r = p->current;
+            if (r && !p->read_only && !r->spectator && !*r->value[CHOOSER]) {
+                y = touch_row(p, y, "rpdx",
+                              (const char *[]){"Rename", r->pinned ? "Unpin" : "Pin", "Detach", "Stop"});
+                if (!p->attention_only && rows >= 10)
+                    y = touch_row(p, y, "HKJL",
+                                  (const char *[]){"Move ←", "Move ↑", "Move ↓", "Move →"});
+            }
+        }
+        bottom = y - 1;
+    }
     if (p->renaming) {
         int y = MAX(0, (bottom - 3) / 2);
         text(p, pad, y, width, ACCENT, "Rename session");
@@ -685,7 +720,8 @@ int picker_layout(picker_ui *p, int cols, int rows)
                    : p->attention_only ? "No tabs need attention" : "No matches";
         if (p->offline && *p->offline) hint = p->offline;
     }
-    text(p, pad + hint_offset, bottom, width - hint_offset, MUTED, p->message ? p->message : hint);
+    if (!p->button_count || p->message || !p->hits)
+        text(p, pad + hint_offset, bottom, width - hint_offset, MUTED, p->message ? p->message : hint);
     return p->error;
 }
 

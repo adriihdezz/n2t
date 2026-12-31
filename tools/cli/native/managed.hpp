@@ -42,7 +42,7 @@ J decode_row(n2t_bytes &data)
         row["expires_in"] = r.expires_in;
     return row;
 }
-const J &resolve_session(const J &rows, const string &target)
+const J &resolve_session(const J &rows, const string &target, bool id_only = false)
 {
     for (auto field : {"id", "name"}) {
         const J *match = nullptr;
@@ -54,6 +54,8 @@ const J &resolve_session(const J &rows, const string &target)
             }
         if (match)
             return *match;
+        if (id_only)
+            break;
     }
     throw runtime_error("session not found: " + target);
 }

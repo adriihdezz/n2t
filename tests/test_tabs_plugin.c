@@ -808,16 +808,16 @@ static void cmd(const char *text, bool allowed)
     expect(allowed ? "ok" : "denied");
 }
 
-static void format_command(char line[64], const char *op, tabs_id id)
+static void format_command(char line[80], const char *op, tabs_id id)
 {
-    int n = snprintf(line, 64, "%s %u ", op, id.session);
+    int n = snprintf(line, 80, "%s %u ", op, id.session);
     for (int i = 0; i < 16; i++)
-        n += snprintf(line + n, 64 - n, "%02x", id.launch[i]);
+        n += snprintf(line + n, 80 - n, "%02x", id.launch[i]);
 }
 
 static void tab_command(const char *op, tabs_id id, bool ok)
 {
-    char line[64];
+    char line[80];
     format_command(line, op, id);
     cmd(line, ok);
 }
@@ -861,7 +861,7 @@ static void shortcut(bool leader, const char *key)
 
 static void popout(tabs_id id, bool readonly)
 {
-    char line[64];
+    char line[80];
     format_command(line, "popout", id);
     strcat(line, readonly ? " ro" : " rw");
     shortcut_reply(true, "Shift+o", readonly, line);
@@ -1156,7 +1156,7 @@ static void live(char *path, char *picker)
         n2t_desktop_scene scene = overview_input(output, "J");
         wait_label(output, "Session 1");
         key(output, scene, 40);
-        char line[64];
+        char line[80];
         format_command(line, "switch", b);
         expect(line);
         finish(false);
@@ -1199,6 +1199,14 @@ static void live(char *path, char *picker)
     if (!picker) visible(output, a, true);
     tab_command("open", b, true);
     visible(output, b, false);
+    tab_command("guard desktop.tab.detach", a, false);
+    tab_command("guard desktop.stop", a, false);
+    tab_command("guard desktop.rename", a, false);
+    tab_command("guard desktop.persist", stale, false);
+    char guarded[80];
+    format_command(guarded, "guard desktop.tab.popout", a);
+    assert(dprintf(control, "%s\n", guarded) > 0);
+    expect("popout.denied");
     cmd("desktop.detach", false);
     assert(!n2t_client_session_set_persist(
         admin, &(n2t_session_set_persist){
@@ -1400,7 +1408,7 @@ static void live(char *path, char *picker)
     shortcut(true, "Shift+Tab");
     verify(a, "work", true, 1, 1);
     tab_command("open", c, true);
-    cmd("desktop.persist", true);
+    tab_command("guard desktop.persist", c, true);
     finish(false);
     verify(a, "work", true, 1, 1);
     verify(c, "guest", false, 1, 1);

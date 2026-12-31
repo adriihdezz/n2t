@@ -1004,6 +1004,8 @@ struct Manager : Legacy {
             return read_line(fd());
         }
         if (!pipe) {
+            if (kw["_touch_workspace"] == true)
+                throw runtime_error("managed desktop window unavailable");
             if (op == "catalog")
                 return catalog_page(kw);
             if (op == "present")
@@ -1095,8 +1097,13 @@ struct Manager : Legacy {
                 }
                 bool local_writer = q["context"].asString().empty() && q["readonly"] == false;
                 q["local_sdl"] = local_writer && kw["_local_sdl"] == true;
-                q["touch_workspace"] = local_writer && kw["_local_sdl"] != true &&
+                q["touch_workspace"] = q["context"].asString().empty() && kw["_local_sdl"] != true &&
                                        kw["_touch_workspace"] == true;
+                if (q["picker_mode"] == "headless") {
+                    if (q["touch_workspace"] != true || !local_writer || !ids.empty())
+                        throw runtime_error("invalid headless window");
+                    q["headless"] = true;
+                }
             }
             instruction(q);
             if (create)
@@ -1228,8 +1235,9 @@ struct Manager : Legacy {
             }
         } else {
             auto target = str(kw["target"]);
-            const auto &row = resolve_session(rows, target);
-            if (kw.isMember("launch_id") && kw["launch_id"] != row["launch_id"])
+            bool workspace = kw["_touch_workspace"] == true;
+            const auto &row = resolve_session(rows, target, workspace);
+            if ((workspace || kw.isMember("launch_id")) && kw["launch_id"] != row["launch_id"])
                 throw runtime_error("session was replaced: " + target);
             if (op == "rename" || (op == "pin" && !kw["name"].isNull()))
                 check_name(kw["name"]);
@@ -1443,8 +1451,7 @@ int serve(int lock)
                 if (kw["desktop"] == true) {
                     presentation["desktop"] = true;
                     presentation["_local_sdl"] = watch && kw["_local_sdl"] == true;
-                    presentation["_touch_workspace"] = watch && op == "start" &&
-                                                       kw["_touch_workspace"] == true;
+                    presentation["_touch_workspace"] = watch && kw["_touch_workspace"] == true;
                     presentation["_lifetime"] = kw["_lifetime"];
                     presentation["prefix"] = kw.get("_prefix", result.get("prefix", ""));
                     presentation["context"] = kw["_context"];
@@ -1711,13 +1718,13 @@ J request(string host, string op, J kw, bool rpc)
     if (!has(operations, op) || (op == "config_reload" && (rpc || !host.empty())))
         throw runtime_error("unknown manager operation: " + op);
     // Native SDL and desktop-stdio both start locally with an empty context.
-    if (rpc || !host.empty() || op != "start") {
+    if (rpc || !host.empty() || op != "start")
         kw.removeMember("_local_sdl");
+    if (rpc || !host.empty() || !has({"start", "launch", "attach"}, op))
         kw.removeMember("_touch_workspace");
-    }
     // For acquisitions command() sets both flags only for the bundled desktop viewer.
     if (!rpc && host.empty() && has(acquisitions, op) && kw.get("_window", false) == true &&
-        kw.get("desktop", false) == true)
+        kw.get("desktop", false) == true && kw["_touch_workspace"] != true)
         kw["_local_sdl"] = true;
     bool closing = op == "present" && kw["close"] == true;
     // Keep the owner alive until a normal desktop close reaches the destination.

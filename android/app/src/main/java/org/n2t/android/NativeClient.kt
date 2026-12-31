@@ -1,5 +1,6 @@
 package org.n2t.android
 
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.system.OsConstants
@@ -13,10 +14,15 @@ import kotlin.concurrent.thread
 internal fun reconnectDelayMillis(attempt: Int, failure: String, previouslyConnected: Boolean): Long? =
     if (previouslyConnected && failure == "Connection lost" && attempt in 0..2) 1000L shl attempt else null
 
+// A server rejection and the following EOF can arrive in the same native step.
+internal fun connectionFailure(desktopError: String?, transportLost: Boolean) =
+    desktopError ?: if (transportLost) "Connection lost" else "Connection failed"
+
 internal class NativeClient(
     private val viewer: ViewerSurface,
     private val status: (String, Boolean) -> Unit
 ) {
+    enum class ViewerPhase { CONNECTING, WAITING, CONNECTED, EMPTY, ERROR }
     data class SessionRow(val id: Long, val name: String, val clients: Long)
     class SecureConnectionException(message: String) : IllegalStateException(message)
 
@@ -66,7 +72,7 @@ internal class NativeClient(
 
         fun readSessions(handle: Long): Map<Long, SessionRow> {
             if (cancelled) return emptyMap()
-            nativeStart(handle, ssh.get() != null, null)
+            nativeStart(handle, ssh.get() != null, null, false)
             val sessions = Sessions()
             repeat(100) {
                 if (cancelled) return emptyMap()
@@ -103,7 +109,8 @@ internal class NativeClient(
 
         @JvmStatic private external fun nativeConnect(host: String, port: Int, pin: String, psk: String): Long
         @JvmStatic private external fun nativeFromFd(fd: Int): Long
-        @JvmStatic private external fun nativeStart(handle: Long, ssh: Boolean, desktop: NativeClient?)
+        @JvmStatic private external fun nativeStart(handle: Long, ssh: Boolean, desktop: NativeClient?,
+                                                    spectator: Boolean)
         @JvmStatic private external fun nativeReadSessions(handle: Long, sessions: Sessions, timeoutMs: Int): Int
         @JvmStatic private external fun nativeClose(handle: Long)
 
@@ -137,38 +144,164 @@ internal class NativeClient(
     }
 
     private external fun nativeAttach(handle: Long, sessionId: Long): Int
+    private external fun nativeOpenWake(handle: Long): Int
+    private external fun nativeWake(fd: Int)
+    private external fun nativePing(handle: Long, nonce: Long): Int
+    private external fun nativeMobileCommand(handle: Long, request: Int, action: Int, session: Long,
+                                             launch: String, argument: ByteArray, mode: Int): Int
     private external fun nativeStep(handle: Long, timeoutMs: Int): Int
+    private external fun nativeProbeStep(handle: Long, timeoutMs: Int): Int
     private external fun nativeFlush(handle: Long, timeoutMs: Int): Int
     private external fun nativePointer(handle: Long, x: Float, y: Float, button: Int, action: Int, mods: Int,
                                        revision: Long, epoch: Long): Int
     private external fun nativeScroll(handle: Long, dx: Float, dy: Float, mods: Int, x: Float, y: Float,
                                       revision: Long, epoch: Long): Int
     private external fun nativeKey(handle: Long, hid: Int, action: Int, mods: Int, revision: Long, epoch: Long): Int
-    private external fun nativeText(handle: Long, utf8: ByteArray, revision: Long, epoch: Long): Int
+    private external fun nativeText(handle: Long, utf8: ByteArray, revision: Long, epoch: Long,
+                                    before: Int = 0, after: Int = 0): Int
     private external fun nativeFocus(handle: Long, focused: Boolean, revision: Long, epoch: Long): Int
     private external fun nativeResize(handle: Long, width: Int, height: Int, scale: Float): Int
 
-    private class RootSize(val width: Int, val height: Int)
-    private class Input(val focused: Boolean, val gesture: Boolean, val send: (Long) -> Int)
+    internal class RootSize(val width: Int, val height: Int, private val root: Any = Any()) {
+        fun sameRoot(other: RootSize) = root === other.root
+
+        fun resize(width: Int, height: Int) =
+            if (width == this.width && height == this.height) this else RootSize(width, height, root)
+    }
+
+    // Track presses on the worker, after the queued event has passed the writer and epoch checks.
+    internal class PointerCapture {
+        private var button = 0
+        private var stamp: DesktopStamp? = null
+
+        fun reset() {
+            button = 0
+            stamp = null
+        }
+
+        fun accept(action: Int, button: Int, stamp: DesktopStamp?): Boolean {
+            when (action) {
+                0 -> return button == 0 || this.button == button
+                1 -> {
+                    this.button = button
+                    this.stamp = stamp
+                }
+                2 -> {
+                    if (button == 0 || this.button != button || this.stamp != stamp) return false
+                    reset()
+                }
+            }
+            return true
+        }
+    }
+
+    private class Input(val painted: RootSize, val gesture: Boolean, val typed: Long?,
+                        val bulk: Boolean, val send: (Long) -> Int)
     private val input = ArrayBlockingQueue<Input>(128)
     private val connection = Connection()
     private val stopped get() = connection.cancelled
-    @Volatile private var writable = false
+    @Volatile private var writer: Any? = null
+    private val writable get() = writer != null
     @Volatile private var overflow = false
+    val inputGeneration get() = writer?.takeIf { !stopped && !overflow && paintedSize.sameRoot(rootSize) }
+    val canEdit get() = inputGeneration != null
+    private var wakeFd = -1
+    private val timings = TypingTimings()
+    var typingObserver: ((String, Int, Long) -> Unit)? = null
+        set(value) {
+            timings.correlated = null
+            field = if (BuildConfig.DEBUG) value else null
+        }
+
+    fun armTypingProbe(marker: Int, expected: String) {
+        if (!BuildConfig.DEBUG) return
+        require(marker > 0 && expected.isNotEmpty() && expected.all { it in '!'..'~' })
+        timings.correlated = TypingProbe(marker, expected, checkNotNull(typingObserver))
+    }
+
+    private var maxText = 0
     private val scene = Scene()
     private var desktop = false
     private var desktopError: String? = null
     private var readOnly = false
+    // Main-thread presentation only.
+    var viewerPhase = ViewerPhase.CONNECTING
+        private set
+    var isReadOnly = false
+        private set
     private var gestures = false
-    private var rootSize = RootSize(0, 0)
+    @Volatile private var rootSize = RootSize(0, 0)
     @Volatile private var paintedSize = rootSize
-    private var pressedButton = 0
+    private val capture = PointerCapture()
     private var scrolling = false
     private var title = ""
     private var synced: ViewerSurface.Viewport? = null
+    private var sentFocus: Any? = null
 
-    fun connectDesktop(profile: HostProfile, keyDirectory: File) =
+    private class Request(val id: Int, val action: MobileAction, val key: MobileKey?,
+                          val argument: ByteArray, val mode: Int, val done: (MobileResult?) -> Unit) {
+        var sent = false
+        val selects = action == MobileAction.OPEN || action == MobileAction.NEW
+        val closes = action == MobileAction.CLOSE || action == MobileAction.DETACH || action == MobileAction.STOP
+        fun changesInput(selected: MobileKey?) = selects || closes && key == selected
+    }
+
+    private val requests = linkedMapOf<Int, Request>()
+    private var nextRequest = 0
+    private var snapshot: MobileState? = null
+    private var awaiting: MobileKey? = null
+    private var retiring: MobileKey? = null
+    private var lastEpoch = 0L
+    private var lastOwner: MobileKey? = null
+    private val spectators = mutableSetOf<MobileKey>()
+
+    // Main-thread API. A null result means the connection ended before confirmation.
+    var mobileState: MobileState? = null
+        private set
+    var onMobileStateChanged: ((MobileState) -> Unit)? = null
+    lateinit var mobileGroups: MobileGroups
+        private set
+    val thumbnails = OverviewThumbnails<Bitmap>()
+
+    fun requestThumbnail() {
+        thumbnails.request(mobileState, viewer.presentedDesktop)
+        wake()
+    }
+
+    @Synchronized fun mobileCommand(action: MobileAction, key: MobileKey? = null,
+                                    argument: String = "", mode: Int = 0,
+                                    done: (MobileResult?) -> Unit = {}): Boolean {
+        if (!desktop || stopped || wakeFd < 0 || requests.size >= 64) return false
+        val state = snapshot
+        if (state == null) {
+            if (action != MobileAction.REFRESH || key != null || argument.isNotEmpty() || mode != 0) return false
+        } else if (!state.accepts(action, key, argument, mode)) return false
+        val bytes = argument.toByteArray()
+        if (bytes.size > 1800 || nextRequest == -1) return false // N2T_MOBILE_ARGUMENT_BYTES, increasing u32 IDs.
+        val request = Request(++nextRequest, action, key, bytes, mode, done)
+        if (request.selects && requests.values.any { it.selects }) return false
+        requests[request.id] = request
+        if (request.changesInput(state?.selected) && (request.closes || key != state?.selected))
+            thumbnails.request(mobileState, viewer.presentedDesktop)
+        wake()
+        return true
+    }
+
+    @Synchronized private fun sendCommands(handle: Long) {
+        for (request in requests.values) {
+            if (request.sent) continue
+            val key = request.key
+            checkNative(nativeMobileCommand(handle, request.id, request.action.wire, key?.id ?: 0L,
+                key?.launch.orEmpty(), request.argument, request.mode))
+            request.sent = true
+            if (request.changesInput(snapshot?.selected)) invalidateWriter()
+        }
+    }
+
+    fun connectDesktop(profile: HostProfile, keyDirectory: File) {
+        mobileGroups = MobileGroups(viewer.context.getSharedPreferences("mobile-tabs", 0), profile)
         connect(null, null) { open(profile, keyDirectory, managed = true) }
+    }
 
     fun connect(profile: HostProfile, keyDirectory: File, session: SessionRow) =
         connect(session.id, session.name) { open(profile, keyDirectory) }
@@ -179,19 +312,38 @@ internal class NativeClient(
     fun connect(host: String, port: Int, pin: String, psk: String, session: SessionRow) =
         connect(session.id, session.name) { nativeConnect(host, port, pin, psk) }
 
-    private fun connect(sessionId: Long?, expectedName: String?, open: Connection.() -> Long) {
+    private fun connect(sessionId: Long?, expectedName: String?,
+                        open: Connection.() -> Long) {
         desktop = sessionId == null
+        viewerPhase = ViewerPhase.CONNECTING
+        isReadOnly = false
         thread(name = "n2t-viewer") {
             var handle = 0L
             var attached = false
-            var error = "Connection lost"
+            var error = "Unable to display the session"
+            var lastPhase = ViewerPhase.CONNECTING
+            var lastStatus = ""
+            var lastReadOnly = false
+            fun showStatus(phase: ViewerPhase, label: String, finished: Boolean = false) {
+                val showReadOnly = readOnly
+                if (!finished && phase == lastPhase && label == lastStatus && showReadOnly == lastReadOnly) return
+                lastPhase = phase
+                lastStatus = label
+                lastReadOnly = showReadOnly
+                main.post {
+                    if (stopped && !finished) return@post
+                    viewerPhase = phase
+                    isReadOnly = showReadOnly
+                    status(if (stopped) "Disconnected" else label, finished)
+                }
+            }
             try {
                 System.loadLibrary("n2t_android")
                 if (stopped) return@thread
                 handle = connection.open()
                 if (stopped) return@thread
                 if (sessionId == null) {
-                    nativeStart(handle, true, this)
+                    nativeStart(handle, true, this, false)
                 } else {
                     val session = connection.readSessions(handle)[sessionId]
                     if (stopped) return@thread
@@ -199,69 +351,104 @@ internal class NativeClient(
                     check(nativeAttach(handle, sessionId) == 0) { "Unable to attach to the session" }
                 }
                 attached = true
+                val fd = nativeOpenWake(handle)
+                check(fd >= 0)
+                synchronized(this) { wakeFd = fd }
+                if (desktop) mobileCommand(MobileAction.REFRESH)
                 var shown: ViewerSurface.Viewport? = null
                 var presented: DesktopStamp? = null
+                var blank = false
                 var focused: Boolean? = null
-                // Dialog controls can queue input just before the desktop regains focus.
                 fun canSend() = writable && (!desktop || focused == true)
-                var lastStatus = ""
+                var blocked = false
+                var waitMs = 0
+                var inputFirst = false
                 while (!stopped && !overflow) {
-                    // The first size report triggers the initial scene, even for an empty workspace.
-                    if (desktop) syncSize(handle, viewer.viewport)
-                    val result = nativeStep(handle, if (input.isEmpty() || !canSend()) 12 else 0)
-                    if (result < 0) {
-                        if (desktop) {
-                            if (result == -OsConstants.ECANCELED) error = "Disconnected"
-                        } else if (scene.root == 0) error = when (result) {
-                            -OsConstants.ENOENT -> STALE
-                            -OsConstants.EACCES -> "Access to the session was denied. Refresh the list and choose again."
-                            -OsConstants.EBUSY -> "The session is busy. Refresh the list and try again."
-                            else -> "Unable to attach to the session. Refresh the list and try again."
-                        }
-                        return@thread
+                    // Give input queued during drawing one turn before the next receive batch.
+                    inputFirst = !inputFirst && !blocked && canSend() && input.isNotEmpty()
+                    if (!inputFirst) {
+                        val probing = BuildConfig.DEBUG && timings.correlated != null
+                        checkNative(if (probing) nativeProbeStep(handle, waitMs) else nativeStep(handle, waitMs))
                     }
                     if (stopped) break
                     val viewport = viewer.viewport
-                    if (viewport.ready && (scene.dirty || shown !== viewport) && viewer.present(scene, viewport)) {
-                        shown = viewport
-                        if (!desktop) paintedSize = rootSize
-                        // Surface teardown clears the fit, but blur still needs the last painted stamp.
-                        presented = viewer.presentedDesktop ?: presented
-                    }
-                    if (desktop && presented != null) {
-                        val hasFocus = viewer.viewport.let { it.ready && it.focused }
-                        if (focused != hasFocus) {
-                            // Leave dialog commands queued while blurred for the next focus gain.
-                            if (focused == true) drainInput(handle, input.indexOfLast { it.focused } + 1)
-                            check(nativeFocus(handle, hasFocus, presented.revision, presented.epoch) >= 0)
-                            focused = hasFocus
+                    if (!blocked || flush(handle)) {
+                        if (desktop) {
+                            // The first size report triggers the initial scene.
+                            syncSize(handle, viewport)
+                            sendCommands(handle)
                         }
-                        writable = true
-                    } else if (scene.root != 0 && !readOnly) {
-                        if (synced?.focused != viewport.focused) {
-                            if (synced?.focused == true) drainInput(handle, input.size)
-                            check(nativeFocus(handle, viewport.focused, 0, 0) >= 0)
+                        // Native focus is independent of the scene. Send it with the first output size.
+                        val active = if (desktop) viewport.ready || focused != null else scene.root != 0 && !readOnly
+                        if (!desktop && synced == null) focused = null
+                        val hasFocus = viewport.focused
+                        val blurring = active && focused == true && !hasFocus
+                        val prior = if (blurring) input.size else 0
+                        if (active && drainInput(handle, prior) == prior) {
+                            // Pause and resume can both happen between worker turns.
+                            if (desktop && focused == true && hasFocus && sentFocus !== viewport.focus) {
+                                checkNative(nativeFocus(handle, false, presented?.revision ?: 0,
+                                    presented?.epoch ?: 0))
+                                timings.cancelPending()
+                                focused = false
+                            }
+                            if (focused != hasFocus) {
+                                checkNative(nativeFocus(handle, hasFocus, presented?.revision ?: 0,
+                                    presented?.epoch ?: 0))
+                                focused = hasFocus
+                                if (!hasFocus) timings.cancelPending()
+                            }
+                            sentFocus = if (hasFocus) viewport.focus else null
+                            if (!desktop) syncSize(handle, viewport)
+                            if (!desktop && !writable) writer = Any()
+                            if (!blurring && canSend()) drainInput(handle, 32)
                         }
-                        syncSize(handle, viewport)
-                        writable = true
+                        timings.probe(System.nanoTime())?.let { checkNative(nativePing(handle, it)) }
+                        // Flush queued input and frame ACKs before locking a potentially slow canvas.
+                        blocked = !flush(handle)
                     }
-                    if (canSend()) drainInput(handle, 32)
-                    val label = when {
-                        desktop -> desktopError ?: when {
-                            scene.desktopStamp == null -> "Waiting for workspace…"
-                            !scene.desktopHasLayers -> "Workspace is empty"
-                            else -> "Connected"
+                    // Finish the outgoing tab before the next receive can replace its scene.
+                    if (desktop && thumbnails.requested) {
+                        thumbnails.capture(snapshot, scene.desktopStamp, { viewer.presentedDesktop }) {
+                            if (presentable()) scene.thumbnail(viewer.canvasColor) else null
                         }
-                        scene.root == 0 -> "Waiting for session…"
-                        readOnly -> "Read only · " + title.ifBlank { "n2t" }
-                        else -> title.ifBlank { "Connected" }
                     }
-                    if (lastStatus != label) {
-                        main.post { if (!stopped) status(label, false) }
-                        lastStatus = label
+                    if (inputFirst) {
+                        waitMs = 0
+                        continue
+                    }
+                    waitMs = -1
+                    // State and scene can arrive in either order. Never paint the previous tab under a new name.
+                    val hide = desktop && (awaiting != null || retiring != null ||
+                        snapshot?.matches(scene.desktopStamp) != true)
+                    if (viewport.ready && (hide != blank || shown !== viewport || !hide && scene.dirty)) {
+                        val probe = if (BuildConfig.DEBUG && !hide)
+                            timings.correlated?.takeIf { it.presenting(scene) } else null
+                        if (viewer.present(if (hide) null else scene, viewport)) {
+                            probe?.posted(scene, System.nanoTime())
+                            blank = hide
+                            if (!desktop && paintedSize !== rootSize) synchronized(this) { paintedSize = rootSize }
+                            timings.posted(System.nanoTime())
+                            shown = viewport
+                            // Surface teardown clears the fit, but blur still needs the last painted stamp.
+                            presented = viewer.presentedDesktop ?: presented
+                        } else waitMs = 16
+                    }
+                    if (desktop) updateWriter()
+                    val workspaceError = desktopError
+                    when {
+                        desktop && workspaceError != null -> showStatus(ViewerPhase.ERROR, workspaceError)
+                        desktop && snapshot != null && snapshot?.selected == null && awaiting == null ->
+                            showStatus(ViewerPhase.EMPTY, "Workspace is empty")
+                        desktop && !presentable() -> showStatus(ViewerPhase.WAITING, "Waiting for workspace…")
+                        desktop -> showStatus(ViewerPhase.CONNECTED, "Connected")
+                        scene.root == 0 || !paintedSize.sameRoot(rootSize) ->
+                            showStatus(ViewerPhase.WAITING, "Waiting for session…")
+                        readOnly -> showStatus(ViewerPhase.CONNECTED, "Read only · " + title.ifBlank { "n2t" })
+                        else -> showStatus(ViewerPhase.CONNECTED, title.ifBlank { "Connected" })
                     }
                 }
-                if (overflow) error = "Input queue full"
+                if (overflow) error = "Input queue full. Reconnect and check the last input before retrying."
                 if (stopped && writable && !overflow) {
                     if (canSend()) drainInput(handle, input.size)
                     // Best effort before close. A step can return early on incoming frames.
@@ -269,6 +456,19 @@ internal class NativeClient(
                 }
             } catch (_: UnsatisfiedLinkError) {
                 error = "Native viewer unavailable"
+            } catch (failure: NativeFailure) {
+                val result = failure.result
+                error = when {
+                    result == -OsConstants.ECANCELED -> "Disconnected"
+                    !desktop && scene.root == 0 -> when (result) {
+                        -OsConstants.ENOENT -> STALE
+                        -OsConstants.EACCES -> "Access to the session was denied. Refresh the list and choose again."
+                        -OsConstants.EBUSY -> "The session is busy. Refresh the list and try again."
+                        else -> "Unable to attach to the session. Refresh the list and try again."
+                    }
+                    else -> connectionFailure(desktopError, result == -OsConstants.ECONNRESET ||
+                        result == -OsConstants.EPIPE || result == -OsConstants.ETIMEDOUT)
+                }
             } catch (failure: IllegalStateException) {
                 if (!attached) error = failure.message ?: "Unable to connect"
             } catch (_: IllegalArgumentException) {
@@ -279,56 +479,98 @@ internal class NativeClient(
                 error = "Not enough memory to display the session"
             } finally {
                 resetInput()
+                thumbnails.clear()
+                val unresolved = synchronized(this) {
+                    wakeFd = -1
+                    requests.values.toList().also { requests.clear() }
+                }
+                main.post { unresolved.forEach { it.done(null) } }
                 connection.close(handle)
                 scene.clear()
-                main.post { status(if (stopped) "Disconnected" else error, true) }
+                showStatus(ViewerPhase.ERROR, error, finished = true)
             }
         }
     }
 
     // Interrupt setup immediately. A writable viewer owns the final drain and close.
-    fun stop() = connection.cancel(closeNow = !writable)
+    fun stop() {
+        thumbnails.clear()
+        connection.cancel(closeNow = !writable)
+        wake()
+    }
 
-    private fun drainInput(handle: Long, limit: Int) {
-        repeat(limit) {
-            val event = input.poll() ?: return
-            if (!stopped || event.gesture) check(event.send(handle) >= 0)
+    // Serialize writes with descriptor retirement so a late UI event cannot hit a reused fd.
+    @Synchronized fun wake() {
+        if (wakeFd >= 0) nativeWake(wakeFd)
+    }
+
+    fun latencySummary(): String? = timings.summary()
+
+    private class NativeFailure(val result: Int) : RuntimeException()
+
+    private fun checkNative(result: Int) {
+        if (result < 0) throw NativeFailure(result)
+    }
+
+    private fun flush(handle: Long): Boolean {
+        val result = nativeFlush(handle, 0)
+        if (result == -OsConstants.EAGAIN) return false
+        if (result != 0) throw NativeFailure(result)
+        onFlushed()
+        return true
+    }
+
+    private fun drainInput(handle: Long, limit: Int): Int {
+        val count = if (stopped) limit else minOf(32, limit)
+        repeat(count) { i ->
+            val event = input.poll() ?: return i
+            if (!event.painted.sameRoot(rootSize)) return@repeat
+            if (!stopped || event.gesture) {
+                val start = event.typed
+                val dequeued = if (start != null) System.nanoTime() else 0
+                checkNative(event.send(handle))
+                if (start != null) timings.sent(start, dequeued, System.nanoTime())
+                if (event.bulk) return i + 1
+            }
         }
+        return count
     }
 
     private fun syncSize(handle: Long, viewport: ViewerSurface.Viewport) {
         // Local redraws share an output. A recreated surface may have the same logical dimensions.
         val size = viewport.output
         if (size != null && size !== synced?.output)
-            check(nativeResize(handle, size.width, size.height, size.scale) >= 0)
+            checkNative(nativeResize(handle, size.width, size.height, size.scale))
         synced = viewport
     }
 
     private inline fun enqueue(stamp: DesktopStamp? = viewer.presentedDesktop, move: Boolean = false,
-                               gesture: Boolean = false,
+                               gesture: Boolean = false, pointerRelease: Boolean = false,
+                               typing: Boolean = false, bytes: Int = 0,
                                crossinline send: (Long, Long, Long) -> Int): Boolean {
-        if (!writable || stopped || (desktop && stamp == null)) return false
-        val queued = input.offer(Input(viewer.viewport.focused, gesture) {
-            send(it, stamp?.revision ?: 0L, stamp?.epoch ?: 0L)
+        // A root can be replaced between checking writability and offering the event.
+        val painted = paintedSize
+        val generation = inputGeneration ?: return false
+        if (!viewer.viewport.acceptsInput(desktop, stamp, viewer.presentedDesktop, pointerRelease) ||
+            bytes > maxText) return false
+        val start = if (typing) System.nanoTime() else null
+        val queued = input.offer(Input(painted, gesture, start, bytes >= 65536) {
+            if (desktop && (generation !== writer || snapshot?.matches(stamp) != true ||
+                    stamp?.epoch != scene.desktopStamp?.epoch)) 0
+            else send(it, stamp?.revision ?: 0L, stamp?.epoch ?: 0L)
         })
         if (!queued && !move) overflow = true
+        if (queued || overflow) wake()
         return queued
     }
 
     fun pointer(x: Float, y: Float, button: Int, action: Int, mods: Int,
                 stamp: DesktopStamp? = viewer.presentedDesktop): Boolean {
         val size = paintedSize
-        return enqueue(stamp, action == 0, gesture = true) { handle, revision, epoch ->
+        return enqueue(stamp, action == 0, gesture = true, pointerRelease = action == 2) { handle, revision, epoch ->
+            if (!desktop && action != 2 && size !== rootSize) return@enqueue 0
+            if (!capture.accept(action, button, stamp)) return@enqueue 0
             if (desktop) return@enqueue nativePointer(handle, x, y, button, action, mods, revision, epoch)
-            if (action != 2 && size !== rootSize) return@enqueue 0
-            when (action) {
-                0 -> if (button != 0 && pressedButton != button) return@enqueue 0
-                1 -> pressedButton = button
-                2 -> {
-                    if (pressedButton == 0 || pressedButton != button) return@enqueue 0
-                    pressedButton = 0
-                }
-            }
             // A cancellation can still carry the old fit's coordinates after a shrink.
             nativePointer(handle, x.coerceIn(0f, rootSize.width - 1f), y.coerceIn(0f, rootSize.height - 1f),
                 button, action, mods, 0, 0)
@@ -350,46 +592,53 @@ internal class NativeClient(
     }
 
     fun key(hid: Int, mods: Int, stamp: DesktopStamp?, text: ByteArray? = null) =
-        enqueue(stamp) { handle, revision, epoch ->
-            sendKey(handle, revision, epoch, hid, mods, text)
+        enqueue(stamp, typing = true, bytes = text?.size ?: 0) { handle, revision, epoch ->
+            val press = nativeKey(handle, hid, 1, mods, revision, epoch)
+            if (press < 0) return@enqueue press
+            // The router pairs a commit with the preceding press, including unbound shortcuts.
+            val commit = if (text == null) 0 else nativeText(handle, text, revision, epoch)
+            val release = nativeKey(handle, hid, 0, mods, revision, epoch)
+            if (commit < 0) commit else release
         }
 
-    fun tabCommand(stamp: DesktopStamp, suffix: Char) = enqueue(stamp) { handle, revision, epoch ->
-        val leader = sendKey(handle, revision, epoch, 44, 2)
-        if (leader < 0) leader
-        else if (suffix == 'p') sendKey(handle, revision, epoch, 43, 1)
-        else if (suffix == 'n') sendKey(handle, revision, epoch, 43, 0)
-        else sendKey(handle, revision, epoch, 4 + (suffix - 'a'), 0, byteArrayOf(suffix.code.toByte()))
+    fun paste(bytes: ByteArray, stamp: DesktopStamp?, authorized: (readOnly: Boolean) -> Boolean) =
+        enqueue(stamp, bytes = bytes.size) { handle, revision, epoch ->
+            synchronized(this) {
+                // A receive batch can change the scene before the next paint.
+                if (desktop && (!scene.desktopHasLayers || stamp != scene.desktopStamp)) return@enqueue 0
+                if (sentFocus !== viewer.viewport.focus) return@enqueue 0
+                if (!authorized(readOnly)) return@enqueue 0
+                nativeText(handle, bytes, revision, epoch)
+            }
+        }
+
+    fun editText(before: Int, after: Int, text: ByteArray, stamp: DesktopStamp?): Boolean {
+        if (before !in 0..64 || after !in 0..64) return false
+        return enqueue(stamp, typing = true, bytes = text.size) { handle, revision, epoch ->
+            nativeText(handle, text, revision, epoch, before, after)
+        }
     }
 
-    private fun sendKey(handle: Long, revision: Long, epoch: Long, hid: Int, mods: Int,
-                        text: ByteArray? = null): Int {
-        val press = nativeKey(handle, hid, 1, mods, revision, epoch)
-        if (press < 0) return press
-        // The router pairs a commit with the preceding press, including unbound shortcuts.
-        val commit = if (text == null) 0 else nativeText(handle, text, revision, epoch)
-        val release = nativeKey(handle, hid, 0, mods, revision, epoch)
-        return if (commit < 0) commit else release
-    }
-
-    fun text(bytes: ByteArray, stamp: DesktopStamp?) = enqueue(stamp) { handle, revision, epoch ->
-        // JNI rejects oversized commits before sending. Never split a paste or disconnect over it.
-        val result = nativeText(handle, bytes, revision, epoch)
-        if (result == -OsConstants.EMSGSIZE) 0 else result
-    }
-
-    private fun resetInput() {
-        writable = false
+    private fun invalidateWriter() {
+        writer = null
         input.clear()
-        pressedButton = 0
+        capture.reset()
+        timings.cancelPending()
+    }
+
+    @Synchronized private fun resetInput() {
+        invalidateWriter()
         scrolling = false
         synced = null
     }
 
     // JNI calls these synchronously inside nativeStep, on the handle's sole owner.
+    private fun onFlushed() = timings.flushed(System.nanoTime())
+
     private fun onDesktopScene(id: Int, payload: ByteArray) {
         require(id == 0)
         scene.applyDesktop(payload)
+        if (!scene.desktopHasLayers || snapshot?.matches(scene.desktopStamp) != true) invalidateWriter()
         desktopError = null
     }
 
@@ -406,15 +655,19 @@ internal class NativeClient(
             if (scene.root != id) {
                 resetInput()
                 title = ""
-            }
-            // Identity distinguishes a resize back to the same dimensions before the next drain.
-            if (scene.root != id || width != rootSize.width || height != rootSize.height)
                 rootSize = RootSize(width, height)
+            } else rootSize = rootSize.resize(width, height)
         }
         scene.configure(id, width, height, root)
     }
 
-    private fun onDraw(id: Int, payload: ByteArray) = scene.stage(id, payload)
+    private fun onProbeReceive() {
+        if (BuildConfig.DEBUG) timings.correlated?.received = System.nanoTime()
+    }
+    private fun onDraw(id: Int, payload: ByteArray) {
+        scene.stage(id, payload)
+        if (BuildConfig.DEBUG) timings.correlated?.drawn(payload)
+    }
     private fun onRaster(id: Int, x: Int, y: Int, width: Int, height: Int, argb: IntArray) =
         scene.tile(id, x, y, width, height, argb)
     private fun onEmbed(parent: Int, payload: ByteArray) = scene.embed(parent, payload)
@@ -423,13 +676,89 @@ internal class NativeClient(
         if (id == scene.root) resetInput()
         scene.destroy(id)
     }
-    private fun onCommit(id: Int) = scene.commit(id)
+    private fun onCommit(id: Int) {
+        scene.commit(id)
+        val now = System.nanoTime()
+        timings.committed(now)
+        if (BuildConfig.DEBUG) timings.correlated?.committed(id, scene.committedCommands(id), now)
+    }
     private fun onTitle(id: Int, utf8: ByteArray) {
         if (id == scene.root) title = String(utf8, 0, minOf(256, utf8.size), Charsets.UTF_8)
     }
     private fun onReadOnly(readOnly: Boolean) {
+        if (this.readOnly == readOnly) return // Resize policy alone doesn't invalidate queued input.
         this.readOnly = readOnly
         resetInput()
     }
-    private fun onCapabilities(scrollGestures: Boolean) { gestures = scrollGestures }
+    private fun onCapabilities(scrollGestures: Boolean, textLimit: Int) {
+        gestures = scrollGestures
+        maxText = textLimit
+    }
+    private fun onPong(nonce: Long) = timings.pong(nonce, System.nanoTime())
+
+    private fun presentable() = awaiting == null && retiring == null && scene.desktopHasLayers &&
+        snapshot?.matches(scene.desktopStamp) == true && scene.desktopStamp == viewer.presentedDesktop
+
+    @Synchronized private fun updateWriter() {
+        if (readOnly || !presentable() || requests.values.any { it.changesInput(snapshot?.selected) }) {
+            if (writable) invalidateWriter()
+        } else if (!writable) writer = Any()
+    }
+
+    private fun onMobileState(sequence: Long, session: Long, launch: String, epoch: Long, body: ByteArray) {
+        val previous = snapshot
+        require(previous == null || sequence.toULong() > previous.sequence.toULong())
+        val key = if (session == 0L) null else MobileKey(session, launch)
+        val state = try {
+            MobileState.decode(sequence, key, epoch, body)
+        } catch (failure: Exception) {
+            throw IllegalArgumentException("Invalid workspace state", failure)
+        }
+        synchronized(this) {
+            if (epoch != 0L) {
+                require(epoch.toULong() > lastEpoch.toULong() || epoch == lastEpoch && key == lastOwner)
+                lastEpoch = epoch
+                lastOwner = key
+            }
+            if (previous?.selected != key || previous?.inputEpoch != epoch) invalidateWriter()
+            snapshot = state
+            if (awaiting == key || awaiting != null && state.sessions.none { it.key == awaiting }) awaiting = null
+            if (retiring != key) retiring = null
+            if (spectators.isNotEmpty()) spectators.retainAll(state.sessions.mapTo(mutableSetOf()) { it.key })
+            readOnly = key in spectators
+        }
+        main.post {
+            if (stopped) return@post
+            val resume = if (mobileState == null && key == null) mobileGroups.selected else null
+            mobileState = state
+            mobileGroups.reconcile(state)
+            if (resume != null && state.sessions.any { it.key == resume.key })
+                mobileCommand(MobileAction.OPEN, resume.key, mode = if (resume.spectator) 1 else 0)
+            onMobileStateChanged?.invoke(state)
+        }
+    }
+
+    @Synchronized private fun onMobileResult(id: Int, code: Int, session: Long, launch: String) {
+        val request = requests[id] ?: return
+        require(request.sent)
+        val key = if (session == 0L) null else MobileKey(session, launch)
+        if (code == 0 && request.key != null && key != null) require(request.key == key)
+        val target = key ?: request.key
+        if (code == 0 && request.selects) {
+            requireNotNull(target)
+            if (request.mode == 1) spectators.add(target) else spectators.remove(target)
+            awaiting = target.takeUnless { snapshot?.selected == it }
+            readOnly = snapshot?.selected in spectators
+        }
+        if (code == 0 && request.closes && snapshot?.selected == target) retiring = target
+        requests.remove(id)
+        main.post {
+            if (!stopped && code == 0 && target != null) {
+                if (request.selects) mobileGroups.opened(target, request.mode == 1)
+                if (request.closes) mobileGroups.closed(target)
+                if (request.selects || request.closes) mobileState?.let { onMobileStateChanged?.invoke(it) }
+            }
+            request.done(MobileResult(id, code, key))
+        }
+    }
 }

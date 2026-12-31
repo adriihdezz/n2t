@@ -159,11 +159,34 @@ int main(int argc, char **argv)
         if (argc >= 2 && string(argv[1]) == "pair")
             return pair_command(Args(argv + 2, argv + argc));
         if (argc >= 2 && string(argv[1]) == "desktop-stdio") {
-            if (argc != 2)
-                throw runtime_error("usage: n2t desktop-stdio");
+            string op = "start";
+            auto kw = obj({{"desktop", true}, {"_touch_workspace", true}});
+            const char *usage = "usage: n2t desktop-stdio [--headless | --new | --attach ID LAUNCH_HEX [--read-only]]";
+            if (argc == 2)
+                kw["_picker"] = "running";
+            else if (argc == 3 && string(argv[2]) == "--headless")
+                kw["_picker"] = "headless";
+            else if (argc == 3 && string(argv[2]) == "--new") {
+                op = "launch";
+                kw["_window"] = true;
+                kw["program"] = "term";
+                kw["args"] = arr();
+            } else if ((argc == 5 || (argc == 6 && string(argv[5]) == "--read-only")) &&
+                       string(argv[2]) == "--attach") {
+                string id = argv[3];
+                if (id.empty() || id[0] == '0' || id.size() > 10 ||
+                    id.find_first_not_of("0123456789") != string::npos ||
+                    std::stoull(id) > UINT32_MAX || !hex_id(argv[4], 32))
+                    throw runtime_error(usage);
+                op = "attach";
+                kw["_window"] = true;
+                kw["target"] = id;
+                kw["launch_id"] = argv[4];
+                kw["read_only"] = argc == 6;
+            } else
+                throw runtime_error(usage);
             // The local request holds the watched window lease until this process exits.
-            auto start = request("", "start", obj({{"_picker", "running"}, {"desktop", true},
-                                                   {"_touch_workspace", true}}));
+            auto start = request("", op, kw);
             if (start["_managed"] != true || start["_desktop"] != true || start["_window_lease"] != true)
                 throw runtime_error("managed desktop window unavailable");
             return bridge_window(start["window"].asString());

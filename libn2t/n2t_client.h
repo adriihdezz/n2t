@@ -96,6 +96,15 @@ int n2t_client_desktop_place(n2t_client *c, const n2t_desktop_place *msg);
 int n2t_client_desktop_set_focus(n2t_client *c, const n2t_desktop_set_focus *msg);
 int n2t_client_desktop_clear_overlay(n2t_client *c, const n2t_desktop_clear_overlay *msg);
 int n2t_client_desktop_input(n2t_client *c, const n2t_desktop_input *msg);
+int n2t_client_desktop_action(n2t_client *c, const n2t_desktop_action *msg);
+int n2t_client_desktop_window_ack(n2t_client *c, const n2t_desktop_window_ack *msg);
+
+/* Offer MOBILE_WORKSPACE with DESKTOP_OUTPUT. Use increasing request IDs as
+ * above. Decode MOBILE_RESULT and replace the entire snapshot on MOBILE_STATE.
+ * Pass the presented scene's epoch to desktop_input and desktop_action.
+ * These return -ESTALE while awaiting a matching state (except focus events). */
+enum { N2T_MOBILE_ARGUMENT_BYTES = 1800, N2T_MOBILE_STATE_BYTES = 256 * 1024 };
+int n2t_client_mobile_command(n2t_client *c, const n2t_mobile_command *msg);
 
 /* Requests queue copies and return 0 or negative errno. Read create/list
  * replies with poll_frame and n2t_decode_* to obtain assigned IDs and records.

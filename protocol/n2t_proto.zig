@@ -56,6 +56,8 @@ pub const Cap = enum(u64) {
     RGB8_REPLAY = 268435456,
     KEYMAP = 536870912,
     TERM_AUTOMATION = 1073741824,
+    DESKTOP_ACTIONS = 2147483648,
+    MOBILE_WORKSPACE = 4294967296,
 };
 
 pub const PixelFormat = enum(u16) {
@@ -137,6 +139,17 @@ pub const CatalogState = enum(u16) {
     INCOMPATIBLE = 4,
     RESERVED = 5,
     DEFERRED = 6,
+};
+
+pub const MobileAction = enum(u16) {
+    REFRESH = 1,
+    SELECT = 2,
+    NEW_TERMINAL = 3,
+    CLOSE_TAB = 4,
+    DETACH = 5,
+    RENAME = 6,
+    PERSIST = 7,
+    STOP = 8,
 };
 
 pub const ViewMode = enum(u16) {
@@ -272,6 +285,12 @@ pub const Opcode = enum(u16) {
     DESKTOP_INPUT = 1801,
     INPUT_SOURCE = 1802,
     TEXT_EDITING = 1803,
+    DESKTOP_ACTION = 1804,
+    DESKTOP_WINDOW = 1805,
+    DESKTOP_WINDOW_ACK = 1806,
+    MOBILE_COMMAND = 1808,
+    MOBILE_STATE = 1809,
+    MOBILE_RESULT = 1810,
 };
 
 pub const DrawOpcode = enum(u16) {
@@ -1023,6 +1042,54 @@ pub const TextEditing = struct {
     pub const opcode = Opcode.TEXT_EDITING;
 };
 
+pub const DesktopAction = struct {
+    revision: u64,
+    input_epoch: u64,
+    id: []const u8,
+    pub const opcode = Opcode.DESKTOP_ACTION;
+};
+
+pub const DesktopWindow = struct {
+    sequence: u32,
+    session_id: u32,
+    launch_id: []const u8,
+    read_only: u8,
+    pub const opcode = Opcode.DESKTOP_WINDOW;
+};
+
+pub const DesktopWindowAck = struct {
+    sequence: u32,
+    attached: u8,
+    pub const opcode = Opcode.DESKTOP_WINDOW_ACK;
+};
+
+pub const MobileCommand = struct {
+    request_id: u32,
+    action: u16,
+    session_id: u32,
+    launch_id: []const u8,
+    argument: []const u8,
+    mode: u8,
+    pub const opcode = Opcode.MOBILE_COMMAND;
+};
+
+pub const MobileState = struct {
+    sequence: u64,
+    session_id: u32,
+    launch_id: []const u8,
+    input_epoch: u64,
+    body: []const u8,
+    pub const opcode = Opcode.MOBILE_STATE;
+};
+
+pub const MobileResult = struct {
+    request_id: u32,
+    code: u16,
+    session_id: u32,
+    launch_id: []const u8,
+    pub const opcode = Opcode.MOBILE_RESULT;
+};
+
 pub const DrawFillRect = struct {
     x: i32,
     y: i32,
@@ -1305,6 +1372,12 @@ test "wire round trips" {
     try roundTrip(DesktopInput{ .revision = 1, .input_epoch = 1, .kind = 1, .body = "test" });
     try roundTrip(InputSource{ .viewer_id = 1, .epoch = 1, .kind = 1 });
     try roundTrip(TextEditing{ .text = "test", .start = 1, .length = 1 });
+    try roundTrip(DesktopAction{ .revision = 1, .input_epoch = 1, .id = "test" });
+    try roundTrip(DesktopWindow{ .sequence = 1, .session_id = 1, .launch_id = "test", .read_only = 1 });
+    try roundTrip(DesktopWindowAck{ .sequence = 1, .attached = 1 });
+    try roundTrip(MobileCommand{ .request_id = 1, .action = 1, .session_id = 1, .launch_id = "test", .argument = "test", .mode = 1 });
+    try roundTrip(MobileState{ .sequence = 1, .session_id = 1, .launch_id = "test", .input_epoch = 1, .body = "test" });
+    try roundTrip(MobileResult{ .request_id = 1, .code = 1, .session_id = 1, .launch_id = "test" });
     try roundTrip(DrawFillRect{ .x = -2, .y = -2, .w = 1, .h = 1, .color = 1 });
     try roundTrip(DrawRoundedRect{ .x = -2, .y = -2, .w = 1, .h = 1, .radius = 1.5, .color = 1 });
     try roundTrip(DrawLine{ .x1 = 1.5, .y1 = 1.5, .x2 = 1.5, .y2 = 1.5, .width = 1.5, .color = 1 });

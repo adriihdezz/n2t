@@ -1,18 +1,30 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
     namespace = "org.n2t.android"
     compileSdk = 36
     ndkVersion = "28.2.13676358"
+    buildFeatures {
+        buildConfig = true
+        compose = true
+    }
 
     defaultConfig {
         applicationId = "org.n2t.android"
+        manifestPlaceholders["appLabel"] = "n2t"
         minSdk = 28
         targetSdk = 36
         versionCode = 1
         versionName = "0.1-alpha"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val header = rootProject.file("../protocol/n2t_proto.h").readText()
+        val protocol = listOf("MAJOR", "MINOR").joinToString(".") {
+            Regex("#define N2T_VERSION_$it ([0-9]+)").find(header)!!.groupValues[1]
+        }
+        buildConfigField("String", "NATIVE_PROTOCOL", "\"$protocol\"")
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -28,15 +40,32 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            if (providers.gradleProperty("n2tQa").orNull == "true") {
+                applicationIdSuffix = ".qa"
+                manifestPlaceholders["appLabel"] = "n2t QA"
+            }
         }
     }
 }
 
 dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2025.10.00")
+    implementation(composeBom)
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.animation:animation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.core:core:1.17.0")
     implementation("com.github.mwiede:jsch:2.28.10")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

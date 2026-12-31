@@ -129,7 +129,7 @@ struct Host {
         app_env(p.vars, cfg, program);
         if (!w) {
             auto g = grid(cfg);
-            if (program.empty() && applied_grid.isNull())
+            if ((program.empty() || program == "term") && applied_grid.isNull())
                 applied_grid = g;
             if (g.isNull())
                 return;
@@ -180,13 +180,13 @@ struct Host {
         Fd listener, io, checkpoint, router, event_listener, events;
         std::unique_ptr<PendingViewer> remote;
         bool desktop_mode = false, readonly = false, restoring = false, switching = false;
-        bool local_sdl = false, can_pair = false, touch_workspace = false;
+        bool local_sdl = false, can_pair = false, touch_workspace = false, headless = false;
         uint64_t output_view_id = 0, manager = 0, ui = 0, commands_ui = 0;
         uint32_t session_id = 0, bootstrap = 0;
         unsigned new_windows = 0;
-        bool popping_out = false;
-        string popout;
-        double popout_deadline = 0;
+        uint64_t workspace_serial = 0, popout_after = 0;
+        string popout, popout_target;
+        double window_deadline = 0;
         uint32_t window_seq = 1;
         char ack[5]{};
         size_t sent = 0, received = 0;
@@ -216,13 +216,23 @@ struct Host {
         string last_title, pending_title;
         size_t title_sent = 0;
 
+        string target(n2t_server *server) const
+        {
+            auto p = n2t_server_desktop_target(server, output_view_id);
+            if (!p)
+                return {};
+            char uuid[33];
+            sodium_bin2hex(uuid, sizeof uuid, p->launch_id.data, p->launch_id.len);
+            return to_string(p->session_id) + " " + uuid;
+        }
+
         bool prepare_popout(const string &target)
         {
             std::istringstream input(target);
             string uuid, mode, extra;
             int64_t id;
             if (!(input >> id >> uuid >> mode) || id <= 0 || id > UINT32_MAX || input >> extra ||
-                uuid.size() != 32 || uuid.find_first_not_of("0123456789abcdef") != string::npos ||
+                !hex_id(uuid, 32) || to_string(id) + " " + uuid != popout_target ||
                 (mode != "ro" && (mode != "rw" || readonly)))
                 return false;
             auto seq = htole32(window_seq);
@@ -230,7 +240,7 @@ struct Host {
             popout = mode == "ro" ? "R" : "P";
             popout.append(reinterpret_cast<char *>(&seq), sizeof seq);
             popout.append(reinterpret_cast<char *>(&session), sizeof session).append(uuid);
-            popout_deadline = now() + 35; // Allow the coordinator its 30-second startup timeout.
+            window_deadline = now() + 35; // Allow the coordinator its 30-second startup timeout.
             return true;
         }
 
@@ -239,7 +249,7 @@ struct Host {
             if (io >= 0)
                 send_data(io, attached ? "popout.ok\n" : "popout.failed\n");
             popout.clear();
-            popping_out = false;
+            popout_target.clear();
             ++window_seq;
             sent = received = 0;
         }
@@ -249,7 +259,7 @@ struct Host {
             events = Fd();
             sent = received = 0;
             // Only ordinary new-window requests can be replayed across reconnects.
-            if (!popout.empty())
+            if (!popout_target.empty())
                 finish_popout(false);
         }
 
@@ -262,14 +272,10 @@ struct Host {
             return true;
         }
 
-        void acknowledge()
+        void complete_window(bool attached)
         {
-            received = 0;
-            auto seq = htole32(window_seq);
-            if ((ack[0] != 'A' && ack[0] != 'F') || memcmp(ack + 1, &seq, sizeof seq))
-                drop_events();
-            else if (!popout.empty())
-                finish_popout(ack[0] == 'A');
+            if (!popout.empty())
+                finish_popout(attached);
             else {
                 --new_windows;
                 ++window_seq;
@@ -277,9 +283,64 @@ struct Host {
             }
         }
 
-        void step_events(const J &names)
+        void acknowledge()
         {
-            if (!popout.empty() && (events < 0 || now() >= popout_deadline))
+            received = 0;
+            auto seq = htole32(window_seq);
+            if ((ack[0] != 'A' && ack[0] != 'F') || memcmp(ack + 1, &seq, sizeof seq))
+                drop_events();
+            else
+                complete_window(ack[0] == 'A');
+        }
+
+        void acknowledge(n2t_desktop_window_ack reply, n2t_server *server, std::map<string, Window> &windows)
+        {
+            if (!touch_workspace || !sent || reply.sequence != window_seq)
+                return;
+            bool attached = reply.attached && now() < window_deadline;
+            if (attached && !popout.empty()) {
+                // Only a new workspace with the requested live lease can retire the source.
+                attached = false;
+                for (auto &[key, dest] : windows)
+                    if (dest.workspace_serial > popout_after && dest.readonly == (popout[0] == 'R') &&
+                        to_string(dest.session_id) + " " + dest.launch_id == popout_target &&
+                        dest.target(server) == popout_target) {
+                        dest.workspace_serial = 0;
+                        attached = true;
+                        break;
+                    }
+            }
+            complete_window(attached);
+        }
+
+        void step_events(n2t_server *server, const J &names)
+        {
+            if (!popout_target.empty() && popout.empty() && now() >= window_deadline)
+                finish_popout(false);
+            if (touch_workspace) {
+                if (sent) {
+                    if (now() >= window_deadline)
+                        complete_window(false);
+                    return;
+                }
+                if (popout.empty() && (!new_windows || !popout_target.empty()))
+                    return;
+                n2t_desktop_window event{window_seq, 0, {}, 0};
+                if (!popout.empty()) {
+                    uint32_t session;
+                    memcpy(&session, popout.data() + 5, sizeof session);
+                    event.session_id = le32toh(session);
+                    event.launch_id = {popout.data() + 9, 32};
+                    event.read_only = popout[0] == 'R';
+                } else
+                    window_deadline = now() + 35;
+                if (n2t_server_desktop_window(server, output_view_id, &event))
+                    sent = 1;
+                else
+                    complete_window(false);
+                return;
+            }
+            if (!popout.empty() && (events < 0 || now() >= window_deadline))
                 drop_events();
             if (event_listener >= 0 && readable(event_listener)) {
                 drop_events();
@@ -342,7 +403,7 @@ struct Host {
                     drop_events();
                 return;
             }
-            if ((!popout.empty() || (new_windows && !popping_out)) && sent < event_size) {
+            if ((!popout.empty() || (new_windows && popout_target.empty())) && sent < event_size) {
                 char window[5] = {'W'};
                 auto seq = htole32(window_seq);
                 memcpy(window + 1, &seq, sizeof seq);
@@ -398,7 +459,12 @@ struct Host {
             return N2T_MGMT_CODE_INTERNAL;
         auto stamp = catalog_stamp();
         auto id = unpack(priority);
-        if (refresh || now() >= h.expires || stamp != h.stamp ||
+        // A workspace can reuse its selected terminal. Spawn still rechecks the executable.
+        bool cached = h.expires && *generation && *generation == h.generation &&
+                      std::any_of(h.rows.begin(), h.rows.end(), [&](const J &row) {
+                          return row["id"] == id && !row.isMember("reason");
+                      });
+        if (refresh || (!cached && now() >= h.expires) || stamp != h.stamp ||
             (!id.empty() && std::any_of(h.rows.begin(), h.rows.end(), [&](const J &row) {
                 return row["id"] == id && row["reason"] == "deferred";
             }))) {
@@ -419,6 +485,98 @@ struct Host {
         return h.rows[index]["reuse"] == true;
     }
 
+    std::map<string, string> workspace_paths;
+    string workspace_body, workspace_cwd;
+
+    void load_workspace_paths()
+    {
+        decltype(workspace_paths) paths;
+        const auto &roots = std::as_const(cfg)["folder_roots"];
+        for (Json::ArrayIndex i = 0; roots.isArray() && i < roots.size() && i < 256; ++i) {
+            if (!roots[i].isString())
+                continue;
+            auto path = roots[i].asString();
+            if (path == "~" || path.rfind("~/", 0) == 0)
+                path.replace(0, 1, env("HOME"));
+            if (!fs::path(path).is_absolute() || !printable(path))
+                continue;
+            std::error_code ec;
+            auto dir = fs::canonical(path, ec);
+            if (!ec && fs::is_directory(dir, ec) && printable(dir.string()))
+                paths.emplace(digest(dir.string()), dir.string());
+        }
+        if (paths != workspace_paths) {
+            workspace_paths.swap(paths);
+            n2t_server_workspace_changed(server);
+        }
+    }
+
+    static n2t_string workspace_json(void *ctx, const n2t_workspace_row *rows, size_t count,
+                                     size_t limit)
+    try {
+        auto &h = *static_cast<Host *>(ctx);
+        auto &body = h.workspace_body;
+        body = "{\"sessions\":[";
+        for (size_t i = 0; i < count; ++i) {
+            auto &r = rows[i].session;
+            char launch[33];
+            sodium_bin2hex(launch, sizeof launch, r.launch_id.data, r.launch_id.len);
+            if (i)
+                body += ',';
+            body += dump(obj({{"id", r.session_id}, {"launch", launch}, {"name", unpack(r.name)},
+                              {"program", unpack(r.plugin_id)}, {"persistent", bool(r.persistent)},
+                              {"viewers", r.viewers}, {"writers", r.writers},
+                              {"activity", unsigned(rows[i].activity)}}));
+            if (body.size() > limit)
+                return {};
+        }
+        body += "],\"folders\":[";
+        for (auto &[id, path] : h.workspace_paths) {
+            auto label = fs::path(path).filename().string();
+            auto item = dump(obj({{"id", id}, {"label", label.empty() ? "/" : label}}));
+            if (body.size() + item.size() + 3 > limit)
+                break;
+            if (body.back() != '[')
+                body += ',';
+            body += item;
+        }
+        body += "]}";
+        return wire_text(body);
+    } catch (...) {
+        return {};
+    }
+
+    static int workspace_term(void *ctx, n2t_string folder, n2t_session_launch *q)
+    try {
+        auto &h = *static_cast<Host *>(ctx);
+        if (folder.len) {
+            auto it = h.workspace_paths.find(unpack(folder));
+            if (it == h.workspace_paths.end())
+                return N2T_MGMT_CODE_DENIED;
+            h.workspace_cwd = it->second;
+            if (fs::canonical(h.workspace_cwd) != h.workspace_cwd)
+                return N2T_MGMT_CODE_DENIED;
+        } else
+            h.workspace_cwd = fs::canonical(env("HOME")).string();
+        q->cwd = wire_text(h.workspace_cwd);
+        q->generation = h.generation;
+        const n2t_catalog_item *items;
+        uint32_t count;
+        int rc = catalog(ctx, false, q->plugin_id, &q->generation, &items, &count);
+        if (rc)
+            return rc;
+        auto selected = application(h.rows, "term");
+        if (!h.applied_grid.isNull()) {
+            q->cols = h.applied_grid[0].asUInt();
+            q->rows = h.applied_grid[1].asUInt();
+        }
+        q->persistent = h.cfg.get("persistent.term", selected["descriptor"]["default_persistent"]).asBool();
+        q->grace_seconds = h.cfg.get("timeout", 30).asUInt();
+        return 0;
+    } catch (...) {
+        return N2T_MGMT_CODE_INVALID_ARGUMENT;
+    }
+
     static int spawn(void *ctx, const n2t_session_launch *m, uint32_t id, int producer,
                      pid_t *child, int *stderr_fd)
     try {
@@ -426,9 +584,12 @@ struct Host {
         auto program = unpack(m->plugin_id);
         Fd executable;
         auto row = application(h.rows, program);
+        // A failed check (including a changed probe-only plugin) needs fresh discovery.
+        auto expires = std::exchange(h.expires, 0);
         auto selected = checked_plugin(row.get("backend", program).asString(), "app", executable, h.cfg);
         if (m->generation != h.generation || row["revision"] != selected["revision"])
             return N2T_MGMT_CODE_CATALOG_CHANGED;
+        h.expires = expires;
         Args tokens;
         for (auto bytes = m->argv; bytes.len;) {
             n2t_text_item arg{};
@@ -597,11 +758,19 @@ struct Host {
     {
         auto &host = *static_cast<Host *>(ctx);
         for (auto &[key, w] : host.windows) {
-            if (w.output_view_id != id || !w.commands)
+            if (w.output_view_id != id)
                 continue;
-            if (!w.next_picker.empty() || w.new_tab)
-                return op != N2T_OP_FOCUS_EVENT;
             try {
+                if (op == N2T_OP_DESKTOP_WINDOW_ACK) {
+                    n2t_desktop_window_ack ack{};
+                    n2t_decode_desktop_window_ack(&ack, data, len);
+                    w.acknowledge(ack, host.server, host.windows);
+                    return true;
+                }
+                if (!w.commands)
+                    return false;
+                if (!w.next_picker.empty() || w.new_tab)
+                    return op != N2T_OP_FOCUS_EVENT;
                 // Routed pickers share Overview's commands while the picker owns selection.
                 bool overview = !w.picker_mode.empty();
                 auto context = overview ? "context - overview 0"
@@ -613,10 +782,15 @@ struct Host {
                     w.pass_text = false;
                 }
                 bool pass = w.pass_text && op == N2T_OP_TEXT_INPUT;
-                w.pass_text = false;
+                if (op != N2T_OP_DESKTOP_ACTION)
+                    w.pass_text = false;
                 string line;
                 n2t_key_event k{};
-                if (op == N2T_OP_KEY_EVENT) {
+                if (op == N2T_OP_DESKTOP_ACTION) {
+                    n2t_desktop_action action{};
+                    n2t_decode_desktop_action(&action, data, len);
+                    line = "action " + unpack(action.id);
+                } else if (op == N2T_OP_KEY_EVENT) {
                     n2t_decode_key_event(&k, data, len);
                     // The server ignores a second press until it sees the matching release.
                     if (k.action == N2T_KEY_ACTION_RELEASE)
@@ -676,11 +850,6 @@ struct Host {
                         has({"desktop.detach", "desktop.tab.detach", "desktop.tab.popout",
                              "desktop.overview", "desktop.tree"}, cmd))
                         saved_groups(w.checkpoint, &w.restored);
-                    if (cmd == "desktop.tab.popout") {
-                        if (w.popping_out || w.new_windows || w.events < 0)
-                            return true;
-                        w.popping_out = true;
-                    }
                     if (cmd == "desktop.overview")
                         w.next_picker = "overview";
                     else if (cmd == "desktop.tree")
@@ -688,10 +857,25 @@ struct Host {
                     else if (cmd == "desktop.picker.running" || cmd == "desktop.running")
                         w.next_picker = "running";
                     else if (cmd.rfind("desktop.", 0) == 0 || (!overview && cmd.rfind("modal.", 0) == 0)) {
-                        send_data(w.io, cmd + "\n");
                         // Tabs handles confirmation privately, so the router never sees dismissal.
                         if (cmd == "desktop.stop")
                             w.command_context.clear();
+                        string request = cmd;
+                        if (has({"desktop.stop", "desktop.rename", "desktop.persist", "desktop.detach",
+                                 "desktop.tab.detach", "desktop.tab.popout"}, cmd)) {
+                            auto target = w.target(host.server);
+                            if (target.empty())
+                                return true;
+                            if (cmd == "desktop.tab.popout") {
+                                if (!w.popout_target.empty() || w.new_windows ||
+                                    (!w.touch_workspace && w.events < 0))
+                                    return true;
+                                w.popout_target = target;
+                                w.window_deadline = now() + 35;
+                            }
+                            request = "guard " + cmd + " " + target;
+                        }
+                        send_data(w.io, request + "\n");
                     } else {
                         // Only the picker owns the confirmation and sees its dismissal.
                         if (overview && (cmd == "overview.stop" ||
@@ -741,7 +925,7 @@ struct Host {
         w.remote.reset();
         w.io = Fd();
         w.status.clear();
-        if (w.popping_out) {
+        if (!w.popout_target.empty()) {
             w.finish_popout(false);
             w.events = Fd();
         }
@@ -768,6 +952,10 @@ struct Host {
         stop_plugin(s, w, normal);
         w.next_picker.clear();
         w.new_tab = false;
+        if (w.touch_workspace) {
+            w.new_windows = 0;
+            w.sent = 0;
+        }
         n2t_server_revoke(s, w.output_view_id);
         w.output_view_id = 0;
     }
@@ -874,6 +1062,7 @@ struct Host {
             else
                 p.unset.push_back("N2T_TABS_PIN");
             p.vars["N2T_TABS_EXIT_ON_EMPTY"] = "1";
+            p.vars["N2T_TABS_WAIT_FOR_APP"] = to_string(w.touch_workspace && w.bootstrap);
             if (w.restoring)
                 p.vars["N2T_TABS_RESTORING"] = "1";
             else
@@ -990,6 +1179,8 @@ struct Host {
         config_error.clear();
         applied_grid.swap(next_grid);
         cfg.swap(next);
+        if (std::any_of(windows.begin(), windows.end(), [](const auto &w) { return w.second.headless; }))
+            load_workspace_paths();
         last = st;
         exists = found;
         loaded = true;
@@ -1175,8 +1366,7 @@ struct Host {
                         return false;
                     w.launch_id.assign(32, '0');
                 }
-                if (input >> extra || w.launch_id.size() != 32 ||
-                    w.launch_id.find_first_not_of("0123456789abcdefABCDEF") != string::npos)
+                if (input >> extra || !hex_id(w.launch_id, 32))
                     return false;
                 stop_plugin(s, w, false);
                 w.picker_mode.clear();
@@ -1184,11 +1374,13 @@ struct Host {
                 n2t_server_desktop_handoff(s, w.output_view_id, w.session_id, w.manager);
                 break;
             }
-            if (w.popping_out && w.popout.empty() && line.rfind("popout", 0) == 0) {
-                if (line == "popout.denied")
-                    w.popping_out = false;
-                else if (line.rfind("popout ", 0) || !w.prepare_popout(line.substr(7)))
-                    return false;
+            if (line.rfind("popout", 0) == 0) {
+                if (w.popout_target.empty() || !w.popout.empty())
+                    continue;
+                if (line.rfind("popout ", 0) || !w.prepare_popout(line.substr(7)))
+                    w.finish_popout(false);
+                else
+                    w.popout_after = serial;
                 continue;
             }
             if (line == "ready" && w.new_tab) {
@@ -1224,11 +1416,16 @@ struct Host {
         w.restoring = w.picker_mode.empty() && w.checkpoint >= 0 && !w.bootstrap;
         n2t_grant g{};
         g.role = w.readonly ? N2T_CLIENT_ROLE_SPECTATOR : N2T_CLIENT_ROLE_VIEWER;
-        g.raw = true;
+        g.raw = !w.headless;
         g.writer = !w.readonly;
         g.view_id = ++serial;
         g.caps = N2T_CAP_DESKTOP_OUTPUT | N2T_CAP_DRAW_LIST | N2T_CAP_RASTER_TILE |
                  N2T_CAP_COMPOSE | N2T_CAP_ZSTD | N2T_CAP_LZ4 | N2T_CAP_SHM | N2T_CAP_SHM_REPLAY;
+        if (w.headless) {
+            g.rename = g.persist = g.stop = g.pin_on_launch = g.detach = true;
+            g.caps |= N2T_CAP_MOBILE_WORKSPACE;
+        } else if (w.touch_workspace)
+            g.caps |= N2T_CAP_DESKTOP_ACTIONS;
         if (!w.readonly && (!getenv("N2T_GPU_LINK") || env("N2T_GPU_LINK") == "1"))
             g.caps |= N2T_CAP_GPU_LINK;
         if (n2t_server_admit(s, t, &g))
@@ -1377,17 +1574,30 @@ struct Host {
                             w.session_id = q["session_id"].asUInt();
                             w.launch_id = q["launch_id"].asString();
                             w.picker_mode = q["picker_mode"].asString();
-                            if (w.session_id) {
-                                if (!w.bootstrap || !w.picker_mode.empty() || w.launch_id.size() != 32 ||
-                                    w.launch_id.find_first_not_of("0123456789abcdef") != string::npos)
+                            w.headless = q["headless"] == true;
+                            if (w.headless) {
+                                if (!w.touch_workspace || w.readonly || w.local_sdl || !w.context.empty() ||
+                                    w.bootstrap || w.session_id || w.picker_mode != "headless")
+                                    throw runtime_error("invalid headless window");
+                                w.picker_mode.clear();
+                                load_workspace_paths();
+                            } else if (w.session_id) {
+                                if (!w.bootstrap || !w.picker_mode.empty() || !hex_id(w.launch_id, 32))
                                     throw runtime_error("invalid desktop session");
                             } else if (!has({"all", "running", "folders", "overview", "tree"}, w.picker_mode))
                                 throw runtime_error("invalid desktop picker");
-                            // A second _view bridge carries coordinator events independently of SDL.
-                            auto event_root = dir + "/" + digest(key).substr(0, 16);
-                            check(mkdir(event_root.c_str(), 0700));
-                            events = event_root;
-                            w.event_listener = listen_on(events + "/n2t.sock", SOCK_STREAM);
+                            if (w.touch_workspace) {
+                                if (w.bootstrap) {
+                                    w.workspace_serial = ++serial;
+                                    w.single_tab();
+                                }
+                            } else {
+                                // A second _view bridge carries coordinator events independently of SDL.
+                                auto event_root = dir + "/" + digest(key).substr(0, 16);
+                                check(mkdir(event_root.c_str(), 0700));
+                                events = event_root;
+                                w.event_listener = listen_on(events + "/n2t.sock", SOCK_STREAM);
+                            }
                         }
                         w.listener = listen_on(path, SOCK_STREAM);
                         windows.emplace(key, std::move(w));
@@ -1444,7 +1654,8 @@ int destination(int fd)
                                                                       n2t_server_destroy);
     n2t_server_config_free(&cfg);
     auto s = server.get();
-    n2t_supervisor supervisor{&h, Host::catalog, Host::spawn, h.dir.c_str(), Host::input, Host::reuse};
+    n2t_supervisor supervisor{&h, Host::catalog, Host::spawn, h.dir.c_str(), Host::input, Host::reuse,
+                              Host::workspace_json, Host::workspace_term};
     if (!s)
         throw runtime_error("cannot start destination server");
     h.server = s;
@@ -1513,10 +1724,10 @@ int destination(int fd)
         for (auto it = h.windows.begin(); it != h.windows.end();) {
             auto &[key, w] = *it++;
             try {
-                w.step_events(h.names);
+                w.step_events(s, h.names);
                 if (readable(w.listener))
                     h.accept_window(s, w, key);
-                if (!w.desktop_mode || h.desktop_step(s, w))
+                if (!w.desktop_mode || w.headless || h.desktop_step(s, w))
                     continue;
             } catch (const exception &e) {
                 warn(e.what());

@@ -3,6 +3,7 @@
         <item name="android:windowBackground">@color/n2t_bg</item>
         <item name="android:colorBackground">@color/n2t_bg</item>
         <item name="android:colorAccent">@color/n2t_rose</item>
+        <item name="android:colorError">@color/n2t_destructive</item>
         <item name="android:textColorPrimary">@color/n2t_strong</item>
         <item name="android:textColorSecondary">@color/n2t_muted</item>
         <item name="android:alertDialogTheme">@style/N2tAlertDialogTheme</item>
@@ -17,7 +18,8 @@
     </style>
 
     <style name="N2tAlertDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
-        <item name="android:colorBackgroundFloating">@color/n2t_surface</item>
+        <item name="android:colorBackgroundFloating">@color/n2t_raised</item>
+        <item name="android:colorError">@color/n2t_destructive</item>
         <item name="android:colorAccent">@color/n2t_rose</item>
         <item name="android:textColorPrimary">@color/n2t_strong</item>
         <item name="android:textColorSecondary">@color/n2t_text</item>

@@ -75,7 +75,8 @@ typedef enum {
     N2T_CMD_PRESENTED,
     N2T_CMD_RESIZE,
     N2T_CMD_RENAME,
-    N2T_CMD_POINTER_UP
+    N2T_CMD_POINTER_UP,
+    N2T_CMD_ACTION
 } n2t_command_event_type;
 typedef enum { N2T_STOP_NONE, N2T_STOP_CANCEL, N2T_STOP_CONFIRM } n2t_stop_choice;
 n2t_stop_choice n2t_commands_stop_choice(const n2t_commands *commands);
@@ -85,6 +86,7 @@ typedef struct {
     n2t_chord chord;
     unsigned usage; /* actual USB usage, zero if absent */
     n2t_stop_choice hit; /* Current button for left POINTER / POINTER_UP only. */
+    const char *id; /* Stable desktop command ID for ACTION only. */
 } n2t_command_event;
 typedef enum {
     N2T_CMD_CONSUME,

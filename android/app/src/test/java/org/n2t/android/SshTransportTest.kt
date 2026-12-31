@@ -101,6 +101,6 @@ class SshTransportTest {
 
     @Test fun onlyFixedExecCommandsAreUsed() {
         assertEquals("n2t bridge", SshTransport.command(false))
-        assertEquals("n2t desktop-stdio", SshTransport.command(true))
+        assertEquals("n2t desktop-stdio --headless", SshTransport.command(true))
     }
 }

@@ -1,0 +1,208 @@
+package org.n2t.android
+
+import android.content.Context
+import android.graphics.Color
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class WorkspaceUiTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val actions = mutableListOf<ViewerAction>()
+    private lateinit var surface: SurfaceView
+
+    private fun coloredSurface(context: Context) = SurfaceView(context).also {
+        surface = it
+        it.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) = Unit
+            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                val canvas = holder.lockCanvas() ?: return
+                canvas.drawColor(Color.MAGENTA)
+                holder.unlockCanvasAndPost(canvas)
+            }
+        })
+    }
+
+    private fun showViewer(overlay: @Composable () -> Unit = {}) {
+        val state = ViewerChromeState(DesktopStamp(1, 1), imeVisible = false)
+        compose.setContent {
+            DarkMirrorTheme {
+                ViewerChrome(state, { actions.add(it) }) {
+                    AndroidView(factory = ::coloredSurface, modifier = Modifier.fillMaxSize())
+                }
+                overlay()
+            }
+        }
+        compose.waitUntil(5_000) {
+            compose.runOnUiThread { surface.hasWindowFocus() && surface.holder.surface.isValid }
+        }
+    }
+
+    @Test fun overviewCoversTheViewerEvenDuringWindowBlending() {
+        val open = mutableStateOf(false)
+        var initialAnimations = -1
+        showViewer {
+            if (open.value) FullScreenDialog({ open.value = false }) {
+                val window = (LocalView.current.parent as DialogWindowProvider).window
+                DisposableEffect(window) {
+                    initialAnimations = window.attributes.windowAnimations
+                    onDispose {}
+                }
+                WorkspaceScreen(WorkspacePage.Overview, listOf(editor), {
+                    if (it == WorkspaceAction.Dismiss) open.value = false
+                })
+            }
+        }
+        val pill = compose.onNodeWithText("Controls").fetchSemanticsNode().boundsInRoot.center
+        compose.runOnIdle { open.value = true }
+        compose.onNodeWithText("Overview").assertIsDisplayed()
+        assertEquals(0, initialAnimations)
+        // Capture the Activity alone, as if the dialog were completely transparent.
+        val viewer = compose.onNode(isRoot() and hasAnyDescendant(hasText("Controls")))
+        val pixels = viewer.captureToImage().toPixelMap()
+        val backing = surface.context.getColor(R.color.n2t_surface)
+        assertEquals(backing, pixels[pixels.width / 2, 0].toArgb())
+        assertEquals(backing, pixels[pill.x.toInt(), pill.y.toInt()].toArgb())
+        // Avoid the system gesture indicator at the bottom center.
+        assertEquals(backing, pixels[pixels.width / 8, pixels.height - 1].toArgb())
+        compose.onNodeWithContentDescription("Dismiss").performClick()
+        compose.waitUntil(5_000) { compose.runOnUiThread { surface.hasWindowFocus() } }
+    }
+
+    @Test fun controlsCoverTheLiveSurfaceAndReceiveTaps() {
+        showViewer()
+        // Only a display screenshot includes both the Compose window and the separate surface.
+        val point = compose.runOnIdle {
+            IntArray(2).also {
+                surface.getLocationOnScreen(it)
+                it[0] += surface.width / 2
+                it[1] += surface.height * 4 / 5
+            }
+        }
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun expectSurface(visible: Boolean) {
+            compose.waitUntil(5_000) {
+                val screen = automation.takeScreenshot() ?: return@waitUntil false
+                val pixel = screen.getPixel(point[0], point[1])
+                screen.recycle()
+                val magenta = minOf(Color.red(pixel), Color.blue(pixel)) - Color.green(pixel)
+                if (visible) magenta > 200 else magenta < 50
+            }
+        }
+        expectSurface(true)
+        compose.onNodeWithText("Controls").assertIsDisplayed().performTouchInput { click() }
+        val keyboard = compose.onNodeWithText("Keyboard").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(surface.holder.surface.isValid) }
+        expectSurface(false)
+        keyboard.performTouchInput { click() }
+        expectSurface(true)
+        compose.runOnIdle { assertEquals(listOf(ViewerCommand.Keyboard), actions) }
+    }
+
+    @Test fun controlsGesturesDispatchOnceAndLongPressOpensQuickCreate() {
+        showViewer()
+        val controls = compose.onNodeWithText("Controls")
+        controls.performTouchInput { swipeLeft() }
+        controls.performTouchInput { swipeRight() }
+        controls.performTouchInput { swipeUp() }
+        controls.performTouchInput { swipeDown() }
+        controls.performTouchInput { longClick() }
+        compose.onNodeWithText("Quick create").assertIsDisplayed()
+        compose.onNodeWithText("New Tab").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(ViewerCommand.Next, ViewerCommand.Previous, ViewerCommand.Overview,
+                ViewerCommand.Tree, ViewerCommand.NewTerminal), actions)
+        }
+    }
+
+    private val editor = WorkspaceRow("1:10", "Editor", group = "Work")
+    private val shell = WorkspaceRow("2:20", "Shell", group = "Work")
+
+    private fun showWorkspace(page: WorkspacePage) {
+        compose.setContent {
+            DarkMirrorTheme {
+                WorkspaceScreen(page, listOf(editor, shell), { actions.add(it) })
+            }
+        }
+    }
+
+    @Test fun overviewCardOpensTheSelectedSession() {
+        showWorkspace(WorkspacePage.Overview)
+        compose.onNodeWithText("Overview").assertIsDisplayed()
+        compose.onNodeWithText(editor.title).assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf(WorkspaceAction.Session(editor, RowAction.Open)), actions) }
+    }
+
+    @Test fun onlyOpeningTheRevealAndLongPressingGiveOnePulseEach() {
+        val row = mutableStateOf(editor.copy(actions = setOf(RowAction.Detach)))
+        val pulses = mutableListOf<HapticFeedbackType>()
+        val feedback = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                pulses.add(hapticFeedbackType)
+            }
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalHapticFeedback provides feedback) {
+                DarkMirrorTheme {
+                    WorkspaceScreen(WorkspacePage.Tabs, listOf(row.value), { actions.add(it) })
+                }
+            }
+        }
+        val card = compose.onNodeWithText(editor.title)
+        card.performTouchInput {
+            down(center)
+            moveBy(Offset(-width / 2f, 0f))
+            cancel()
+        }
+        compose.onNodeWithText("Detach").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(pulses.isEmpty()) }
+        card.performTouchInput { swipeLeft() }
+        compose.runOnIdle {
+            assertEquals(listOf(HapticFeedbackType.KeyboardTap), pulses)
+            row.value = row.value.copy(detail = "Updated")
+        }
+        compose.onNodeWithText("Detach").assertIsDisplayed()
+        card.performTouchInput { swipeRight() }
+        compose.onNodeWithText("Detach").assertDoesNotExist()
+        card.performTouchInput { longClick() }
+        compose.onNodeWithText("Move to local group").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf(HapticFeedbackType.KeyboardTap, HapticFeedbackType.LongPress), pulses)
+            assertTrue(actions.isEmpty())
+        }
+    }
+
+    @Test fun treeSearchFiltersSessionsAndClearingRestoresThem() {
+        showWorkspace(WorkspacePage.Tree)
+        compose.onNodeWithText("Session tree").assertIsDisplayed()
+        compose.onNodeWithText(editor.title).assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextInput("shel")
+        compose.onNodeWithText(shell.title).assertIsDisplayed()
+        compose.onNodeWithText(editor.title).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        compose.onNodeWithText(editor.title).assertIsDisplayed()
+    }
+}

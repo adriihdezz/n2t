@@ -960,7 +960,8 @@ static void routing(void)
         "XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --route <<'EOF'\n"
         "key Space 1 1 0\nkey Space 1 0 0\nkey ? 0 1 0\nkey ? 0 0 0\n"
         "key a 0 1 0\ntext a\nkey a 0 0 0\n"
-        "key 44 1 1 0\nkey 44 0 0 0\nkey 6 0 1 0\nkey 6 0 0 0\ntext 63\n"
+        "key 44 1 1 0\nkey 44 0 0 0\naction desktop.unknown\nkey 6 0 1 0\nkey 6 0 0 0\n"
+        "action desktop.unknown\ntext 63\n"
         "key Space 1 1 0\nfocus 0\nfocus 1\nkey c 0 1 0\n"
         "context board app 0\nkey c 0 1 0\ntext c\n"
         "context term app 0\nkey c 0 1 0\n"
@@ -977,7 +978,7 @@ static void routing(void)
     output[n] = 0;
     assert(!strcmp(output,
                    "consume\nconsume\ninvoke desktop.help\nconsume\npass\npass\npass\n"
-                   "consume\nconsume\ninvoke desktop.tab.new\nconsume\nconsume\n"
+                   "consume\nconsume\nconsume\ninvoke desktop.tab.new\nconsume\nconsume\nconsume\n"
                    "consume\npass\npass\npass\n"
                    "consume\ninvoke board.clear\nconsume\n"
                    "consume\npass\n"
