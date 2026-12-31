@@ -13,6 +13,7 @@ extern "C" {
 #include <sodium.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 
 namespace cli
@@ -236,7 +237,8 @@ struct Prompt {
     static constexpr int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
     struct sigaction previous[std::size(signals)]{};
     size_t installed = 0;
-    bool hidden = false;
+    bool hidden = false, psk_prompt = false;
+    uint32_t image = 0;
 
     void watch_signals()
     {
@@ -260,29 +262,45 @@ struct Prompt {
         mode.c_lflag &= ~(ECHO | ECHONL);
         if (tabs) {
             mode.c_lflag &= ~ICANON;
-            mode.c_cc[VMIN] = 1;
+            mode.c_cc[VMIN] = 0;
             mode.c_cc[VTIME] = 0;
         }
-        check(tcsetattr(STDIN_FILENO, TCSAFLUSH, &mode), "cannot hide terminal input");
+        check(tcsetattr(STDIN_FILENO, tabs ? TCSANOW : TCSAFLUSH, &mode), "cannot hide terminal input");
         hidden = true;
         if (tabs)
             return;
         if (tcgetattr(STDIN_FILENO, &mode) || (mode.c_lflag & (ECHO | ECHONL)))
             throw runtime_error("cannot hide PSK input");
+        psk_prompt = true;
         std::cerr << "TCP PSK: " << std::flush;
+    }
+
+    void restore(int action)
+    {
+        while (tcsetattr(STDIN_FILENO, action, &saved)) {
+            if (errno != EINTR) {
+                std::cerr << "\nn2t: cannot restore terminal settings";
+                return;
+            }
+        }
+        hidden = false;
+    }
+
+    void delete_image()
+    {
+        if (image) {
+            std::cout << "\033_Ga=d,d=I,i=" << image << ",q=2\033\\" << std::flush;
+            image = 0;
+        }
     }
 
     ~Prompt()
     {
-        if (hidden) {
-            while (tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved)) {
-                if (errno != EINTR) {
-                    std::cerr << "\nn2t: cannot restore terminal settings";
-                    break;
-                }
-            }
+        delete_image();
+        if (hidden)
+            restore(TCSAFLUSH);
+        if (psk_prompt)
             std::cerr << "\n";
-        }
         while (installed) {
             --installed;
             sigaction(signals[installed], &previous[installed], nullptr);
@@ -705,7 +723,7 @@ void make_qr(PairCard &card, const PairUri &uri)
         uint8_t tmp[qrcodegen_BUFFER_LEN_MAX], code[qrcodegen_BUFFER_LEN_MAX];
         ~Buffers() { sodium_memzero(this, sizeof *this); }
     } buf;
-    if (!qrcodegen_encodeText(uri.text.c_str(), buf.tmp, buf.code, qrcodegen_Ecc_MEDIUM,
+    if (!qrcodegen_encodeText(uri.text.c_str(), buf.tmp, buf.code, qrcodegen_Ecc_LOW,
                               qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
                               qrcodegen_Mask_AUTO, true))
         throw runtime_error("cannot encode pairing QR");
@@ -716,21 +734,112 @@ void make_qr(PairCard &card, const PairUri &uri)
             card.qr[y * card.qr_size + x] = qrcodegen_getModule(buf.code, x, y);
 }
 
-void print_qr(const PairCard &card)
+constexpr int border = 4;
+
+bool dark(const PairCard &card, int x, int y)
 {
-    auto dark = [&](int x, int y) {
-        return x >= 0 && y >= 0 && x < card.qr_size && y < card.qr_size &&
-               card.qr[y * card.qr_size + x];
-    };
-    constexpr int border = 4;
+    return x >= 0 && y >= 0 && x < card.qr_size && y < card.qr_size &&
+           card.qr[y * card.qr_size + x];
+}
+
+const char *qr_color()
+{
+    auto term = env("TERM");
+    if (!isatty(STDOUT_FILENO) || !env("NO_COLOR").empty() || term == "dumb")
+        return "";
+    if (has({"truecolor", "24bit"}, env("COLORTERM")))
+        return "\033[38;2;0;0;0;48;2;255;255;255m";
+    if (term.find("256color") != string::npos)
+        return "\033[38;5;16;48;5;231m";
+    return "\033[30;47m";
+}
+
+void print_text_qr(const PairCard &card, const char *color)
+{
     for (int y = -border; y < card.qr_size + border; y += 2) {
-        std::cout << "\033[30;47m";
+        std::cout << color;
         for (int x = -border; x < card.qr_size + border; ++x) {
-            bool top = dark(x, y), bottom = dark(x, y + 1);
+            bool top = dark(card, x, y), bottom = dark(card, x, y + 1);
             std::cout << (top ? (bottom ? "█" : "▀") : (bottom ? "▄" : " "));
         }
-        std::cout << "\033[0m\n";
+        std::cout << (*color ? "\033[0m\n" : "\n");
     }
+}
+
+struct KittySize {
+    int scale = 0, rows = 0;
+};
+
+KittySize kitty_size(const PairCard &card)
+{
+    // Leave room for the connection details, prompt and cursor.
+    constexpr int footer = 6;
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) || !ws.ws_col || ws.ws_row <= footer ||
+        ws.ws_xpixel < ws.ws_col || ws.ws_ypixel < ws.ws_row)
+        return {};
+    int height = ws.ws_ypixel / ws.ws_row;
+    int modules = card.qr_size + 2 * border;
+    int scale = std::min({8, ws.ws_xpixel / modules, (ws.ws_row - footer) * height / modules});
+    return {scale, (modules * scale + height - 1) / height};
+}
+
+uint32_t probe_kitty(bool &tab)
+{
+    uint32_t id = 1 + randombytes_uniform(UINT32_MAX);
+    std::cout << "\033_Ga=q,i=" << id << ",s=1,v=1,f=24,t=d;AAAA\033\\\033[c" << std::flush;
+    const double deadline = now() + 0.15;
+    string reply;
+    while (!interrupted && reply.size() < 1024) {
+        int ms = int((deadline - now()) * 1000);
+        if (ms <= 0 || !readable(STDIN_FILENO, ms))
+            break;
+        char c;
+        if (read(STDIN_FILENO, &c, 1) != 1)
+            break;
+        if (c == '\t') {
+            tab = !tab;
+            continue;
+        }
+        reply += c;
+        // Consume the DA1 response even if the graphics reply arrived earlier.
+        if (c == 'c') {
+            auto da = reply.rfind("\033[?");
+            if (da != string::npos && reply.find_first_not_of("0123456789;", da + 3) == reply.size() - 1)
+                break;
+        }
+    }
+    return reply.find("\033_Gi=" + to_string(id) + ";OK\033\\") != string::npos ? id : 0;
+}
+
+void print_kitty_qr(const PairCard &card, KittySize size, uint32_t id)
+{
+    int side = (card.qr_size + 2 * border) * size.scale;
+    // Scroll first so a placement at the bottom of the terminal isn't clipped.
+    std::cout << '\r' << string(size.rows, '\n') << "\033[" << size.rows << 'A';
+    constexpr int chunk_pixels = 1024;
+    unsigned char rgb[3 * chunk_pixels];
+    char encoded[sodium_base64_ENCODED_LEN(sizeof rgb, sodium_base64_VARIANT_ORIGINAL)];
+    static_assert(sizeof encoded == 4096 + 1);
+    for (int pos = 0; pos < side * side;) {
+        std::cout << "\033_G";
+        if (!pos)
+            std::cout << "a=T,f=24,t=d,q=2,C=1,i=" << id << ",s=" << side << ",v=" << side << ',';
+        int pixels = std::min(chunk_pixels, side * side - pos);
+        for (int i = 0; i < pixels; ++i, ++pos) {
+            int x = pos % side / size.scale, y = pos / side / size.scale;
+            memset(rgb + 3 * i, dark(card, x - border, y - border) ? 0 : 255, 3);
+        }
+        sodium_bin2base64(encoded, sizeof encoded, rgb, 3 * pixels, sodium_base64_VARIANT_ORIGINAL);
+        std::cout << "m=" << (pos < side * side) << ';' << encoded << "\033\\";
+    }
+    sodium_memzero(rgb, sizeof rgb);
+    sodium_memzero(encoded, sizeof encoded);
+    std::cout << "\033[" << size.rows << 'B';
+}
+
+void print_summary(const PairCard &card)
+{
     const bool tcp = card.transport == "tcp";
     const string host = card.host.find(':') == string::npos ? card.host : "[" + card.host + "]";
     std::cout << (tcp ? "TCP " : "SSH ") << host << ":" << card.port << "\n";
@@ -751,42 +860,67 @@ struct Cards {
     }
 };
 
-int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServer &enroll)
+int pair_terminal(const vector<PairCard> &cards, size_t selected, PairEnrollServer *enroll)
 {
     Prompt prompt;
-    bool toggle = cards.size() == 2;
-    if (toggle)
+    const char *color = qr_color();
+    bool toggle = cards.size() == 2, tab = false;
+    KittySize size;
+    if (*color && isatty(STDIN_FILENO))
+        size = kitty_size(cards[selected]);
+    if (toggle || size.scale)
         prompt.hide_if_terminal(true);
-    else
+    else if (enroll)
         prompt.watch_signals();
+    uint32_t image = size.scale && prompt.hidden && !interrupted ? probe_kitty(tab) : 0;
+    if (prompt.hidden && !toggle) {
+        prompt.restore(TCSANOW);
+        tab = false;
+    }
     bool redraw = true;
     while (!interrupted) {
         if (redraw) {
-            print_qr(cards[selected]);
+            const auto &card = cards[selected];
+            if (image && size.scale) {
+                if (enroll)
+                    prompt.image = image;
+                print_kitty_qr(card, size, image);
+            } else
+                print_text_qr(card, color);
+            print_summary(card);
+            if (!enroll)
+                return (std::cout << std::flush) ? 0 : 1;
             std::cout << "Keep this QR private. Waiting for one phone (120s). "
                       << (toggle ? "Tab: LAN/Tailscale. " : "") << "Ctrl+C to cancel.\n" << std::flush;
             if (!std::cout)
                 return 1;
             redraw = false;
         }
-        if (enroll.step(cards)) {
-            std::cout << "Paired! Key added to " << enroll.path.string() << "\n" << std::flush;
+        if (enroll->step(cards)) {
+            std::cout << "Paired! Key added to " << enroll->path.string() << "\n" << std::flush;
             return std::cout ? 0 : 1;
         }
-        pollfd fds[] = {{enroll.client < 0 ? enroll.listener.fd : enroll.client.fd,
-                         short(enroll.output.empty() ? POLLIN : POLLOUT), 0},
+        pollfd fds[] = {{enroll->client < 0 ? enroll->listener.fd : enroll->client.fd,
+                         short(enroll->output.empty() ? POLLIN : POLLOUT), 0},
                         {toggle ? STDIN_FILENO : -1, POLLIN, 0}};
-        if (poll(fds, 2, 100) < 0 && errno != EINTR)
+        if (!tab && poll(fds, 2, 100) < 0 && errno != EINTR)
             check(-1, "poll enrollment");
         if (fds[1].revents) {
             char key;
             if (read(STDIN_FILENO, &key, 1) != 1)
                 toggle = false;
-            else if (key == '\t') {
-                selected = 1 - selected;
+            else
+                tab = key == '\t';
+        }
+        if (tab) {
+            tab = false;
+            selected = 1 - selected;
+            prompt.delete_image();
+            if (*color)
                 std::cout << "\033[2J\033[H";
-                redraw = true;
-            }
+            if (image)
+                size = kitty_size(cards[selected]);
+            redraw = true;
         }
     }
     return 128 + interrupted;
@@ -842,9 +976,7 @@ int pair_command(const Args &args)
         sodium_memzero(psk.value, sizeof psk.value);
         if (flags.count("--gui"))
             return pair_gui(cards.items, selected, step);
-        if (live)
-            return pair_terminal(cards.items, selected, enrollment);
-        print_qr(card);
+        return pair_terminal(cards.items, selected, live ? &enrollment : nullptr);
     }
     return (std::cout << std::flush) ? 0 : 1;
 }

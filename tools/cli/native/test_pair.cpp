@@ -15,10 +15,6 @@
 #include <unistd.h>
 #include <vector>
 
-#ifdef __linux__
-extern char **environ;
-#endif
-
 namespace
 {
 namespace fs = std::filesystem;
@@ -35,6 +31,7 @@ using Args = std::vector<string>;
 constexpr char ssh_key[] =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxRzY5iGKGjjaR+0AIw8FgIFu0TujMDrF3rkRVIkIAl test\n";
 constexpr char fingerprint[] = "SHA256:s3Z2A+mldeflHo5TMMEUA7MlkMg96xvtqH9DGLHHZmE";
+constexpr char ssh_host[] = "fe80::1%eth0", ssh_user[] = "dev+ops@lab&=#%2B";
 
 // Alice's X25519 key from RFC 7748 section 6.1.
 constexpr char scalar[] = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
@@ -95,27 +92,30 @@ Result run(const fs::path &binary, const fs::path &root, const Args &args, const
     for (auto &arg : command)
         argv.push_back(arg.data());
     argv.push_back(nullptr);
+    Args environment{"TERM=xterm-256color", "COLORTERM=truecolor"};
+    for (string name : {"HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "PREFIX"})
+        environment.push_back(name + "=" + root.string());
+    std::vector<char *> envp;
+    for (auto &entry : environment)
+        envp.push_back(entry.data());
+    envp.push_back(nullptr);
 
     pid_t pid = fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
         alarm(10);
-        if (chdir(root.c_str()) || setenv("HOME", root.c_str(), 1) ||
-            setenv("XDG_CONFIG_HOME", root.c_str(), 1) ||
-            setenv("XDG_RUNTIME_DIR", root.c_str(), 1) ||
-            setenv("XDG_STATE_HOME", root.c_str(), 1) || setenv("PREFIX", root.c_str(), 1) ||
-            !freopen("stdin", "rb", stdin) || !freopen("stdout", "wb", stdout) ||
+        if (chdir(root.c_str()) || !freopen("stdin", "rb", stdin) || !freopen("stdout", "wb", stdout) ||
             !freopen("stderr", "wb", stderr))
             _exit(126);
 #ifdef __linux__
         if (executable >= 0) {
-            fexecve(executable, argv.data(), environ);
+            fexecve(executable, argv.data(), envp.data());
             _exit(127);
         }
 #else
         (void)executable;
 #endif
-        execv(binary.c_str(), argv.data());
+        execve(binary.c_str(), argv.data(), envp.data());
         _exit(127);
     }
     int status;
@@ -163,43 +163,40 @@ void startup(const fs::path &binary, const fs::path &root)
 #endif
 }
 
-void qr_matches(const Result &result, const string &uri, const string &summary)
+string qr_text(const string &uri, int size)
 {
-    REQUIRE(result.status == 0 && result.err.empty());
-    redacted(result.out, {"n2t://pair?", psk});
     uint8_t scratch[qrcodegen_BUFFER_LEN_MAX], code[qrcodegen_BUFFER_LEN_MAX];
-    REQUIRE(qrcodegen_encodeText(uri.c_str(), scratch, code, qrcodegen_Ecc_MEDIUM,
+    REQUIRE(qrcodegen_encodeText(uri.c_str(), scratch, code, qrcodegen_Ecc_LOW,
                                  qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
                                  qrcodegen_Mask_AUTO, true));
+    REQUIRE(qrcodegen_getSize(code) == size);
 
     // Check each terminal cell against the two modules it represents.
-    constexpr char start[] = "\033[30;47m", end[] = "\033[0m\n";
     constexpr const char *blocks[] = {" ", "▀", "▄", "█"};
     constexpr int quiet = 4;
-    const int size = qrcodegen_getSize(code);
-    size_t pos = 0;
+    string text;
     auto module = [&](int x, int y) {
         return x >= quiet && x < size + quiet && y >= quiet && y < size + quiet &&
                qrcodegen_getModule(code, x - quiet, y - quiet);
     };
     for (int y = 0; y < size + 2 * quiet; y += 2) {
-        REQUIRE(result.out.compare(pos, sizeof start - 1, start) == 0);
-        pos += sizeof start - 1;
-        for (int x = 0; x < size + 2 * quiet; ++x) {
-            string block = blocks[module(x, y) + 2 * module(x, y + 1)];
-            REQUIRE(result.out.compare(pos, block.size(), block) == 0);
-            pos += block.size();
-        }
-        REQUIRE(result.out.compare(pos, sizeof end - 1, end) == 0);
-        pos += sizeof end - 1;
+        for (int x = 0; x < size + 2 * quiet; ++x)
+            text += blocks[module(x, y) + 2 * module(x, y + 1)];
+        text += '\n';
     }
-    REQUIRE(result.out.substr(pos) == summary);
+    return text;
 }
 
-void ssh_tests(const fs::path &binary, const fs::path &root)
+void qr_matches(const Result &result, const string &qr, const string &summary)
 {
-    const string host = "fe80::1%eth0", user = "dev+ops@lab&=#%2B";
-    const Args base{"--host", host, "--user", user, "--hostkey", fingerprint};
+    REQUIRE(result.status == 0 && result.err.empty());
+    redacted(result.out, {"n2t://pair?", psk});
+    REQUIRE(result.out == qr + summary);
+}
+
+string ssh_tests(const fs::path &binary, const fs::path &root)
+{
+    const Args base{"--host", ssh_host, "--user", ssh_user, "--hostkey", fingerprint};
     Args args = base;
     args.push_back("--json");
     auto json = run(binary, root, args);
@@ -215,14 +212,15 @@ void ssh_tests(const fs::path &binary, const fs::path &root)
     auto uri = run(binary, root, args);
     REQUIRE(uri.status == 0 && uri.out == expected + "\n" && uri.err.empty());
     args.back() = "--no-enroll";
-    qr_matches(run(binary, root, args), expected,
-               "SSH [fe80::1%eth0]:22\nUser: " + user + "\nHost key fingerprint: " + fingerprint + "\n");
+    const string qr = qr_text(expected, 49);
+    qr_matches(run(binary, root, args), qr,
+               string("SSH [fe80::1%eth0]:22\nUser: ") + ssh_user + "\nHost key fingerprint: " + fingerprint + "\n");
 
     // Match the Termux fallback without consulting or replacing a real system key.
     if (!fs::exists("/etc/ssh/ssh_host_ed25519_key.pub")) {
         fs::create_directories(root / "etc/ssh");
         write_file(root / "etc/ssh/ssh_host_ed25519_key.pub", ssh_key);
-        args = {"--host", host, "--user", user, "--uri"};
+        args = {"--host", ssh_host, "--user", ssh_user, "--uri"};
         auto fallback = run(binary, root, args);
         REQUIRE(fallback.status == 0 && fallback.out == expected + "\n" && fallback.err.empty());
     }
@@ -249,89 +247,91 @@ void ssh_tests(const fs::path &binary, const fs::path &root)
     args = base;
     args[5] += "=";
     rejected(run(binary, root, args), {fingerprint});
+    return qr;
 }
 
-void enrollment_tests(const fs::path &binary, const fs::path &root)
+void terminal_and_enrollment_tests(const fs::path &binary, const fs::path &root, const string &qr)
 {
     // Independent phone implementation. Read the actual QR without a token export or test hook.
     constexpr char script[] = R"python(
-import contextlib, fcntl, hmac, os, pathlib, re, signal, socket, stat, subprocess, sys
+import base64, contextlib, errno, fcntl, hmac, os, pathlib, pty, re, select, shutil
+import signal, socket, stat, struct, subprocess, sys, termios, time
 from urllib.parse import parse_qsl, urlsplit
 
-binary, fingerprint, public = sys.argv[1:]
+binary, fingerprint, public, ssh_host, ssh_user, plain_qr = sys.argv[1:]
 home = pathlib.Path.cwd()
 keys = home / '.ssh/authorized_keys'
 key = public.split(' test')[0].encode() + b' n2t-android'
 address = '127.0.0.1'
+env = dict.fromkeys(('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'PREFIX'), str(home))
+env.update(TERM='xterm-256color', COLORTERM='truecolor')
 os.umask(0)
 
-def decode(stream):
-    # shortcut: only version 11-M, update the layout if the fixture changes size.
+def half_blocks(lines):
     rows = []
-    for line in stream:
-        if line.startswith('SSH '):
-            break
-        assert line.startswith('\033[30;47m') and line.endswith('\033[0m\n')
-        cells = [' ▀▄█'.index(c) for c in line[8:-5]]
+    for line in lines:
+        cells = [' ▀▄█'.index(c) for c in line.rstrip('\n')]
         rows.extend([[c & 1 for c in cells], [c >> 1 for c in cells]])
-    qr = [row[4:-4] for row in rows[4:65]]
-    assert len(qr) == 61 and all(len(row) == 61 for row in qr)
-    mask = (qr[8][2]*4 + qr[8][3]*2 + qr[8][4]) ^ 5
+    return rows
+
+def unpad(rows, size):
+    side = size + 8
+    assert len(rows) == side and all(len(row) == side for row in rows)
+    assert not any(any(row) for row in rows[:4] + rows[-4:])
+    assert all(not any(row[:4] + row[-4:]) for row in rows[4:-4])
+    return [row[4:-4] for row in rows[4:-4]]
+
+def decode(qr):
+    # shortcut: version 9-L byte mode, update the layout if the fixture changes size.
+    assert len(qr) == 53 and all(len(row) == 53 for row in qr)
+    fmt = int(''.join(map(str, qr[8][:5])), 2) ^ (0x5412 >> 10)
+    assert fmt >> 3 == 1
+    mask = fmt & 7
     bits = ''
-    # Stop before the parity bytes. Skip format, timing and alignment marks.
-    for right in range(60, 8, -2):
-        for y in (range(60, -1, -1) if right % 4 == 0 else range(61)):
+    alignment = ((6, 26), (26, 6), (26, 26), (26, 46), (46, 26), (46, 46))
+    # Skip finder, format, version, timing and alignment modules.
+    for stripe, right in enumerate([*range(52, 6, -2), 5, 3, 1]):
+        for y in (range(52, -1, -1) if stripe % 2 == 0 else range(53)):
             for x in (right, right-1):
-                if y == 6 or (x >= 50 and y < 6) or (x >= 53 and y < 9):
+                if (y == 6 or (y < 9 and (x < 9 or x >= 45)) or (x < 9 and y >= 45)
+                        or (x >= 42 and y < 6) or (x < 6 and y >= 42)):
                     continue
-                if any(abs(x-i) <= 2 and abs(y-j) <= 2 for i, j in
-                       [(30,6), (30,30), (30,54), (54,30), (54,54)]):
+                if any(abs(x-i) <= 2 and abs(y-j) <= 2 for i, j in alignment):
                     continue
                 product = x*y % 2 + x*y % 3
                 pattern = [(x+y)%2, y%2, x%3, (x+y)%3, (x//3+y//2)%2,
                            product, product%2, ((x+y)%2+x*y%3)%2][mask]
                 bits += str(qr[y][x] ^ (pattern == 0))
-    # Five interleaved blocks, the last four with one extra byte each.
-    raw = [bits[i:i+8] for i in range(0, 254*8, 8)]
-    raw.insert(250, '')
-    data = ''.join(''.join(raw[i::5]) for i in range(5))
+    # Two equal blocks, each with 116 data bytes and 30 parity bytes.
+    assert len(bits) == 292*8
+    raw = [bits[i:i+8] for i in range(0, 232*8, 8)]
+    data = ''.join(raw[::2] + raw[1::2])
     assert data[:4] == '0100'
-    size = int(data[4:20], 2)
-    return bytes(int(data[i:i+8], 2) for i in range(20, 20+8*size, 8)).decode()
+    size = int(data[4:12], 2)
+    assert 12 + 8*size <= len(data)
+    return bytes(int(data[i:i+8], 2) for i in range(12, 12+8*size, 8)).decode()
 
 @contextlib.contextmanager
 def pairing(*args):
     command = [binary, 'pair', '--host', address, '--user', 'alice', '--hostkey', fingerprint]
     with subprocess.Popen(command + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          encoding='utf-8', stdin=subprocess.DEVNULL) as proc:
+                          encoding='utf-8', stdin=subprocess.DEVNULL, env=env) as proc:
         try:
+            lines = []
             try:
-                uri = urlsplit(decode(proc.stdout))
+                for line in proc.stdout:
+                    if line.startswith('SSH '):
+                        break
+                    lines.append(line)
+                rows = half_blocks(lines)
+                assert rows and rows[-1] == [0]*61
+                uri = decode(unpad(rows[:-1], 53))
+                port, token = enrollment(uri, address)
             except AssertionError:
                 if proc.poll() is not None:
                     print(proc.stderr.read(), file=sys.stderr)
                 raise
-            fields = dict(parse_qsl(uri.query, strict_parsing=True))
-            token = fields.pop('enroll_token')
-            port = int(fields.pop('enroll_port'))
-            assert uri.scheme == 'n2t' and uri.netloc == 'pair'
-            assert fields == dict(v='1', transport='ssh', host=address, port='22',
-                                  user='alice', hostkey=fingerprint)
-            assert 0 < port <= 65535 and re.fullmatch('[a-f0-9]{64}', token)
-            nonces = set()
-            def attempt(line=key, wrong=False, uppercase=False):
-                with socket.create_connection((address, port), timeout=2) as sock:
-                    nonce = sock.makefile('rb').readline(66)
-                    assert re.fullmatch(b'[0-9a-f]{64}\n', nonce) and nonce not in nonces
-                    nonces.add(nonce)
-                    secret = bytes(32) if wrong else bytes.fromhex(token)
-                    mac = hmac.digest(secret, b'n2t-enroll-v1\n'+nonce+line, 'sha256')
-                    signature = mac.hex().encode()
-                    if uppercase:
-                        signature = signature.upper()
-                    sock.sendall(signature+b' '+line+b'\n')
-                    return sock.makefile('rb').read()
-            yield proc, attempt
+            yield proc, phone(port, token)
             proc.wait(timeout=3)
             output, error = proc.stdout.read(), proc.stderr.read()
             assert token not in output+error and 'n2t://pair?' not in output+error
@@ -342,6 +342,269 @@ def pairing(*args):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+def enrollment(text, host):
+    uri = urlsplit(text)
+    pairs = parse_qsl(uri.query, strict_parsing=True)
+    fields = dict(pairs)
+    assert len(pairs) == len(fields)
+    token = fields.pop('enroll_token')
+    port = int(fields.pop('enroll_port'))
+    assert uri.scheme == 'n2t' and uri.netloc == 'pair'
+    assert fields == dict(v='1', transport='ssh', host=host, port='22', user='alice', hostkey=fingerprint)
+    assert 0 < port <= 65535 and re.fullmatch('[a-f0-9]{64}', token)
+    assert len(text) == 221 + len(str(port)) - 5 + len(host) - len(address)
+    return port, token
+
+def phone(port, token):
+    nonces = set()
+
+    def attempt(line=key, wrong=False, uppercase=False):
+        with socket.create_connection((address, port), timeout=2) as sock:
+            with sock.makefile('rb') as stream:
+                nonce = stream.readline(66)
+                assert re.fullmatch(b'[0-9a-f]{64}\n', nonce) and nonce not in nonces
+                nonces.add(nonce)
+                secret = bytes(32) if wrong else bytes.fromhex(token)
+                mac = hmac.digest(secret, b'n2t-enroll-v1\n'+nonce+line, 'sha256')
+                signature = mac.hex().encode()
+                if uppercase:
+                    signature = signature.upper()
+                sock.sendall(signature+b' '+line+b'\n')
+                return stream.read()
+
+    return attempt
+
+geometry = (30, 80, 640, 480)
+graphics = re.compile(rb'\x1b_G([^;\x1b]*)(?:;([A-Za-z0-9+/=]*))?\x1b\\')
+da1 = re.compile(rb'\x1b\[(?:0)?c')
+
+class Terminal:
+    def __init__(self, master, proc):
+        self.master, self.proc = master, proc
+        self.out = bytearray()
+
+    def read(self, marker=None, start=0):
+        deadline = time.monotonic() + 5
+        while marker is None or marker.search(self.out, start) is None:
+            wait = deadline - time.monotonic()
+            assert wait > 0 and select.select([self.master], [], [], wait)[0], 'PTY output timed out'
+            try:
+                data = os.read(self.master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                data = b''
+            if not data:
+                assert marker is None, 'PTY closed before the expected output'
+                break
+            self.out.extend(data)
+
+    def finish(self, status=0):
+        self.read()
+        _, error = self.proc.communicate(timeout=5)
+        assert self.proc.returncode == status and not error.strip(), (self.proc.returncode, error)
+        assert b'n2t://pair?' not in self.out
+        return bytes(self.out)
+
+@contextlib.contextmanager
+def terminal(args, size=geometry, **overrides):
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', *size))
+        mode = termios.tcgetattr(slave)
+        mode[1] &= ~termios.OPOST
+        termios.tcsetattr(slave, termios.TCSANOW, mode)
+        with subprocess.Popen([binary, 'pair', *args], env=dict(env, **overrides),
+                              stdin=slave, stdout=slave, stderr=subprocess.PIPE) as proc:
+            os.close(slave)
+            slave = None
+            try:
+                yield Terminal(master, proc)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+
+def frames(output):
+    result = []
+    for match in graphics.finditer(output):
+        pairs = [part.split(b'=', 1) for part in match[1].split(b',')]
+        fields = dict(pairs)
+        assert len(pairs) == len(fields)
+        result.append((fields, match[2] or b''))
+    assert output.count(b'\x1b_G') == len(result)
+    return result
+
+def probe(tty, reply=None):
+    tty.read(da1)
+    end = da1.search(tty.out).end()
+    [(fields, payload)] = frames(tty.out[:end])
+    assert all(fields[k] == v for k, v in
+               {b'a': b'q', b'f': b'24', b's': b'1', b'v': b'1'}.items())
+    assert len(base64.b64decode(payload, validate=True)) == 3
+    image = int(fields[b'i'])
+    assert 0 < image < 2**32
+    if reply is not None:
+        response_id = image if reply else image % (2**32 - 1) + 1
+        response = f'\x1b_Gi={response_id};OK\x1b\\\x1b[?1;2c'.encode()
+        assert os.write(tty.master, response) == len(response)
+    return end
+
+def image_raster(commands, modules):
+    first, _ = commands[0]
+    assert all(first[k] == v for k, v in
+               {b'a': b'T', b'f': b'24', b't': b'd', b'q': b'2', b'C': b'1'}.items())
+    image = int(first[b'i'])
+    assert 0 < image < 2**32
+    side, height = int(first[b's']), int(first[b'v'])
+    scale, extra = divmod(side, modules + 8)
+    assert height == side and 0 < side <= min(geometry[2:]) and scale > 0 and not extra
+    assert len(commands) > 1
+    payloads = []
+    for index, (fields, payload) in enumerate(commands):
+        assert 0 < len(payload) <= 4096
+        assert fields[b'm'] == (b'1' if index + 1 < len(commands) else b'0')
+        if index:
+            assert fields.keys() <= {b'm', b'q'} and fields.get(b'q', b'2') == b'2'
+        payloads.append(base64.b64decode(payload, validate=True))
+    data = b''.join(payloads)
+    stride = side * 3
+    assert len(data) == side * stride
+    rows = []
+    for y in range(modules + 8):
+        start = y * scale * stride
+        line = data[start:start+stride]
+        row = [int(line[x:x+3] == b'\0\0\0') for x in range(0, stride, scale*3)]
+        expected = b''.join(bytes([0 if dark else 255]) * (3*scale) for dark in row)
+        assert data[start:start+scale*stride] == expected * scale
+        rows.append(row)
+    return image, unpad(rows, modules)
+
+def deleted(frame, image):
+    fields, payload = frame
+    assert not payload and fields[b'a'] == b'd' and fields[b'd'] == b'I'
+    assert int(fields[b'i']) == image
+
+offline = ['--host', ssh_host, '--user', ssh_user, '--hostkey', fingerprint, '--no-enroll']
+summary = f'SSH [{ssh_host}]:22\nUser: {ssh_user}\nHost key fingerprint: {fingerprint}\n'.encode()
+truecolor = '\x1b[38;2;0;0;0;48;2;255;255;255m'
+color256 = '\x1b[38;5;16;48;5;231m'
+
+def text_qr(color):
+    reset = '\x1b[0m' if color else ''
+    return ''.join(color + row + reset + '\n' for row in plain_qr.splitlines()).encode() + summary
+
+for mode, color in [(dict(COLORTERM='truecolor'), truecolor), (dict(COLORTERM='24bit'), truecolor),
+                    (dict(COLORTERM=''), color256),
+                    (dict(TERM='vt100', COLORTERM=''), '\x1b[30;47m')]:
+    with terminal(offline, size=(30, 80, 0, 0), **mode) as tty:
+        assert tty.finish() == text_qr(color), mode
+
+for mode in (dict(NO_COLOR='1'), dict(TERM='dumb')):
+    with terminal(offline, **mode) as tty:
+        assert tty.finish() == text_qr(''), mode
+
+for reply in (None, False):
+    with terminal(offline) as tty:
+        end = probe(tty, reply)
+        assert tty.finish()[end:] == text_qr(truecolor)
+
+with terminal(offline) as tty:
+    end = probe(tty, True)
+    output = tty.finish()[end:]
+    assert output.endswith(summary) and text_qr('') not in output
+    _, raster = image_raster(frames(output), 49)
+    assert raster == unpad(half_blocks(plain_qr.splitlines())[:-1], 49)
+
+live = ['--user', 'alice', '--hostkey', fingerprint]
+waiting = re.compile(rb'Ctrl\+C to cancel\.\n')
+kitty_keys = home / 'kitty-keys'
+with terminal(live + ['--host', address, '--authorized-keys', str(kitty_keys)]) as tty:
+    end = probe(tty, True)
+    tty.read(waiting, end)
+    image, raster = image_raster(frames(tty.out[end:]), 53)
+    port, token = enrollment(decode(raster), address)
+    assert phone(port, token)() == b'OK\n'
+    tail = tty.finish()[waiting.search(tty.out, end).end():]
+    assert b'Paired! Key added to ' in tail and token.encode() not in tty.out
+    [cleanup] = frames(tail)
+    deleted(cleanup, image)
+    assert kitty_keys.read_bytes() == key+b'\n'
+
+def replacement():
+    # The explicit host path produces one card. Supply two discovery addresses
+    # to this child only, leaving the listener and PTY on their real OS paths.
+    cc = shutil.which('cc')
+    if not sys.platform.startswith('linux') or not cc:
+        print('Skipping Kitty LAN/Tailscale replacement (requires Linux and cc)', file=sys.stderr)
+        return
+    fixture = home / 'pair-networks.so'
+    subprocess.run([cc, '-shared', '-fPIC', '-x', 'c', '-', '-o', str(fixture), '-ldl'],
+                   input=b'''
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+
+int getifaddrs(struct ifaddrs **list)
+{
+    static struct sockaddr_in lan = {.sin_family = AF_INET}, tail = {.sin_family = AF_INET};
+    static struct ifaddrs interfaces[] = {
+        {.ifa_next = &interfaces[1], .ifa_name = "eth0", .ifa_flags = IFF_UP,
+         .ifa_addr = (struct sockaddr *)&lan},
+        {.ifa_name = "tailscale0", .ifa_flags = IFF_UP, .ifa_addr = (struct sockaddr *)&tail}
+    };
+    inet_pton(AF_INET, "192.0.2.1", &lan.sin_addr);
+    inet_pton(AF_INET, "100.64.0.1", &tail.sin_addr);
+    *list = interfaces;
+    return 0;
+}
+
+void freeifaddrs(struct ifaddrs *list) { (void)list; }
+
+int connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (len == sizeof(struct sockaddr_in) && addr->sa_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)addr;
+        if (v4->sin_port == htons(53) && v4->sin_addr.s_addr == htonl(0xc0000201)) {
+            errno = ENETUNREACH;
+            return -1;
+        }
+    }
+    int (*system_connect)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "connect");
+    return system_connect(fd, addr, len);
+}
+''', check=True, timeout=15)
+    with terminal(live, LD_PRELOAD=str(fixture)) as tty:
+        end = probe(tty, True)
+        tty.read(waiting, end)
+        first_end = waiting.search(tty.out, end).end()
+        output = tty.out[end:first_end]
+        assert b'SSH 192.0.2.1:22\n' in output and b'Tab: LAN/Tailscale.' in output
+        first, raster = image_raster(frames(output), 53)
+        credentials = enrollment(decode(raster), '192.0.2.1')
+        assert os.write(tty.master, b'\t') == 1
+        tty.read(waiting, first_end)
+        second_end = waiting.search(tty.out, first_end).end()
+        output = tty.out[first_end:second_end]
+        assert b'SSH 100.64.0.1:22\n' in output
+        cleanup, *commands = frames(output)
+        deleted(cleanup, first)
+        second, raster = image_raster(commands, 53)
+        assert enrollment(decode(raster), '100.64.0.1') == credentials
+        tty.proc.send_signal(signal.SIGINT)
+        output = tty.finish(status=130)
+        [cleanup] = frames(output[second_end:])
+        deleted(cleanup, second)
+        assert credentials[1].encode() not in output
+
+replacement()
 
 for invalid in ([b'restrict '+key, key+b'\r', key+b'\n'+key],
                 [key.replace(b'AAAA', b'BAAA', 1), key.replace(b'AAAA', b'!!!!', 1),
@@ -401,7 +664,8 @@ assert proc.returncode == 130
             setenv("XDG_CONFIG_HOME", root.c_str(), 1) || setenv("XDG_STATE_HOME", root.c_str(), 1) ||
             setenv("XDG_RUNTIME_DIR", root.c_str(), 1))
             _exit(126);
-        execlp("python3", "python3", "-I", "-c", script, binary.c_str(), fingerprint, ssh_key, nullptr);
+        execlp("python3", "python3", "-I", "-c", script, binary.c_str(), fingerprint, ssh_key,
+               ssh_host, ssh_user, qr.c_str(), nullptr);
         _exit(127);
     }
     int status;
@@ -428,7 +692,7 @@ void tcp_tests(const fs::path &binary, const fs::path &root)
 
     Args args = base;
     args.push_back("--psk-stdin");
-    qr_matches(run(binary, root, args, string(psk) + "\n"), expected,
+    qr_matches(run(binary, root, args, string(psk) + "\n"), qr_text(expected, 49),
                string("TCP desk.local:7420\nPublic pin: ") + pin +
                    "\nWarning: This QR code contains a reusable secret. Keep it private.\n");
     args.push_back("--uri");
@@ -474,9 +738,9 @@ int main(int argc, char **argv)
         const fs::path binary = argv[1];
         Sandbox box;
         startup(binary, box.root);
-        ssh_tests(binary, box.root);
+        const string qr = ssh_tests(binary, box.root);
         tcp_tests(binary, box.root);
-        enrollment_tests(binary, box.root);
+        terminal_and_enrollment_tests(binary, box.root, qr);
         std::cout << "Pairing CLI tests passed\n";
         return 0;
     } catch (const std::exception &error) {
