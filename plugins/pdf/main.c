@@ -112,9 +112,8 @@ static int title(viewer *a)
 
 static bool same_file(const struct stat *a, const struct stat *b)
 {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+    return n2t_stat_unchanged(a, b) &&
+           n2t_timespec_equal(n2t_plat_file_ctime(a), n2t_plat_file_ctime(b));
 }
 
 int n2t_pdf_open_fd(n2t_pdf_view *v, int fd, gsize length, GError **error);

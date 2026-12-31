@@ -144,9 +144,7 @@ static inline int n2t_live_read(const char *path, struct stat *last, n2t_live_co
     if (fd < 0) return 0;
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uintmax_t)st.st_size >= sizeof cfg->data ||
-        (st.st_dev == last->st_dev && st.st_ino == last->st_ino && st.st_size == last->st_size &&
-         st.st_mtim.tv_sec == last->st_mtim.tv_sec && st.st_mtim.tv_nsec == last->st_mtim.tv_nsec)) {
+        (uintmax_t)st.st_size >= sizeof cfg->data || n2t_stat_unchanged(&st, last)) {
         close(fd);
         return 0;
     }

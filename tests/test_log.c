@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "n2t_log.h"
 #include "n2t_sandbox.h"
+#include "platform_internal.h"
 #include "n2t_tmp_internal.h"
 
 #include <assert.h>

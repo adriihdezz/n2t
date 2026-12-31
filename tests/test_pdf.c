@@ -4,6 +4,7 @@
 #include "../gui/n2t_theme.h"
 #include "../plugins/pdf/pdf_core.h"
 #include "n2t_frame.h"
+#include "platform_internal.h"
 #include <assert.h>
 #include <cairo-pdf.h>
 #include <errno.h>

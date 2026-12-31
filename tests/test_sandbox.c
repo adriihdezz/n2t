@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include "n2t_sandbox.h"
+#include "platform_internal.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -8,11 +9,14 @@
 #include <string.h>
 
 #ifdef N2T_HAVE_LANDLOCK
+#include <errno.h>
 #include <netinet/in.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 static int abi;
 static char watched[] = "/tmp/n2t-watch-XXXXXX";
@@ -132,8 +136,10 @@ static void unsupported(void)
     int before = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     assert(!n2t_sandbox_prompt());
     assert(!n2t_sandbox_no_fs());
+    int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0 && !n2t_sandbox_readonly_fd(dir));
+    assert(!close(dir));
     assert(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == before);
-    assert(!close(open("/tmp", O_RDONLY | O_DIRECTORY)));
 }
 #endif
 

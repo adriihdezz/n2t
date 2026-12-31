@@ -4,6 +4,7 @@
 #undef main
 #include "../plugins/image/image_core.h"
 #include "n2t_compress.h"
+#include "platform_internal.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>

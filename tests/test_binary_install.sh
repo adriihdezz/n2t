@@ -164,7 +164,9 @@ EOF
 fi
 if [[ ${N2T_TEST_VIDEO:-} == 1 ]]; then
     mkdir "$root/app/plugins"
-    cc -Ilibn2t -Iprotocol libn2t/n2t_video.c -pthread -x c - -o "$root/app/n2t-server" <<'EOF'
+    cc -Ilibn2t -Iprotocol -Iplatform libn2t/n2t_video.c \
+        platform/posix/{transport,system}.c platform/linux/{exec,child_watch}.c \
+        -pthread -x c - -o "$root/app/n2t-server" <<'EOF'
 #include "n2t_video.h"
 #include <stdio.h>
 #include <poll.h>

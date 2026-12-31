@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-typedef struct {
+typedef struct n2t_shm {
     int fd;
     void *data;
     size_t size;

@@ -34,8 +34,9 @@ build() {
     local sdl
     compile_video "$@"
     sdl=$(pkg-config --cflags --libs sdl3)
-    timeout -k 5 45 cc -O2 -DN2T_VIDEO_PROFILE -Ilibn2t -Iprotocol tools/bench/video-helper.c \
-        libn2t/n2t_video.c -pthread -o video-helper $sdl -lm
+    timeout -k 5 45 cc -O2 -DN2T_VIDEO_PROFILE -Ilibn2t -Iprotocol -Iplatform tools/bench/video-helper.c \
+        libn2t/n2t_video.c platform/posix/{transport,system}.c platform/linux/{exec,child_watch}.c \
+        -pthread -o video-helper $sdl -lm
 }
 
 probe() {
@@ -74,7 +75,8 @@ remote() {
         { echo "Debian NVENC input mismatch or packed fallback"; exit 1; }
 }
 
-sources=(gui/n2t_gui_video.h video/main.c libn2t/n2t_video{.c,.h,_internal.h} libn2t/n2t_fd_internal.h
+sources=(gui/n2t_gui_video.h video/main.c libn2t/n2t_video{.c,.h,_internal.h} platform/linux/memfd_internal.h
+         platform/{n2t_platform,platform_internal}.h platform/posix/{transport,system}.c platform/linux/{exec,child_watch}.c
          protocol/n2t_proto.h
          tools/bench/{video-helper.c,game-scene.h})
 cp --parents "${sources[@]}" tools/bench/calibrate-video.py "$work"

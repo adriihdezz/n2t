@@ -66,7 +66,7 @@ $(bench_bin)/prefix_replay: $(bench_obj)/prefix.o $(bench_obj)/prefix_vt.o $(OBJ
 # Offline raster replay using the PDF plugin's renderer.
 .PHONY: bench-scroll
 bench-scroll: $(bench_bin)/scroll_replay
-$(bench_obj)/scroll.o: private CPPFLAGS += -Ilibn2t -Iplugins/pdf $(shell $(PKG_CONFIG) --cflags $(PDF_PKGS))
+$(bench_obj)/scroll.o: private CPPFLAGS += -Ilibn2t -Iplugins/pdf $(PDF_CFLAGS)
 -include $(bench_obj)/scroll.d
 $(bench_bin)/scroll_replay: $(bench_obj)/scroll.o $(OBJ_DIR)/plugins/pdf/pdf_core.o $(N2T_LIB)
 	@mkdir -p $(@D)

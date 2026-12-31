@@ -5,6 +5,7 @@
 #include "../plugins/picker/desktop.c"
 #include "../plugins/tabs/tabs_core.c"
 #include "n2t_sandbox.h"
+#include "platform_internal.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
