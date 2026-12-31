@@ -1,4 +1,23 @@
-SYSTEM := $(or $(UNAME_S),$(shell uname -s))
+CC ?= cc
+PKG_CONFIG ?= pkg-config
+CFLAGS ?= -O2 -g
+
+# Honor cross-compiler targets (including clang --target) before probing the host.
+TARGET_TRIPLE ?= $(shell $(CC) $(CPPFLAGS) $(CFLAGS) -dumpmachine 2>/dev/null)
+TARGET_PARTS := $(subst -, ,$(or $(TARGET_OS),$(SYSTEM),$(TARGET_TRIPLE),$(UNAME_S),$(shell uname -s)))
+ifneq ($(filter linux% Linux android% Android,$(TARGET_PARTS)),)
+SYSTEM := Linux
+PLATFORM_DIR := linux
+else ifneq ($(filter darwin% Darwin macos% macOS,$(TARGET_PARTS)),)
+SYSTEM := Darwin
+PLATFORM_DIR := darwin
+else ifneq ($(filter %BSD bsd freebsd% openbsd% netbsd% dragonfly% DragonFly,$(TARGET_PARTS)),)
+SYSTEM := BSD
+PLATFORM_DIR := bsd
+else
+$(error Unsupported target OS: $(TARGET_PARTS))
+endif
+
 ifeq ($(SYSTEM),Darwin)
 SHLIB_EXT := dylib
 VT_RPATH := -Wl,-rpath,@loader_path/ghostty-vt/lib -Wl,-rpath,@loader_path/../ghostty-vt/lib
@@ -6,15 +25,11 @@ else
 SHLIB_EXT := so
 VT_RPATH := -Wl,-rpath,'$$ORIGIN/ghostty-vt/lib:$$ORIGIN/../ghostty-vt/lib'
 ANDROID_HOST := $(or $(TERMUX_VERSION),$(__ANDROID__),$(filter /data/data/com.termux/%,$(PREFIX) $(prefix)),\
-                     $(filter Android,$(SYSTEM) $(shell uname -o 2>/dev/null)))
+                     $(filter Android android%,$(TARGET_PARTS) $(shell uname -o 2>/dev/null)))
 ifeq ($(ANDROID_HOST),)
 PTY_LIBS := -lutil
 endif
 endif
-
-CC ?= cc
-PKG_CONFIG ?= pkg-config
-CFLAGS ?= -O2 -g
 
 # Override LUA_PKG to select a specific Lua installation.
 ifndef LUA_PKG
@@ -37,7 +52,7 @@ N2T_LIB_LIBS += -landroid-spawn
 endif
 
 WARNINGS := -Wall -Wextra -Wpedantic
-INCLUDES := -Iserver -Iprotocol -Ilibn2t -isystem thirdparty $(LUA_CFLAGS)
+INCLUDES := -Iserver -Iprotocol -Ilibn2t -Iplatform -isystem thirdparty $(LUA_CFLAGS)
 SANITIZERS := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 BUILD_DIR := build
@@ -49,7 +64,8 @@ TEST_DIR := tests/bin
 objects = $(patsubst %.c,$(OBJ_DIR)/%.o,$(1))
 N2T_LIB := $(BUILD_DIR)/libn2t.a
 CORE_LIB := $(BUILD_DIR)/libn2t-core.a
-CORE_OBJS := $(call objects,protocol/n2t_proto.c $(wildcard libn2t/*.c))
+PLATFORM_SRCS := $(wildcard platform/posix/*.c platform/$(PLATFORM_DIR)/*.c)
+CORE_OBJS := $(call objects,protocol/n2t_proto.c $(wildcard libn2t/*.c) $(PLATFORM_SRCS))
 ifndef N2T_SERVER_ONLY
 CORE_OBJS += $(call objects,thirdparty/utf8proc/utf8proc.c)
 WIDGET_OBJ := $(call objects,plugins/imgui/n2t_ui.c)
@@ -68,7 +84,8 @@ ifeq ($(HAVE_CEF),)
 TEST_SRCS := $(filter-out tests/test_web.c,$(TEST_SRCS))
 endif
 WL_PKGS := wayland-server wayland-protocols xkbcommon pixman-1
-ifeq ($(shell $(PKG_CONFIG) --exists xkbcommon && echo yes),yes)
+HAVE_KEYMAP := $(shell $(PKG_CONFIG) --exists xkbcommon && echo yes)
+ifdef HAVE_KEYMAP
 $(OBJ_DIR)/tests/test_keymap.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags xkbcommon)
 $(TEST_DIR)/test_keymap: private DEP_LIBS += $(shell $(PKG_CONFIG) --libs xkbcommon)
 else
@@ -79,7 +96,8 @@ HAVE_WL := $(shell $(PKG_CONFIG) --exists $(WL_PKGS) && echo yes)
 else
 TEST_SRCS := $(filter-out tests/test_x11.c tests/test_x11_input.c,$(TEST_SRCS))
 endif
-ifeq ($(and $(HAVE_WL),$(shell $(PKG_CONFIG) --exists wayland-client && echo yes)),)
+HAVE_WL_TEST := $(and $(HAVE_WL),$(shell $(PKG_CONFIG) --exists wayland-client && echo yes))
+ifndef HAVE_WL_TEST
 TEST_SRCS := $(filter-out tests/test_wl.c,$(TEST_SRCS))
 endif
 HAVE_GUI_WAYLAND_SCROLL := $(shell $(PKG_CONFIG) --atleast-version=1.22 wayland-client 2>/dev/null && echo yes)
@@ -105,6 +123,10 @@ test_setup = set -e; cfg=$$(mktemp -d); trap 'rm -rf "$$cfg"' EXIT; \
 		[ "$$v" = N2T_ALLOW_SANDBOX_SKIP ] || unset "$$v"; \
 	done; \
 	export XDG_CONFIG_HOME="$$cfg" XDG_STATE_HOME="$$cfg"
+
+.PHONY: test_platform
+test_platform: $(TEST_DIR)/test_platform
+	$<
 
 $(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
 test: all
@@ -215,6 +237,7 @@ VT_LIBS = -L$(GHOSTTY)/lib -Wl,-rpath,$(GHOSTTY)/lib $(VT_DEPS)
 $(addprefix $(TEST_DIR)/,test_server test_client_sdk test_scene_session test_pubsub_sharing test_tui replay_zstd): $(SERVER_CORE)
 ifeq ($(SYSTEM),Linux)
 $(TEST_DIR)/test_server: private DEP_LIBS += -Wl,--wrap=getsockopt
+$(TEST_DIR)/test_gui: $(filter-out %/n2t_config.o %/n2t_server_entry.o,$(SERVER_CORE)) $(OBJ_DIR)/tests/gui_server_config.o
 $(TEST_DIR)/test_server_pressure: $(filter-out $(OBJ_DIR)/server/n2t_server.o,$(SERVER_CORE))
 $(TEST_DIR)/test_server_pressure: private DEP_LIBS += -Wl,--wrap=calloc
 else
@@ -326,7 +349,8 @@ $(TEST_DIR)/test_wl: | $(BUILD_DIR)/probe-wl.so $(BUILD_DIR)/n2t-wl $(BUILD_DIR)
 endif
 
 PDF_PKGS := poppler-glib cairo
-$(OBJ_DIR)/plugins/pdf/%.o $(OBJ_DIR)/tests/test_pdf.o: private DEP_CFLAGS += $(shell $(PKG_CONFIG) --cflags $(PDF_PKGS))
+PDF_CFLAGS = $(patsubst -I%,-isystem %,$(shell $(PKG_CONFIG) --cflags $(PDF_PKGS)))
+$(OBJ_DIR)/plugins/pdf/%.o $(OBJ_DIR)/tests/test_pdf.o: private DEP_CFLAGS += $(PDF_CFLAGS)
 $(eval $(call plugin,pdf))
 .PHONY: check-pdf
 check-pdf:
@@ -420,7 +444,7 @@ include tests/native/smoke.mk
 include tests/native/connect.mk
 
 $(smoke_headless) $(smoke_desktop) smoke-connect smoke-hyprland smoke-viewer-close test-cli-native: $(STAGED_PLUGINS) $(BUILD_DIR)/n2t-connect
-test: test-cli-native
+TEST_AUX := test-cli-native
 endif
 
 all: $(TESTS) programs
@@ -450,10 +474,10 @@ wasm:
 	deps="sdl3-ttf sdl3 liblz4 libzstd"; \
 	$(PKG_CONFIG) --print-errors --exists $$deps; \
 	mkdir -p "$(BUILD_DIR)/wasm"; \
-	emcc -std=gnu11 -O3 -Igui -Iplugins/imgui -Ithirdparty -Ilibn2t -Iprotocol $$($(PKG_CONFIG) --cflags $$deps) \
+	emcc -std=gnu11 -O3 -Igui -Iplugins/imgui -Ithirdparty -Ilibn2t -Iprotocol -Iplatform $$($(PKG_CONFIG) --cflags $$deps) \
 		gui/main.c gui/n2t_gui_input.c gui/n2t_gui_render.c gui/wasm/n2t_wasm_ws.c \
 		libn2t/n2t_frame.c libn2t/n2t_ring.c libn2t/n2t_draw.c libn2t/n2t_compress.c \
-		libn2t/n2t_shm.c protocol/n2t_proto.c thirdparty/utf8proc/utf8proc.c \
+		libn2t/n2t_shm.c platform/posix/buffer.c protocol/n2t_proto.c thirdparty/utf8proc/utf8proc.c \
 		$$($(PKG_CONFIG) --static --libs $$deps) -lwebsocket.js -lm \
 		-sALLOW_MEMORY_GROWTH=1 -sMAX_WEBGL_VERSION=2 -sEXIT_RUNTIME=1 \
 		--preload-file "$$FONT@/mono.ttf" -o "$(BUILD_DIR)/wasm/n2t-gui.js"
@@ -497,7 +521,7 @@ DOC_COMMIT_FILES := README.md ROADMAP.md CONTRIBUTING.md \
 	docs/rfc/n2t-protocol.typ docs/rfc/n2t-protocol.pdf \
 	gui/wasm/README.md plugins/web/README.md thirdparty/README.md \
 	tools/bench/README.md \
-	site .github/workflows/pages.yml .github/workflows/release.yml
+	site .github/workflows/release.yml
 
 .PHONY: commit
 commit:
@@ -563,13 +587,17 @@ package:
 dist:
 	bash tools/dist.sh
 
-ifeq ($(SYSTEM),Linux)
-$(TEST_DIR)/test_gui: $(filter-out %/n2t_config.o %/n2t_server_entry.o,$(SERVER_CORE)) $(OBJ_DIR)/tests/gui_server_config.o
 VIDEO_PKGS := libavcodec libavutil libswscale
-ifeq ($(shell $(PKG_CONFIG) --exists $(VIDEO_PKGS) && echo yes),yes)
-test: test-gui-video test-video
-ifeq ($(ANDROID_HOST)$(shell command -v zip >/dev/null && command -v unzip >/dev/null && echo yes),yes)
-test-cli-native: test-cli-native-video
+ifeq ($(SYSTEM),Linux)
+HAVE_VIDEO := $(shell $(PKG_CONFIG) --exists $(VIDEO_PKGS) && echo yes)
+ifdef HAVE_VIDEO
+TEST_AUX += test-gui-video test-video
+CI_STANDALONE_TESTS := test-video-profile test-game-production test-video-gop
+ifeq ($(ANDROID_HOST)$(N2T_SERVER_ONLY),)
+ifeq ($(shell command -v zip >/dev/null && command -v unzip >/dev/null && echo yes),yes)
+CLI_VIDEO_TEST := test-cli-native-video
+test-cli-native: $(CLI_VIDEO_TEST)
+endif
 endif
 endif
 .PHONY: test-cli-native-video
@@ -633,10 +661,15 @@ bench-gui-video: $(BUILD_DIR)/video-test/test_gui
 	$< bench-video
 
 $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback test-video test-video-calibration: private override CFLAGS += -UNDEBUG
-$(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback: Makefile libn2t/n2t_fd_internal.h
-$(BUILD_DIR)/video-test/check: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
+VIDEO_PLATFORM_SRCS := platform/posix/transport.c platform/posix/system.c \
+	platform/$(PLATFORM_DIR)/exec.c platform/$(PLATFORM_DIR)/child_watch.c \
+	$(if $(ANDROID_HOST),platform/$(PLATFORM_DIR)/android.c)
+VIDEO_PLATFORM_HEADERS := platform/n2t_platform.h platform/platform_internal.h platform/linux/memfd_internal.h libn2t/n2t_tmp_internal.h
+VIDEO_PLATFORM_LIBS := -pthread $(if $(ANDROID_HOST),-landroid-spawn)
+$(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback: Makefile tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h $(VIDEO_PLATFORM_SRCS) $(VIDEO_PLATFORM_HEADERS)
+$(BUILD_DIR)/video-test/check:
 	mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid -o $@
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol -Iplatform $(filter %.c,$^) $(VIDEO_PLATFORM_LIBS) -Wl,--wrap=waitpid -o $@
 
 .PHONY: test-video-gop
 test-video-gop: $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/n2t-video
@@ -652,9 +685,9 @@ test-video-gop: $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/n2t-video
 			END { if (n != 305) exit 1 }' types; \
 	done
 
-$(BUILD_DIR)/video-test/check-fallback: tests/video.c libn2t/n2t_video.c libn2t/n2t_video_internal.h libn2t/n2t_video.h protocol/n2t_proto.h
+$(BUILD_DIR)/video-test/check-fallback:
 	mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_NO_CLOSE_RANGE -Ilibn2t -Iprotocol tests/video.c libn2t/n2t_video.c -pthread -Wl,--wrap=waitpid,--wrap=open -o $@
+	$(CC) $(CFLAGS) $(WARNINGS) -DN2T_VIDEO_NO_CLOSE_RANGE -Ilibn2t -Iprotocol -Iplatform $(filter %.c,$^) $(VIDEO_PLATFORM_LIBS) -Wl,--wrap=waitpid,--wrap=open -o $@
 
 test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-video $(TEST_DIR)/test_server $(BUILD_DIR)/video-test/check $(BUILD_DIR)/video-test/check-fallback
 	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol tests/video_color.c -o $(BUILD_DIR)/video-test/color $$($(PKG_CONFIG) --cflags --libs $(VIDEO_PKGS))
@@ -674,9 +707,9 @@ test-video: $(BUILD_DIR)/video-test/auto/n2t-video $(BUILD_DIR)/video-test/n2t-v
 	(cd "$$dir" && ./test_server blur && ./test_server resize && ./test_server timeout)
 
 .PHONY: bench-video-helper bench-video-pairs
-$(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-helper: libn2t/n2t_fd_internal.h tools/bench/video-helper.c gui/n2t_gui_video.h tools/bench/game-scene.h libn2t/n2t_video.c libn2t/n2t_video.h libn2t/n2t_video_internal.h protocol/n2t_proto.h
+$(BUILD_DIR)/video-profile/video-helper $(BUILD_DIR)/video-helper: Makefile tools/bench/video-helper.c gui/n2t_gui_video.h tools/bench/game-scene.h libn2t/n2t_video.c libn2t/n2t_video.h libn2t/n2t_video_internal.h protocol/n2t_proto.h $(VIDEO_PLATFORM_SRCS) $(VIDEO_PLATFORM_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol $(VIDEO_FLAGS) tools/bench/video-helper.c libn2t/n2t_video.c -pthread -o $@ $$($(PKG_CONFIG) --cflags --libs sdl3) -lm
+	$(CC) $(CFLAGS) $(WARNINGS) -Ilibn2t -Iprotocol -Iplatform $(VIDEO_FLAGS) $(filter %.c,$^) $(VIDEO_PLATFORM_LIBS) -o $@ $$($(PKG_CONFIG) --cflags --libs sdl3) -lm
 bench-video-helper: $(BUILD_DIR)/video-helper $(BUILD_DIR)/n2t-video
 	$< $(VIDEO_ARGS)
 
@@ -757,4 +790,48 @@ bench-video-pairs: $(BUILD_DIR)/video-profile/video-helper
 			"$$dir/$$dec/video-helper" decode "$$dir/pan-$$enc" || status=1; \
 		done; \
 	done; exit $$status
+endif
+
+test: $(TEST_AUX)
+
+# Include the nested CLI test in the suite without running it twice.
+RESOLVED_TESTS := $(sort $(TESTS) $(TEST_AUX) $(CLI_VIDEO_TEST))
+.PHONY: print-ci-tests print-ci-programs check-ci-features
+print-ci-tests:
+	@printf '%s\n' $(RESOLVED_TESTS)
+
+print-ci-programs:
+	@printf '%s\n' $(sort $(PROGRAMS))
+
+ci_require = $(if $(filter 1,$($(1))),$(if $(2),,$(error $(1)=1 requires $(3))))
+CI_MISSING := $(filter-out $(RESOLVED_TESTS),$(CI_EXPECT_TESTS))
+CI_MISSING += $(filter-out $(RESOLVED_TESTS) $(CI_STANDALONE_TESTS),$(CI_REQUIRE_TESTS))
+ifneq ($(origin CI_EXPECT_TESTS),undefined)
+CI_EXTRA := $(filter-out $(CI_EXPECT_TESTS),$(RESOLVED_TESTS))
+endif
+
+check-ci-features: check-deps $(if $(N2T_SERVER_ONLY),,check-jsoncpp)
+	$(call ci_require,REQUIRE_KEYMAP,$(HAVE_KEYMAP),xkbcommon)
+	$(call ci_require,REQUIRE_X11,$(HAVE_X11),Linux with $(X11_PKGS) and Xvfb)
+	$(call ci_require,REQUIRE_WL,$(HAVE_WL_TEST),Linux with $(WL_PKGS) and wayland-client)
+	$(call ci_require,REQUIRE_GUI_WAYLAND_SCROLL,$(HAVE_GUI_WAYLAND_SCROLL),wayland-client >= 1.22)
+	$(call ci_require,REQUIRE_WL_DMABUF,$(HAVE_WL_DMABUF),Wayland with $(WL_DMABUF_PKGS) and linux-dmabuf-v1.xml)
+	$(call ci_require,REQUIRE_FONTCONFIG,$(FONTCONFIG_LIBS),fontconfig)
+	$(call ci_require,REQUIRE_CEF,$(HAVE_CEF),CEF headers in $(CEF_INCLUDE) and libcef.so in $(CEF_LIB))
+	$(call ci_require,REQUIRE_X11,$(filter $(BUILD_DIR)/n2t-x11,$(PROGRAMS)),$(BUILD_DIR)/n2t-x11)
+	$(call ci_require,REQUIRE_WL,$(filter $(BUILD_DIR)/n2t-wl,$(PROGRAMS)),$(BUILD_DIR)/n2t-wl)
+	$(call ci_require,REQUIRE_CEF,$(filter $(BUILD_DIR)/n2t-web,$(PROGRAMS)),$(BUILD_DIR)/n2t-web)
+	$(call ci_require,REQUIRE_VIDEO,$(HAVE_VIDEO),Linux with $(VIDEO_PKGS))
+	$(if $(CI_MISSING),$(error Missing tests: $(CI_MISSING)))
+	$(if $(CI_EXTRA),$(error Unexpected tests: $(CI_EXTRA)))
+ifneq ($(filter 1,$(REQUIRE_WL) $(REQUIRE_WL_DMABUF)),)
+	@command -v wayland-scanner >/dev/null || { echo "Missing wayland-scanner" >&2; exit 1; }
+endif
+ifeq ($(REQUIRE_VIDEO),1)
+	@$(PKG_CONFIG) --print-errors --exists sdl3 sdl3-ttf
+	@for t in ffmpeg ffprobe python3; do \
+		command -v $$t >/dev/null || { echo "Missing video tool: $$t" >&2; exit 1; }; \
+	done
+	@ffmpeg -hide_banner -encoders | grep -q '^ V[^ ]* libx264 ' || { echo "Missing libx264 encoder" >&2; exit 1; }
+	@ffmpeg -hide_banner -decoders | grep -q '^ V[^ ]* h264 ' || { echo "Missing H.264 decoder" >&2; exit 1; }
 endif

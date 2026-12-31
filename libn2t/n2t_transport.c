@@ -3,6 +3,7 @@
 #include "n2t_io_internal.h"
 #include "n2t_fd_internal.h"
 #include "n2t_tmp_internal.h"
+#include "n2t_platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,24 +11,13 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __APPLE__
-#include <sys/param.h>
-#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-/* Linux UAPI value, also needed with older libc headers. */
-#ifndef SCM_PIDFD
-#define SCM_PIDFD 0x04
-#endif
-#endif
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -49,8 +39,8 @@ struct transport_ops {
 struct n2t_transport {
     const struct transport_ops *ops;
     int rfd, wfd;
-    pid_t child;
-    int pidfd;
+    int64_t child;
+    int watch_fd;
     int pending;
 };
 
@@ -73,28 +63,10 @@ static int poll_fd(const n2t_transport *t, int writing)
     return fd < 0 ? -EBADF : fd;
 }
 
-static int signal_child(const n2t_transport *t, int sig)
-{
-#ifdef SYS_pidfd_send_signal
-    if (t->pidfd >= 0)
-        return syscall(SYS_pidfd_send_signal, t->pidfd, sig, NULL, 0);
-#endif
-    /* With exclusive wait ownership, even an exited child holds its PID
-     * until we reap it. Automatic reaping would invalidate that guarantee. */
-    struct sigaction action;
-    if (sigaction(SIGCHLD, NULL, &action) < 0)
-        return -1;
-    if (action.sa_handler == SIG_IGN || (action.sa_flags & SA_NOCLDWAIT)) {
-        errno = ENOTSUP;
-        return -1;
-    }
-    return kill(t->child, sig);
-}
-
 static int reap_child(n2t_transport *t)
 {
     int64_t end = 0;
-    int pidfd = t->pidfd;
+    int watch_fd = t->watch_fd;
     int options = WNOHANG;
     for (;;) {
         pid_t rc;
@@ -107,26 +79,26 @@ static int reap_child(n2t_transport *t)
             return -errno;
 
         if (!end) {
-            if (signal_child(t, SIGTERM) < 0 && errno != ESRCH)
+            if (n2t_plat_signal_child(t->child, t->watch_fd, SIGTERM) < 0 && errno != ESRCH)
                 return -errno;
             /* Preserve the former 19 x 5 ms grace period across signals. */
             end = deadline(95);
         }
         int ms = remaining(end);
         if (!ms) {
-            if (signal_child(t, SIGKILL) < 0 && errno != ESRCH)
+            if (n2t_plat_signal_child(t->child, t->watch_fd, SIGKILL) < 0 && errno != ESRCH)
                 return -errno;
             options = 0; /* Reap without a final sleep. */
             continue;
         }
-        if (pidfd >= 0) {
-            struct pollfd p = { .fd = pidfd, .events = POLLIN };
+        if (watch_fd >= 0) {
+            struct pollfd p = { .fd = watch_fd, .events = POLLIN };
             int ready;
             do {
                 ready = poll(&p, 1, ms);
             } while (ready < 0 && errno == EINTR && (ms = remaining(end)));
             if (ready < 0 || (ready && !(p.revents & (POLLIN | POLLHUP))))
-                pidfd = -1; /* Fall back to sleeps but keep the signaling handle. */
+                watch_fd = -1; /* Fall back to sleeps but keep the signaling handle. */
             continue;
         }
         if (ms > 5)
@@ -147,9 +119,9 @@ static int close_stream(n2t_transport *t)
         int status = reap_child(t);
         if (!status) {
             t->child = 0;
-            if (t->pidfd >= 0 && close(t->pidfd) < 0)
+            if (t->watch_fd >= 0 && close(t->watch_fd) < 0)
                 status = -errno;
-            t->pidfd = -1;
+            t->watch_fd = -1;
         }
         if (!rc)
             rc = status;
@@ -159,8 +131,8 @@ static int close_stream(n2t_transport *t)
 
 static void destroy_stream(n2t_transport *t)
 {
-    if (t->pidfd >= 0)
-        close(t->pidfd);
+    if (t->watch_fd >= 0)
+        close(t->watch_fd);
     free(t);
 }
 
@@ -169,40 +141,9 @@ static ssize_t stream_read(n2t_transport *t, const struct iovec *iov, int count)
     return readv(t->rfd, iov, count);
 }
 
-/* A closed pipe must yield -EPIPE without changing global signal handlers.
- * Consume only a newly generated SIGPIPE before restoring the thread mask. */
-static ssize_t guarded_write(int fd, const struct iovec *iov, int count,
-                             const struct msghdr *msg)
-{
-    sigset_t mask, old, pending;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGPIPE);
-    int rc = pthread_sigmask(SIG_BLOCK, &mask, &old);
-    if (rc) {
-        errno = rc;
-        return -1;
-    }
-    int was_pending = sigpending(&pending) < 0 || sigismember(&pending, SIGPIPE);
-    ssize_t n = msg ? sendmsg(fd, msg, 0) : writev(fd, iov, count);
-    int saved = errno;
-    if (n < 0 && saved == EPIPE && !was_pending) {
-#ifdef __APPLE__
-        int sig;
-        if (!sigpending(&pending) && sigismember(&pending, SIGPIPE))
-            sigwait(&mask, &sig);
-#else
-        while (sigtimedwait(&mask, NULL, &(struct timespec){0}) < 0 && errno == EINTR)
-            continue;
-#endif
-    }
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    errno = saved;
-    return n;
-}
-
 static ssize_t pipe_write(n2t_transport *t, const struct iovec *iov, int count)
 {
-    return guarded_write(t->wfd, iov, count, NULL);
+    return n2t_plat_write_no_sigpipe(t->wfd, iov, count);
 }
 
 static ssize_t socket_send(int fd, const struct msghdr *msg)
@@ -210,7 +151,7 @@ static ssize_t socket_send(int fd, const struct msghdr *msg)
 #if defined(MSG_NOSIGNAL) || defined(SO_NOSIGPIPE)
     return sendmsg(fd, msg, N2T_SEND_FLAGS);
 #else
-    return guarded_write(fd, NULL, 0, msg);
+    return n2t_plat_sendmsg_no_sigpipe(fd, msg);
 #endif
 }
 
@@ -246,83 +187,7 @@ static int unix_send(n2t_transport *t, int fd)
 
 static int unix_recv(n2t_transport *t, int *out)
 {
-    unsigned char marker;
-    struct iovec iov = { &marker, 1 };
-#if defined(__APPLE__) || defined(__linux__)
-    union {
-        struct cmsghdr align;
-#ifdef __APPLE__
-        /* XNU installs all rights before truncating copyout. sockargs bounds
-         * the entire control message by MCLBYTES. */
-        unsigned char bytes[MCLBYTES];
-#else
-        /* SO_PASSCRED adds SCM_CREDENTIALS alongside SCM_RIGHTS. */
-        unsigned char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))];
-#endif
-    } control;
-#else
-    union control_buffer control;
-#endif
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
-        .msg_control = control.bytes, .msg_controllen = sizeof control.bytes };
-    int flags = 0;
-#ifdef MSG_CMSG_CLOEXEC
-    flags = MSG_CMSG_CLOEXEC;
-#endif
-    ssize_t n;
-    do {
-        n = recvmsg(t->rfd, &msg, flags);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0)
-        return io_error();
-
-    /* Alignment padding can fit another fd. Even on MSG_CTRUNC, every
-     * descriptor delivered in the visible prefix belongs to us. */
-    int fd = -1;
-    int error = (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ? -EMSGSIZE : 0;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET)
-            continue;
-#ifdef SCM_PIDFD
-        if (c->cmsg_type == SCM_PIDFD && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            int pidfd;
-            memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
-            close(pidfd);
-            continue;
-        }
-#endif
-        if (c->cmsg_type != SCM_RIGHTS)
-            continue;
-        size_t available = control.bytes + msg.msg_controllen - (unsigned char *)c;
-        size_t len = c->cmsg_len;
-        if (len > available) {
-            len = available;
-            error = -EMSGSIZE;
-        }
-        for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= len;
-             off += sizeof(int)) {
-            int received;
-            memcpy(&received, CMSG_DATA(c) + off, sizeof received);
-            if (fd < 0) {
-                fd = received;
-            } else {
-                close(received);
-                error = -EMSGSIZE;
-            }
-        }
-    }
-    if (fd < 0)
-        return error ? error : (n ? -EPROTO : 0);
-#ifndef MSG_CMSG_CLOEXEC
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
-        error = -errno;
-#endif
-    if (error || !n || marker != 0) {
-        close(fd);
-        return error ? error : -EPROTO;
-    }
-    *out = fd;
-    return 1;
+    return n2t_plat_receive_unix_fd(t->rfd, out);
 }
 
 #define STREAM_OPS(write_fn) .readv = stream_read, .writev = write_fn, \
@@ -354,7 +219,7 @@ static n2t_transport *wrap(int rfd, int wfd, const struct transport_ops *ops, in
         free(t);
         return NULL;
     }
-    *t = (n2t_transport){ .ops = ops, .rfd = rfd, .wfd = wfd, .pidfd = -1 };
+    *t = (n2t_transport){ .ops = ops, .rfd = rfd, .wfd = wfd, .watch_fd = -1 };
     return t;
 }
 
@@ -367,24 +232,8 @@ int n2t_transport_same_user(const n2t_transport *t)
 {
     if (!(n2t_transport_capabilities(t) & N2T_TRANSPORT_CAP_FD_PASSING))
         return 0;
-    int fd = n2t_transport_get_fd(t);
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-    uid_t uid;
-    gid_t gid;
-    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
-#elif defined(SO_PEERCRED) && (defined(__linux__) || defined(__OpenBSD__))
-#if defined(__OpenBSD__)
-    struct sockpeercred peer;
-#else
-    struct ucred peer;
-#endif
-    socklen_t len = sizeof peer;
-    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
-           len == sizeof peer && peer.uid == geteuid();
-#else
-    (void)fd;
-    return 0;
-#endif
+    uint64_t uid;
+    return n2t_plat_peer_uid(n2t_transport_get_fd(t), &uid) == 0 && uid == geteuid();
 }
 
 int n2t_transport_get_fd(const n2t_transport *t)
@@ -478,13 +327,7 @@ static int prepare_unix(int fd)
         errno = EPROTOTYPE;
         return -1;
     }
-#ifdef SO_PASSPIDFD
-    int off = 0;
-    if (setsockopt(fd, SOL_SOCKET, SO_PASSPIDFD, &off, sizeof off) < 0 &&
-        errno != ENOPROTOOPT && errno != EINVAL)
-        return -1;
-#endif
-    return 0;
+    return n2t_plat_prepare_unix_stream(fd);
 }
 
 enum socket_origin { IMPORTED, ACCEPTED, CONNECTED, PAIRED };
@@ -627,23 +470,7 @@ int n2t_transport_finish_connect(n2t_transport *t)
 
 int n2t_default_socket_path(char *out, size_t cap)
 {
-    if (!out) return -EINVAL;
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-#ifdef __ANDROID__
-    char prefix_tmp[PATH_MAX];
-    if (!dir || !*dir) {
-        dir = getenv("TMPDIR");
-        if (!dir || *dir != '/')
-            dir = n2t_prefix_tmp_dir(prefix_tmp);
-    }
-#elif defined(__APPLE__)
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-#endif
-    if (cap > N2T_SOCKET_PATH_CAP) cap = N2T_SOCKET_PATH_CAP;
-    int n = dir && *dir
-        ? snprintf(out, cap, "%s%sn2t.sock", dir, dir[strlen(dir) - 1] == '/' ? "" : "/")
-        : snprintf(out, cap, "/tmp/n2t-%lu.sock", (unsigned long)getuid());
-    return n < 0 || (size_t)n >= cap ? -ENAMETOOLONG : 0;
+    return n2t_plat_default_socket_path(out, cap);
 }
 
 static int unix_socket(const char *path, int backlog, int *pending)
@@ -962,43 +789,18 @@ static int ssh_master(char *host, char *option)
     return ssh_run(master + 2, 0, NULL);
 }
 
-#ifdef __ANDROID__
-static int find_path_exec(const char *name, char *out, size_t size)
-{
-    const char *env = getenv("PATH");
-    if (!env) env = "/bin:/usr/bin";
-    for (const char *p = env;; ) {
-        const char *sep = strchr(p, ':');
-        size_t len = sep ? (size_t)(sep - p) : strlen(p);
-        const char *dir = len ? p : ".";
-        size_t dlen = len ? len : 1, nlen = strlen(name);
-        if (dlen + 1 + nlen < size) {
-            memcpy(out, dir, dlen);
-            out[dlen] = '/';
-            memcpy(out + dlen + 1, name, nlen + 1);
-            struct stat st;
-            if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0)
-                return 1;
-        }
-        if (!sep) return 0;
-        p = sep + 1;
-    }
-}
-#endif
-
 n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
 {
     if (!host || !*host || !remote_cmd || !*remote_cmd) {
         errno = EINVAL;
         return NULL;
     }
-#ifdef __ANDROID__
     char ssh_exec[4096];
-    if (!find_path_exec("ssh", ssh_exec, sizeof ssh_exec)) {
-        errno = ENOENT;
+    int rc = n2t_plat_resolve_ssh(ssh_exec, sizeof ssh_exec);
+    if (rc < 0) {
+        errno = -rc;
         return NULL;
     }
-#endif
     char *argv[12] = { "ssh", "-T", "-o", "BatchMode=yes" };
     int n = 4;
     char option[N2T_SOCKET_PATH_CAP];
@@ -1016,7 +818,7 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
                isatty(STDIN_FILENO) && isatty(STDERR_FILENO) &&
                ssh_needs_control_path((char *)host) && ssh_control_option(host, option, sizeof option)) {
         if (!batch || strcmp(batch, "1")) {
-            int rc = ssh_master((char *)host, option);
+            rc = ssh_master((char *)host, option);
             if (rc) {
                 errno = rc < 0 ? -rc : EACCES;
                 return NULL;
@@ -1037,37 +839,15 @@ n2t_transport *n2t_transport_ssh_spawn(const char *host, const char *remote_cmd)
     if (!t)
         goto fail_out;
 
-    posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
-    if (!error) {
-        error = posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
-        if (!error)
-            error = posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
-        for (int i = 0; !error && i < 2; ++i) {
-            error = posix_spawn_file_actions_addclose(&actions, in[i]);
-            if (!error)
-                error = posix_spawn_file_actions_addclose(&actions, out[i]);
-        }
-        if (!error)
-#ifdef __ANDROID__
-            error = posix_spawn(&t->child, ssh_exec, &actions, NULL, argv, environ);
-#else
-            error = posix_spawnp(&t->child, argv[0], &actions, NULL, argv, environ);
-#endif
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
-        if (!error) {
-            t->pidfd = syscall(SYS_pidfd_open, t->child, 0);
-            if (t->pidfd < 0 && errno == ESRCH)
-                t->child = 0; /* Already reaped. */
-        }
-#endif
-        posix_spawn_file_actions_destroy(&actions);
-    }
-    if (error) {
+    rc = n2t_plat_spawn_ssh(ssh_exec, argv, in, out, &t->child);
+    if (rc < 0) {
         free(t);
-        errno = error;
+        errno = -rc;
         goto fail_out;
     }
+    t->watch_fd = n2t_plat_watch_child(t->child);
+    if (t->watch_fd < 0 && errno == ESRCH)
+        t->child = 0; /* Already reaped. */
     close(in[0]);
     close(out[1]);
     return t;

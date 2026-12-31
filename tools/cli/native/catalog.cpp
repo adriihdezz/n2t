@@ -8,6 +8,7 @@ extern "C" {
 }
 #include "../../../gui/n2t_gui_defaults.h"
 #include <dirent.h>
+#include <sodium.h>
 #include <sstream>
 #include <utf8proc/utf8proc.h>
 
@@ -51,16 +52,44 @@ string stamp(const struct stat &s)
     return to_string(s.st_dev) + ":" + to_string(s.st_ino) + ":" + to_string(s.st_ctim.tv_sec) +
            ":" + to_string(s.st_ctim.tv_nsec);
 }
-enum class Location { target, ancestor, termux_files };
+// Hard links change ctime. Hash readable programs so staging preserves saved
+// sessions while same-size edits with a restored mtime still change the revision.
+string program_stamp(int fd, const struct stat &st, double deadline)
+{
+    crypto_hash_sha256_state hash;
+    crypto_hash_sha256_init(&hash);
+    unsigned char block[65536];
+    for (off_t pos = 0;;) {
+        auto n = pread(fd, block, sizeof block, pos);
+        if (n < 0 && !pos && errno == EBADF)
+            return stamp(st); // Metadata-only descriptors use descriptor exec without links.
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (!check(n))
+            break;
+        if (now() >= deadline)
+            throw runtime_error("incomplete plugin scan");
+        crypto_hash_sha256_update(&hash, block, n);
+        pos += n;
+    }
+    struct stat after{};
+    check(fstat(fd, &after));
+    if (stamp(st) != stamp(after))
+        throw runtime_error("plugin changed during scan");
+    unsigned char bytes[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256_final(&hash, bytes);
+    char hex[sizeof(bytes) * 2 + 1];
+    return to_string(st.st_dev) + ":" + to_string(st.st_ino) + ":" + to_string(st.st_mode) +
+           ":" + to_string(st.st_mtim.tv_sec) + ":" + to_string(st.st_mtim.tv_nsec) +
+           ":" + sodium_bin2hex(hex, sizeof hex, bytes, sizeof bytes);
+}
+enum class Location { target, ancestor, traversal_root };
 struct stat inspect(int fd, uid_t owner, Location location = Location::target)
 {
     struct stat st{};
     check(fstat(fd, &st));
-    mode_t forbidden = 0022;
-#ifdef __ANDROID__
-    if (location == Location::termux_files && st.st_uid == geteuid() && st.st_gid == getegid())
-        forbidden = 0002;
-#endif
+    auto forbidden = n2t_plat_catalog_forbidden_mode(location == Location::traversal_root,
+                                                      st.st_uid, st.st_gid);
     if ((st.st_uid != owner && !(location == Location::ancestor && st.st_uid == 0)) ||
         (st.st_mode & forbidden))
         throw runtime_error("unsafe ownership or writable permissions");
@@ -71,16 +100,8 @@ void open_root(Root &root)
     fs::path path = root.path;
     if (!path.is_absolute())
         throw runtime_error("expected absolute plugin directory");
-    fs::path base = "/";
-    auto location = Location::target;
-#ifdef __ANDROID__
-    // Termux can traverse /data but cannot open it for reading.
-    const string files = "/data/data/com.termux/files";
-    if (root.path == files || root.path.rfind(files + "/", 0) == 0) {
-        base = files;
-        location = Location::termux_files;
-    }
-#endif
+    fs::path base = n2t_plat_catalog_traversal_root(root.path.c_str());
+    auto location = base == "/" ? Location::target : Location::traversal_root;
     Fd dir(check(open(base.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY)));
     inspect(dir, base == "/" ? 0 : root.owner, location);
     for (const auto &part : path.lexically_relative(base)) {
@@ -96,33 +117,16 @@ void open_root(Root &root)
     root.st = inspect(dir, root.owner, location);
     root.fd = std::move(dir);
 }
-Fd checked_file(const Root &root, string name, bool executable, string &identity)
+Fd checked_file(const Root &root, const string &name, bool executable, struct stat &st)
 {
-#ifdef __linux__
-    constexpr int mode = O_PATH;
-#else
-    constexpr int mode = O_RDONLY | O_NONBLOCK;
-#endif
-    Fd fd(check(openat(root.fd, name.c_str(), O_NOFOLLOW | O_CLOEXEC | mode), name));
-    auto st = inspect(fd, root.owner);
+    Fd fd(check(n2t_plat_open_catalog_entry(root.fd, name.c_str()), name));
+    st = inspect(fd, root.owner);
     if (!S_ISREG(st.st_mode) || (st.st_mode & (S_ISUID | S_ISGID)))
         throw runtime_error("unsafe file type or set-ID bits");
-    identity += "/" + stamp(st);
-#ifdef __linux__
-    if (executable) {
-#ifdef __ANDROID__
-        check(access(("/proc/self/fd/" + to_string(fd)).c_str(), X_OK), "not executable");
-#else
-        check(faccessat(fd, "", X_OK, AT_EMPTY_PATH | AT_EACCESS), "not executable");
-#endif
-        return fd;
-    }
-    return Fd(check(open(("/proc/self/fd/" + to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC)));
-#else
-    if (executable)
-        check(faccessat(root.fd, name.c_str(), X_OK, 0), "not executable");
+    int rc = n2t_plat_catalog_entry_access(root.fd, name.c_str(), executable, &fd.fd);
+    if (rc < 0)
+        throw std::system_error(-rc, std::generic_category(), executable ? "not executable" : name);
     return fd;
-#endif
 }
 string manifest(int fd)
 {
@@ -140,7 +144,7 @@ string manifest(int fd)
     return data;
 }
 
-string probe(int fd, const string &path, double deadline)
+string probe(const Executable &file, const string &path, double deadline)
 {
     deadline = std::min(deadline, now() + .750);
     Fd readers[2], writers[2];
@@ -156,11 +160,11 @@ string probe(int fd, const string &path, double deadline)
         char *vars[] = {(char *)"N2T_DESCRIBE=1", (char *)"PATH=/usr/bin:/bin", (char *)"LC_ALL=C",
                         nullptr};
         signal(SIGPIPE, SIG_DFL);
-        if (setpgid(0, 0) < 0 || chdir("/") < 0 || dup2(open("/dev/null", O_RDONLY), 0) < 0 ||
-            dup2(writers[0], 1) < 0 || dup2(writers[1], 2) < 0 ||
-            !cloexec_from_three())
+        if (n2t_plat_prepare_exec_fds(3) || setpgid(0, 0) < 0 || chdir("/") < 0 ||
+            dup2(open("/dev/null", O_RDONLY | O_CLOEXEC), 0) < 0 ||
+            dup2(writers[0], 1) < 0 || dup2(writers[1], 2) < 0)
             _exit(126);
-        exec_checked(fd, args, vars);
+        n2t_plat_exec_verified_file(file.fd, file.stage.get(), true, args, vars);
         _exit(127);
     }
     setpgid(pid, pid);
@@ -353,7 +357,7 @@ void sort_catalog(J &rows)
     for (auto &r : sorted)
         rows.append(std::move(r));
 }
-J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &cfg = defaults(),
+J discover(string wanted, Executable *launch = nullptr, string priority = "", const J &cfg = defaults(),
            bool manifests_only = false, std::set<string> *pending_persistence = nullptr,
            std::set<string> *claimed = nullptr)
 {
@@ -431,7 +435,8 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
             rows.append(obj({{"id", id}, {"tier", tier}, {"reason", "missing pinned tier"}}));
         for (auto &[t, copies] : tiers)
             for (auto root : copies) {
-                string path = root->path + "/n2t-" + id;
+                string name = "n2t-" + id;
+                string path = root->path + "/" + name;
                 auto &row = rows.append(obj({{"id", id}, {"tier", t}, {"path", safe(path)}}));
                 if (copies.size() != 1) {
                     row["reason"] = "conflict";
@@ -442,14 +447,13 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                         "shadowed; select with plugin_overrides[\"" + id + "\"] = \"" + t + "\"";
                     continue;
                 }
-                string identity = to_string(root->st.st_dev) + ":" +
-                                  to_string(root->st.st_ino) + "/" + t + "/" + pin;
+                struct stat program{}, metadata{};
                 Fd executable, sidecar;
                 try {
-                    executable = checked_file(*root, "n2t-" + id, true, identity);
+                    executable = checked_file(*root, name, true, program);
                     row["source"] = "manifest";
                     try {
-                        sidecar = checked_file(*root, id + ".n2t.json", false, identity);
+                        sidecar = checked_file(*root, id + ".n2t.json", false, metadata);
                     } catch (const std::system_error &e) {
                         if (e.code().value() != ENOENT)
                             throw;
@@ -473,30 +477,45 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                         }
                         manifest_hash = digest(data);
                     }
-                    auto key = digest(path + identity);
+                    string identity = path + to_string(root->st.st_dev) + ":" +
+                                      to_string(root->st.st_ino) + "/" + t + "/" + pin + "/";
                     string cache = dir + "/" + digest(path);
-                    J d;
+                    J d, saved;
                     try {
-                        auto saved = read_private(cache, limit);
-                        if (saved["key"] == key && saved.get("manifest", "") == manifest_hash) {
-                            validate_descriptor(saved["descriptor"], id);
-                            d = saved["descriptor"];
-                        }
+                        saved = read_private(cache, limit);
+                        if (!saved.isObject())
+                            saved = J();
                     } catch (const exception &) {
                         // A missing or unreadable cache entry never authorizes a launch.
                     }
+                    auto change = stamp(program);
+                    bool unchanged = saved["change"] == change && saved["file"].isString();
+                    auto file_id = unchanged ? saved["file"].asString()
+                                             : program_stamp(executable, program, deadline);
+                    auto key = digest(identity + file_id + (sidecar >= 0 ? "/" + stamp(metadata) : ""));
+                    if (saved["key"] == key && saved.get("manifest", "") == manifest_hash) {
+                        try {
+                            validate_descriptor(saved["descriptor"], id);
+                            d = saved["descriptor"];
+                        } catch (const exception &) {
+                            // Refresh invalid cached descriptors from the checked source.
+                        }
+                    }
+                    bool refresh = !unchanged || d.isNull();
                     if (d.isNull()) {
                         if (sidecar < 0) {
                             if (!reserve_read(id, row))
                                 continue;
                             if (launch)
                                 throw runtime_error("plugin changed, refresh catalog");
-                            data = probe(executable, path, deadline);
+                            Executable file(std::move(executable), root->fd, name.c_str());
+                            data = probe(file, path, deadline);
                         }
                         d = descriptor(data, id);
-                        publish(cache, obj({{"key", key}, {"manifest", manifest_hash},
-                                            {"descriptor", d}}));
                     }
+                    if (refresh)
+                        publish(cache, obj({{"key", key}, {"change", change}, {"file", file_id},
+                                            {"manifest", manifest_hash}, {"descriptor", d}}));
                     if (d["roles"][0] == "app")
                         launch_settings(row["settings"], cfg, id);
                     row["descriptor"] = d;
@@ -504,7 +523,7 @@ J discover(string wanted, Fd *launch = nullptr, string priority = "", const J &c
                     if (launch) {
                         require_environment(d);
                         row["path"] = path;
-                        *launch = std::move(executable);
+                        *launch = Executable(std::move(executable), root->fd, name.c_str());
                     }
                 } catch (const exception &e) {
                     row["reason"] = safe(e.what());
@@ -550,10 +569,10 @@ string problem(const J &rows, string id)
 }
 } // namespace
 
-static J helper_version(string name, int fd)
+static J helper_version(string name, const Executable &file)
 {
     Process p({name, "--version"});
-    p.executable = fd;
+    p.executable = &file;
     try {
         auto output = trim(p.capture("", 2));
         auto prefix = fs::path(name).filename().string() + " ";
@@ -575,9 +594,8 @@ J versions(bool all)
         check(stat(binary.c_str(), &st));
         Root root{binary.parent_path(), "standard", st.st_uid, Fd(), true};
         open_root(root);
-        string identity;
-        auto server = checked_file(root, "n2t-server", true, identity);
-        result["server"] = helper_version("n2t-server", server);
+        auto server = checked_file(root, "n2t-server", true, st);
+        result["server"] = helper_version("n2t-server", {std::move(server), root.fd, "n2t-server"});
     } catch (const exception &) {
         // The standalone server is optional.
     }
@@ -585,7 +603,7 @@ J versions(bool all)
     char path[PATH_MAX];
     Fd video(n2t_video_open_helper(path, sizeof path));
     if (video >= 0)
-        result["video"] = helper_version(path, video);
+        result["video"] = helper_version(path, {std::move(video), -1, nullptr});
 #endif
     if (all) {
         result["plugins"] = obj();
@@ -651,13 +669,13 @@ J local_viewer(string id)
                                 "or return { viewer = 'ID' } in ~/.config/n2t/cli.lua");
 }
 
-J checked_plugin(string id, string role, Fd &executable, const J &cfg)
+J checked_plugin(string id, string role, Executable &executable, const J &cfg)
 {
     if (!plugin_id(id) || reserved(id))
         throw runtime_error("invalid program");
     auto rows = discover(id, &executable, "", cfg);
     for (const auto &r : rows)
-        if (!r.isMember("reason") && r["descriptor"]["roles"][0] == role && executable >= 0)
+        if (!r.isMember("reason") && r["descriptor"]["roles"][0] == role && executable.fd >= 0)
             return r;
     throw runtime_error(problem(rows, id));
 }

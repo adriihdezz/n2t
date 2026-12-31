@@ -1,8 +1,7 @@
 /* Linux host test in Bash from the repository root with JAVA_HOME set:
    cc -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -Ilibn2t -Iprotocol -Iplatform \
       android/app/src/test/cpp/transport.c protocol/n2t_proto.c \
-      platform/linux/{peer_uid,sigpipe,snapshot,unix_ancillary}.c \
-      platform/posix/{peer_uid_unsupported,sigpipe,unix_ancillary}.c \
+      "platform/posix/"*.c "platform/linux/"*.c \
       libn2t/n2t_{client,transport,crypto,frame,ring,compress,draw,ws}.c \
       -lsodium -lzstd -llz4 -lm -pthread -o /tmp/android-transport && /tmp/android-transport
 */

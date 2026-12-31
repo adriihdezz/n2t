@@ -267,11 +267,17 @@ void discovery(const fs::path &root)
     auto path = first / "script";
     script(path, "exit 42");
     Fd verified(check(open(path.c_str(), O_RDONLY | O_CLOEXEC)));
-    fs::remove(path);
-    script(path, "exit 1");
-    Process launch({path});
-    launch.executable = verified;
-    REQUIRE(wait_child(launch.spawn()) == 42);
+    {
+        Fd dir(check(open(first.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
+        Executable file(Fd(check(fcntl(verified, F_DUPFD_CLOEXEC, 3))), dir, "script");
+        fs::remove(path);
+        script(path, "exit 1");
+        Process launch({path});
+        launch.executable = &file;
+        REQUIRE(wait_child(launch.spawn()) == 42);
+    }
+    struct stat original_script{};
+    REQUIRE(!fstat(verified, &original_script) && !original_script.st_nlink);
     string fail = "touch '" + marker.string() + "'; exit 1";
     for (auto name : {"n2t-server", "n2t-unsafe", "n2t-static", "n2t-link"})
         script(first / name, fail);
@@ -331,6 +337,10 @@ echo ')" + dump(d) + "'");
     REQUIRE(application(rows, "static")["source"] == "manifest");
     auto music = application(rows, "music_box");
     REQUIRE(music["source"] == "probe");
+    {
+        Executable file;
+        REQUIRE(checked_plugin("music_box", "app", file)["revision"] == music["revision"]);
+    }
     auto forms = snapshot(arr(), "", "all", {}, arr({music}));
     REQUIRE(forms.size() == 1 && forms[0][0] == "app:music_box" &&
             forms[0][5] == "!file\ttrack *\nboolean\tloop" && forms[0][6] == "file");
@@ -344,6 +354,12 @@ echo ')" + dump(d) + "'");
             arr({"--loop", "Música/Track 1.ogg"}));
     for (auto id : {"hang", "flood", "broken", "bad", "duplicate"})
         fs::remove(first / (string("n2t-") + id));
+    REQUIRE(application(installed(), "music_box")["revision"] == music["revision"]);
+    auto program = first / "n2t-static";
+    auto modified = fs::last_write_time(program);
+    script(program, fail.substr(0, fail.size() - 1) + "2");
+    fs::last_write_time(program, modified);
+    REQUIRE(application(installed(), "static")["revision"] != application(rows, "static")["revision"]);
     fs::remove(user / "n2t-music_box");
     fs::rename(first / "n2t-music_box", root / "disabled");
     fails([&] { Options({"music_box", "song"}, installed()); }, "unavailable plugin music_box");
@@ -3205,6 +3221,8 @@ void management_tests()
     std::ofstream(shell) << "#!/bin/sh\necho \"$N2T_THEME $N2T_TERM_COLORS $N2T_LIVE_CONFIG\" > \"$HOME/theme\"\n"
                             "while ! test -f \"$HOME/exit\"; do sleep .02; done\n";
     check(chmod(shell.c_str(), 0755));
+    auto term = fs::path(env("N2T_PLUGIN_PATH")) / "n2t-term";
+    auto links = fs::hard_link_count(term);
     auto app = call(
         "launch",
         obj({{"program", "term"}, {"name", "exit"}, {"args", arr({"--shell", shell.string()})}}));
@@ -3250,6 +3268,10 @@ void management_tests()
     // Producer EOF can destroy both surfaces before waitpid reaps the child.
     auto deadline = now() + 2;
     while (!call("list", obj())["sessions"].empty()) {
+        REQUIRE(now() < deadline);
+        usleep(10000);
+    }
+    while (fs::hard_link_count(term) != links) {
         REQUIRE(now() < deadline);
         usleep(10000);
     }

@@ -264,11 +264,7 @@ string Tabs::accept_tab(int peer)
         timeout(peer, 1);
         const double deadline = now() + 1;
         string data(65536, 0);
-        size_t used = 0, descriptors = 0;
-        int flags = MSG_DONTWAIT;
-#ifdef MSG_CMSG_CLOEXEC
-        flags |= MSG_CMSG_CLOEXEC;
-#endif
+        size_t used = 0;
         do {
             auto left = deadline - now();
             if (left <= 0 || used == data.size())
@@ -276,53 +272,17 @@ string Tabs::accept_tab(int peer)
             if (!readable(peer, int(left * 1000) + 1))
                 continue;
             // Ancillary data can accompany any fragment of a stream offer.
-#ifdef __APPLE__
-            // XNU installs rights before truncating control data. Allow a full control mbuf.
-            alignas(cmsghdr) char control[65536];
-#else
-            alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
-#endif
-            iovec io{data.data() + used, data.size() - used};
-            msghdr msg{};
-            msg.msg_iov = &io;
-            msg.msg_iovlen = 1;
-            msg.msg_control = control;
-            msg.msg_controllen = sizeof control;
-            auto count = recvmsg(peer, &msg, flags);
-            if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            Fd incoming;
+            auto count = n2t_plat_receive_unix_fragment(peer, data.data() + used,
+                                                        data.size() - used, &incoming.fd);
+            if (count == -EINTR || count == -EAGAIN || count == -EWOULDBLOCK)
                 continue;
-            if (count < 0)
+            if (count <= 0 || (incoming >= 0 && lease >= 0))
                 return "";
-            if (msg.msg_controllen > sizeof control) {
-                msg.msg_controllen = sizeof control;
-                msg.msg_flags |= MSG_CTRUNC;
-            }
-            for (auto c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-                size_t available = control + msg.msg_controllen - reinterpret_cast<char *>(c);
-                size_t length = std::min<size_t>(c->cmsg_len, available);
-                if (length < CMSG_LEN(0))
-                    return "";
-                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-                    if ((length - CMSG_LEN(0)) % sizeof(int))
-                        msg.msg_flags |= MSG_CTRUNC;
-                    for (size_t n = 0; n + sizeof(int) <= length - CMSG_LEN(0); n += sizeof(int)) {
-                        int fd;
-                        memcpy(&fd, CMSG_DATA(c) + n, sizeof fd);
-                        ++descriptors;
-                        lease = Fd(fd);
-                    }
-                }
-                if (length != c->cmsg_len)
-                    return "";
-            }
-            if (!count || descriptors > 1 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-                return "";
+            if (incoming >= 0)
+                lease = std::move(incoming);
             used += count;
-        } while (!used || data[used - 1] != '\n');
-#ifndef MSG_CMSG_CLOEXEC
-        if (lease >= 0)
-            check(fcntl(lease, F_SETFD, FD_CLOEXEC));
-#endif
+        } while (data[used - 1] != '\n');
         if (now() >= deadline)
             return "";
         data.resize(used);
@@ -1566,7 +1526,7 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
 {
     string dir;
     try {
-        Fd executable;
+        Executable executable;
         auto selected = checked_plugin(str(viewer["id"]), "viewer", executable);
         if (selected["revision"] != viewer["revision"])
             throw runtime_error("viewer changed, refresh catalog");
@@ -1601,7 +1561,7 @@ static int run_window(Tabs &tabs, const J &viewer, const Args &args = {})
             }
         }
         Process gui({str(selected["path"]), "--connect", uri(tabs.host)});
-        gui.executable = executable;
+        gui.executable = &executable;
         if (!tabs.desktop && !tabs.tabs.empty()) {
             auto &row = tabs.current();
             auto target = viewer["id"] == "alt-viewer" ? row["id"].asString() : selector(row);

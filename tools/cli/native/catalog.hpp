@@ -19,7 +19,7 @@ J catalog(Call, string id = "");
 J application(const J &, const string &);
 J local_viewer(string id);
 bool desktop_viewer(const J &viewer);
-J checked_plugin(string id, string role, Fd &executable, const J &cfg = defaults());
+J checked_plugin(string id, string role, Executable &executable, const J &cfg = defaults());
 void show_plugins(const J &, string host, bool viewers);
 J arguments(const J &descriptor, const Args &, const J &cfg, J *core = nullptr,
             size_t *command = nullptr);

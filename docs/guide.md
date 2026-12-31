@@ -49,6 +49,66 @@ All GNU builds, including plain and [H.264 builds](../video/README.md), use the 
 - **System requirements.** The app archive includes the CLI, server, helpers and plugins. The runtime supplies Lua, Ghostty, SDL3, SDL3_ttf and supporting libraries. The host supplies libc, fonts, graphics drivers and desktop display and audio libraries. PDF needs system Poppler GLib and Cairo. The X11 bridge uses Xvfb. CEF is separate.
 - **Source fallback.** If the target or libc is unsupported or an archive cannot be downloaded, the launcher uses the embedded source. Run `N2T_FROM_SOURCE=1 ./n2t` to force a local build. Setting `GHOSTTY=/path/to/ghostty-vt ./n2t` also selects source and supplies a library prefix.
 
+### Platform Support
+
+**Tier 1 requirements** for merging a PR include a full `make programs` build and all applicable `make test` suites on every platform and architecture below. Use GNU Make (`gmake` on FreeBSD).
+
+| Tier 1 platform | Architectures | Executable ZIP check |
+| --- | --- | --- |
+| Ubuntu 26.04 LTS | `amd64`, `arm64` | `amd64` only |
+| Debian trixie | `amd64`, `arm64` | `amd64` only |
+| Alpine 3.24 | `x86_64`, `aarch64` | `x86_64` only |
+| Arch Linux | `x86_64` | — |
+| Fedora 44 | `x86_64` | — |
+| macOS | Native `arm64`, `x86_64` under Rosetta | — |
+| FreeBSD | `x86_64` | — |
+
+The ZIP check runs `make package && unzip -tq ./n2t`.
+
+**macOS validation is pending** for both arm64 and Rosetta in the [CI workflow](https://github.com/hugoocoto/n2t/blob/main/.github/workflows/ci.yml). The Darwin launcher creates a protected temporary hard link beside the verified executable and keeps it until the child exits. This preserves the script inode and the location of libraries relative to `@loader_path`. Launch fails if the directory does not allow a secure link, including on read-only installations. Under Rosetta, Intel Homebrew may need to build [Poppler](https://formulae.brew.sh/formula/poppler) from source for the PDF plugin.
+
+Linux CI runs headless. It checks the Wayland and X11 bridges, builds DMA-BUF support and tests H.264 in software. It does not exercise a physical desktop or host GPU acceleration. CEF and the Web plugin are outside the Tier 1 checks.
+
+macOS and FreeBSD builds omit the Wayland and X11 bridges and the H.264 helper. Only Linux runs checks for these components, Landlock sandboxing and sealed `memfd` transfers. Linux also uses `/proc` to look up terminal working directories, `pidfd` to monitor process exits and a child subreaper to collect orphaned processes when available.
+
+**Tier 2 coverage** includes the [Phase 4 nightly checks](../.github/workflows/nightly.yml) and manual WSL2 validation. Nightly checks may be nonblocking for PRs.
+
+| Tier 2 platform | Environment | Configured scope |
+| --- | --- | --- |
+| Termux | Native `aarch64` | Build `headless-apps`. Run the portable tests plus `test_server`, `test_server_pressure`, `test_vt_backend`, `test_term` and `test_tui`. Check CLI runtime directories with `XDG_RUNTIME_DIR`, `TMPDIR` and the `$PREFIX/tmp` fallback. |
+| Debian (Linux) | `linux/arm/v7` (`armv7*`) and `linux/riscv64` (`riscv64`) under QEMU user-mode emulation | Build `core` and run portable tests. |
+| OpenBSD | `x86_64` (`uname -p`: `amd64`) and `aarch64` (`uname -p`: `aarch64`) QEMU guests | Build `core` and run portable tests. |
+| Android | `arm64-v8a` APK | Compile the APK and run JVM and C transport tests on the host. No device or emulator is involved. |
+| WASM | Real Chromium browser | Connect to the test fixture over WebSocket and verify rendering. No physical GPU is involved. |
+| WSL2 | Ubuntu `x86_64` | Follow the [manual checklist](#wsl2-manual-checklist). There is no hosted WSL2 runner. |
+
+For each Debian and OpenBSD target above, add terminal tests after verifying that Ghostty's `libghostty-vt` works on that target. Add GUI tests after verifying SDL3 and `SDL3_ttf` there.
+
+The official OpenBSD package indexes for 7.8 ([amd64](https://cdn.openbsd.org/pub/OpenBSD/7.8/packages/amd64/), [aarch64](https://cdn.openbsd.org/pub/OpenBSD/7.8/packages/aarch64/)) and 8.0 ([amd64](https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/amd64/), [aarch64](https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/aarch64/)) list SDL3. Packages for `SDL3_ttf` and Ghostty are unavailable in all four indexes.
+
+#### WSL2 manual checklist
+
+1. In PowerShell, run `wsl -l -v` and confirm that the Ubuntu distribution shows `2` in the `VERSION` column.
+2. In that Ubuntu distribution, run `uname -m` and confirm it prints `x86_64`.
+3. With the [core dependencies](#building-from-source) installed, run the following in Bash from the checkout root. The commands check that Make includes every required test, build the core and test binaries, then run each test.
+
+   ```bash
+   (
+     set -e
+     tests=(
+       tests/bin/test_protocol tests/bin/test_framing tests/bin/test_commands
+       tests/bin/test_pubsub_sharing tests/bin/test_scene_session tests/bin/test_client_sdk
+       tests/bin/test_crypto_ws tests/bin/test_transport tests/bin/test_log tests/bin/test_thirdparty
+       tests/bin/test_server tests/bin/test_server_pressure
+     )
+     make check-ci-features CI_REQUIRE_TESTS="${tests[*]}"
+     make core "${tests[@]}"
+     for t in "${tests[@]}"; do "$t"; done
+   )
+   ```
+
+4. With WSLg and the [desktop dependencies](#building-from-source) installed, run `make programs && build/n2t --viewer sdl term` in Ubuntu. Confirm that a terminal window opens on the Windows desktop. Type `echo WSLg` in that window, verify that it prints `WSLg`, then type `exit` to end the session.
+
 ### Termux and headless hosts
 
 Use `./n2t --headless` or set `N2T_HEADLESS=1` for the core and terminal without desktop libraries. With no further arguments the launcher shows CLI help. Android and Termux select this mode automatically. From a checkout, use `make term` or `make headless-apps`.
@@ -73,7 +133,7 @@ The lists below cover a first desktop build with a compatible library. They incl
 <summary>Arch Linux</summary>
 
 ```sh
-sudo pacman -S --needed base-devel unzip pkgconf lua jsoncpp lz4 zstd libsodium \
+sudo pacman -S --needed base-devel unzip pkgconf lua jsoncpp json-c lz4 zstd libsodium \
   sdl3 sdl3_ttf fontconfig libpng poppler-glib cairo \
   wayland wayland-protocols libxkbcommon pixman mesa libdrm \
   xorg-server-xvfb xorg-xkbcomp libx11 libxdamage libxtst libxrandr libxext
@@ -85,7 +145,7 @@ sudo pacman -S --needed base-devel unzip pkgconf lua jsoncpp lz4 zstd libsodium 
 <summary>Debian / Ubuntu (SDL3 ≥ 3.2)</summary>
 
 ```sh
-sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
+sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev libjson-c5 \
   liblz4-dev libzstd-dev libsodium-dev libsdl3-dev libsdl3-ttf-dev \
   libfontconfig-dev libpng-dev libpoppler-glib-dev libcairo2-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev \
@@ -96,11 +156,28 @@ sudo apt install unzip build-essential pkg-config liblua5.4-dev libjsoncpp-dev \
 </details>
 
 <details>
+<summary>Fedora 44</summary>
+
+```sh
+sudo dnf install unzip make gcc gcc-c++ pkgconf-pkg-config lua lua-devel \
+  lz4-devel libzstd-devel libsodium-devel jsoncpp-devel json-c \
+  SDL3-devel SDL3_ttf-devel fontconfig-devel libpng-devel poppler-glib-devel cairo-devel \
+  wayland-devel wayland-protocols-devel libxkbcommon-devel pixman-devel \
+  mesa-libgbm-devel libglvnd-devel libdrm-devel \
+  xorg-x11-server-Xvfb xkbcomp libX11-devel libXdamage-devel libXtst-devel \
+  libXrandr-devel libXext-devel
+```
+
+The desktop build uses Fedora's own repositories. For the [software video tests](#optional-linux-h264-replay), Fedora CI also needs RPM Fusion Free's full `ffmpeg` and `ffmpeg-devel` packages. Fedora's `ffmpeg-free` lacks the required `libx264` encoder.
+
+</details>
+
+<details>
 <summary>Manual build &amp; dependency breakdown</summary>
 
 - **Core (`make core`)**: C11 & C++17 compiler, `pkg-config`, `lua` (5.3+), `jsoncpp`, `liblz4`, `libzstd`, `libsodium`.
 - **Terminal (`make term`)** requires `libpng` for [inline Kitty images](#terminal-settings). By default, Make builds `libghostty-vt` with Zig 0.17.x from the Ghostty submodule. For `n2t-source.zip`, [fetch the pinned source with Git](#building-from-source) or [link an existing prefix](#private-installations).
-- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `poppler-glib` and `cairo`. Install `fontconfig` for automatic font fallback.
+- **Desktop & built-in apps (`make programs`)** also use `sdl3`, `sdl3-ttf`, `poppler-glib` and `cairo`. The app and folder pickers require `json-c` at runtime. Install `fontconfig` for automatic font fallback.
 - **Optional bridges**:
   - `n2t-wl` (Wayland): `wayland`, `wayland-protocols`, `libxkbcommon`, `pixman` (+ `mesa`/`libdrm` for DMA-BUF).
   - `n2t-x11` (X11): `xorg-server-xvfb`, `xorg-xkbcomp`, `libxkbcommon`, `libx11`, `libxdamage`, `libxtst`, `libxrandr`, `libxext`.

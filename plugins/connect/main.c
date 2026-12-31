@@ -11,16 +11,14 @@ static int dialog_height(int mode, int ch)
 
 #ifndef N2T_CONNECT_TEST
 #include "n2t_log.h"
+#include "n2t_platform.h"
 #include "n2t_utf8.h"
 #include "n2t_gui_render.h"
+#include <errno.h>
 #include <poll.h>
 #include <signal.h>
 #include <sodium.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#else
 #include <sys/resource.h>
-#endif
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -384,11 +382,9 @@ int main(int argc, char **argv)
         (ui.mode == SECRET && !S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode)))
         return fatal("invalid output channel");
     signal(SIGPIPE, SIG_IGN);
-#ifdef __linux__
-    if (prctl(PR_SET_DUMPABLE, 0L)) return fatal("cannot disable core dumps");
-#else
-    if (setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0})) return fatal("cannot disable core dumps");
-#endif
+    int rc = n2t_plat_disable_core_dumps();
+    if (rc == -ENOTSUP) rc = setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
+    if (rc) return fatal("cannot disable core dumps");
     SDL_SetHintWithPriority(SDL_HINT_APP_ID, "n2t", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_EVENT_LOGGING, "0", SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(SDL_HINT_IME_IMPLEMENTED_UI, "composition,candidates", SDL_HINT_OVERRIDE);

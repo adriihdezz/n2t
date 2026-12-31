@@ -666,8 +666,9 @@ static int authorize(const char *number) {
         unsigned char family[2], address_len[2], number_len[2], display[3];
         unsigned char name_len[2], name[18], cookie_len[2], cookie[16];
     } record = {.family = {255, 255}, .number_len = {0, 3}, .name_len = {0, 18},
-                .name = "MIT-MAGIC-COOKIE-1", .cookie_len = {0, 16}};
+                .cookie_len = {0, 16}};
     memcpy(record.display, number, sizeof record.display);
+    memcpy(record.name, "MIT-MAGIC-COOKIE-1", sizeof record.name);
     if (getrandom(record.cookie, sizeof record.cookie, 0) != sizeof record.cookie) return -EIO;
     int fd = mkstemp(authority);
     if (fd < 0) return -errno;

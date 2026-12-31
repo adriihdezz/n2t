@@ -2,6 +2,7 @@
 #include "n2t_log.h"
 #include "n2t_grid.h"
 #include "n2t_paste.h"
+#include "n2t_platform.h"
 #include "n2t_io_internal.h"
 #include "term_output.h"
 #include "flag.h"
@@ -20,7 +21,7 @@ typedef struct {
     uint32_t session, surface;
     n2t_term *term;
     n2t_term_frame frame;
-    bool done, title_pending, command, publish_cwd;
+    bool done, title_pending, process_titles, command, publish_cwd;
 } app;
 
 static int receive(app *a, int timeout, n2t_header *h, const uint8_t **p, size_t *n)
@@ -120,11 +121,10 @@ static int setup(app *a, const char *name, uint32_t w, uint32_t h)
     if (n2t_decode_surface_create(&surface, p, n) != (int)n || !surface.surface_id)
         return -EPROTO;
     a->surface = surface.surface_id;
-#ifndef __linux__
-    return n2t_client_surface_title(c, a->surface, "n2t-term");
-#else
-    return 0;
-#endif
+    /* A transient lookup failure must not switch process labels to OSC titles. */
+    char name_buf[33];
+    a->process_titles = n2t_plat_process_name(getpid(), name_buf, sizeof name_buf) != -ENOTSUP;
+    return a->process_titles ? 0 : n2t_client_surface_title(c, a->surface, "n2t-term");
 }
 
 #define DECODE(type, var) \
@@ -218,9 +218,7 @@ static int output(app *a)
     if (rc < 0) return rc;
     a->done = rc == 1;
     a->frame.dirty |= dirty;
-#ifndef __linux__
-    a->title_pending |= title;
-#endif
+    if (!a->process_titles) a->title_pending |= title;
     rc = clip.data ? clipboard_set(a, clip) : 0;
     free((void *)clip.data);
     uint64_t caps = n2t_client_get_info(a->client)->caps;
@@ -238,13 +236,10 @@ static int run(app *a)
     a->frame.force = true;
     const char *path = getenv("N2T_LIVE_CONFIG");
     struct stat last = {0};
-    int64_t next_check = path ? 0 : -1;
+    int64_t next_check = path || a->process_titles ? 0 : -1;
     bool closed = false;
     uint8_t published = N2T_ACTIVITY_IDLE;
-#ifdef __linux__
     char label[33] = "";
-    next_check = 0;
-#endif
     for (;;) {
         int rc;
         unsigned received = 0;
@@ -285,20 +280,15 @@ static int run(app *a)
                 n2t_term_set_theme(a->term, &theme, cfg.selection, cfg.term_colors);
                 a->frame.force = true;
             }
-#ifdef __linux__
             char name[sizeof label];
-            if (n2t_term_tab_label(a->term, name, sizeof name) && strcmp(name, label)) {
+            if (a->process_titles && n2t_term_tab_label(a->term, name, sizeof name) &&
+                strcmp(name, label)) {
                 strcpy(label, name);
                 a->title_pending = true;
             }
-#endif
             next_check = now + 250;
         }
-#ifdef __linux__
-        const char *title = label;
-#else
-        const char *title = n2t_term_title(a->term);
-#endif
+        const char *title = a->process_titles ? label : n2t_term_title(a->term);
         uint8_t activity = n2t_term_activity(a->term);
         if (activity != published && (n2t_client_get_info(c)->caps & N2T_CAP_PUBSUB) &&
             (a->done || !n2t_client_want_write(c))) {

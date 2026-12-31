@@ -4,14 +4,6 @@
 #include <sodium.h>
 #include <sys/file.h>
 #include <sys/un.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#elif defined(__FreeBSD__)
-#include <sys/sysctl.h>
-#endif
 #include <cwctype>
 #include <sstream>
 
@@ -21,23 +13,8 @@ namespace cli
 {
 fs::path executable_path(const char *argv0, std::error_code &ec)
 {
-    fs::path path;
-#ifdef __linux__
-    path = "/proc/self/exe";
-#elif defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    vector<char> buf(size);
-    if (size && !_NSGetExecutablePath(buf.data(), &size))
-        path = buf.data();
-#elif defined(__FreeBSD__)
-    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
-    char buf[PATH_MAX];
-    size_t size = sizeof buf;
-    if (!sysctl(mib, 4, buf, &size, nullptr, 0) && size)
-        path = buf;
-#endif
-    if (!path.empty()) {
+    char path[PATH_MAX];
+    if (!n2t_plat_self_executable(path, sizeof path)) {
         auto resolved = fs::canonical(path, ec);
         if (!ec)
             return resolved;
@@ -282,50 +259,15 @@ int wait_child(pid_t pid)
             check(-1, "waitpid");
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
-bool cloexec_from_three()
+Executable::Executable(Fd file, int dirfd, const char *name) : fd(std::move(file))
 {
-#if defined(SYS_close_range) && defined(CLOSE_RANGE_CLOEXEC)
-    if (!syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC))
-        return true;
-#endif
-    long max = sysconf(_SC_OPEN_MAX);
-    for (int fd = 3; fd < max; ++fd)
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF)
-            return false;
-    return max >= 0;
+    n2t_exec_stage *prepared = nullptr;
+    int rc = n2t_plat_stage_verified_file(fd, dirfd, name, &prepared);
+    if (rc < 0)
+        throw std::system_error(-rc, std::generic_category(), "stage verified executable");
+    stage.reset(prepared);
 }
 
-void exec_checked(int fd, char **argv, char **vars)
-{
-#if defined(__APPLE__) || defined(__ANDROID__)
-    auto exec_fd = [&](int descriptor) {
-        char path[32];
-#ifdef __ANDROID__
-        snprintf(path, sizeof path, "/proc/self/fd/%d", descriptor);
-#else
-        snprintf(path, sizeof path, "/dev/fd/%d", descriptor);
-#endif
-        execve(path, argv, vars);
-    };
-#if defined(__ANDROID__) && defined(SYS_execveat) && defined(AT_EMPTY_PATH)
-    syscall(SYS_execveat, fd, "", argv, vars, AT_EMPTY_PATH);
-    if (errno != ENOSYS && errno != ENOENT && errno != ENOEXEC)
-        return;
-#endif
-    // Keep the verified descriptor open for shebang interpreters.
-    int script = fcntl(fd, F_DUPFD, 3);
-    if (script >= 0)
-        exec_fd(script);
-#else
-    fexecve(fd, argv, vars);
-    // A shebang interpreter must inherit the verified fd to read the script.
-    if (errno != ENOENT && errno != ENOEXEC)
-        return;
-    int script = fcntl(fd, F_DUPFD, 3);
-    if (script >= 0)
-        fexecve(script, argv, vars);
-#endif
-}
 // Run after detaching stdio and before passing any sockets or locks to the daemon.
 static void capture_daemon_stderr()
 {
@@ -375,7 +317,7 @@ pid_t Process::spawn(int io) const
     argv.push_back(nullptr);
     // Snapshot sources above every target so cycles and identity mappings work.
     bool capture_stderr = daemon;
-    int first = 3, program = executable;
+    int first = 3, program = executable ? executable->fd.fd : -1;
     for (auto [src, dst] : dup_fds) {
         if (dst < 0 || dst == INT_MAX || dst == pass || fcntl(src, F_GETFD) < 0)
             throw runtime_error("invalid child descriptor mapping");
@@ -388,7 +330,7 @@ pid_t Process::spawn(int io) const
     for (auto &mapping : dup_fds)
         sources.emplace_back(check(fcntl(mapping.first, F_DUPFD_CLOEXEC, first)));
     Fd saved;
-    if (program >= 0 && program < first && !dup_fds.empty()) {
+    if (executable && program < first) {
         saved = Fd(check(fcntl(program, F_DUPFD_CLOEXEC, first)));
         program = saved;
     }
@@ -397,26 +339,24 @@ pid_t Process::spawn(int io) const
     Fd reader(pair[0]), writer(pair[1]);
     if (writer < first)
         writer = Fd(check(fcntl(writer, F_DUPFD_CLOEXEC, first)));
-#ifdef PR_SET_PDEATHSIG
     auto parent = getpid();
-#endif
     pid_t pid = check(fork(), "fork");
     if (!pid) {
-        auto fail = [&]() {
-            int err = errno;
+        auto fail = [&](int err = errno) {
             auto ignored = write(writer, &err, sizeof err);
             (void)ignored;
             _exit(127);
         };
         signal(SIGPIPE, SIG_DFL);
-#ifdef PR_SET_PDEATHSIG
         // A private SSH master must not outlive a crashed connect supervisor.
-        if (supervised && (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent))
-            fail();
-#endif
+        if (supervised) {
+            int rc = n2t_plat_bind_child_lifetime(parent);
+            if (rc < 0 && rc != -ENOTSUP)
+                fail(-rc);
+        }
         // Only explicitly inherited descriptors survive exec beyond standard I/O.
-        if (!cloexec_from_three())
-            fail();
+        if (int rc = n2t_plat_prepare_exec_fds(3))
+            fail(-rc);
         if ((daemon || supervised) && setsid() < 0)
             fail();
         if (daemon) {
@@ -441,7 +381,7 @@ pid_t Process::spawn(int io) const
             if (setenv(key.c_str(), v.c_str(), 1) < 0)
                 fail();
         if (program >= 0)
-            exec_checked(program, argv.data(), environ);
+            n2t_plat_exec_verified_file(program, executable->stage.get(), true, argv.data(), environ);
         else
             execvp(argv[0], argv.data());
         fail();
@@ -452,7 +392,11 @@ pid_t Process::spawn(int io) const
     do {
         n = read(reader, &err, sizeof err);
     } while (n < 0 && errno == EINTR);
-    if (check(n)) {
+    if (n < 0) {
+        err = errno;
+        kill(pid, SIGKILL);
+    }
+    if (n) {
         wait_child(pid);
         throw std::system_error(err, std::generic_category(), args.front());
     }

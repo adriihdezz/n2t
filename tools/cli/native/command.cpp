@@ -8,9 +8,6 @@
 #include <cerrno>
 #include <sstream>
 #include <sys/file.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #include <tuple>
 #include <utility>
 
@@ -896,17 +893,10 @@ struct StagedConfig {
     string exchange(const string &path)
     {
         // Never unlink the displaced file on an error after the exchange.
-#if defined(__APPLE__) && defined(RENAME_SWAP)
-        if (renamex_np(tmp.c_str(), path.c_str(), RENAME_SWAP) == 0)
+        const int error = -n2t_plat_exchange_files(tmp.c_str(), path.c_str());
+        if (!error)
             return std::exchange(tmp, {});
-#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_EXCHANGE)
-        if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_EXCHANGE) == 0)
-            return std::exchange(tmp, {});
-#else
-        errno = ENOSYS;
-#endif
         // Plain rename would discard an editor's save between verification and exchange.
-        const int error = errno;
         if (error == ENOSYS || error == EINVAL || error == EPERM || error == EOPNOTSUPP)
             throw runtime_error("atomic config exchange unavailable for " + path +
                                 ". Merge changes from 'n2t config default' manually.");

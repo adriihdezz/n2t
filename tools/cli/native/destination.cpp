@@ -115,7 +115,16 @@ struct Host {
     string config_error;
     J cfg = obj(), names = obj(), applied_grid;
 
-    ~Host() { unlink(live_env.c_str()); }
+    ~Host()
+    {
+        // An exception can bypass close_window during destination shutdown.
+        for (auto &[key, w] : windows) {
+            reap(w.commands);
+            reap(w.pid);
+            reap(w.pairing);
+        }
+        unlink(live_env.c_str());
+    }
 
     void plugin_env(Process &p, const string &program = "", int w = 0, int h = 0)
     {
@@ -176,6 +185,15 @@ struct Host {
     Args strings;
     vector<n2t_catalog_item> items;
     std::map<string, Pending> pending;
+    vector<std::pair<pid_t, ExecStage>> app_stages;
+    void release_reaped_stages()
+    {
+        // Only the embedded server may reap managed apps. ECHILD confirms it has done so.
+        app_stages.erase(std::remove_if(app_stages.begin(), app_stages.end(), [](const auto &app) {
+            siginfo_t info{};
+            return waitid(P_PID, app.first, &info, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD;
+        }), app_stages.end());
+    }
     struct Window {
         Fd listener, io, checkpoint, router, event_listener, events;
         std::unique_ptr<PendingViewer> remote;
@@ -204,6 +222,7 @@ struct Host {
         Groups initial_groups;
         std::set<TabId> restored;
         pid_t pid = 0, commands = 0, pairing = 0;
+        ExecStage plugin_stage, commands_stage;
 
         bool overview_mode() const { return picker_mode == "overview" || picker_mode == "tree"; }
 
@@ -582,7 +601,7 @@ struct Host {
     try {
         auto &h = *static_cast<Host *>(ctx);
         auto program = unpack(m->plugin_id);
-        Fd executable;
+        Executable executable;
         auto row = application(h.rows, program);
         // A failed check (including a changed probe-only plugin) needs fresh discovery.
         auto expires = std::exchange(h.expires, 0);
@@ -607,7 +626,7 @@ struct Host {
         auto path = h.dir + "/p" + to_string(++h.serial);
         Process p(
             {str(selected["path"]), "--connect", "unix://" + path, "--session", to_string(id)});
-        p.executable = executable;
+        p.executable = &executable;
         p.daemon = true;
         p.cwd = cwd;
         h.plugin_env(p, str(selected["descriptor"]["id"]), m->cols, m->rows);
@@ -627,7 +646,11 @@ struct Host {
             check(n2t_pipe(pipe, true));
             Fd reader(pipe[0]), writer(pipe[1]);
             p.dup_fds.emplace_back(writer, STDERR_FILENO);
+            if (executable.stage)
+                h.app_stages.reserve(h.app_stages.size() + 1);
             *child = entry.pid = p.spawn();
+            if (executable.stage)
+                h.app_stages.emplace_back(*child, std::move(executable.stage));
             *stderr_fd = reader.fd;
             reader.fd = -1;
         } catch (...) {
@@ -688,6 +711,7 @@ struct Host {
             usleep(1000);
         w.router = Fd();
         reap(w.commands);
+        w.commands_stage.reset();
         w.command_context.clear();
         w.app_keys.clear();
     }
@@ -695,7 +719,7 @@ struct Host {
     {
         return cfg.get("desktop." + slot, slot == "picker" ? "default-picker" : slot).asString();
     }
-    static J provider(const J &cfg, string slot, Fd &exe)
+    static J provider(const J &cfg, string slot, Executable &exe)
     {
         if (slot == "overview" && !cfg.isMember("desktop.overview"))
             slot = "picker";
@@ -707,12 +731,12 @@ struct Host {
     }
     void start_commands(n2t_server *s, Window &w)
     try {
-        Fd exe;
+        Executable exe;
         auto selected = provider(cfg, "commands", exe);
         auto ui = plugin_channel(s, w, &w.commands_ui);
         Process p({str(selected["path"]), "--route", "--fd", "3"});
         p.dup_fds.emplace_back(n2t_transport_get_fd(ui.get()), 3);
-        p.executable = exe;
+        p.executable = &exe;
         plugin_env(p);
         if (w.readonly)
             p.args.push_back("--read-only");
@@ -723,6 +747,7 @@ struct Host {
         try {
             route(w.router, "focus 0", s);
             w.commands = child;
+            w.commands_stage = std::move(exe.stage);
         } catch (...) {
             reap(child);
             throw;
@@ -936,6 +961,7 @@ struct Host {
         n2t_server_revoke(s, w.commands_ui);
         w.manager = w.ui = w.commands_ui = 0;
         reap(w.pid);
+        w.plugin_stage.reset();
     }
     void disconnect(n2t_server *s, Window &w, bool normal)
     {
@@ -1003,10 +1029,10 @@ struct Host {
     void start_plugin(n2t_server *s, Window &w, bool closing = false)
     {
         bool tabs = w.picker_mode.empty();
-        Fd exe;
+        Executable exe;
         auto selected = provider(cfg, w.slot(), exe);
         Process p({str(selected["path"])});
-        p.executable = exe;
+        p.executable = &exe;
         plugin_env(p);
         p.unset.push_back("N2T_PICKER_HOSTS");
         p.unset.push_back("N2T_PICKER_PAIR");
@@ -1084,6 +1110,7 @@ struct Host {
             p.dup_fds[1].first = child;
         }
         w.pid = start_child(p, w.io);
+        w.plugin_stage = std::move(exe.stage);
     }
     enum class Reload { poll, startup, manual };
     string reload(n2t_server *s, Reload mode = Reload::poll)
@@ -1151,7 +1178,7 @@ struct Host {
                     validate.insert("commands");
             }
             for (auto &slot : validate) {
-                Fd exe;
+                Executable exe;
                 provider(next, slot, exe);
             }
             write_live(next);
@@ -1681,6 +1708,7 @@ int destination(int fd)
         }
         if (request_ready || now() >= poll_config) {
             poll_config = now() + 0.5;
+            h.release_reaped_stages();
             h.reload(s);
             auto &children = h.remote_viewers;
             children.erase(std::remove_if(children.begin(), children.end(), [](pid_t pid) {
@@ -1698,17 +1726,15 @@ int destination(int fd)
             Transport t(nullptr, n2t_transport_destroy);
             if (now() < p.expires && readable(p.listener)) {
                 t.reset(n2t_transport_unix_accept(p.listener));
-#if defined(SO_PEERCRED) && (defined(__linux__) || defined(__OpenBSD__))
-#ifdef __OpenBSD__
-                struct sockpeercred peer{};
-#else
-                struct ucred peer{};
-#endif
-                socklen_t len = sizeof peer;
-                if (t && (getsockopt(n2t_transport_get_fd(t.get()), SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
-                          len != sizeof peer || peer.pid != p.pid || peer.uid != getuid()))
-                    t.reset();
-#endif
+                if (t) {
+                    int peer = n2t_transport_get_fd(t.get());
+                    int64_t pid;
+                    uint64_t uid;
+                    int status = n2t_plat_peer_pid(peer, &pid);
+                    if ((status != -ENOTSUP && (status || pid != p.pid)) ||
+                        n2t_plat_peer_uid(peer, &uid) || uid != getuid())
+                        t.reset();
+                }
             }
             if (!readable(p.producer) && now() < p.expires) {
                 if (!t) {

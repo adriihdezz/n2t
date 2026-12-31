@@ -1,49 +1,17 @@
 #ifndef N2T_FD_INTERNAL_H
 #define N2T_FD_INTERNAL_H
 
+#include "n2t_platform.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
-
-#if defined(__linux__) && defined(MFD_CLOEXEC)
-static inline int n2t_memfd_create(const char *name, unsigned int flags)
-{
-#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 30)
-#ifdef SYS_memfd_create
-    return (int)syscall(SYS_memfd_create, name, flags);
-#else
-    (void)name;
-    (void)flags;
-    errno = ENOSYS;
-    return -1;
-#endif
-#else
-    return memfd_create(name, flags);
-#endif
-}
-#endif
 
 static inline int n2t_tmpfd(const char *name)
 {
-#if defined(__linux__) && defined(MFD_CLOEXEC)
-    return n2t_memfd_create(name, MFD_CLOEXEC);
-#else
-    (void)name;
-    FILE *file = tmpfile();
-    if (!file)
-        return -1;
-    int fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 3);
-    int saved = errno;
-    fclose(file);
-    errno = saved;
-    return fd;
-#endif
+    return n2t_plat_open_temporary_buffer(name);
 }
 
 #ifdef MSG_NOSIGNAL
@@ -91,11 +59,7 @@ static inline int n2t_configure_pair(int pair[2], int nonblock)
 
 static inline int n2t_pipe(int pair[2], int nonblock)
 {
-#if (defined(__linux__) && defined(_GNU_SOURCE)) || defined(__FreeBSD__)
-    return pipe2(pair, O_CLOEXEC | (nonblock ? O_NONBLOCK : 0));
-#else
-    return pipe(pair) < 0 ? -1 : n2t_configure_pair(pair, nonblock);
-#endif
+    return n2t_plat_open_pipe(pair, nonblock);
 }
 
 static inline int n2t_socketpair(int type, int pair[2], int nonblock)
@@ -129,12 +93,7 @@ static inline int n2t_socket(int domain, int type, int nonblock)
 
 static inline int n2t_accept(int listener, int nonblock)
 {
-#if ((defined(__linux__) && defined(_GNU_SOURCE)) || defined(__FreeBSD__)) && \
-    defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
-    return accept4(listener, NULL, NULL, SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0));
-#else
-    return n2t_configure_socket(accept(listener, NULL, NULL), nonblock);
-#endif
+    return n2t_plat_accept_connection(listener, nonblock);
 }
 
 #endif

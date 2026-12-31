@@ -4,6 +4,7 @@
 #include "n2t_grid.h"
 #include "n2t_io_internal.h"
 #include "n2t_paste.h"
+#include "n2t_platform.h"
 #include "n2t_utf8.h"
 #include "vt_selection.h"
 #include "vt_render.h"
@@ -15,9 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 
 struct local_key {
     uint32_t viewer;
@@ -56,6 +54,8 @@ struct n2t_term {
     uint32_t width, height;
     uint16_t padding, pad_x, pad_y;
     uint64_t frame_seq;
+    uint32_t surface_id;
+    bool trace_input;
     n2t_buf pending, selection, last_frame;
     bool dragging, history_drag, local_left, highlight, selected, copy_on_select, focused;
     struct viewer_scroll scrolls[65];
@@ -121,29 +121,11 @@ bool n2t_term_acknowledge(n2t_term *t, n2t_event_publish event)
     return true;
 }
 
-#ifdef __linux__
-static bool process_cwd(pid_t pid, char *cwd, size_t cap)
-{
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%ld/cwd", (long)pid);
-    ssize_t n = readlink(path, cwd, cap - 1);
-    if (n < 0) return false;
-    cwd[n] = 0;
-    return true;
-}
-
 bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap)
 {
     pid_t pgid = tcgetpgrp(n2t_term_fd(t));
-    if (pgid <= 0 || cap < 2) return false;
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%ld/comm", (long)pgid);
-    FILE *f = fopen(path, "re");
-    if (!f) return false;
-    size_t n = fread(out, 1, cap - 1, f);
-    fclose(f);
-    if (n && out[n - 1] == '\n') --n;
-    out[n] = 0;
+    if (pgid <= 0 || n2t_plat_process_name(pgid, out, cap)) return false;
+    size_t n = strlen(out);
     for (size_t i = 0; i < n; ++i)
         if ((unsigned char)out[i] < 32 || out[i] == 127) out[i] = ' ';
     if (!n || !n2t_valid_text((n2t_string){out, n})) return false;
@@ -154,7 +136,7 @@ bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap)
     for (size_t i = 0; i < sizeof shells / sizeof *shells; ++i) {
         if (strcmp(out, shells[i])) continue;
         char cwd[PATH_MAX];
-        if (!process_cwd(pgid, cwd, sizeof cwd)) break;
+        if (n2t_plat_process_cwd(pgid, cwd, sizeof cwd)) break;
         const char *base = strrchr(cwd, '/');
         if (!base) break;
         base = base[1] ? base + 1 : "root";
@@ -169,16 +151,22 @@ bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap)
     }
     return true;
 }
-#endif
 
 const char *n2t_term_cwd(n2t_term *t)
 {
     const char *cwd = n2t_vt_cwd(t->vt);
     if (*cwd) return cwd;
-#ifdef __linux__
-    if (t->pty.pid > 0) process_cwd(t->pty.pid, t->live_cwd, sizeof t->live_cwd);
-#endif
+    if (t->pty.pid > 0) n2t_plat_process_cwd(t->pty.pid, t->live_cwd, sizeof t->live_cwd);
     return t->live_cwd;
+}
+
+/* Before render, several PTY reads can contribute to the same candidate frame. */
+static void input_stage(n2t_term *t, const char *stage, uint64_t value)
+{
+    struct timespec now;
+    if (!t->trace_input || clock_gettime(CLOCK_MONOTONIC, &now)) return;
+    fprintf(stderr, "n2t-input %s %u %llu %llu\n", stage, t->surface_id,
+            (unsigned long long)value, now.tv_sec * 1000000000ULL + now.tv_nsec);
 }
 
 static int flush_input(n2t_term *t)
@@ -187,6 +175,7 @@ static int flush_input(n2t_term *t)
         ssize_t n = n2t_pty_write(&t->pty, n2t_buf_peek(&t->pending), t->pending.len);
         if (n == -EAGAIN || n == -EWOULDBLOCK) return 0;
         if (n <= 0) return n ? (int)n : -EIO;
+        input_stage(t, "pty-write", t->frame_seq + 1);
         n2t_buf_consume(&t->pending, n);
     }
     return 0;
@@ -291,6 +280,9 @@ n2t_term *n2t_term_create(const n2t_term_opts *o)
     }
     n2t_term *t = calloc(1, sizeof *t);
     if (!t) return NULL;
+    const char *trace = getenv("N2T_INPUT_TRACE");
+    t->trace_input = trace && !strcmp(trace, "1");
+    t->surface_id = o->surface_id;
     t->pty.master_fd = -1;
     t->exit_fd = -1;
     t->padding = padding;
@@ -323,9 +315,7 @@ n2t_term *n2t_term_create(const n2t_term_opts *o)
         errno = -rc;
         return NULL;
     }
-#ifdef SYS_pidfd_open
-    t->exit_fd = syscall(SYS_pidfd_open, t->pty.pid, 0);
-#endif
+    t->exit_fd = n2t_plat_watch_child(t->pty.pid);
     n2t_vt_set_origin(t->vt, x, y);
     n2t_vt_set_reply_cb(t->vt, reply, t);
     return t;
@@ -424,6 +414,7 @@ int n2t_term_poll_pty(n2t_term *t, bool *dirty, bool *title, bool *cwd, n2t_byte
         if (n == -EAGAIN || n == -EWOULDBLOCK) break;
         if (n < 0) return (int)n;
         if (!n) { eof = true; break; }
+        input_stage(t, "pty-read", t->frame_seq + 1);
         *dirty = true;
         rc = n2t_vt_feed(t->vt, data, n);
         if (rc || t->reply_error) return rc ? rc : t->reply_error;
@@ -575,6 +566,8 @@ static int input_key(n2t_term *t, n2t_key_event key, n2t_input_source source);
 
 int n2t_term_dispatch_keyboard(n2t_term *t, uint16_t op, const uint8_t *p, size_t n)
 {
+    if (op == N2T_OP_KEY_EVENT || op == N2T_OP_TEXT_INPUT)
+        input_stage(t, "term-input", op);
     /* Desktop source tags apply to one event. Direct attachments have no tag. */
     n2t_input_source source = t->source;
     t->source = (n2t_input_source){0};
@@ -1240,6 +1233,7 @@ int n2t_term_submit_frame(n2t_client *client, uint32_t surface, n2t_term *t,
         !n2t_term_frame_due(retry, &f->deadline))
         return 0;
 
+    input_stage(t, "build", t->frame_seq + 1);
     int rc = n2t_vt_update_blink(t->vt, now, &f->blink_deadline);
     if (rc) return rc;
     const n2t_client_info *info = n2t_client_get_info(client);
@@ -1263,6 +1257,7 @@ int n2t_term_submit_frame(n2t_client *client, uint32_t surface, n2t_term *t,
     n2t_draw_builder_reset(&f->draw);
     size_t before = f->draw.buf.len;
     rc = n2t_term_render_frame(t, &f->draw, f->force || images_changed);
+    if (!rc && before != f->draw.buf.len) input_stage(t, "built", t->frame_seq);
     if (!rc && pixels) {
         uint32_t stride = t->width * 4;
         uint32_t rows = (info->max_payload_len - TILE_HEADER) / stride;
@@ -1278,6 +1273,7 @@ int n2t_term_submit_frame(n2t_client *client, uint32_t surface, n2t_term *t,
     if (!rc && before != f->draw.buf.len) {
         rc = n2t_client_send_draw_list(client, surface, &f->draw);
         if (!rc) rc = n2t_client_frame_commit(client, surface, n2t_term_frame_seq(t));
+        if (!rc) input_stage(t, "term-commit", t->frame_seq);
         if (!rc && !final) {
             rc = n2t_client_flush(client, 0);
             if (rc == -EAGAIN) rc = 0; /* POLLOUT resumes the remaining bytes. */

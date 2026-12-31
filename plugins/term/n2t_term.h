@@ -31,9 +31,7 @@ bool n2t_term_status(n2t_term *t, n2t_term_exit *status);
 bool n2t_term_alive(n2t_term *t);
 bool n2t_term_sync_output(const n2t_term *t);
 uint64_t n2t_term_frame_seq(const n2t_term *t);
-#ifdef __linux__
 bool n2t_term_tab_label(const n2t_term *t, char *out, size_t cap);
-#endif
 /* Strings are borrowed until next poll or lookup. */
 const char *n2t_term_title(const n2t_term *t);
 const char *n2t_term_cwd(n2t_term *t);

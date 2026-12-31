@@ -10,10 +10,10 @@ namespace cli
 static string dmabuf(string id, string role, const J &cfg)
 {
     try {
-        Fd fd;
-        auto row = checked_plugin(id, role, fd, cfg);
+        Executable executable;
+        auto row = checked_plugin(id, role, executable, cfg);
         Process probe({str(row["path"]), "--probe-dmabuf"});
-        probe.executable = fd;
+        probe.executable = &executable;
         return trim(probe.capture("", 3));
     } catch (const exception &) {
         // Missing plugins and older builds cannot confirm support.

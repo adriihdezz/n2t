@@ -2,7 +2,8 @@
 #include "n2t_video.h"
 #ifdef __linux__
 #include "n2t_video_internal.h"
-#include "n2t_fd_internal.h"
+#include "n2t_platform.h"
+#include "../platform/linux/memfd_internal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -14,15 +15,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 struct n2t_video {
+    pid_t pid;
     int pidfd;
     int fd;
     void *map;
@@ -57,10 +57,8 @@ static void shutdown_video(n2t_video *v)
 {
     if (v->map) {
         close(v->fd);
-#ifdef SYS_pidfd_send_signal
         /* The waiter may already have collected the child and released its PID. */
-        syscall(SYS_pidfd_send_signal, v->pidfd, SIGKILL, NULL, 0);
-#endif
+        n2t_plat_signal_child(v->pid, v->pidfd, SIGKILL);
         close(v->pidfd);
         munmap(v->map, VIDEO_CAPACITY);
     }
@@ -124,9 +122,7 @@ int n2t_video_open_helper(char *out, size_t capacity)
         return -1;
 
     char path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", path, sizeof(path));
-    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
-    path[n] = 0;
+    if (n2t_plat_self_executable(path, sizeof path)) return -1;
     char *base = strrchr(path, '/');
     if (!base) return -1;
     if (base == path) base++;
@@ -147,7 +143,7 @@ int n2t_video_open_helper(char *out, size_t capacity)
         return -1;
     }
     if (out) {
-        n = readlink(path, out, capacity);
+        ssize_t n = readlink(path, out, capacity);
         if (n <= 0 || (size_t)n >= capacity) {
             close(fd);
             return -1;
@@ -163,67 +159,6 @@ int n2t_video_available(void)
     if (fd < 0) return 0;
     close(fd);
     return 1;
-}
-
-static int parse_fd(const char *s)
-{
-    if (*s < '0' || *s > '9') return -1;
-    unsigned value = 0;
-    for (; *s; ++s) {
-        if (*s < '0' || *s > '9' || value > (unsigned)(INT_MAX - 9) / 10) return -1;
-        value = value * 10 + (unsigned)(*s - '0');
-    }
-    return (int)value;
-}
-
-static int cloexec_from_six(void)
-{
-#if defined(SYS_close_range) && !defined(N2T_VIDEO_NO_CLOSE_RANGE)
-    if (!syscall(SYS_close_range, 6u, ~0u, 0))
-        return 0;
-    if (errno != ENOSYS && errno != EPERM && errno != EINVAL)
-        return -1;
-#endif
-#ifdef SYS_getdents64
-    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir >= 0) {
-        char buf[4096];
-        for (;;) {
-            long n = syscall(SYS_getdents64, dir, buf, sizeof buf);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                close(dir);
-                return -1;
-            }
-            if (!n) break;
-            for (long off = 0; off < n;) {
-                if (n - off < 20) {
-                    close(dir);
-                    return -1;
-                }
-                unsigned short reclen;
-                memcpy(&reclen, buf + off + 16, sizeof reclen);
-                if (reclen < 20 || off + reclen > n) {
-                    close(dir);
-                    return -1;
-                }
-                const char *name = buf + off + 19;
-                if (memchr(name, 0, reclen - 19)) {
-                    int fd = parse_fd(name);
-                    if (fd >= 6 && fd != dir && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF) {
-                        close(dir);
-                        return -1;
-                    }
-                }
-                off += reclen;
-            }
-        }
-        close(dir);
-        return 0;
-    }
-#endif
-    /* A lowered RLIMIT_NOFILE can leave open descriptors above the current limit. */
-    return -1;
 }
 
 int n2t_video_reset(n2t_video *v)
@@ -259,28 +194,17 @@ int n2t_video_reset(n2t_video *v)
         int sock = fcntl(pair[1], F_DUPFD_CLOEXEC, 5);
         int shm = fcntl(mem, F_DUPFD_CLOEXEC, 5);
         int null = open("/dev/null", O_RDWR);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent || null < 0 || dup2(null, 0) < 0 ||
+        if (n2t_plat_bind_child_lifetime(parent) || null < 0 || dup2(null, 0) < 0 ||
             dup2(null, 1) < 0 || dup2(null, 2) < 0 || dup2(sock, VIDEO_SOCKET) < 0 ||
             dup2(shm, VIDEO_MEMORY) < 0 || (exe != 5 && dup3(exe, 5, O_CLOEXEC) < 0) ||
-            cloexec_from_six())
+            n2t_plat_prepare_exec_fds(6))
             _exit(126);
         /* /proc/self/exe still resolves to the helper for private $ORIGIN libraries. */
-#if defined(SYS_execveat) && defined(AT_EMPTY_PATH)
-        syscall(SYS_execveat, 5, "", (char *[]){"./n2t-video", NULL}, env, AT_EMPTY_PATH);
-        if (errno == ENOSYS)
-#endif
-#ifdef __ANDROID__
-            execve("/proc/self/fd/5", (char *[]){"./n2t-video", NULL}, env);
-#else
-            fexecve(5, (char *[]){"./n2t-video", NULL}, env);
-#endif
+        n2t_plat_exec_verified_file(5, NULL, false, (char *[]){"./n2t-video", NULL}, env);
         _exit(127);
     }
-    int pidfd = -1;
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
-    if (pid > 0) pidfd = syscall(SYS_pidfd_open, pid, 0);
-#endif
-    if (pid > 0 && pidfd < 0) kill(pid, SIGKILL);
+    int pidfd = pid > 0 ? n2t_plat_watch_child(pid) : -1;
+    if (pid > 0 && pidfd < 0) n2t_plat_signal_child(pid, -1, SIGKILL);
     while (eventfd_write(ready, pid > 0 ? (eventfd_t)pid + 1 : 1) && errno == EINTR) {}
     if (pidfd < 0) {
         munmap(map, VIDEO_CAPACITY);
@@ -289,7 +213,7 @@ int n2t_video_reset(n2t_video *v)
     close(helper);
     close(mem);
     close(pair[1]);
-    *v = (n2t_video){.pidfd = pidfd, .fd = pair[0], .map = map};
+    *v = (n2t_video){.pid = pid, .pidfd = pidfd, .fd = pair[0], .map = map};
     return 0;
 fail:
     close(helper);

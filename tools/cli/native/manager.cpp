@@ -4,10 +4,6 @@
 #include <regex.h>
 #include <cstdio>
 #include <sodium.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#endif
 
 namespace cli
 {
@@ -263,7 +259,7 @@ Fd start_manager(string path, int lock)
     throw runtime_error("could not start n2t manager at " + path);
 }
 pid_t spawn(string path, Args args, string cwd = "", J grid = {}, int report = -1,
-            int executable = -1, const Env &vars = {})
+            const Executable *executable = nullptr, const Env &vars = {})
 {
     args.insert(args.begin(), path);
     Process p(args);
@@ -301,10 +297,7 @@ void ready(n2t_client *c, pid_t pid, string program, int report)
 {
     protocol(n2t_client_flush(c, 2000));
     auto end = now() + 8;
-    Fd child;
-#ifdef SYS_pidfd_open
-    child = Fd(syscall(SYS_pidfd_open, pid, 0));
-#endif
+    Fd child(n2t_plat_watch_child(pid));
     pollfd fds[] = {{n2t_client_fd(c), POLLIN, 0}, {child, POLLIN, 0}};
     uint32_t surface = 0;
     while (now() < end && !exited(pid)) {
@@ -364,6 +357,7 @@ struct App {
     string launch_id = random_id(16);
     std::map<string, Lease> tokens{};
     double expires = 0;
+    ExecStage stage{};
     void pin(bool value)
     {
         persistent = value;
@@ -419,9 +413,10 @@ struct Legacy {
             for (auto &[token, lease] : app.tokens)
                 watchers.erase(token);
             pids.push_back(app.pid);
-            apps.erase(id);
         }
         terminate(pids);
+        for (auto id : ids)
+            apps.erase(id);
     }
     void cleanup()
     {
@@ -506,7 +501,7 @@ struct Legacy {
     {
         auto grid = checked_grid(kw["grid"]);
         string program = str(kw["program"]);
-        Fd executable;
+        Executable executable;
         auto cfg = defaults();
         J row;
         if (cfg["apps"].isMember(program) || cfg["discover_desktop_apps"] == true)
@@ -610,15 +605,15 @@ struct Legacy {
                 report = Fd(pair[0]);
                 writer = Fd(pair[1]);
             }
-            pid = spawn(str(selected["path"]), args, cwd, grid, writer, executable, vars);
+            pid = spawn(str(selected["path"]), args, cwd, grid, writer, &executable, vars);
             ready(c.get(), pid, program, report);
-            apps.emplace(room.id,
-                         App{pid, name, persistent || detached, recipe, folder});
+            auto app = apps.emplace(room.id, App{pid, name, persistent || detached, recipe, folder});
+            app.first->second.stage = std::move(executable.stage);
             return view(room, detached);
         } catch (...) {
-            apps.erase(room.id);
             if (pid > 0)
                 terminate({pid});
+            apps.erase(room.id);
             // Explicit creator detach cancels a new room. Preserve the startup error.
             if (created && !n2t_client_session_detach(c.get(), room.id))
                 n2t_client_flush(c.get(), 2000);
@@ -1381,9 +1376,7 @@ int serve(int lock)
     signal(SIGCHLD, SIG_DFL);
     signal(SIGTERM, stop_signal);
     signal(SIGINT, stop_signal);
-#ifdef PR_SET_CHILD_SUBREAPER
-    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-#endif
+    n2t_plat_adopt_descendants();
     Manager manager;
     auto path = directory("manager") + "/control";
     unlink(path.c_str());

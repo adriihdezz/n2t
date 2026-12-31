@@ -24,7 +24,7 @@ inputs=(
     gui/wasm/{README.md,index.html} plugins/{web,x11}/README.md
     protocol/n2t.json protocol/n2t_proto.{c,h,lua,zig}
     tests/*.{c,h,lua,qml,sh} tests/native/*.{cpp,hpp,mk,sh}
-    tools/{dist.sh,binary-launch.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
+    tools/{dist.sh,binary-launch.sh,check-platform-ifdefs.sh,n2t-gen,n2t_bridge.c} tools/gen/*.{in,lua}
     tools/{build-ghostty.sh,ghostty-notices.py,package-binaries.sh}
     tools/cli/n2t_config.lua tools/bench/*.{c,h,lua,md,mk,patch,sh}
     tools/bench/{playback.html,endurance-monitor.py,test-endurance-monitor.py}
@@ -34,6 +34,9 @@ inputs=(
     thirdparty/utf8proc/{utf8proc.c,utf8proc.h,utf8proc_data.c,LICENSE.md}
     thirdparty/{README.md,conf.h,cum.h,flag.h,fstr.h,fstr.LICENSE}
 )
+shopt -s nullglob
+inputs+=(platform/*.[ch] platform/{posix,linux,darwin,bsd}/*.[ch])
+shopt -u nullglob
 revision=ebb232093749521599599e4f9455b6cad84d7ac8
 if [[ ${1:-} == package ]]; then
     name=n2t-source

@@ -41,23 +41,8 @@ static string build_id()
 
 static string operating_system(string name)
 {
-#ifdef __ANDROID__
-    return "Android (" + name + ")";
-#else
-    std::ifstream release("/etc/os-release");
-    string id, version, line;
-    while (std::getline(release, line)) {
-        auto key = line.substr(0, line.find('=') + 1);
-        if (key != "ID=" && key != "VERSION_ID=")
-            continue;
-        auto value = line.substr(key.size());
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-            value = value.substr(1, value.size() - 2);
-        if (value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") == string::npos)
-            (key == "ID=" ? id : version) = value;
-    }
-    return id.empty() ? name : name + " (" + trim(id + " " + version) + ")";
-#endif
+    char description[256];
+    return n2t_plat_os_description(name.c_str(), description, sizeof description) ? name : description;
 }
 
 static int report()
@@ -86,15 +71,10 @@ static int report()
         return 0;
 
     const string issue = "https://github.com/hugoocoto/n2t/issues/new";
-#ifdef __APPLE__
-    const string opener = "open";
-#else
-    const string opener = "xdg-open";
-    if (!wayland && !x11) {
+    if (n2t_plat_open_url(nullptr)) {
         std::cerr << "\nCopy the report to " << issue << "\n";
         return 0;
     }
-#endif
     std::cout << "\nOpen GitHub with this report prefilled for review? [y/N] " << std::flush;
     string answer;
     if (!std::getline(std::cin, answer) || !has({"y", "Y", "yes", "Yes", "YES"}, trim(answer)))
@@ -107,11 +87,8 @@ static int report()
         else
             url.append({'%', hex[c >> 4], hex[c & 15]});
     }
-    try {
-        if (wait_child(Process({opener, url}).spawn()) == 0)
-            return 0;
-    } catch (const std::system_error &) {
-    }
+    if (!n2t_plat_open_url(url.c_str()))
+        return 0;
     warn("could not open browser. Copy the report to " + issue);
     return 0;
 }

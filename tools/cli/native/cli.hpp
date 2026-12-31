@@ -17,6 +17,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -138,6 +139,16 @@ struct ProcessExit : runtime_error {
     ProcessExit(const string &name, int rc)
         : runtime_error(name + " exited with status " + to_string(rc)), status(rc) {}
 };
+struct ReleaseStage {
+    void operator()(n2t_exec_stage *stage) const { n2t_plat_release_exec_stage(stage); }
+};
+using ExecStage = std::unique_ptr<n2t_exec_stage, ReleaseStage>;
+struct Executable {
+    Fd fd;
+    ExecStage stage;
+    Executable() = default;
+    Executable(Fd file, int dirfd, const char *name);
+};
 struct Process {
     Args args;
     Env vars;
@@ -149,12 +160,10 @@ struct Process {
     vector<std::pair<int, int>> dup_fds;
     Args unset;
     explicit Process(Args a) : args(std::move(a)) {}
-    int executable = -1;
+    const Executable *executable = nullptr;
     pid_t spawn(int io = -1) const;
     string capture(string input = "", int seconds = 0, string *diagnostics = nullptr) const;
 };
-bool cloexec_from_three();
-void exec_checked(int, char **, char **);
 int wait_child(pid_t);
 bool exited(pid_t);
 struct PendingViewer {

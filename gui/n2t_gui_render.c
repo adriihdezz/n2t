@@ -7,16 +7,12 @@
 #endif
 #include "../plugins/imgui/n2t_grid.h"
 
-/* The protocol typedef and the mapping function share the C identifier
- * n2t_shm_attach. Bind a private declaration to the library symbol. */
-#define n2t_shm_attach map_buffer
+#include "n2t_platform.h"
+#include "n2t_stat_internal.h"
+/* Avoid the protocol's n2t_shm_attach typedef. */
+#define n2t_shm_attach unused_shm_attach
 #include "n2t_shm.h"
 #undef n2t_shm_attach
-#ifdef __APPLE__
-extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("_n2t_shm_attach");
-#else
-extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
-#endif
 
 #include <SDL3_ttf/SDL_ttf.h>
 #include "n2t_utf8.h"
@@ -30,7 +26,6 @@ extern int map_buffer(int, size_t, int, n2t_shm *) __asm__("n2t_shm_attach");
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #ifdef N2T_GUI_GPU_LINK
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -520,10 +515,8 @@ int n2t_gui_renderer_reload_look(n2t_gui_renderer *r, const char *path, float si
     if (!path) path = "";
     struct stat st = {0};
     if (*path && (stat(path, &st) || !S_ISREG(st.st_mode))) st = (struct stat){0};
-    const struct stat *last = &r->font_stat;
     if (r->font_path && size == r->size && !strcmp(path, r->font_path) &&
-        st.st_dev == last->st_dev && st.st_ino == last->st_ino && st.st_size == last->st_size &&
-        st.st_mtim.tv_sec == last->st_mtim.tv_sec && st.st_mtim.tv_nsec == last->st_mtim.tv_nsec)
+        n2t_stat_unchanged(&st, &r->font_stat))
         return 0;
     TTF_Font *font = NULL;
     char *resolved = NULL;
@@ -1417,7 +1410,7 @@ int n2t_gui_renderer_apply_shm_attach(n2t_gui_renderer *r, uint32_t id, const n2
     if (s->snapshot.map.size) return -EEXIST;
     int rc = n2t_shm_check_snapshot(fd, (size_t)a->size);
     if (rc < 0) return rc;
-    rc = map_buffer(fd, (size_t)a->size, 0, &s->snapshot.map);
+    rc = n2t_plat_map_shared_buffer(fd, (size_t)a->size, false, &s->snapshot.map);
     if (rc < 0) return rc;
     s->snapshot.info = *a;
     return 0;

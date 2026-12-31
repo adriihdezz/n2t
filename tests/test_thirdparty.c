@@ -32,8 +32,8 @@ test_flags(void)
         flag_program(.positionals = flag_list("INPUT"));
         flag_add(&output, "--output", "-o", .nargs = 1, .required = 1);
         flag_add(&count, "--count", .nargs = 1);
-        flag_add(&verbose, "--verbose", "-v");
-        flag_add(&quiet, "--quiet", "-q");
+        flag_add(&verbose, "--verbose", .abbr = "-v");
+        flag_add(&quiet, "--quiet", .abbr = "-q");
         flag_add(&format, "--format", .nargs = 1, .defaults = "text");
 
         CHECK(flag_parse(&argc, &argv) == 0);
@@ -117,6 +117,9 @@ test_arrays(void)
         CHECK(numbers.count == 128);
 
         int visited = 0;
+#pragma push_macro("Let")
+#undef Let
+#define Let int *
         Da_foreach(item, numbers) {
                 CHECK(Da_index(item, &numbers) == visited && *item == visited);
                 ++visited;
@@ -126,6 +129,7 @@ test_arrays(void)
                 --visited;
                 CHECK(*item == visited);
         }
+#pragma pop_macro("Let")
         CHECK(visited == 0);
         Da_destroy(&numbers);
         CHECK(!numbers.items && numbers.count == 0 && numbers.capacity == 0);
