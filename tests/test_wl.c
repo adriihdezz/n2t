@@ -809,11 +809,12 @@ static int app(const char *mode) {
             continue;
         }
         for (size_t off = 0; off < size;) {
-            ssize_t n = read(fds[0], text + off, size - off);
-            assert(n > 0);
+            ssize_t n = read(fds[0], text, sizeof text);
+            assert(n > 0 && (size_t)n <= size - off);
+            assert(!memcmp(text, large_paste + off, n));
             off += n;
         }
-        assert(!memcmp(text, large_paste, size) && !read(fds[0], text, 1));
+        assert(!read(fds[0], text, 1));
         close(fds[0]);
     }
     if (!strcmp(mode, "software")) {

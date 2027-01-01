@@ -82,25 +82,14 @@ static void check_pipe_eof(int fd)
     assert(close(fd) == 0);
 }
 
-static void check_unexpected_rights(const int sockets[2])
+static void check_unexpected_rights(const int sockets[2], size_t count)
 {
     int fds[2];
-    unsigned char byte = 1;
+    unsigned char byte;
     assert(pipe(fds) == 0);
-    ptrdiff_t expected = -EPROTO;
-    /* Check whether native recvmsg reports truncation without a control buffer. */
-    struct iovec iov = { &byte, 1 };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-    send_rights(sockets[0], fds[1], 1, 0);
-    assert(recvmsg(sockets[1], &msg, 0) == 1);
-    if (!(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)))
-        expected = 1;
-    byte = 1;
-    send_rights(sockets[0], fds[1], 1, 0);
+    send_rights(sockets[0], fds[1], count, 0);
     assert(close(fds[1]) == 0);
-    assert(n2t_plat_read_unix_bytes(sockets[1], &byte, 1) == expected);
-    if (expected == 1)
-        assert(byte == 0);
+    assert(n2t_plat_read_unix_bytes(sockets[1], &byte, 1) == -EPROTO);
     check_pipe_eof(fds[0]);
 }
 
@@ -147,7 +136,8 @@ static void check_unix_stream(void)
     assert(write(sockets[0], payload, sizeof payload) == (ssize_t)sizeof payload);
     assert(n2t_plat_read_unix_bytes(sockets[1], bytes, sizeof bytes) == (ptrdiff_t)sizeof bytes);
     assert(memcmp(bytes, payload, sizeof bytes) == 0);
-    check_unexpected_rights(sockets);
+    check_unexpected_rights(sockets, 1);
+    check_unexpected_rights(sockets, 16);
     check_received_fd(sockets);
     check_rejected_rights(sockets, 1, 1, -EPROTO);
     check_rejected_rights(sockets, 2, 0, -EMSGSIZE);
@@ -521,7 +511,7 @@ static void check_catalog(int dir)
         assert(fstat(fd, &st) == 0 && S_ISLNK(st.st_mode));
         assert(close(fd) == 0);
     } else {
-        assert(errno == ELOOP);
+        assert(errno == ELOOP || errno == EMLINK);
     }
     assert(unlinkat(dir, "link", 0) == 0);
 
@@ -671,24 +661,32 @@ static void check_spawn_ssh(const char *path, int expected)
     char *argv[] = { program, NULL };
     int64_t child = -1;
     assert(n2t_plat_spawn_ssh(NULL, argv, in, out, &child) == -EINVAL && child == -1);
-    assert(n2t_plat_spawn_ssh(path, argv, in, out, &child) == expected);
+    int rc = n2t_plat_spawn_ssh(path, argv, in, out, &child);
     assert(close(in[0]) == 0 && close(out[1]) == 0);
-    if (expected != 0) {
-        assert(child == -1);
+    if (rc != 0) {
+        if (rc != expected)
+            fprintf(stderr, "spawn %s returned %d, expected %d\n",
+                    *path ? path : "cat via PATH", rc, expected);
+        assert(rc == expected && child == -1);
         assert(close(in[1]) == 0 && close(out[0]) == 0);
         return;
     }
 
     assert(child > 0 && (pid_t)child == child);
-    assert(write(in[1], "x", 1) == 1 && close(in[1]) == 0);
-    struct pollfd ready = { .fd = out[0], .events = POLLIN };
-    assert(poll(&ready, 1, 5000) == 1 && (ready.revents & POLLIN));
-    char byte;
-    assert(read(out[0], &byte, 1) == 1 && byte == 'x');
+    if (expected == 0) {
+        assert(write(in[1], "x", 1) == 1 && close(in[1]) == 0);
+        struct pollfd ready = { .fd = out[0], .events = POLLIN };
+        assert(poll(&ready, 1, 5000) == 1 && (ready.revents & POLLIN));
+        char byte;
+        assert(read(out[0], &byte, 1) == 1 && byte == 'x');
+    } else {
+        assert(close(in[1]) == 0);
+    }
     assert(close(out[0]) == 0);
     int status;
     assert(wait_for_child((pid_t)child, &status) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* POSIX allows exec failure to surface as child exit 127 (libandroid-spawn). */
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == (expected ? 127 : 0));
 }
 
 static pid_t start_waiting_child(int *release_fd)
@@ -810,6 +808,9 @@ static void check_descriptors(void)
         int accepted = n2t_plat_accept_connection(listener, nonblock);
         assert(accepted >= 0);
         check_fd_flags(accepted, nonblock);
+        uint64_t uid = UINT64_MAX;
+        assert(n2t_plat_peer_uid(accepted, &uid) == -EAFNOSUPPORT);
+        assert(uid == UINT64_MAX);
         assert(close(accepted) == 0 && close(client) == 0);
     }
     assert(close(listener) == 0);

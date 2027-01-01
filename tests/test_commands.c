@@ -294,7 +294,7 @@ static void config(void)
 
 static void expect_diagnostic(const char *expected)
 {
-    char line[256];
+    char line[256] = {0};
     assert(fgets(line, sizeof line, logfile) && !strcmp(line, expected));
 }
 
@@ -997,7 +997,7 @@ static void malformed_routes(void)
         "%-4097s\\ncontext term app 0 extra\\nfocus 0 extra\\nquit extra\\n%-4096s' "
         "'key c 0 1 0' 'key c 0 1 0' | XDG_CONFIG_HOME= HOME= \"" COMMANDS_BIN "\" --route", "r");
     assert(child);
-    char line[64];
+    char line[64] = {0};
     for (int i = 0; i < 7; i++)
         assert(fgets(line, sizeof line, child) && !strcmp(line, "consume\n"));
     assert(fgets(line, sizeof line, child) && !strcmp(line, "invoke board.clear\n"));

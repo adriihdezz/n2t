@@ -104,6 +104,8 @@ void write_groups(int fd, const Groups &groups)
 
 struct Host {
     n2t_server *server = nullptr;
+    bool automation_pending = false;
+    Transport pending_peer{nullptr, n2t_transport_destroy};
     string dir = directory("manager");
     string picker = dir + "/picker";
     string live_env = dir + "/live.env";
@@ -1525,6 +1527,23 @@ struct Host {
     void command(n2t_server *s, n2t_transport *control, J q)
     {
         int fd = n2t_transport_get_fd(control);
+        if (automation_pending) {
+            automation_pending = false;
+            auto client = unix_channel(receive_fd(control));
+            auto g = grant(false, true, false, "");
+            if (!n2t_transport_same_user(client.get()) || n2t_server_admit(s, client.get(), &g)) {
+                send_data(fd, "false\n");
+                return;
+            }
+            client.release();
+            send_data(fd, "true\n");
+            return;
+        }
+        if (q["automation"] == true) {
+            send_data(fd, "true\n");
+            automation_pending = true;
+            return;
+        }
         if (q["config_reload"] == true) {
             auto error = reload(s, Reload::manual);
             send_data(fd, dump(obj({{"reloaded", error.empty()}, {"diagnostics", error}})) + "\n");
@@ -1664,13 +1683,15 @@ struct Host {
             send_data(fd, "!");
         } else if (n2t_transport_send_fd(control, n2t_transport_get_fd(b)) != 1)
             throw runtime_error("cannot deliver management channel");
+        else
+            pending_peer = std::move(peer);
     }
 };
 } // namespace
 int destination(int fd)
 {
     unsetenv("N2T_PICKER_TOUCH");
-    auto control = channel(fd);
+    auto control = channel(Fd(fd));
     Host h;
     n2t_server_config cfg{};
     char arg[] = "n2t-server";
@@ -1692,16 +1713,29 @@ int destination(int fd)
     int rc;
     while ((rc = n2t_server_step(s, 10)) >= 0) {
         bool request_ready = readable(fd);
+        if (request_ready && h.pending_peer) {
+            // Read only the acknowledgement or cancellation, even if the next request is queued.
+            char ack;
+            auto n = n2t_transport_read(control.get(), &ack, 1);
+            if (n != 1 || (ack != '+' && ack != '!')) {
+                rc = n == 1 ? -EPROTO : n;
+                break;
+            }
+            h.pending_peer.reset();
+            request_ready = readable(fd);
+        }
         if (request_ready) {
             if (packet_data(fd, 1, MSG_PEEK).empty())
                 break;
-            auto request = read_line(fd);
+            // After readiness the next byte carries SCM_RIGHTS or cancels admission with '!'.
+            bool receiving = h.automation_pending;
+            auto request = receiving ? J() : read_line(fd);
             try {
                 h.command(s, control.get(), request);
             } catch (const exception &) {
                 // A failed viewer socket must not tear down unrelated applications.
-                bool json = request.isMember("window") || request.isMember("start") ||
-                            request.isMember("config_reload") ||
+                bool json = receiving || request.isMember("automation") || request.isMember("window") ||
+                            request.isMember("start") || request.isMember("config_reload") ||
                             request.isMember("catalog_settings");
                 send_data(fd, json ? "false\n" : "!");
             }

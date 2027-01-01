@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "pty.h"
+#include "n2t_fd_internal.h"
 #include "n2t_log.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -103,9 +104,10 @@ int n2t_pty_spawn_surface(const char *cwd, const char *shell, char *const argv[]
     char id[16];
     snprintf(id, sizeof id, "%u", surface);
 
-    int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master < 0) return -errno;
     int slave = -1, errpipe[2], error;
+    if (n2t_configure_fd(master, 1) < 0) goto fail;
     if (grantpt(master) || unlockpt(master)) goto fail;
     char *path = ptsname(master);
     if (!path) goto fail;

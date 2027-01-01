@@ -19,7 +19,8 @@ static void terminate(int sig)
 {
     int saved = errno;
     stopping = sig;
-    (void)write(wakeup[1], "!", 1);
+    ssize_t ignored = write(wakeup[1], "!", 1);
+    (void)ignored;
     errno = saved;
 }
 

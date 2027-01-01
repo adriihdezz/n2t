@@ -22,8 +22,10 @@
 #include <sys/syscall.h>
 #define N2T_HAVE_LINUX_PROCESS 1
 #define N2T_HAVE_UNIX_STREAM_HOOKS 1
-/* SO_PASSCRED adds SCM_CREDENTIALS alongside SCM_RIGHTS. */
-#define N2T_UNIX_CONTROL_SIZE (CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred)))
+/* QEMU can leak host fds when it truncates SCM_RIGHTS for the guest.
+ * Fit Linux's SCM_MAX_FD (253) plus SCM_CREDENTIALS and SCM_PIDFD. */
+#define N2T_UNIX_CONTROL_SIZE (CMSG_SPACE(253 * sizeof(int)) + \
+                               CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int)))
 /* SCM_PIDFD Linux UAPI value, also needed with older libc headers. */
 #define N2T_SCM_PIDFD 0x04
 #define N2T_CATALOG_OPEN_MODE O_PATH

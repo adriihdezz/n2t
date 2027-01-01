@@ -4,6 +4,7 @@
 #undef main
 #include "../plugins/image/image_core.h"
 #include "n2t_compress.h"
+#include "n2t_platform.h"
 #include "platform_internal.h"
 #include <assert.h>
 #include <errno.h>
@@ -302,7 +303,7 @@ static void test_ring(n2t_client *client, n2t_client *peer)
     n2t_shm mapped[2];
     for (int i = 0; i < 2; i++) {
         assert(n2t_image_acquire(&o, 4096) == i + 1);
-        assert(!n2t_image_map(dup(o.buffers[i].fd), 4096, 0, &mapped[i]));
+        assert(!n2t_plat_map_shared_buffer(dup(o.buffers[i].fd), 4096, false, &mapped[i]));
         memset(o.buffers[i].data, 11 + i, 4096);
         assert(((uint8_t *)mapped[i].data)[4095] == 11 + i);
     }
@@ -345,7 +346,7 @@ static void test_shm(n2t_client *client, n2t_client *peer)
         n2t_shm_attach a;
         assert(n2t_decode_shm_attach(&a, m.p, m.len) == (int)m.len);
         assert(a.buffer_id == id && a.size == sizeof pixels && a.stride == 260);
-        assert(!n2t_image_map(m.fd, a.size, 0, &mapped[id - 1]));
+        assert(!n2t_plat_map_shared_buffer(m.fd, a.size, false, &mapped[id - 1]));
         assert(((uint8_t *)mapped[id - 1].data)[516] == seq);
         for (int i = 0; i < count; i++) {
             m = receive(peer, N2T_OP_SHM_DAMAGE);
@@ -435,17 +436,21 @@ static void test_small_raster(n2t_client *client, n2t_client *peer, uint32_t lim
     assert(!n2t_image_resize(&a.view, &im, 16, 16));
     assert(!title(&a) && a.out.hud_name);
     int count = n2t_image_present(&a.out, &a.view);
-    assert(count > 0 && !n2t_client_flush(client, 1000));
-    if (limit == 88)
-        receive(peer, N2T_OP_SURFACE_TITLE);
+    assert(count > 0);
     unsigned total = 0;
     for (int i = 0; i < count; i++) {
+        /* At limit 32 the 256 one-pixel tiles exceed Darwin's socket buffer. */
+        int rc = n2t_client_flush(client, 0);
+        assert(!rc || rc == -EAGAIN);
+        if (i == 0 && limit == 88)
+            receive(peer, N2T_OP_SURFACE_TITLE);
         packet m = receive(peer, N2T_OP_RASTER_TILE);
         n2t_raster_tile t;
         assert(m.len <= limit && n2t_decode_raster_tile(&t, m.p, m.len) == (int)m.len);
         total += t.pixels.len;
     }
     assert(total == sizeof pixels);
+    assert(!n2t_client_flush(client, 1000));
     packet clear = receive(peer, N2T_OP_DRAW_LIST);
     assert(clear.len == 4 && !memcmp(clear.p, "\0\0\0\0", 4));
     commit(peer, 1);

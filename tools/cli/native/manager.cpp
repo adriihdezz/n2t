@@ -794,16 +794,26 @@ struct Legacy {
         return obj({{"session", app.row(*match)}});
     }
 };
-Peer management_peer(n2t_transport *source, uint64_t caps)
+Fd automation_connection()
 {
-    int channel = -1;
-    if (n2t_transport_recv_fd(source, &channel) != 1)
+    auto path = directory("manager") + "/control";
+    auto conn = connect_to(path, SOCK_STREAM, 2);
+    timeout(conn, 15);
+    send_data(conn, "\"automation-v2\"\n");
+    auto reply = read_line(conn);
+    if (reply == true)
+        return conn;
+    if (reply != obj({{"error", "invalid manager request"}}))
         throw runtime_error("management admission failed");
-    Fd received(channel);
-    Transport t(n2t_transport_unix_from_fd(received), n2t_transport_destroy);
-    if (!t)
-        check(-1);
-    received.fd = -1;
+
+    // Only an explicit rejection by an older manager permits a second request.
+    auto legacy = channel(connect_to(path, SOCK_STREAM, 2));
+    send_data(n2t_transport_get_fd(legacy.get()), "\"automation\"\n");
+    return receive_fd(legacy.get());
+}
+Peer management_peer(Fd fd, uint64_t caps)
+{
+    auto t = unix_channel(std::move(fd));
     Peer p;
     p.client.reset(n2t_client_from_transport(t.get()));
     if (!p.client)
@@ -861,7 +871,7 @@ struct Manager : Legacy {
             return;
         int pair[2];
         check(n2t_socketpair(SOCK_STREAM, pair, false));
-        pipe = channel(pair[0]);
+        pipe = channel(Fd(pair[0]));
         Fd child(pair[1]);
         Process p({binary, "_destination", to_string(child.fd)});
         p.pass = child;
@@ -886,7 +896,7 @@ struct Manager : Legacy {
         if (read_line(fd()) != true)
             throw runtime_error("destination unavailable");
     }
-    void admit(bool ro, bool timed, const string &context, bool spectator, bool preview = false)
+    Fd admit(bool ro, bool timed, const string &context, bool spectator, bool preview = false)
     {
         send_data(
             fd(),
@@ -894,11 +904,19 @@ struct Manager : Legacy {
                 {{"ro", ro}, {"spectator", spectator}, {"timed", timed}, {"context", context},
                  {"preview", preview}})) +
                 "\n");
+        Fd peer;
+        int rc = n2t_transport_recv_fd(pipe.get(), &peer.fd);
+        if (rc == 1 && n2t_transport_write(pipe.get(), "+", 1) == 1)
+            return peer;
+        // A bare '!' rejects admission. Truncated rights consumed the marker and need cancellation.
+        if (rc == -EPROTO || (rc == -EMSGSIZE && n2t_transport_write(pipe.get(), "!", 1) == 1))
+            throw runtime_error("management admission failed");
+        stopping = 1; // A lost reply or acknowledgement leaves the control stream out of sync.
+        throw runtime_error("destination unavailable");
     }
     Peer open(bool ro, bool timed, string context, bool spectator, bool preview = false)
     {
-        admit(ro, timed, context, spectator, preview);
-        auto p = management_peer(pipe.get(), N2T_MANAGEMENT_CAPS);
+        auto p = management_peer(admit(ro, timed, context, spectator, preview), N2T_MANAGEMENT_CAPS);
         p.context = context;
         return p;
     }
@@ -922,6 +940,8 @@ struct Manager : Legacy {
         }
         reap();
         update_titles();
+        if (stopping)
+            return;
         for (auto i = windows.begin(); i != windows.end();) {
             auto &w = i->second;
             if (w.bootstrap.get() && readable(n2t_client_fd(w.bootstrap.get())))
@@ -1263,12 +1283,9 @@ int automation(const Options &opts)
 
     if (request("", "start", obj())["_managed"] != true)
         throw runtime_error("terminal automation requires a managed server");
-    auto conn = connect_to(directory("manager") + "/control", SOCK_STREAM, 2);
-    auto transport = channel(conn);
-    conn.fd = -1;
-    send_data(n2t_transport_get_fd(transport.get()), "\"automation\"\n");
-    auto peer = management_peer(transport.get(), N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH |
-                                   N2T_CAP_SESSION_VIEW | N2T_CAP_TERM_AUTOMATION);
+    auto peer = management_peer(automation_connection(),
+                                N2T_CAP_SESSION_LIST | N2T_CAP_SESSION_WATCH |
+                                    N2T_CAP_SESSION_VIEW | N2T_CAP_TERM_AUTOMATION);
     auto c = peer.get();
     if (!(n2t_client_get_info(c)->caps & N2T_CAP_TERM_AUTOMATION))
         throw runtime_error("terminal automation unavailable");
@@ -1411,14 +1428,20 @@ int serve(int lock)
         try {
             timeout(conn, 2);
             auto data = read_line(conn);
-            // Hand the script its own read-only channel so a wait never blocks the manager.
-            if (data == "automation" && manager.pipe) {
-                auto transport = channel(check(fcntl(conn, F_DUPFD_CLOEXEC, 3)));
-                manager.admit(true, false, "", false);
-                int fd = -1;
-                if (n2t_transport_recv_fd(manager.pipe.get(), &fd) != 1)
+            if (data == "automation-v2" && manager.pipe) {
+                // Wait for read_line to finish before sending the SCM_RIGHTS marker.
+                manager.instruction(obj({{"automation", true}}));
+                if (n2t_transport_send_fd(manager.pipe.get(), conn) != 1)
+                    send_data(manager.fd(), "!"); // Cancel the pending receive.
+                // Keep conn open through admission so the FD is never only in flight.
+                if (read_line(manager.fd()) != true)
                     throw runtime_error("management admission failed");
-                Fd peer(fd);
+                send_data(conn, "true\n");
+                continue;
+            }
+            if (data == "automation" && manager.pipe) {
+                auto transport = channel(Fd(check(fcntl(conn, F_DUPFD_CLOEXEC, 3))));
+                auto peer = manager.admit(true, false, "", false);
                 if (n2t_transport_send_fd(transport.get(), peer) != 1)
                     throw runtime_error("cannot send management channel");
                 continue;

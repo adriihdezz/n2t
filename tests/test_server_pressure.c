@@ -228,6 +228,7 @@ static void test_initial_return(void)
     client owner = {.id = 2, .limit = 4096, .kind = N2T_CONN_RAW};
     client manager = {.id = 3, .auth = &auth, .next = &owner};
     n2t_server server = {.clients = &manager};
+    owner.server = &server;
     n2t_desktop d = {.id = 1, .size = {8, 8, 1}, .focused = true,
                      .bootstrap_manager = 9, .bootstrap_generation = 7};
     client output = {.id = 1, .desktop = &d, .auth = &auth, .views = &leaf, .server = &server};
@@ -848,8 +849,9 @@ static void test_shm_only_replay(void)
 
 static void test_video_boundary(void)
 {
+    n2t_server server = {0};
     admission auth = {0};
-    client c = {.auth = &auth, .limit = 4096};
+    client c = {.server = &server, .auth = &auth, .limit = 4096};
     room r = {0};
     view v = {.stream = 7, .room = &r};
     c.views = &v;
@@ -859,6 +861,7 @@ static void test_video_boundary(void)
     SEND(&c, H264_FRAME, v.stream, h264_frame, &frame);
     write_limit = outbox(&c)->len;
     queue_commit(&c, &v, frame.sequence);
+    CHECK(c.in_flight == 1 && v.count == 1 && v.sent[0] == frame.sequence);
     CHECK(flush(&c, true) && c.partial == N2T_HEADER_SIZE + 8);
     write_limit = SIZE_MAX;
     prune_output(&c, &r);
@@ -1492,7 +1495,7 @@ static void test_stderr_budget(void)
 {
     int noisy[2], quiet[2];
     CHECK(!n2t_socketpair(SOCK_STREAM, noisy, true) && !n2t_pipe(quiet, true));
-    char data[8193] = {0};
+    char data[4097] = {0};
     CHECK(write(noisy[1], data, sizeof data) == sizeof data);
     CHECK(write(quiet[1], "ok", 2) == 2);
     client producer = {0};
@@ -1505,8 +1508,9 @@ static void test_stderr_budget(void)
     service_management(&server, 0, false);
     service_management(&server, 0, true);
     int left;
-    CHECK(!ioctl(noisy[0], FIONREAD, &left) && left == 4097);
+    CHECK(!ioctl(noisy[0], FIONREAD, &left) && left == 1);
     CHECK(!ioctl(quiet[0], FIONREAD, &left) && !left);
+    CHECK(write(noisy[1], data, 4096) == 4096);
     drain_stderr(&a, true);
     CHECK(!ioctl(noisy[0], FIONREAD, &left) && !left);
     close(noisy[0]);
@@ -2027,8 +2031,8 @@ static void test_window_preview(void)
 static void test_window_withdrawal(bool shm)
 {
     enum { STOP, CONTROL_EOF, CONTROL_DEAD, LIVE_CONFIGURE, LIVE_TITLE, GONE_CONFIGURE, GONE_TITLE,
-           OVERFLOW, BEFORE_FD, AFTER_FD, LIVE_FD };
-    for (unsigned scenario = STOP; scenario <= (shm ? LIVE_FD : OVERFLOW); ++scenario) {
+           CONTROL_OVERFLOW, BEFORE_FD, AFTER_FD, LIVE_FD };
+    for (unsigned scenario = STOP; scenario <= (shm ? LIVE_FD : CONTROL_OVERFLOW); ++scenario) {
         admission auth = {.grant = {.view_id = 7, .control_only = true, .timed = true}};
         client manager = {.id = 1, .auth = &auth, .window = 7, .limit = 4096};
         client v = {.id = 2, .window = 7, .role = N2T_CLIENT_ROLE_VIEWER, .limit = 4096,
@@ -2137,10 +2141,10 @@ static void test_window_withdrawal(bool shm)
             raw->leases->deadline = test_ms + tick_fd;
             raw->leases->mode = N2T_VIEW_MODE_SPECTATOR;
             track_deadline(&server, raw->leases);
-            CHECK(flush(&v, true) == (scenario == OVERFLOW || scenario == LIVE_FD));
+            CHECK(flush(&v, true) == (scenario == CONTROL_OVERFLOW || scenario == LIVE_FD));
             CHECK(!raw->leases && manager.dead && !manager.window && !tick_fd);
         }
-        if (scenario < OVERFLOW)
+        if (scenario < CONTROL_OVERFLOW)
             CHECK(!flush(&v, false));
         CHECK(!receives_surfaces(managed, &v) && !grant.client_id);
         CHECK(grant.deadline == test_ms + 1000 - (scenario == AFTER_FD));
@@ -2403,6 +2407,7 @@ static void test_overlay_demotion(void)
 
 static void test_preview_pacing(void)
 {
+    n2t_server server = {0};
     n2t_desktop desktop = {.id = 1, .current = {.layers = 2, .stack = {
         {.surface_id = 1, .mode = N2T_VIEW_MODE_PREVIEW},
         {.surface_id = 2, .mode = N2T_VIEW_MODE_SPECTATOR}}}};
@@ -2414,7 +2419,7 @@ static void test_preview_pacing(void)
                     .attachment = &preview.credit};
     fg.credit.max_in_flight = preview.credit.max_in_flight = 4;
     admission auth = {0};
-    client c = {.desktop = &desktop, .auth = &auth, .views = &preview,
+    client c = {.server = &server, .desktop = &desktop, .auth = &auth, .views = &preview,
                 .kind = N2T_CONN_RAW, .limit = 4096, .transport = producer.transport,
                 .caps = N2T_CAP_DRAW_ZSTD | N2T_CAP_ZSTD | N2T_CAP_REMOTE_REPLAY};
     CHECK(!n2t_frame_writer_init(&c.writer, OUTPUT_LIMIT));

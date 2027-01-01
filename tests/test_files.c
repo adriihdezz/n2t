@@ -19,7 +19,6 @@ enum {
     KEY_R = 21, KEY_U = 24, ENTER = 40, ESC = 41, BACKSPACE = 42, RIGHT = 79, LEFT = 80, DOWN = 81, UP = 82
 };
 
-static const char raw_dir[] = "z\n\xff";
 static const uint8_t rgba[] = {17, 81, 163, 255};
 
 static n2t_picker_action key(n2t_files *files, uint32_t usage, uint32_t mods)
@@ -203,7 +202,7 @@ static void test_tree(void)
 
 static void test_utf8_filter(void)
 {
-    assert(setlocale(LC_CTYPE, "C.UTF-8"));
+    assert(setlocale(LC_CTYPE, "C.UTF-8") || setlocale(LC_CTYPE, "UTF-8"));
     assert(!mkdir("à©", 0700) && !mkdir("É", 0700));
     n2t_files *files = n2t_files_create(".");
     assert(files);
@@ -217,7 +216,7 @@ static void test_utf8_filter(void)
     assert(!rmdir("à©") && !rmdir("É"));
 }
 
-static void test_navigation(void)
+static void test_navigation(const char *raw_dir)
 {
     assert(!n2t_files_create("missing") && errno == ENOENT);
     assert(!n2t_files_create("notes.txt") && errno == ENOTDIR);
@@ -412,7 +411,13 @@ int main(void)
     char temp[] = "/tmp/n2t-test-files-XXXXXX";
     int cwd = open(".", O_RDONLY | O_DIRECTORY);
     assert(cwd >= 0 && mkdtemp(temp) && !chdir(temp));
-    assert(!mkdir("folder", 0700) && !mkdir(raw_dir, 0700));
+    assert(!mkdir("folder", 0700));
+    const char *raw_dir = "z\n\xff";
+    if (mkdir(raw_dir, 0700) < 0) {
+        assert(errno == EILSEQ || errno == EINVAL);
+        raw_dir = "z\n\t";
+        assert(!mkdir(raw_dir, 0700));
+    }
     FILE *file = fopen("notes.txt", "wb");
     assert(file && fputs("plain text\n", file) >= 0 && !fclose(file));
     file = fopen(".hidden", "wb");
@@ -426,7 +431,7 @@ int main(void)
     assert(!unsetenv("N2T_TERM_CELL_H"));
     assert(!unsetenv("N2T_TERM_FONT_SIZE"));
     test_tree();
-    test_navigation();
+    test_navigation(raw_dir);
     test_preview();
     test_preview_limits();
     test_utf8_filter();

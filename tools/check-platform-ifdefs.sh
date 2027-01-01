@@ -160,7 +160,6 @@ tools/cli/native/cli.hpp | #elif defined(__linux__) | #include <endian.h>
 tools/cli/native/test_cli.cpp | #ifdef __linux__ | REQUIRE(args == arr({"--", helper.string(), "demo", "two words"}));
 tools/cli/native/test_cli.cpp | #ifdef __linux__ | if (args == Args{"capabilities", "--json"}) {
 tools/cli/native/test_cli.cpp | #ifdef __APPLE__ | auto vt = fs::path("ghostty-vt/lib/libghostty-vt.1.dylib");
-tools/cli/native/test_pair.cpp | #ifdef __linux__ | extern char **environ;
 tools/cli/native/test_pair.cpp | #ifdef __linux__ | if (executable >= 0) {
 tools/cli/native/test_pair.cpp | #ifdef __linux__ | const string marker = "private-executable-path-marker";
 """.strip().splitlines()

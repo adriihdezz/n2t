@@ -95,16 +95,11 @@ static ptrdiff_t receive_unix(int fd, void *buf, size_t len, int *out, enum rece
             return rc;
     }
 
+    /* XNU installs rights even without a control buffer. Collect them on byte reads too. */
     _Alignas(struct cmsghdr) unsigned char control[N2T_UNIX_CONTROL_SIZE];
     struct iovec iov = { buf, len };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
         .msg_control = control, .msg_controllen = sizeof control };
-#ifndef N2T_HAVE_UNIX_STREAM_HOOKS
-    if (mode == BYTES) {
-        msg.msg_control = NULL;
-        msg.msg_controllen = 0;
-    }
-#endif
     int flags = mode == FRAGMENT ? MSG_DONTWAIT : 0;
 #ifdef MSG_CMSG_CLOEXEC
     flags |= MSG_CMSG_CLOEXEC;

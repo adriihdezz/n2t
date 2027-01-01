@@ -807,7 +807,17 @@ static void test_ssh(void)
     CHECK(!n2t_transport_ssh_spawn("host", NULL) && errno == EINVAL);
     CHECK(!n2t_transport_ssh_spawn("", "cmd") && errno == EINVAL);
     CHECK(!n2t_transport_ssh_spawn("host", "") && errno == EINVAL);
-    CHECK(!n2t_transport_ssh_spawn("host", "cmd") && errno == ENOENT);
+    n2t_transport *t = n2t_transport_ssh_spawn("host", "cmd");
+    if (t) {
+        /* posix_spawnp may report exec failure through the child's exit status. */
+        siginfo_t info = {0};
+        CHECK(waitid(P_ALL, 0, &info, WEXITED | WNOWAIT) == 0);
+        CHECK(info.si_code == CLD_EXITED && info.si_status == 127);
+        CHECK(n2t_transport_close(t) == 0);
+        n2t_transport_destroy(t);
+    } else {
+        CHECK(errno == ENOENT);
+    }
     /* macOS can briefly report a pending child after a failed spawn. */
     pid_t rc = waitpid(-1, NULL, WNOHANG);
     for (int i = 0; rc == 0 && i < 10; ++i) {
@@ -821,7 +831,7 @@ static void test_ssh(void)
     }
 
     CHECK(symlink(self, ssh_path) == 0);
-    n2t_transport *t = n2t_transport_ssh_spawn("test.invalid", "remote cmd");
+    t = n2t_transport_ssh_spawn("test.invalid", "remote cmd");
     CHECK(t);
     CHECK(n2t_transport_capabilities(t) ==
           (N2T_TRANSPORT_CAP_STREAM | N2T_TRANSPORT_CAP_ENCRYPTED));
@@ -903,7 +913,8 @@ static void run_isolated(const char *name, void (*test)(void))
 
 int main(int argc, char **argv)
 {
-    if (argc && !strcmp(argv[0], "ssh"))
+    const char *slash = argc ? strrchr(argv[0], '/') : NULL;
+    if (argc && !strcmp(slash ? slash + 1 : argv[0], "ssh"))
         return fake_ssh(argc, argv);
     CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
     sigset_t signals;

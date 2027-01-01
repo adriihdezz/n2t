@@ -2,6 +2,8 @@
 #include "version.h"
 #include "../../../gui/n2t_gui_defaults.h"
 #include "n2t_client.h"
+#include <cerrno>
+#include <exception>
 extern "C" {
 #include "n2t_video.h"
 }
@@ -54,9 +56,16 @@ string config_text(const fs::path &path)
 }
 struct Sandbox {
     fs::path root;
-    Sandbox()
+    const char *test;
+    explicit Sandbox(const char *test = __builtin_FUNCTION()) : test(test)
     {
-        auto tmp = (fs::temp_directory_path() / "n2t-cli-XXXXXX").string();
+        const auto pattern = "n2t-cli-XXXXXX";
+        auto tmp = (fs::canonical(fs::temp_directory_path()) / pattern).string();
+        // Honor TMPDIR unless the longest nested socket path would overflow sun_path.
+        const auto suffix =
+            "/remote/n2t-manager-" + to_string(getuid()) + "/0123456789abcdef/n2t.sock";
+        if (tmp.size() + suffix.size() + 1 > N2T_SOCKET_PATH_CAP)
+            tmp = (fs::canonical("/tmp") / pattern).string();
         if (!mkdtemp(tmp.data()))
             check(-1);
         root = tmp;
@@ -68,6 +77,8 @@ struct Sandbox {
     }
     ~Sandbox()
     {
+        if (std::uncaught_exceptions())
+            std::cerr << "Failed subtest: " << test << "\n";
         try {
             request("", "shutdown", obj());
         } catch (...) {
@@ -467,36 +478,66 @@ void automation_arguments()
     REQUIRE(parse(errors.text())["error"] == "invalid regular expression");
 }
 
-void automation_test()
+void automation_test(const Sandbox &box, Args &command)
 {
-    Sandbox box;
     int pair[2];
     check(n2t_socketpair(SOCK_STREAM, pair, false));
     Fd stream(pair[0]), output(pair[1]);
-    auto events = Process({binary, "events", "--json"}).spawn(output);
+    struct EventsChild {
+        pid_t pid;
+        ~EventsChild()
+        {
+            bool done = exited(pid);
+            if (!done)
+                kill(pid, SIGTERM);
+            int status;
+            while (waitpid(pid, &status, 0) < 0)
+                if (errno != EINTR) {
+                    perror("events --json waitpid");
+                    return;
+                }
+            if (WIFEXITED(status))
+                fprintf(stderr, "events --json exited with status %d\n", WEXITSTATUS(status));
+            else if (WIFSIGNALED(status) && (done || WTERMSIG(status) != SIGTERM))
+                fprintf(stderr, "events --json killed by signal %d\n", WTERMSIG(status));
+        }
+    } events{Process({binary, "events", "--json"}).spawn(output)};
     output = Fd();
-    auto next = [&] {
+    auto next = [&](const char *expected) {
         string line;
         char ch;
+        pollfd p{stream, POLLIN, 0};
         do {
-            REQUIRE(readable(stream, 5000) && read(stream, &ch, 1) == 1);
+            int ready = poll(&p, 1, 5000);
+            auto n = ready > 0 ? read(stream, &ch, 1) : ready;
+            if (n != 1) {
+                if (n < 0)
+                    fprintf(stderr, "events --json waiting for %s: %s error: %s\n", expected,
+                            ready < 0 ? "poll" : "read", strerror(errno));
+                else
+                    fprintf(stderr, "events --json waiting for %s: %s\n", expected,
+                            ready ? "clean EOF" : "timeout after 5000 ms");
+                throw runtime_error("missing event: " + string(expected));
+            }
             line += ch;
         } while (ch != '\n');
         return parse(line);
     };
-    REQUIRE(next()["event"] == "snapshot");
+    REQUIRE(next("snapshot")["event"] == "snapshot");
     auto ready = box.root / "ready";
     script(ready, "printf 'first\\nREADY 42'\n"
                   "while ! test -f \"$HOME/done\"; do sleep .02; done\nexit 17");
     auto row = request("", "launch", obj({{"program", "term"}, {"name", "script"},
                       {"args", arr({"--shell", ready.string()})}, {"detached", true}}))["session"];
     auto id = row["id"].asString();
-    auto event = next();
+    auto event = next("created");
     REQUIRE(event["event"] == "created" && event["session_id"] == id);
-    auto cli = [](Args args) {
+    auto foreground = [&](Args args) {
         args.insert(args.begin(), binary);
-        return Process(args).capture("", 6);
+        command = args;
+        return Process(std::move(args));
     };
+    auto cli = [&](Args args) { return foreground(std::move(args)).capture("", 6); };
     REQUIRE(parse(cli({"list", "--json"}))["sessions"][0]["id"] == row["id"]);
     REQUIRE(parse(cli({"wait", id, "--contains", "READY", "--timeout", "2000", "--json"}))["matched"] == true);
     REQUIRE(cli({"wait", id, "--regex", "READY [0-9]+", "--timeout", "1000"}).empty());
@@ -505,14 +546,24 @@ void automation_test()
     REQUIRE(captured["text"] == "first\nREADY 42" && captured["session_id"] == id);
     {
         Errors errors;
-        fails([&] { cli({"wait", id, "--contains", "missing", "--timeout", "25", "--json"}); });
-        REQUIRE(parse(errors.text())["error"] == "timeout");
+        bool timed_out = false;
+        try {
+            cli({"wait", id, "--contains", "missing", "--timeout", "25", "--json"});
+        } catch (const ProcessExit &) {
+            try {
+                timed_out = parse(errors.text())["error"] == "timeout";
+            } catch (...) {
+            }
+            if (!timed_out)
+                throw;
+        }
+        REQUIRE(timed_out);
     }
     for (bool killed : {false, true}) {
         check(n2t_socketpair(SOCK_STREAM, pair, false));
         Fd reader(pair[0]), writer(pair[1]);
-        auto child = Process({binary, "run", "--wait", "--json", "--", "/bin/sh", "-c",
-                              killed ? "kill -TERM $$" : "exit 23"}).spawn(writer);
+        auto child = foreground({"run", "--wait", "--json", "--", "/bin/sh", "-c",
+                                 killed ? "kill -TERM $$" : "exit 23"}).spawn(writer);
         writer = Fd();
         REQUIRE(readable(reader, 6000));
         auto status = read_line(reader);
@@ -527,11 +578,39 @@ void automation_test()
     result = parse(cli({"wait", id, "--exit", "--timeout", "4000", "--json"}));
     REQUIRE(wait_child(finish) == 0 && result["exit_code"] == 17);
     do {
-        event = next();
+        event = next("exited");
     } while (event["event"] != "exited" || event["session_id"] != id);
     REQUIRE(event["exit_code"] == 17);
-    kill(events, SIGTERM);
-    wait_child(events);
+}
+
+void automation_test()
+{
+    Sandbox box;
+    Args command;
+    try {
+        automation_test(box, command);
+    } catch (...) {
+        try {
+            if (!command.empty()) {
+                auto argv = arr();
+                for (const auto &arg : command)
+                    argv.append(arg);
+                std::cerr << "automation last foreground CLI argv: " << dump(argv) << "\n";
+            }
+            for (auto name : {"n2t.log", "crash.log"}) {
+                auto path = box.root / "state/n2t" / name;
+                std::error_code ec;
+                if (fs::canonical(path, ec) != path || !fs::is_regular_file(path, ec) ||
+                    fs::hard_link_count(path, ec) != 1)
+                    continue;
+                std::ifstream log(path);
+                if (log.peek() != EOF)
+                    std::cerr << path << ":\n" << log.rdbuf() << "\n";
+            }
+        } catch (...) {
+        }
+        throw;
+    }
 }
 
 void arguments()
@@ -1707,7 +1786,7 @@ int gui(Args args)
 }
 void remote(bool config)
 {
-    Sandbox box;
+    Sandbox box(config ? "remote(true)" : "remote(false)");
     // Exercise deferred per-viewer releases on the legacy SSH path.
     set("N2T_DESKTOP", "0");
     auto bin = box.root / "bin", remote = box.root / "remote";
@@ -2526,7 +2605,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
         legacy={cmd={"xterm"},backend="x11",persistent=true,background_fps=false},
         myalias={name="My App",cmd={"editor","--new"},env={APP_TEST="secret=value"},
                  persistent=true,reuse=true,width=1440,height=900},
-        privatecmd={cmd={"/private/bin/tool","/private/argument"}},
+        privatecmd={cmd={"/n2t-private-fixture/bin/tool","/n2t-private-fixture/argument"}},
         board={"ignored"},list={"ignored"}
     }})";
     {
@@ -2580,7 +2659,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
         Env vars;
         auto wl = application(rows, "wl");
         REQUIRE(launch_arguments(application(rows, "privatecmd"), wl, {}, vars) ==
-                arr({"--", "/private/bin/tool", "/private/argument"}));
+                arr({"--", "/n2t-private-fixture/bin/tool", "/n2t-private-fixture/argument"}));
         REQUIRE(launch_arguments(application(rows, "field-codes"), wl, {}, vars) ==
                 arr({"--", "demo", "--icon", icon, fields.string(), "--title=Two Words", "%"}));
         REQUIRE(launch_arguments(application(rows, "no-icon"), wl, {}, vars) ==
@@ -2600,7 +2679,7 @@ APP_TEST=x11 exec "$N2T_PLUGIN_PATH/n2t-wl" "$@"
                 REQUIRE(application(published, id)["descriptor"]["description"] == "Wayland: " + id);
             auto text = dump(published);
             REQUIRE(text.find("two words") == string::npos);
-            REQUIRE(text.find("/private/") == string::npos);
+            REQUIRE(text.find("/n2t-private-fixture/") == string::npos);
             for (const auto &path : {fields.string(), icon, helper.string()})
                 REQUIRE(text.find(path) == string::npos);
         };
@@ -2917,8 +2996,10 @@ void manual_config_reload_test()
     string lua_diagnostics;
     fails([&] { load_defaults(&lua_diagnostics, true); }, "exited with status 1");
     auto parse_error = reject();
+    // Lua truncates long paths from the left, so match from the unique sandbox name.
+    const auto path_suffix = cli.lexically_relative(box.root.parent_path()).string();
     REQUIRE(parse_error == lua_diagnostics &&
-            parse_error.find(cli.string() + ":2: unexpected symbol near '}'") != string::npos);
+            parse_error.find(path_suffix + ":2: unexpected symbol near '}'") != string::npos);
     check_state(23, "abcdef");
     std::ofstream(cli) << source;
     reload.capture("", 5);
@@ -3062,6 +3143,48 @@ void rejected_ssh_replies()
     set("PATH", old_path);
 }
 
+Peer management_observer(Fd fd)
+{
+    auto t = unix_channel(std::move(fd));
+    Peer observer;
+    observer.client.reset(n2t_client_from_transport(t.get()));
+    REQUIRE(observer.get());
+    t.release();
+    REQUIRE(!n2t_client_handshake(observer.get(), N2T_CLIENT_ROLE_ADMIN, N2T_MANAGEMENT_CAPS, "test"));
+    return observer;
+}
+
+void management_handoff_test()
+{
+    Sandbox box;
+    int pair[2];
+    check(n2t_socketpair(SOCK_STREAM, pair, false));
+    auto control = channel(Fd(pair[0]));
+    Fd child(pair[1]);
+    Process destination({binary, "_destination", to_string(child.fd)});
+    destination.pass = child;
+    auto pid = destination.spawn();
+    child = Fd();
+    try {
+        int fd = n2t_transport_get_fd(control.get());
+        const string admit = "{\"ro\":true,\"context\":\"\"}\n";
+        send_data(fd, admit);
+        // Discard the rights, then queue the next request alongside the cancellation.
+        REQUIRE(packet_data(fd, 1) == string(1, '\0'));
+        send_data(fd, "!" + admit);
+        auto peer = receive_fd(control.get());
+        send_data(fd, "+{\"start\":true}\n");
+        REQUIRE(read_line(fd) == true);
+        REQUIRE(management_observer(std::move(peer)).list().empty());
+    } catch (...) {
+        control.reset();
+        wait_child(pid);
+        throw;
+    }
+    control.reset();
+    REQUIRE(wait_child(pid) == 0);
+}
+
 void management_tests()
 {
     {
@@ -3121,6 +3244,17 @@ void management_tests()
     };
     auto first = launch("work");
     auto old = first["session"];
+    {
+        auto conn = connect_to(directory("manager") + "/control", SOCK_STREAM, 5);
+        send_data(conn, "\"automation-v2\"\n");
+        REQUIRE(read_line(conn) == true);
+        // The manager must be free to serve requests before this client sends HELLO.
+        REQUIRE(call("status", obj())["running"] == true);
+        auto observer = management_observer(std::move(conn));
+        auto caps = n2t_client_get_info(observer.get())->caps;
+        REQUIRE(caps & N2T_CAP_TERM_AUTOMATION);
+        REQUIRE(!(caps & (N2T_CAP_SESSION_LAUNCH | N2T_CAP_SESSION_MANAGE)));
+    }
     {
         auto observer = desktop_observer();
         for (auto mode : {N2T_VIEW_MODE_WRITER, N2T_VIEW_MODE_SPECTATOR}) {
@@ -4413,10 +4547,17 @@ static void config_update_test()
     Sandbox box;
     const fs::path path = config_path(), dir = path.parent_path(), backup = path.string() + ".bak";
     const Process update({binary, "config", "update"});
-    auto reject = [&] {
+    auto reject = [&](const string &expected = "") {
         string diagnostics;
-        fails([&] { update.capture("", 5, &diagnostics); }, "exited with status 1");
-        REQUIRE(!diagnostics.empty());
+        try {
+            update.capture("", 5, &diagnostics);
+        } catch (const ProcessExit &e) {
+            REQUIRE(e.status == 1);
+            if (diagnostics.empty() || diagnostics.find(expected) == string::npos)
+                throw runtime_error("unexpected config update diagnostic: " + diagnostics);
+            return;
+        }
+        throw runtime_error("expected config update failure");
     };
     auto files = [&] {
         std::set<fs::path> result;
@@ -4429,9 +4570,37 @@ static void config_update_test()
         check(lstat(file.c_str(), &st));
         return st;
     };
+    auto unchanged = [&](const std::set<fs::path> &expected) {
+        const auto before = info(path);
+        const auto time = fs::last_write_time(path);
+        const auto contents = config_text(path);
+        return [&, expected, before, time, contents] {
+            const auto st = info(path);
+            REQUIRE(st.st_dev == before.st_dev && st.st_ino == before.st_ino &&
+                    st.st_mode == before.st_mode && st.st_uid == before.st_uid &&
+                    st.st_gid == before.st_gid && fs::last_write_time(path) == time);
+            REQUIRE(config_text(path) == contents && files() == expected);
+        };
+    };
     fs::create_directory(dir);
     reject();
     REQUIRE(fs::is_empty(dir));
+
+    // Probe the same filesystem with scratch files independently of the updater.
+    const auto a = dir / "exchange-a", b = dir / "exchange-b";
+    std::ofstream(a) << 'a';
+    std::ofstream(b) << 'b';
+    const int error = -n2t_plat_exchange_files(a.c_str(), b.c_str());
+    if (error && error != ENOSYS && error != EINVAL && error != EPERM && error != EOPNOTSUPP)
+        throw std::system_error(error, std::generic_category(), "config exchange probe");
+    const bool can_exchange = error == 0;
+    REQUIRE(config_text(a) == (can_exchange ? "b" : "a"));
+    REQUIRE(config_text(b) == (can_exchange ? "a" : "b"));
+    REQUIRE(fs::remove(a) && fs::remove(b));
+    auto unavailable = [](const fs::path &file) {
+        return "atomic config exchange unavailable for " + file.string() +
+               ". Merge changes from 'n2t config default' manually.";
+    };
 
     const string original = R"LUA(-- user header
 return {
@@ -4457,84 +4626,83 @@ return {
     {
         Fd lock(check(open(dir.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
         check(flock(lock, LOCK_EX));
-        reject();
+        reject("cannot lock " + path.string());
         fails([] { command({"config", "init", "--force"}); }, "cannot lock");
         REQUIRE(config_text(path) == original && files() == std::set<fs::path>{path});
     }
-    const auto legacy = defaults();
-    update.capture("", 5);
-    const auto updated = config_text(path);
-    const auto cfg = defaults();
-    REQUIRE(updated != original && files() == std::set<fs::path>{path, backup});
-    REQUIRE(config_text(backup) == original && (info(backup).st_mode & 0777) == 0600);
-    REQUIRE((info(path).st_mode & 0777) == 0640);
-    for (auto literal : {"-- user header", "-- user footer", "prefix = 'C-b', -- keep the legacy chord",
-                         "timeout = 0, remote_persistent = false, background_fps = false,",
-                         "folder_roots = {}, persistent = {}, -- keep these empty",
-                         "width = 911", "-- my width", "-- keep these tab overrides",
-                         "show_single = false, indicator_height = 0, pin = '',",
-                         "fg = '#ABCDEF' }, -- my color",
-                         "copy_on_select = false, padding = 0, scrollback = 0", "hosts = {}",
-                         "cmd = { 'editor', '--new' }", "persistent = false, env = { EMPTY = '' }"})
-        REQUIRE(updated.find(literal) != string::npos);
-    REQUIRE(cfg["prefix"] == "C-b" && cfg["timeout"] == 0 && cfg["remote_persistent"] == false);
-    REQUIRE(cfg["folder_roots"] == arr() && cfg["picker.hosts"] == "");
-    REQUIRE(cfg["window.width"] == "911" && !cfg.isMember("window.height"));
-    REQUIRE(cfg["tabs.position"] == "bottom" && cfg["tabs.padding"] == "10");
-    REQUIRE(cfg["tabs.show_single"] == false && cfg["tabs.indicator_height"] == "0" &&
-            cfg["tabs.pin"] == "" && cfg["tabs.colors"] == "fg=abcdefff");
-    REQUIRE(cfg["term.copy_on_select"] == false && cfg["term.padding"] == "0" &&
-            cfg["term.scrollback"] == "0");
-    REQUIRE(cfg["apps"] == legacy["apps"] && cfg["apps"].size() == 1 &&
-            cfg["apps"]["editor"]["env"]["EMPTY"] == "");
-    REQUIRE(color_env(cfg) == color_env(legacy) && grid(cfg) == grid(legacy));
-    for (auto id : {"term", "wl"}) {
-        Env before, after;
-        app_env(before, legacy, id);
-        app_env(after, cfg, id);
-        REQUIRE(before == after);
+    if (can_exchange) {
+        const auto legacy = defaults();
+        update.capture("", 5);
+        const auto updated = config_text(path);
+        const auto cfg = defaults();
+        REQUIRE(updated != original && files() == std::set<fs::path>{path, backup});
+        REQUIRE(config_text(backup) == original && (info(backup).st_mode & 0777) == 0600);
+        REQUIRE((info(path).st_mode & 0777) == 0640);
+        for (auto literal : {"-- user header", "-- user footer", "prefix = 'C-b', -- keep the legacy chord",
+                             "timeout = 0, remote_persistent = false, background_fps = false,",
+                             "folder_roots = {}, persistent = {}, -- keep these empty",
+                             "width = 911", "-- my width", "-- keep these tab overrides",
+                             "show_single = false, indicator_height = 0, pin = '',",
+                             "fg = '#ABCDEF' }, -- my color",
+                             "copy_on_select = false, padding = 0, scrollback = 0", "hosts = {}",
+                             "cmd = { 'editor', '--new' }", "persistent = false, env = { EMPTY = '' }"})
+            REQUIRE(updated.find(literal) != string::npos);
+        REQUIRE(cfg["prefix"] == "C-b" && cfg["timeout"] == 0 && cfg["remote_persistent"] == false);
+        REQUIRE(cfg["folder_roots"] == arr() && cfg["picker.hosts"] == "");
+        REQUIRE(cfg["window.width"] == "911" && !cfg.isMember("window.height"));
+        REQUIRE(cfg["tabs.position"] == "bottom" && cfg["tabs.padding"] == "10");
+        REQUIRE(cfg["tabs.show_single"] == false && cfg["tabs.indicator_height"] == "0" &&
+                cfg["tabs.pin"] == "" && cfg["tabs.colors"] == "fg=abcdefff");
+        REQUIRE(cfg["term.copy_on_select"] == false && cfg["term.padding"] == "0" &&
+                cfg["term.scrollback"] == "0");
+        REQUIRE(cfg["apps"] == legacy["apps"] && cfg["apps"].size() == 1 &&
+                cfg["apps"]["editor"]["env"]["EMPTY"] == "");
+        REQUIRE(color_env(cfg) == color_env(legacy) && grid(cfg) == grid(legacy));
+        for (auto id : {"term", "wl"}) {
+            Env before, after;
+            app_env(before, legacy, id);
+            app_env(after, cfg, id);
+            REQUIRE(before == after);
+        }
+    } else {
+        const auto verify = unchanged({path, backup});
+        reject(unavailable(path));
+        verify();
+        REQUIRE(config_text(backup) == original && (info(backup).st_mode & 0777) == 0600);
+        std::ofstream(path) << Process({binary, "config", "default"}).capture();
     }
 
-    auto unchanged = [&] {
-        const auto entries = files();
-        const auto before = info(path);
-        const auto time = fs::last_write_time(path);
-        const auto contents = config_text(path);
-        return [&, entries, before, time, contents] {
-            const auto st = info(path);
-            REQUIRE(st.st_ino == before.st_ino && st.st_mode == before.st_mode &&
-                    fs::last_write_time(path) == time);
-            REQUIRE(config_text(path) == contents && files() == entries);
-        };
-    };
-    auto no_write = unchanged();
+    auto no_write = unchanged({path, backup});
     update.capture("", 5);
     no_write();
     REQUIRE(config_text(backup) == original);
 
     const string sparse = "return {}\n";
-    std::ofstream(path) << sparse;
-    const auto omitted = defaults();
-    update.capture("", 5);
-    const auto filled = defaults();
-    REQUIRE(filled["apps"].empty() && filled["tabs.position"] == "bottom" &&
-            filled.get("tabs.height", "0") == "0");
-    REQUIRE(filled["folder_roots"] == arr({"~/Documents", "~/code", "~/.config", "~/Downloads", "~/uni", "~"}));
-    REQUIRE(!filled.isMember("timeout") && !filled.isMember("remote_persistent"));
-    REQUIRE(!filled.isMember("window.width") && !filled.isMember("window.height"));
-    REQUIRE(!filled.isMember("term.cell_w") && !filled.isMember("term.cell_h") &&
-            !filled.isMember("term.scrollback") && !filled.isMember("term.selection"));
-    REQUIRE(color_env(filled) == color_env(omitted) && grid(filled) == grid(omitted));
-    REQUIRE(config_text(backup) == original && (info(path).st_mode & 0777) == 0640);
-    auto entries = files();
-    REQUIRE(entries.erase(path) == 1 && entries.erase(backup) == 1 && entries.size() == 1);
-    const auto next_backup = *entries.begin();
-    REQUIRE(config_text(next_backup) == sparse && (info(next_backup).st_mode & 0777) == 0600);
+    fs::path next_backup;
+    if (can_exchange) {
+        std::ofstream(path) << sparse;
+        const auto omitted = defaults();
+        update.capture("", 5);
+        const auto filled = defaults();
+        REQUIRE(filled["apps"].empty() && filled["tabs.position"] == "bottom" &&
+                filled.get("tabs.height", "0") == "0");
+        REQUIRE(filled["folder_roots"] == arr({"~/Documents", "~/code", "~/.config", "~/Downloads", "~/uni", "~"}));
+        REQUIRE(!filled.isMember("timeout") && !filled.isMember("remote_persistent"));
+        REQUIRE(!filled.isMember("window.width") && !filled.isMember("window.height"));
+        REQUIRE(!filled.isMember("term.cell_w") && !filled.isMember("term.cell_h") &&
+                !filled.isMember("term.scrollback") && !filled.isMember("term.selection"));
+        REQUIRE(color_env(filled) == color_env(omitted) && grid(filled) == grid(omitted));
+        REQUIRE(config_text(backup) == original && (info(path).st_mode & 0777) == 0640);
+        auto entries = files();
+        REQUIRE(entries.erase(path) == 1 && entries.erase(backup) == 1 && entries.size() == 1);
+        next_backup = *entries.begin();
+        REQUIRE(config_text(next_backup) == sparse && (info(next_backup).st_mode & 0777) == 0600);
 
-    std::ofstream(path) << "return { tabs = { pin = nil } }";
-    update.capture("", 5);
-    REQUIRE(config_text(path).find("pin = nil") != string::npos);
-    REQUIRE(!defaults().isMember("tabs.pin"));
+        std::ofstream(path) << "return { tabs = { pin = nil } }";
+        update.capture("", 5);
+        REQUIRE(config_text(path).find("pin = nil") != string::npos);
+        REQUIRE(!defaults().isMember("tabs.pin"));
+    }
 
     const auto marker = box.root / "evaluated";
     for (const string &invalid :
@@ -4544,7 +4712,7 @@ return {
               "return { timeout = 10 + 20 }", "return require('settings')",
               "local f = assert(io.open(" + dump(marker.string()) + ", 'w')); f:close(); return {}"}) {
         std::ofstream(path) << invalid;
-        auto verify = unchanged();
+        auto verify = unchanged(files());
         reject();
         verify();
         REQUIRE(!fs::exists(marker));
@@ -4568,9 +4736,14 @@ return {
         if (!dangling)
             fs::remove(target);
     }
-    REQUIRE(config_text(backup) == original && config_text(next_backup) == sparse);
+    REQUIRE(config_text(backup) == original);
+    if (!next_backup.empty())
+        REQUIRE(config_text(next_backup) == sparse);
     const auto concurrent = dir / "concurrent.lua";
     std::ofstream(concurrent) << sparse;
+    const fs::path concurrent_backup = concurrent.string() + ".bak";
+    auto expected = files();
+    expected.insert(concurrent_backup);
     string diagnostic;
     try {
         update_config(concurrent, [](const string &current) {
@@ -4580,13 +4753,19 @@ return {
     } catch (const runtime_error &e) {
         diagnostic = e.what();
     }
-    const string marker_text = ". Displaced config retained at ";
-    auto pos = diagnostic.find(marker_text);
-    REQUIRE(pos != string::npos);
-    fs::path displaced = diagnostic.substr(pos + marker_text.size());
-    REQUIRE(displaced.parent_path() == dir && displaced != concurrent);
-    REQUIRE(config_text(displaced) == "return {timeout=42}\n");
-    REQUIRE(config_text(backup) == original && config_text(concurrent.string() + ".bak") == sparse);
+    if (can_exchange) {
+        const string marker_text = ". Displaced config retained at ";
+        auto pos = diagnostic.find(marker_text);
+        REQUIRE(pos != string::npos);
+        fs::path displaced = diagnostic.substr(pos + marker_text.size());
+        REQUIRE(displaced.parent_path() == dir && expected.insert(displaced).second);
+        REQUIRE(config_text(displaced) == "return {timeout=42}\n");
+    } else {
+        REQUIRE(diagnostic == unavailable(concurrent));
+        REQUIRE(config_text(concurrent) == "return {timeout=42}\n");
+    }
+    REQUIRE(files() == expected && config_text(backup) == original);
+    REQUIRE(config_text(concurrent_backup) == sparse && (info(concurrent_backup).st_mode & 0777) == 0600);
 }
 
 int main(int argc, char **argv)
@@ -4712,6 +4891,7 @@ int main(int argc, char **argv)
         discovery(fixtures.path);
         arguments();
         automation_test();
+        management_handoff_test();
         remote(false);
         fs::copy_file(self, remote_plugins / "n2t-term", fs::copy_options::overwrite_existing);
         remote(true);

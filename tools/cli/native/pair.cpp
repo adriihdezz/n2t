@@ -9,6 +9,7 @@ extern "C" {
 #include <memory>
 #include <net/if.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <pwd.h>
 #include <sodium.h>
 #include <strings.h>
@@ -92,7 +93,10 @@ bool valid_host(const string &host)
     if (host.back() != '.' && std::count(host.begin(), host.end(), '.') == 3 &&
         host.find_first_not_of("0123456789.") == string::npos) {
         in_addr ip;
-        return inet_pton(AF_INET, host.c_str(), &ip) == 1;
+        // Some inet_pton implementations accept leading zeros in IPv4 octets.
+        char text[INET_ADDRSTRLEN];
+        return inet_pton(AF_INET, host.c_str(), &ip) == 1 &&
+               inet_ntop(AF_INET, &ip, text, sizeof text) && host == text;
     }
     if (host.find_first_not_of(string(alnum) + "_.-") != string::npos)
         return false;

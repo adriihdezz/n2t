@@ -52,11 +52,12 @@
 enum { ROOT = 1, TILES, SHARED, BACK, FRONT, WIDTH = 160, HEIGHT = 96 };
 
 /* Observe the callback's wait choices without wall-clock timing assertions. */
-static bool benchmark, paired, lossless, matched, missed;
+static bool benchmark, paired;
 #ifdef __linux__
 #include "n2t_video_internal.h"
 #include <stdatomic.h>
-static bool automatic, production;
+#define HAVE_VIDEO_TESTS 1
+static bool automatic, production, lossless, matched, missed;
 static bool fail_present, fail_scaled;
 SDL_Texture *__real_SDL_CreateTexture(SDL_Renderer *, SDL_PixelFormat, SDL_TextureAccess, int, int);
 SDL_Texture *__wrap_SDL_CreateTexture(SDL_Renderer *r, SDL_PixelFormat fmt, SDL_TextureAccess access, int w, int h)
@@ -79,6 +80,10 @@ bool __wrap_SDL_RenderPresent(SDL_Renderer *r)
 
 static atomic_int encoded;
 static enum backend encoder_backend;
+static unsigned video_commits;
+static bool video_pending;
+static uint64_t committed, packet_bytes;
+static unsigned idrs, predicted, gaps;
 
 int __real_n2t_video_is_idr(const n2t_video *);
 int __wrap_n2t_video_is_idr(const n2t_video *v)
@@ -133,15 +138,13 @@ static int viewer_step(n2t_client *c, int timeout)
         if (reply_peer) {
             CHECK(!n2t_client_frame_commit(reply_peer, ROOT, 42));
             CHECK(!n2t_client_flush(reply_peer, 0));
+            /* The whole reply is queued. A 1 ms deadline can expire between header and body. */
+            timeout = 0;
         }
     }
     return n2t_client_step(c, timeout);
 }
 
-static unsigned video_commits;
-static bool video_pending;
-static uint64_t committed, packet_bytes;
-static unsigned idrs, predicted, gaps;
 static bool corrupt_video;
 static uint64_t expected_video_base;
 
@@ -149,6 +152,7 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
 {
     if (poll_error) return poll_error;
     int rc = n2t_client_poll_frame(c, h, p, len, fd);
+#ifdef HAVE_VIDEO_TESTS
     if (rc == 1 && h->opcode == N2T_OP_FRAME_COMMIT) {
         ++video_commits;
         if (benchmark) {
@@ -157,16 +161,16 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
             committed = m.sequence;
         }
     }
+#endif
     if (rc == 1 && h->opcode == N2T_OP_H264_FRAME) {
         n2t_h264_frame m;
         CHECK(n2t_decode_h264_frame(&m, *p, *len) == (int)*len);
         CHECK(m.packet.len > 1);
         if (benchmark) {
-            CHECK(!video_pending);
-            video_pending = true;
 #ifdef __linux__
             encoder_backend = atomic_exchange(&encoded, UNKNOWN);
-#endif
+            CHECK(!video_pending);
+            video_pending = true;
             unsigned slice = 0;
             for (size_t i = 3; i < m.packet.len && !slice; ++i) {
                 const uint8_t *nal = m.packet.data + i;
@@ -180,6 +184,7 @@ static int viewer_poll(n2t_client *c, n2t_header *h, const uint8_t **p, size_t *
                 gaps += m.sequence > m.base_sequence + 1;
                 ++predicted;
             } else ++idrs;
+#endif
         } else CHECK(m.base_sequence == expected_video_base);
         if (!corrupt_video) return rc;
         /* Corrupt one access unit between the real transport and decoder. */
@@ -1582,7 +1587,10 @@ static void test_viewer_wait(app *a, n2t_client *peer)
     reply_peer = NULL;
     CHECK(delays == 1 && waits == 1 && !a->submitted_input);
     receive_event(peer, ROOT, N2T_OP_TEXT_INPUT);
-    receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+    n2t_bytes data = receive_event(peer, ROOT, N2T_OP_FRAME_ACK);
+    n2t_frame_ack ack;
+    CHECK(n2t_decode_frame_ack(&ack, data.data, data.len) == (int)data.len);
+    CHECK(ack.sequence == 42 && !n2t_client_step(peer, 0));
 
     char buf[4096] = {0};
     while (write(n2t_client_write_fd(a->client), buf, sizeof buf) > 0) {}

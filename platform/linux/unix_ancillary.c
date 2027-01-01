@@ -8,6 +8,10 @@
 int n2t_plat_prepare_unix_stream(int fd)
 {
 #ifdef SO_PASSPIDFD
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
     int off = 0;
     if (setsockopt(fd, SOL_SOCKET, SO_PASSPIDFD, &off, sizeof off) < 0 &&
         errno != ENOPROTOOPT && errno != EINVAL)

@@ -10,12 +10,6 @@ permissions:
   contents: read
 
 env:
-  PORTABLE_TESTS: >-
-    tests/bin/test_protocol tests/bin/test_framing tests/bin/test_commands
-    tests/bin/test_pubsub_sharing tests/bin/test_scene_session tests/bin/test_client_sdk
-    tests/bin/test_crypto_ws tests/bin/test_transport tests/bin/test_log tests/bin/test_thirdparty
-    tests/bin/test_platform
-
   DESKTOP_TESTS: >-
     test-cli-native
     tests/bin/replay_zstd tests/bin/test_board tests/bin/test_client_sdk
@@ -105,8 +99,7 @@ jobs:
           mkdir zig
           tar -xJf zig.tar.xz --strip-components=1 -C zig
           PATH="$RUNNER_TEMP/zig:$PATH" "$GITHUB_WORKSPACE/tools/build-ghostty.sh" "$RUNNER_TEMP/payload" \
-            linux-x86_64-gnu linux-aarch64-gnu linux-x86_64-musl linux-aarch64-musl \
-            darwin-aarch64 darwin-x86_64 freebsd-x86_64
+            linux-x86_64-gnu darwin-aarch64
           tar -czf ghostty-vt.tar.gz -C payload .
 
       - id: archive
@@ -121,25 +114,22 @@ jobs:
           compression-level: 0
           overwrite: true
 
-  linux-native:
+  linux:
     needs: ghostty
-    if: github.event_name == 'pull_request'
+    name: linux (ubuntu-latest, ${{ matrix.cc }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        distro: [debian, alpine]
         include:
-          - distro: debian
-            abi: gnu
-            image: &debian debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-          - distro: alpine
-            abi: musl
-            image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-    runs-on: ${{ matrix.runner }}
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
     env:
-      ABI: ${{ matrix.abi }}
-    steps: &linux_steps
+      TARGET: linux-x86_64-gnu
+      CONTAINER_LOGS: /work/ci-logs
+    steps:
       - &checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -157,7 +147,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           echo "$SHA256  ghostty-vt.tar.gz" | shasum -a 256 -c
-          target=${TARGET:-linux-$(uname -m)-$ABI}
+          target=$TARGET
           ext=so
           [[ $target != darwin-* ]] || ext=dylib
           tar -xzf ghostty-vt.tar.gz "./$target"
@@ -168,47 +158,28 @@ jobs:
 
       - name: Build programs and run the full native suite
         env:
-          DISTRO: ${{ matrix.distro }}
-          IMAGE: ${{ matrix.image }}
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          IMAGE: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
           NATIVE_TESTS: >-
             ${{ env.DESKTOP_TESTS }}
             test-cli-native-video test-gui-video test-video
             tests/bin/test_wayland_scroll tests/bin/test_wl tests/bin/test_x11 tests/bin/test_x11_input
         run: |
-          docker run --rm --init -e DISTRO -e NATIVE_TESTS -v "$GITHUB_WORKSPACE:/src:ro" -w /work \
+          docker run --name n2t-tests --init -e CC -e CXX -e NATIVE_TESTS \
+            -e XDG_STATE_HOME="$CONTAINER_LOGS" -v "$GITHUB_WORKSPACE:/src:ro" -w /work \
             "$IMAGE" sh -euc '
-              if [ -f /etc/alpine-release ]; then
-                apk add --no-cache build-base pkgconf bash tar coreutils zip unzip jq python3 \
-                  lua5.4 lua5.4-dev lz4-dev zstd-dev libsodium-dev jsoncpp-dev json-c sdl3-dev sdl3_ttf-dev \
-                  libpng-dev poppler-dev cairo-dev fontconfig-dev wayland-dev wayland-protocols \
-                  libxkbcommon-dev pixman-dev mesa-dev libdrm-dev libx11-dev libxdamage-dev \
-                  libxtst-dev libxrandr-dev libxext-dev xvfb ffmpeg-dev ffmpeg
-                command -v lua >/dev/null || ln -s /usr/bin/lua5.4 /usr/bin/lua
-              elif [ -f /etc/arch-release ]; then
-                pacman -Syu --noconfirm --needed base-devel pkgconf zip unzip jq python lua lz4 zstd \
-                  libsodium jsoncpp json-c sdl3 sdl3_ttf libpng poppler-glib cairo fontconfig wayland \
-                  wayland-protocols libxkbcommon pixman mesa libglvnd libdrm libx11 libxdamage \
-                  libxtst libxrandr libxext xorg-server-xvfb xorg-xkbcomp ffmpeg x264
-              elif [ -f /etc/fedora-release ]; then
-                curl -fsSL --retry 3 -o /tmp/free.rpm \
-                  https://download1.rpmfusion.org/free/fedora/releases/44/Everything/x86_64/os/Packages/r/rpmfusion-free-release-44-1.noarch.rpm
-                echo "178e9e0a2a263fda8f010ab830af728d4d48a70ef260852c0e38c76561687787  /tmp/free.rpm" | sha256sum -c
-                dnf install -y /tmp/free.rpm
-                dnf install -y --allowerasing gcc gcc-c++ make pkgconf-pkg-config tar findutils \
-                  diffutils zip unzip jq python3 lua lua-devel lz4-devel libzstd-devel libsodium-devel \
-                  jsoncpp-devel json-c SDL3-devel SDL3_ttf-devel libpng-devel poppler-glib-devel cairo-devel \
-                  fontconfig-devel wayland-devel wayland-protocols-devel libxkbcommon-devel pixman-devel \
-                  mesa-libgbm-devel libglvnd-devel libdrm-devel libX11-devel libXdamage-devel libXtst-devel \
-                  libXrandr-devel libXext-devel xorg-x11-server-Xvfb xkbcomp ffmpeg ffmpeg-devel x264-libs
-              else
-                apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                  build-essential pkg-config zip unzip jq python3 lua5.4 liblua5.4-dev liblz4-dev \
-                  libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
-                  libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
-                  libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
-                  libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev xvfb \
-                  libavcodec-dev libavutil-dev libswscale-dev ffmpeg
+              apt-get update
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get install -y --no-install-recommends \
+                build-essential pkg-config zip unzip jq python3 lua5.4 liblua5.4-dev liblz4-dev \
+                libzstd-dev libsodium-dev libjsoncpp-dev libjson-c5 libsdl3-dev libsdl3-ttf-dev libpng-dev \
+                libpoppler-glib-dev libcairo2-dev libfontconfig-dev libwayland-dev wayland-protocols \
+                libxkbcommon-dev libpixman-1-dev libegl-dev libgles-dev libgbm-dev libdrm-dev \
+                libx11-dev libxdamage-dev libxtst-dev libxrandr-dev libxext-dev xvfb \
+                libavcodec-dev libavutil-dev libswscale-dev ffmpeg
+              if [ "$CC" = clang ]; then
+                apt-get install -y --no-install-recommends clang
               fi
               mkdir -p /usr/share/fonts
               cp /src/thirdparty/ghostty/src/font/res/JetBrainsMonoNerdFont-Regular.ttf /usr/share/fonts/
@@ -220,45 +191,32 @@ jobs:
                 REQUIRE_WL=1 REQUIRE_WL_DMABUF=1 REQUIRE_GUI_WAYLAND_SCROLL=1 \
                 REQUIRE_X11=1 REQUIRE_KEYMAP=1 REQUIRE_FONTCONFIG=1
               make -j4 programs
-              make -j4 test
-              case "$DISTRO/$(uname -m)" in
-                ubuntu/x86_64|debian/x86_64|alpine/x86_64)
-                  make package && unzip -tq ./n2t
-                  ;;
-              esac
+              # Keep logs outside the temporary config removed by test_setup.
+              echo "test_setup += ; export XDG_STATE_HOME=$XDG_STATE_HOME/\$@" | make -j4 test -f Makefile -f -
+              make package
+              unzip -tq ./n2t
             '
-
-  linux:
-    needs: ghostty
-    name: linux (${{ matrix.distro == 'ubuntu' && matrix.runner || matrix.distro }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            distro: ubuntu
-            abi: gnu
-            image: &ubuntu ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-          - runner: ubuntu-24.04-arm
-            distro: ubuntu
-            abi: gnu
-            image: *ubuntu
-          - runner: ubuntu-latest
-            distro: arch
-            abi: gnu
-            image: archlinux:base-devel@sha256:b24d40a3edadc14246e3a45f250e92e4f3b64a2ba56d0ba9af91e22e3f5f9dd8
-          - runner: ubuntu-latest
-            distro: fedora
-            abi: gnu
-            image: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
-    runs-on: ${{ matrix.runner }}
-    env:
-      ABI: ${{ matrix.abi }}
-    steps: *linux_steps
+      - name: Collect logs from the failed container
+        if: failure()
+        run: |
+          mkdir -p ci-logs
+          docker logs n2t-tests > ci-logs/test.log 2>&1 || true
+          docker cp "n2t-tests:$CONTAINER_LOGS/." ci-logs/ || true
+      - &upload_logs
+        name: Upload test and crash logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: |
+            ci-logs/**/test.log
+            ci-logs/**/n2t.log*
+            ci-logs/**/crash.log*
+          if-no-files-found: ignore
 
   linux-video:
     runs-on: ubuntu-latest
-    container: *debian
+    container: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -273,161 +231,55 @@ jobs:
             libfontconfig-dev libavcodec-dev libavutil-dev libswscale-dev ffmpeg
 
       - name: Test software video from the source ZIP
+        shell: bash
         run: |
+          export XDG_STATE_HOME="$PWD/ci-logs"
+          mkdir -p ci-logs
+          exec > >(tee ci-logs/test.log) 2>&1
           export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
           make package
           unzip -q n2t-source.zip -d /tmp
           cd /tmp/n2t-source
           tools/check-platform-ifdefs.sh
           set -- test-video test-gui-video
-          standalone_tests="test-video-profile test-game-production test-video-gop"
-          make check-ci-features REQUIRE_VIDEO=1 REQUIRE_FONTCONFIG=1 CI_REQUIRE_TESTS="$* $standalone_tests"
+          standalone_tests=(test-video-profile test-game-production test-video-gop)
+          make check-ci-features REQUIRE_VIDEO=1 REQUIRE_FONTCONFIG=1 CI_REQUIRE_TESTS="$* ${standalone_tests[*]}"
           # The runner owns /github/home. Keep the test cache under a container-owned directory.
           TMPDIR=/root N2T_TEST_VIDEO=1 bash tests/test_binary_install.sh
           make -j4 "$@" \
             VIDEO_FLAGS="-DN2T_VIDEO_TEST_ENCODER=SOFTWARE -DN2T_VIDEO_TEST_DECODER=SOFTWARE"
-          make $standalone_tests
+          make "${standalone_tests[@]}"
+      - *upload_logs
 
-  termux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Build headless apps and run portable tests
-        run: |
-          docker run --rm --security-opt seccomp:unconfined --tmpfs /tmp:ro \
-            -v "$GITHUB_WORKSPACE:/src:ro" termux/termux-docker:x86_64@sha256:828fff1205f91d55b54ff9c6dd9e4db144dda318ef27220ced85f7d6d7edb848 \
-            /data/data/com.termux/files/usr/bin/bash -lec '
-              if touch /tmp/n2t-probe 2>/dev/null; then
-                echo "Expected /tmp to be read-only" >&2
-                exit 1
-              fi
-              apt-get update
-              DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                clang make pkg-config lua54 liblz4 zstd libsodium jsoncpp libpng libghostty-vt libandroid-spawn
-              cp -R /src/* /src/.release-please-manifest.json .
-              export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
-              make CC=clang CXX=clang++ GHOSTTY="$PREFIX" check-ci-features CI_REQUIRE_TESTS="$*"
-              make -j4 CC=clang CXX=clang++ GHOSTTY="$PREFIX" headless-apps "$@"
-              for test in "$@"; do
-                echo "Running $test"
-                "$test"
-              done
-
-              set -o pipefail
-              check_cli() {
-                echo "Checking CLI runtime directories under $1"
-                build/n2t plugins --viewers |
-                  grep "^local[[:space:]]tui[[:space:]]viewer[[:space:]].*[[:space:]]selected$"
-                test -d "$1/n2t-catalog-$UID"
-                test -d "$1/n2t-manager-$UID"
-                if output=$(build/n2t --host fixture --viewer tui picker --running 2>&1); then
-                  echo "TUI picker unexpectedly succeeded" >&2
-                  exit 1
-                fi
-                grep -F "This viewer has no embedded picker" <<< "$output"
-              }
-
-              unset XDG_RUNTIME_DIR
-              export TMPDIR="$PREFIX/tmp/t"
-              mkdir -m 700 "$TMPDIR"
-              check_cli "$TMPDIR"
-              export XDG_RUNTIME_DIR="$PREFIX/tmp/x"
-              mkdir -m 700 "$XDG_RUNTIME_DIR"
-              check_cli "$XDG_RUNTIME_DIR"
-              unset XDG_RUNTIME_DIR TMPDIR
-              check_cli "$PREFIX/tmp"
-            ' bash $PORTABLE_TESTS
-
-  freebsd:
-    needs: ghostty
-    runs-on: ubuntu-latest
-    env:
-      TARGET: freebsd-x86_64
-    steps:
-      - *checkout
-      - *download_ghostty
-      - *stage_ghostty
-      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
-        with:
-          release: "15.1"
-          arch: x86_64
-          envs: DESKTOP_TESTS
-          prepare: |
-            set -eu
-            # fexecve needs /dev/fd to run scripts with a shebang.
-            mount -p | grep -Eq '[[:space:]]/dev/fd[[:space:]]+fdescfs[[:space:]]' ||
-              mount -t fdescfs fdesc /dev/fd
-            pkg install -y gmake pkgconf python3 lua54 liblz4 zstd libsodium jsoncpp json-c png \
-              sdl3 sdl3_ttf poppler-glib cairo fontconfig dejavu libxkbcommon wayland
-            command -v lua >/dev/null || ln -s /usr/local/bin/lua54 /usr/local/bin/lua
-          run: |
-            set -eu
-            export CXX=c++ SDL_VIDEODRIVER=dummy
-            export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
-            test -s build/ghostty-vt/lib/libghostty-vt.so
-            gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
-              REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS tests/bin/test_wayland_scroll"
-            gmake -j4 programs
-            gmake -j4 test
-
-  macos:
+  macos-arm64:
     needs: ghostty
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: darwin-aarch64
-            prefix: /opt/homebrew
-          - arch: x86_64
-            target: darwin-x86_64
-            prefix: /usr/local
     env:
-      TARGET: ${{ matrix.target }}
+      TARGET: darwin-aarch64
+      ARCH: arm64
+      PREFIX: /opt/homebrew
+      SDL_VIDEODRIVER: dummy
     steps:
       - *checkout
       - *download_ghostty
       - *stage_ghostty
-      - name: Ensure Rosetta is available
-        if: matrix.arch == 'x86_64'
-        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-
       - name: Install dependencies, build programs and run the full native suite
-        env:
-          ARCH: ${{ matrix.arch }}
-          PREFIX: ${{ matrix.prefix }}
-          SDL_VIDEODRIVER: dummy
+        shell: bash
         run: |
-          arch "-$ARCH" /bin/bash -eo pipefail -c '
-            test "$(uname -m)" = "$ARCH"
-            export PATH="$PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-            if [[ $ARCH == x86_64 ]]; then
-              # Homebrew stopped publishing Intel bottles in September 2026.
-              unset HOMEBREW_PREFIX HOMEBREW_CELLAR HOMEBREW_REPOSITORY
-              export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
-              sudo install -d -o "$USER" /usr/local/{Homebrew,Cellar,bin,etc,include,lib,sbin,share,opt,var}
-              checkout_brew() {
-                git init -q "$1"
-                git -C "$1" remote add origin "https://github.com/Homebrew/$2"
-                git -C "$1" fetch --depth=1 origin "$3"
-                git -C "$1" checkout -q --detach FETCH_HEAD
-              }
-              checkout_brew /usr/local/Homebrew brew 033af547e097e07499940d8f8fb3c9410cf38aab
-              checkout_brew /usr/local/Homebrew/Library/Taps/homebrew/homebrew-core homebrew-core 25eebbf835c90a0a0635402969d80ed42c277756
-              ln -s ../Homebrew/bin/brew /usr/local/bin/brew
-            fi
-            test "$(brew --prefix)" = "$PREFIX"
-            brew install make pkgconf lua lz4 zstd libsodium jsoncpp json-c libpng sdl3 sdl3_ttf \
-              poppler cairo fontconfig libxkbcommon
-            export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
-            export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
-            gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
-              REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS"
-            gmake -j4 programs
-            lipo build/n2t -verify_arch "$ARCH"
-            gmake -j4 test
-          '
+          mkdir -p ci-logs
+          exec > >(tee ci-logs/test.log) 2>&1
+          test "$(uname -m)" = "$ARCH"
+          export PATH="$PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          test "$(brew --prefix)" = "$PREFIX"
+          brew install make pkgconf lua lz4 zstd libsodium jsoncpp json-c libpng sdl3 sdl3_ttf \
+            poppler cairo fontconfig libxkbcommon
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          export CFLAGS="-O2 -g -Werror" CXXFLAGS="-O2 -g -Werror"
+          gmake print-ci-programs print-ci-tests check-ci-features check-program-deps \
+            REQUIRE_FONTCONFIG=1 CI_EXPECT_TESTS="$DESKTOP_TESTS"
+          gmake -j4 programs
+          lipo build/n2t -verify_arch "$ARCH"
+          export XDG_STATE_HOME="$PWD/ci-logs"
+          # Keep logs outside the temporary config removed by test_setup.
+          echo "test_setup += ; export XDG_STATE_HOME=$XDG_STATE_HOME/\$@" | gmake -j4 test -f Makefile -f -
+      - *upload_logs

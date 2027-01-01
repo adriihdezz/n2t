@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -1901,25 +1902,70 @@ static void test_parser(void)
         errno = 0;
         CHECK(!n2t_client_connect_uri(invalid[i], NULL) && errno == EINVAL);
     }
-    /* A valid SSH URI must reach posix_spawnp. Keep real ssh off PATH. */
+}
+
+static int fake_ssh(int argc, char **argv)
+{
+    if (argc < 4 || strcmp(argv[argc - 3], "--") || strcmp(argv[argc - 2], "demo") ||
+        strcmp(argv[argc - 1], "bridge"))
+        return 1;
+    return write(STDOUT_FILENO, "x", 1) != 1;
+}
+
+static void test_ssh_uri(const char *binary)
+{
     char dir[128];
     int n = snprintf(dir, sizeof dir, "%s/n2t-path-XXXXXX", test_tmpdir());
     CHECK(n > 0 && (size_t)n < sizeof dir);
     CHECK(mkdtemp(dir));
+    char ssh_path[sizeof dir + sizeof "/ssh"];
+    snprintf(ssh_path, sizeof ssh_path, "%s/ssh", dir);
+    char *self = realpath(binary, NULL);
+    CHECK(self && symlink(self, ssh_path) == 0);
+    free(self);
     const char *path = getenv("PATH");
     char *saved = path ? strdup(path) : NULL;
     CHECK(!path || saved);
     CHECK(setenv("PATH", dir, 1) == 0);
+
+    const char *uri = "ssh://demo/bridge";
+    n2t_client *c = n2t_client_connect_uri(uri, NULL);
+    CHECK(c);
+    struct pollfd ready = {n2t_client_fd(c), POLLIN, 0};
+    char byte;
+    CHECK(poll(&ready, 1, TIMEOUT) == 1 && (ready.revents & POLLIN));
+    CHECK(read(ready.fd, &byte, 1) == 1 && byte == 'x');
+    n2t_client_destroy(c);
+
+    CHECK(unlink(ssh_path) == 0);
     errno = 0;
-    CHECK(!n2t_client_connect_uri("ssh://demo/bridge", NULL) && errno == ENOENT);
+    c = n2t_client_connect_uri(uri, NULL);
+    if (c) {
+        /* POSIX also allows exec failure to surface as child exit 127. */
+        CHECK(n2t_client_step(c, TIMEOUT) == -ECONNRESET);
+        int status;
+        pid_t child;
+        /* This test runs before any other test starts children. */
+        do {
+            child = waitpid(-1, &status, 0);
+        } while (child < 0 && errno == EINTR);
+        CHECK(child > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 127);
+        n2t_client_destroy(c);
+    } else {
+        CHECK(errno == ENOENT);
+    }
     CHECK((saved ? setenv("PATH", saved, 1) : unsetenv("PATH")) == 0);
     free(saved);
     CHECK(rmdir(dir) == 0);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const char *slash = argc ? strrchr(argv[0], '/') : NULL;
+    if (argc && !strcmp(slash ? slash + 1 : argv[0], "ssh"))
+        return fake_ssh(argc, argv);
     test_parser();
+    test_ssh_uri(argv[0]);
     check_handshake_reply(N2T_CLIENT_ROLE_PLUGIN, 0, LIMIT, -EPROTO);
     check_handshake_reply(N2T_CLIENT_ROLE_VIEWER, 0, LIMIT, 0);
     check_handshake_reply(N2T_CLIENT_ROLE_VIEWER, 0, 10, 0);

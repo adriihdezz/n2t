@@ -80,6 +80,14 @@ int n2t_plat_peer_uid(int fd, uint64_t *uid)
 {
     if (!uid)
         return -EINVAL;
+    /* On macOS, getpeereid can succeed on an unconnected Unix socket. */
+    struct sockaddr_storage addr = {0};
+    socklen_t len = sizeof addr;
+    if (getpeername(fd, (struct sockaddr *)&addr, &len) < 0)
+        return -errno;
+    if (addr.ss_family != AF_UNIX)
+        return -EAFNOSUPPORT;
+
     uid_t peer;
     gid_t group;
     if (getpeereid(fd, &peer, &group) < 0)

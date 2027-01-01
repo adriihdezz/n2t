@@ -306,6 +306,7 @@ struct n2t_server {
     uint64_t replay_releases;
     uint32_t num_sessions, list_bytes;
     uint32_t num_clients, num_surfaces, last_id;
+    uint8_t read_buf[IO_CHUNK]; /* The event loop reads one client at a time. */
 };
 
 static int64_t now_ms(void)
@@ -7289,7 +7290,7 @@ static ssize_t read_stream(client *c, uint8_t *buf, size_t len)
 
 static void read_client(client *c)
 {
-    uint8_t buf[IO_CHUNK];
+    uint8_t *buf = c->server->read_buf;
     unsigned left = WRAPPED_BUDGET;
     c->raster_bytes = 0;
     if (c->deferred)
@@ -7300,7 +7301,7 @@ static void read_client(client *c)
                 break;
             continue;
         }
-        size_t len = sizeof buf;
+        size_t len = IO_CHUNK;
         if (c->kind == N2T_CONN_RAW && needed(c) < len)
             len = needed(c);
         ssize_t n = read_stream(c, buf, len);

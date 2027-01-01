@@ -91,7 +91,7 @@ int XPending(Display *d) {
 Bool XShmGetImage(Display *d, Drawable w, XImage *image, int x, int y, unsigned long mask) {
     Bool (*capture)(Display *, Drawable, XImage *, int, int, unsigned long);
     LOAD_NEXT(capture, XShmGetImage);
-    write(counter, "S", 1);
+    if (write(counter, "S", 1) != 1) abort();
     return capture(d, w, image, x, y, mask);
 }
 
@@ -99,7 +99,7 @@ XImage *XGetImage(Display *d, Drawable w, int x, int y, unsigned width, unsigned
                   unsigned long mask, int format) {
     XImage *(*capture)(Display *, Drawable, int, int, unsigned, unsigned, unsigned long, int);
     LOAD_NEXT(capture, XGetImage);
-    write(counter, "X", 1);
+    if (write(counter, "X", 1) != 1) abort();
     return capture(d, w, x, y, width, height, mask, format);
 }
 #else
@@ -120,7 +120,7 @@ int clock_gettime(clockid_t id, struct timespec *ts) {
 void wl_shm_buffer_begin_access(struct wl_shm_buffer *buffer) {
     void (*access_buffer)(struct wl_shm_buffer *);
     LOAD_NEXT(access_buffer, wl_shm_buffer_begin_access);
-    write(counter, "W", 1);
+    if (write(counter, "W", 1) != 1) abort();
     access_buffer(buffer);
 }
 
@@ -162,7 +162,7 @@ void glGenTextures(GLsizei count, GLuint *textures) {
 void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, void *pixels) {
     PFNGLREADPIXELSPROC capture;
     LOAD_NEXT(capture, glReadPixels);
-    write(counter, "G", 1);
+    if (write(counter, "G", 1) != 1) abort();
     const char *fault = getenv("N2T_TEST_FAIL_READ");
     if (fault && !unlink(fault)) w = -1; /* One GL_INVALID_VALUE without writing pixels. */
     capture(x, y, w, h, fmt, type, pixels);

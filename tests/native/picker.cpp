@@ -1,5 +1,6 @@
 #include "display.hpp"
 #include <SDL3/SDL.h>
+#include <cstdlib>
 #include <sstream>
 
 namespace smoke
@@ -484,7 +485,7 @@ void picker_tests()
                     if (i == selected) {
                         auto left = std::find(strip.begin(), strip.end(), color) - strip.begin();
                         if (count < width * 2 / 5 || count > width / 2 ||
-                            abs(2 * left + count - width) > 24)
+                            std::abs(2 * left + count - width) > 24)
                             return false;
                     } else if (abs(i - selected) == 1) {
                         int x = i < selected ? width / 10 : width * 9 / 10;

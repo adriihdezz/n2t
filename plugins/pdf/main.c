@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "n2t_sandbox.h"
 #include "n2t_keys.h"
 #include "flag.h"

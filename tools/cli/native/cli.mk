@@ -56,10 +56,15 @@ $(BUILD_DIR)/n2t $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout: $(filter-o
 .PHONY: test-cli-native
 test-cli-native: $(TEST_DIR)/test_pair
 test-cli-native: $(TEST_DIR)/test_cli_native $(TEST_DIR)/test_popout $(BUILD_DIR)/n2t $(addprefix $(BUILD_DIR)/n2t-,server board term)
-	$(TEST_DIR)/test_popout
-	@$(test_setup); \
-	$(TEST_DIR)/test_pair "$(abspath $(BUILD_DIR)/n2t)"; \
-	$(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)"
+	@failed=""; \
+	$(TEST_DIR)/test_popout || failed=" test_popout"; \
+	$(test_setup); \
+	$(TEST_DIR)/test_pair "$(abspath $(BUILD_DIR)/n2t)" || failed="$$failed test_pair"; \
+	$(TEST_DIR)/test_cli_native "$(abspath $(BUILD_DIR))" "$(VT_LIB)" || failed="$$failed test_cli_native"; \
+	if [ -n "$$failed" ]; then \
+		echo "test-cli-native failed:$$failed" >&2; \
+		exit 1; \
+	fi
 
 .PHONY: clean-test-pair
 clean: clean-test-pair

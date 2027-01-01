@@ -1,7 +1,9 @@
 # Vendored C headers
 
-These files are unmodified copies from Hugo Coto Flórez's local checkouts.
-Paths are relative to `~/code/`. The revisions identify the matching upstream files.
+These headers come from Hugo Coto Flórez's local checkouts. Paths are relative
+to `~/code/`. The revisions identify the upstream originals. Only `conf.h` has
+a local change. Its `Conf_get_len` uses `lua_rawlen` on Lua 5.2+ and retains
+`lua_objlen` on Lua 5.1 and LuaJIT.
 
 | Local source | Repository and revision | License |
 | --- | --- | --- |

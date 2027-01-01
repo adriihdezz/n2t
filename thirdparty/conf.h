@@ -397,7 +397,11 @@ Conf_get_len(Conf conf, int *len, const char *fmt, ...)
                 lua_pop(conf->L, 1);
                 return CONF_INVALID;
         }
+#if LUA_VERSION_NUM >= 502
+        *len = (int) lua_rawlen(conf->L, -1);
+#else
         *len = (int) lua_objlen(conf->L, -1);
+#endif
         lua_pop(conf->L, 1);
         return CONF_OK;
 }

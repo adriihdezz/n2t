@@ -229,7 +229,10 @@ string ssh_tests(const fs::path &binary, const fs::path &root)
                           "1::2::3", "fe80::1%", "fe80::1%bad/zone"}) {
         args = base;
         args[1] = bad_host;
-        rejected(run(binary, root, args), {bad_host, fingerprint});
+        args.push_back("--no-enroll");
+        auto result = run(binary, root, args);
+        rejected(result, {bad_host, fingerprint});
+        REQUIRE(result.err.find("invalid pairing host") != string::npos);
     }
     for (auto invalid : {Args{"--port", "+22"}, Args{"--port", "65536"},
                          Args{"--port", "000022"}, Args{"--uri", "--json"},

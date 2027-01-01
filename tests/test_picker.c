@@ -1602,22 +1602,27 @@ static void integration(const char *binary)
     char results[MODES][64];
     uint64_t original = 0;
     for (int i = 0; i < MODES; i++) {
-        char endpoint[64];
-        snprintf(endpoint, sizeof endpoint, "fd:%d,%d", mgr[i], ui[i]);
         FILE *out = tmpfile();
         assert(out);
+        /* Keep CLOEXEC sources clear of all dup2 targets even when stdio was closed. */
+        int output = fcntl(fileno(out), F_DUPFD_CLOEXEC, 5);
+        int manager = fcntl(mgr[i], F_DUPFD_CLOEXEC, 5);
+        int producer = fcntl(ui[i], F_DUPFD_CLOEXEC, 5);
+        assert(output >= 0 && manager >= 0 && producer >= 0);
         env[inherited] = i == 3 ? "N2T_LAUNCH_TIMEOUT=0" : "N2T_LAUNCH_TIMEOUT=73";
-        char *args[] = {(char *)binary, (char *)modes[i], endpoint, NULL};
+        char *args[] = {(char *)binary, (char *)modes[i], "fd:3,4", NULL};
         posix_spawn_file_actions_t actions;
         assert(!posix_spawn_file_actions_init(&actions));
-        assert(!posix_spawn_file_actions_adddup2(&actions, fileno(out), STDOUT_FILENO));
-        if (fileno(out) != STDOUT_FILENO)
-            assert(!posix_spawn_file_actions_addclose(&actions, fileno(out)));
-        assert(!posix_spawn_file_actions_adddup2(&actions, mgr[i], mgr[i]));
-        assert(!posix_spawn_file_actions_adddup2(&actions, ui[i], ui[i]));
+        assert(!posix_spawn_file_actions_addclose(&actions, fileno(out)));
+        assert(!posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO));
+        assert(!posix_spawn_file_actions_adddup2(&actions, manager, 3));
+        assert(!posix_spawn_file_actions_adddup2(&actions, producer, 4));
         pid_t pid;
         assert(!posix_spawn(&pid, binary, &actions, NULL, args, env));
         assert(!posix_spawn_file_actions_destroy(&actions));
+        close(output);
+        close(manager);
+        close(producer);
         close(mgr[i]);
         close(ui[i]);
         bool sent = false, resized = false, ready = false;

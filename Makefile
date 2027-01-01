@@ -39,11 +39,6 @@ endif
 LUA_CFLAGS := $(if $(LUA_PKG),$(shell $(PKG_CONFIG) --cflags $(LUA_PKG)))
 LUA_LIBS := $(if $(LUA_PKG),$(shell $(PKG_CONFIG) --libs $(LUA_PKG)))
 
-# conf.h uses the Lua 5.1 name for raw table length.
-ifneq ($(shell $(PKG_CONFIG) --atleast-version=5.2 $(LUA_PKG) 2>/dev/null && echo yes),)
-LUA_CFLAGS += -Dlua_objlen=lua_rawlen
-endif
-
 N2T_PACKAGES := liblz4 libzstd libsodium
 N2T_LIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(N2T_PACKAGES) 2>/dev/null) -pthread
 N2T_LIB_LIBS := $(shell $(PKG_CONFIG) --libs $(N2T_PACKAGES) 2>/dev/null) -pthread
@@ -110,7 +105,7 @@ $(GUI_OBJS) $(PLUGIN_OBJS) $(TEST_OBJS): private DEP_CFLAGS += -Igui -Iplugins/t
 $(TEST_OBJS): private override CFLAGS += -UNDEBUG
 TESTS := $(patsubst $(OBJ_DIR)/tests/%.o,$(TEST_DIR)/%,$(TEST_OBJS))
 
-.PHONY: all test asan clean gen docs cloc check-deps check-program-deps check-lua FORCE
+.PHONY: all test check-ci asan clean gen docs cloc check-deps check-program-deps check-lua FORCE
 .DEFAULT_GOAL := all
 
 # Leave sandbox skips disabled unless the caller opts in.
@@ -129,15 +124,25 @@ test_platform: $(TEST_DIR)/test_platform
 	$<
 
 $(TEST_DIR)/test_term: | $(BUILD_DIR)/n2t-term
+# GNU make still runs recursive recipes under -n, -q and -t.
+dry_run = $(strip $(foreach flag,n q t,$(findstring $(flag),$(firstword -$(MAKEFLAGS)))))
+
 test: all
-	@$(test_setup); \
+	@$(if $(dry_run),exit 0;) set -e; failed=; \
+	for t in $(CLI_VIDEO_TEST) $(TEST_AUX); do \
+		echo "Running $$t"; \
+		$(MAKE) --no-print-directory "$$t" CLI_VIDEO_TEST= || failed="$$failed $$t"; \
+	done; \
+	$(test_setup); \
 	for t in $(TESTS); do echo "Running $$t"; \
 		case "$$t" in \
 			*/test_term) "$$t" "$(BUILD_DIR)/n2t-term" ;; \
 			*/test_picker_integration) N2T_FOLDER_ROOTS="$$cfg" "$$t" "$(BUILD_DIR)/n2t-picker" ;; \
 			*/test_tabs_plugin) "$$t" "$(BUILD_DIR)/n2t-tabs" "$(BUILD_DIR)/n2t-picker" ;; \
 			*) "$$t" ;; \
-		esac; done
+		esac || failed="$$failed $$t"; \
+	done; \
+	if [ -n "$$failed" ]; then printf 'Failed tests:%s\n' "$$failed" >&2; exit 1; fi
 
 # Keep instrumented binaries separate from regular builds.
 asan:
@@ -279,9 +284,9 @@ $(OBJ_DIR)/tests/test_commands.o: private DEP_CFLAGS += -DCOMMANDS_BIN='"$(BUILD
 
 $(OBJ_DIR)/plugins/commands/main.o: $(OBJ_DIR)/plugins/commands/manifest.h
 $(OBJ_DIR)/plugins/commands/main.o: private DEP_CFLAGS += -I$(@D)
-$(OBJ_DIR)/plugins/commands/manifest.h: plugins/commands/commands.n2t.json
+$(OBJ_DIR)/plugins/commands/manifest.h: plugins/commands/commands.n2t.json Makefile
 	@mkdir -p $(@D)
-	od -An -v -tu1 $< | awk '{for(i=1;i<=NF;i++) print $$i ","}' > $@
+	od -An -v -tu1 $< | awk '{for(i=1;i<=NF;i++) printf "%d,\n", $$i}' > $@
 
 $(BUILD_DIR)/n2t-tabs $(TEST_DIR)/test_tabs_plugin: $(WIDGET_OBJ)
 $(BUILD_DIR)/n2t-tabs: $(call objects,$(wildcard plugins/tabs/*.c))
@@ -445,6 +450,9 @@ include tests/native/connect.mk
 
 $(smoke_headless) $(smoke_desktop) smoke-connect smoke-hyprland smoke-viewer-close test-cli-native: $(STAGED_PLUGINS) $(BUILD_DIR)/n2t-connect
 TEST_AUX := test-cli-native
+ifneq ($(filter test-cli-native,$(TEST_AUX)),)
+test: $(addprefix $(TEST_DIR)/,test_cli_native test_pair test_popout)
+endif
 endif
 
 all: $(TESTS) programs
@@ -792,9 +800,7 @@ bench-video-pairs: $(BUILD_DIR)/video-profile/video-helper
 	done; exit $$status
 endif
 
-test: $(TEST_AUX)
-
-# Include the nested CLI test in the suite without running it twice.
+# The suite runs the nested video check separately so its failure cannot skip the CLI.
 RESOLVED_TESTS := $(sort $(TESTS) $(TEST_AUX) $(CLI_VIDEO_TEST))
 .PHONY: print-ci-tests print-ci-programs check-ci-features
 print-ci-tests:
@@ -835,3 +841,26 @@ ifeq ($(REQUIRE_VIDEO),1)
 	@ffmpeg -hide_banner -encoders | grep -q '^ V[^ ]* libx264 ' || { echo "Missing libx264 encoder" >&2; exit 1; }
 	@ffmpeg -hide_banner -decoders | grep -q '^ V[^ ]* h264 ' || { echo "Missing H.264 decoder" >&2; exit 1; }
 endif
+
+# Give each toolchain its own objects, tests and relative Ghostty runtime path.
+check-ci: check-ci-features $(VT_LIB)
+	@$(if $(dry_run),exit 0;) set -e; mkdir -p "$(BUILD_DIR)"; \
+	root=$$(mktemp -d "$(BUILD_DIR)/check-ci.XXXXXXXX"); trap 'rm -rf "$$root"' EXIT; \
+	status=0; \
+	for cc in gcc clang; do \
+		flags='-O2 -g -Werror'; \
+		if [ "$$cc" = gcc ]; then \
+			cxx=g++; flags="$$flags -D_FORTIFY_SOURCE=3"; \
+		else \
+			cxx=clang++; \
+			if ! command -v clang >/dev/null || ! command -v clang++ >/dev/null; then \
+				echo "Skipping Clang (clang and clang++ required)"; continue; \
+			fi; \
+		fi; \
+		dir="$$root/$$cc"; mkdir "$$dir"; ln -s "$(abspath $(GHOSTTY))" "$$dir/ghostty-vt"; \
+		echo "Testing with $$cc and $$cxx"; \
+		$(MAKE) test CC="$$cc" CXX="$$cxx" CFLAGS="$$flags" CXXFLAGS="$$flags" \
+			BUILD_DIR="$$dir" TEST_DIR="$$dir/tests/bin" || status=1; \
+	done; \
+	tools/check-platform-ifdefs.sh || status=1; \
+	exit $$status

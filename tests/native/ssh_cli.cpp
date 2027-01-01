@@ -162,7 +162,7 @@ void ssh_loss_test()
         auto row = f.term(1, true);
         focus(w);
         run({"tc", "qdisc", "add", "dev", "lo", "root", "netem", "loss", "100%"}, f.env, f.cwd);
-        wait_for([&] {
+        wait_for([&, &writer = writer] {
             writer.alive();
             return lines(read_file(f.cwd / "attempts")).size() > 1 && !pixels(green) &&
                    pixels(0xd4be98) > 100; // GUI status text
@@ -284,7 +284,7 @@ exec cat
         focus(w);
         shortcut('c');
         Rows rows;
-        wait_for([&] {
+        wait_for([&, &coordinator = coordinator] {
             coordinator.alive();
             rows = f.sessions();
             return rows.size() == 2 && viewers(rows) == vector<int>{1, 1};

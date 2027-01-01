@@ -1,5 +1,5 @@
+#define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
-#include "flag.h"
 #include "n2t_client.h"
 #include "n2t_grid.h"
 #include "n2t_utf8.h"
@@ -14,6 +14,8 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "flag.h" /* Its _POSIX_C_SOURCE would hide SIGWINCH on FreeBSD. */
 
 typedef struct {
     uint32_t fg, bg;

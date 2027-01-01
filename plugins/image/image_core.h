@@ -4,9 +4,8 @@
 #include "n2t_client.h"
 #include "n2t_grid.h"
 #include <stdio.h>
-/* The SHM function collides with a protocol typedef. Give the function
- * a local C name while retaining its library symbol and header signature. */
-#define n2t_shm_attach(...) n2t_image_map(__VA_ARGS__) __asm__("n2t_shm_attach")
+/* Avoid the protocol's n2t_shm_attach typedef. */
+#define n2t_shm_attach unused_shm_attach
 #include "n2t_shm.h"
 #undef n2t_shm_attach
 
